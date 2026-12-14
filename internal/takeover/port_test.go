@@ -1,0 +1,108 @@
+package takeover
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"testing"
+
+	"local-llm-monitor/internal/testutil/fakellama"
+)
+
+func row(addr string, ino int) string {
+	return fmt.Sprintf(" 0: %s:2008 00000000:0000 0A 0:0 00:0 00000000 1000 0 %d\n", addr, ino)
+}
+
+func listener(t *testing.T, d DiscoverDeps, group string, pid int) {
+	write(t, d.ProcRoot+"/net/tcp", row("0100007F", 123))
+	write(t, d.ProcRoot+"/net/tcp6", "")
+	write(t, d.CgroupRoot+group+"/cgroup.procs", fmt.Sprint(pid))
+	dir := fmt.Sprintf("%s/%d/fd", d.ProcRoot, pid)
+	check(t, os.MkdirAll(dir, 0700))
+	if e := os.Symlink("socket:[123]", dir+"/5"); e != nil && !os.IsExist(e) {
+		t.Fatal(e)
+	}
+}
+
+func TestPorts(t *testing.T) {
+	d := fixture(t)
+	root := d.ProcRoot
+	listener(t, d, "/u", 11)
+	verify := func() error { return VerifyPortOwnedByCgroup(root, d.CgroupRoot, "127.0.0.1", 8200, "/u") }
+	check(t, verify())
+	write(t, d.CgroupRoot+"/u/cgroup.procs", "12")
+	if verify() == nil {
+		t.Fatal("陌生进程")
+	}
+	write(t, d.CgroupRoot+"/u/cgroup.procs", "11")
+	write(t, root+"/net/tcp6", row("00000000000000000000000000000000", 124))
+	if verify() == nil {
+		t.Fatal("遗漏另一通配监听者")
+	}
+	for _, tt := range []struct {
+		v4, v6, host string
+		free         bool
+	}{
+		{"00000000", "", "127.0.0.1", false},
+		{"0200007F", "", "127.0.0.1", true},
+		{"", "00000000000000000000000000000000", "127.0.0.1", false},
+		{"", "00000000000000000000000001000000", "::1", false},
+		{"", "0000000000000000FFFF00000100007F", "127.0.0.1", false},
+	} {
+		for f, addr := range map[string]string{"tcp": tt.v4, "tcp6": tt.v6} {
+			s := ""
+			if addr != "" {
+				s = row(addr, 123)
+			}
+			write(t, root+"/net/"+f, s)
+		}
+		free, e := CheckPortFree(root, tt.host, 8200)
+		check(t, e)
+		if free != tt.free {
+			t.Fatal(tt)
+		}
+	}
+}
+
+func TestRouterAuthOnlyAfterOwnership(t *testing.T) {
+	d := fixture(t)
+	proc(t, d, 10, 1, "old.service", []string{"--models-preset", "ini", "--port", "8200", "--api-key-file", "key"}, nil)
+	write(t, d.ProcRoot+"/ini", "[chatbot]\nmodel=m\n")
+	write(t, d.ProcRoot+"/key", "test-only")
+	sent := 0
+	h := serve(fakellama.NewServer(fakellama.Config{Model: "chatbot", APIKey: "test-only"}))
+	d.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "" {
+			sent++
+		}
+		return h(r)
+	})
+	scan := func() bool {
+		list, e := NewDiscoverer(d).Scan(t.Context())
+		check(t, e)
+		return list[0].TakeoverEligible
+	}
+	if scan() || sent != 0 {
+		t.Fatal("归属未知时发送鉴权信息")
+	}
+	listener(t, d, "/user.slice/old.service", 10)
+	if !scan() || sent != 1 {
+		t.Fatal("未核对鉴权路由")
+	}
+}
+
+func TestLocalhostWithoutTCP6(t *testing.T) {
+	d := fixture(t)
+	listener(t, d, "/u", 11)
+	check(t, os.Remove(d.ProcRoot+"/net/tcp6"))
+	check(t, VerifyPortOwnedByCgroup(d.ProcRoot, d.CgroupRoot, "localhost", 8200, "/u"))
+	d.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() != "127.0.0.1" {
+			t.Fatal(r.URL)
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	r, e := d.request(t.Context(), "localhost", 8200, "/health", "", nil)
+	check(t, e)
+	r.Body.Close()
+}

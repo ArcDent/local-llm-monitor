@@ -1,0 +1,647 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { FrameworkVersion, InstanceDetail, InstanceInfo } from '../../src/api/types';
+import { login } from '../../src/auth/session';
+import { InstanceDetailPage } from '../../src/pages/instances/InstanceDetailPage';
+
+const framework: FrameworkVersion = {
+  id: 'fw-b12977',
+  framework: 'llama.cpp',
+  binary_path: '/opt/llama-b12977/llama-server',
+  lib_paths: ['/usr/local/cuda/lib64'],
+  binary_digest: 'digest-1',
+  version: 'b12977',
+  capabilities: {
+    '--ctx-size': {
+      canonical: '--ctx-size',
+      aliases: ['-c'],
+      negated: null,
+      value_type: 'int',
+      enum_values: null,
+      min: 1,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: 'context length',
+    },
+    '--parallel': {
+      canonical: '--parallel',
+      aliases: ['-np'],
+      negated: null,
+      value_type: 'int',
+      enum_values: null,
+      min: -1,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: '并行推理槽数，-1 表示自动选择',
+    },
+    '--n-gpu-layers': {
+      canonical: '--n-gpu-layers',
+      aliases: ['-ngl'],
+      negated: null,
+      value_type: 'string',
+      enum_values: null,
+      min: null,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: '卸载到 GPU 的层数',
+    },
+    '--flash-attn': {
+      canonical: '--flash-attn',
+      aliases: ['-fa'],
+      negated: null,
+      value_type: 'enum',
+      enum_values: ['on', 'off', 'auto'],
+      min: null,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: 'Flash Attention 模式',
+    },
+    '--cache-type-k': {
+      canonical: '--cache-type-k',
+      aliases: ['-ctk'],
+      negated: null,
+      value_type: 'enum',
+      enum_values: ['f16', 'q8_0', 'q4_0'],
+      min: null,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: 'KV 缓存中 K 的数据类型',
+    },
+    '--cache-type-v': {
+      canonical: '--cache-type-v',
+      aliases: ['-ctv'],
+      negated: null,
+      value_type: 'enum',
+      enum_values: ['f16', 'q8_0', 'q4_0'],
+      min: null,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: 'KV 缓存中 V 的数据类型',
+    },
+    '-ot': {
+      canonical: '--override-tensor',
+      aliases: ['-ot'],
+      negated: null,
+      value_type: 'string',
+      enum_values: null,
+      min: null,
+      max: null,
+      repeatable: true,
+      protected: false,
+      remote_editable: true,
+      conflicts: null,
+      hardware_req: null,
+      description: 'override tensor',
+    },
+    '--log-file': {
+      canonical: '--log-file',
+      aliases: null,
+      negated: null,
+      value_type: 'path',
+      enum_values: null,
+      min: null,
+      max: null,
+      repeatable: false,
+      protected: false,
+      remote_editable: false,
+      conflicts: null,
+      hardware_req: null,
+      description: 'log output path',
+    },
+    '--port': {
+      canonical: '--port',
+      aliases: null,
+      negated: null,
+      value_type: 'int',
+      enum_values: null,
+      min: 1,
+      max: 65535,
+      repeatable: false,
+      protected: true,
+      remote_editable: false,
+      conflicts: null,
+      hardware_req: null,
+      description: 'listen port',
+    },
+  },
+  unknown_flags: [
+    { flag: '--mystery-flag', remote_editable: false, description: '工具不了解此参数的含义，禁止远程修改' },
+  ],
+  probe_status: 'ready',
+  probe_error: '',
+  created_at: 1800000000000,
+  updated_at: 1800000000000,
+};
+
+function makeDetail(overrides?: Partial<InstanceDetail>): InstanceDetail {
+  const baseConfig = {
+    Name: 'chatbot',
+    FrameworkVersionID: 'fw-b12977',
+    ModelPath: '/models/chatbot.gguf',
+    CompanionPaths: ['/models/mmproj.gguf'],
+    ListenHost: '127.0.0.1',
+    ListenPort: 8200,
+    APIKeyFile: '/etc/chatbot/api.key',
+    Args: [
+      { flag: '--ctx-size', value: '16384' },
+      { flag: '--log-file', value: '/tmp/chatbot.log' },
+      { flag: '--mystery-flag', value: '42' },
+    ],
+    Env: [{ Key: 'CUDA_VISIBLE_DEVICES', Value: '0' }],
+    WorkingDir: '/srv/chatbot',
+    RestartPolicy: {
+      RestartSec: 3,
+      StartLimitIntervalSec: 300,
+      StartLimitBurst: 5,
+      TimeoutStopSec: 30,
+      HealthTimeoutSec: 120,
+      UMask: '0027',
+    },
+    Autostart: true,
+    StartOrder: 1,
+    Source: 'takeover',
+    OriginalUnitName: 'llama-chatbot.service',
+  };
+  return {
+    instance: {
+      ID: 'inst-1',
+      UnitName: 'llm-chatbot.service',
+      Config: baseConfig,
+      CurrentRevisionID: 'rev-2',
+      LastHealthyRevisionID: 'rev-1',
+      LastUnitRev: 2,
+      LastUnitSHA256: 'sha-2',
+      NextStartBlockedReason: '',
+      DeletedAt: null,
+      CreatedAt: 1800000000000,
+      UpdatedAt: 1800000010000,
+    },
+    status: {
+      State: 'running',
+      Reason: '',
+      TailLogs: '',
+      CrashLoop: false,
+      Name: 'llm-chatbot.service',
+      ActiveState: 'active',
+      SubState: 'running',
+      ControlGroup: '/user.slice/llm-chatbot.service',
+      InvocationID: 'inv-2',
+      FragmentPath: '/home/u/.config/systemd/user/llm-chatbot.service',
+      UnitFileState: 'enabled',
+      MainPID: 2001,
+      NRestarts: 0,
+      TimeoutStopUSec: 30000000,
+      DropInPaths: null,
+      ExecStart: null,
+    },
+    revisions: [
+      {
+        ID: 'rev-1',
+        InstanceID: 'inst-1',
+        RevNum: 1,
+        Summary: '接管原服务',
+        Config: baseConfig,
+        StartSucceeded: true,
+        CreatedAt: 1800000000000,
+      },
+      {
+        ID: 'rev-2',
+        InstanceID: 'inst-1',
+        RevNum: 2,
+        Summary: '调大上下文',
+        Config: baseConfig,
+        StartSucceeded: false,
+        CreatedAt: 1800000010000,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+const secondInstance: InstanceInfo = {
+  instance: {
+    ...makeDetail().instance,
+    ID: 'inst-2',
+    UnitName: 'llm-writer.service',
+    Config: {
+      ...makeDetail().instance.Config,
+      Name: 'writer',
+      ListenPort: 8201,
+      Autostart: true,
+      StartOrder: 2,
+      OriginalUnitName: '',
+    },
+  },
+  status: makeDetail().status,
+};
+
+type HandlerResult = { status?: number; body: unknown };
+type Handler = (req: { method: string; path: string; body?: unknown }) => HandlerResult | unknown;
+let handlers: Record<string, Handler>;
+let requests: { method: string; path: string; body?: unknown }[];
+
+const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+  const url = new URL(input, location.href);
+  const method = init?.method ?? 'GET';
+  const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+  requests.push({ method, path: url.pathname, body });
+  const fn = handlers[`${method} ${url.pathname}`];
+  if (!fn) throw new Error(`Unhandled request: ${method} ${url.pathname}`);
+  const out = fn({ method, path: url.pathname, body });
+  const res = typeof out === 'object' && out !== null && 'body' in out && 'status' in out
+    ? (out as HandlerResult)
+    : { status: 200, body: out };
+  return Response.json(res.body, {
+    status: res.status ?? 200,
+    headers: { 'X-Next-CSRF-Token': `csrf-${requests.length}` },
+  });
+});
+
+let currentDetail: InstanceDetail;
+
+beforeEach(async () => {
+  requests = [];
+  currentDetail = makeDetail();
+  handlers = {
+    'POST /api/auth/login': () => ({ scope: 'local', session_token: 'sess-local', csrf_token: 'csrf-0', expires_at: 2000000000000 }),
+    'GET /api/instances/inst-1': () => currentDetail,
+    'GET /api/instances/inst-1/command-preview': () => ({
+      command: '/opt/llama-b12977/llama-server --model /models/chatbot.gguf --host 127.0.0.1 --port 8200 --api-key-file /etc/chatbot/api.key',
+    }),
+    'GET /api/frameworks': () => ({ frameworks: [framework] }),
+    'GET /api/instances': () => ({
+      instances: [{ instance: currentDetail.instance, status: currentDetail.status }, secondInstance],
+    }),
+  };
+  vi.stubGlobal('fetch', fetchMock.mockClear());
+  await login('local-token');
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+it('handles lifecycle controls, crash loop & failure logs, command preview, and one-click rollback to last healthy revision', async () => {
+  currentDetail = makeDetail({
+    instance: { ...makeDetail().instance, NextStartBlockedReason: '参数 --old-flag 已被移除' },
+    status: {
+      ...makeDetail().status,
+      State: 'failed',
+      CrashLoop: true,
+      NRestarts: 5,
+      Reason: 'health check timed out',
+      TailLogs: 'err: failed to load tensor\nexit status 1',
+    },
+  });
+  handlers['POST /api/instances/inst-1/restart'] = () => {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'running', CrashLoop: false } };
+    return currentDetail.status;
+  };
+  handlers['POST /api/instances/inst-1/stop'] = () => {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'stopped' } };
+    return { ok: true };
+  };
+  handlers['POST /api/instances/inst-1/start'] = () => {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'running' } };
+    return currentDetail.status;
+  };
+  handlers['POST /api/instances/inst-1/rollback'] = () => {
+    currentDetail = makeDetail();
+    return currentDetail.instance;
+  };
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByText('参数 --old-flag 已被移除');
+  expect(screen.getAllByText('反复崩溃').length).toBeGreaterThan(0);
+  expect(screen.getByText(/已重启 5 次/)).toBeTruthy();
+  expect(screen.getByText(/failed to load tensor/)).toBeTruthy();
+  expect(screen.getByText(/--api-key-file \/etc\/chatbot\/api\.key/)).toBeTruthy();
+
+  // One-click rollback to last healthy revision.
+  fireEvent.click(screen.getByRole('button', { name: '一键回退到上一个启动成功的修订' }));
+  await screen.findByText('已回退到上一个启动成功的修订并重新启动');
+  const rbReq = requests.find(r => r.method === 'POST' && r.path === '/api/instances/inst-1/rollback');
+  expect(rbReq?.body).toEqual({ last_healthy: true });
+
+  // Stop -> Start -> Restart lifecycle sequence.
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/stop')).toBe(true));
+  fireEvent.click(screen.getByRole('button', { name: '启动' }));
+  await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/start')).toBe(true));
+  fireEvent.click(screen.getByRole('button', { name: '重启' }));
+  await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(true));
+});
+
+it('shows three presets and Chinese param descriptions by default, keeps advanced config collapsed, and saves preset with base_revision_id', async () => {
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { config: InstanceDetail['instance']['Config']; base_revision_id?: string };
+    currentDetail = {
+      ...currentDetail,
+      instance: { ...currentDetail.instance, Config: payload.config, CurrentRevisionID: 'rev-3' },
+    };
+    return currentDetail.instance;
+  };
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Three presets visible by default.
+  const presetsGroup = screen.getByRole('group', { name: '推荐预设' });
+  expect(within(presetsGroup).getByRole('button', { name: /速度优先/ })).toBeTruthy();
+  expect(within(presetsGroup).getByRole('button', { name: /多并发/ })).toBeTruthy();
+  const longCtxBtn = within(presetsGroup).getByRole('button', { name: /长上下文/ });
+  expect(longCtxBtn).toBeTruthy();
+
+  // Current parameter list shows Chinese descriptions & access badges.
+  const summarySection = screen.getByLabelText('当前参数清单');
+  expect(summarySection.textContent).toContain('--ctx-size');
+  expect(summarySection.textContent).toContain('上下文长度');
+  expect(summarySection.textContent).toContain('--log-file');
+  expect(summarySection.textContent).toContain('日志输出文件');
+  expect(summarySection.textContent).toContain('仅本机可改');
+  expect(summarySection.textContent).toContain('--mystery-flag');
+  expect(summarySection.textContent).toContain('工具不了解该参数含义，仅本机可改');
+
+  // Advanced config is collapsed by default.
+  const advToggle = screen.getByRole('button', { name: '高级配置' });
+  expect(advToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByLabelText('参数名')).toBeNull();
+  expect(screen.queryByLabelText(/模型路径/)).toBeNull();
+
+  // Apply Long Context preset and save directly without opening advanced config.
+  fireEvent.click(longCtxBtn);
+  expect(longCtxBtn.getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByText(/已应用「长上下文」预设/)).toBeTruthy();
+  expect(summarySection.textContent).toContain('65536');
+  expect(summarySection.textContent).toContain('q8_0');
+
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await screen.findByText('配置已保存并生成新修订');
+
+  const saveReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
+  const saved = saveReq?.body as { base_revision_id?: string; config: { Args: { flag: string; value: string }[] } };
+  expect(saved.base_revision_id).toBe('rev-2');
+  expect(saved.config.Args).toEqual(expect.arrayContaining([
+    { flag: '--ctx-size', value: '65536' },
+    { flag: '--parallel', value: '1' },
+    { flag: '--flash-attn', value: 'on' },
+    { flag: '--cache-type-k', value: 'q8_0' },
+    { flag: '--cache-type-v', value: 'q8_0' },
+  ]));
+
+  // Expanding advanced config reveals base fields and fine-grained editor.
+  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
+  const collapseBtn = screen.getByRole('button', { name: '收起高级配置' });
+  expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByLabelText('参数名')).toBeTruthy();
+  expect(screen.getByLabelText(/模型路径/)).toBeTruthy();
+});
+
+it('preserves lifecycle action errors across post-action refresh and handles 409 revision_conflict with refresh prompt', async () => {
+  handlers['POST /api/instances/inst-1/restart'] = () => ({
+    status: 400,
+    body: { code: 'operation_failed', error: '重启失败：端口 8200 被其他进程占用' },
+  });
+  handlers['PUT /api/instances/inst-1'] = () => ({
+    status: 409,
+    body: { code: 'revision_conflict', error: '实例配置已在其他页面更新，请刷新后重试' },
+  });
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Lifecycle failure triggers refresh (GET detail) yet keeps the error banner visible.
+  const detailCallsBefore = requests.filter(r => r.method === 'GET' && r.path === '/api/instances/inst-1').length;
+  fireEvent.click(screen.getByRole('button', { name: '重启' }));
+  await waitFor(() => expect(
+    requests.filter(r => r.method === 'GET' && r.path === '/api/instances/inst-1').length,
+  ).toBeGreaterThan(detailCallsBefore));
+  expect(screen.getByRole('alert').textContent).toContain('重启失败：端口 8200 被其他进程占用');
+
+  // Save returning 409 revision_conflict shows clear conflict error and refresh guidance.
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('实例配置已在其他页面更新');
+  expect(alert.textContent).toContain('刷新');
+  expect(within(alert).getByRole('button', { name: '刷新' })).toBeTruthy();
+});
+
+it('supports repeatable args ordering, prevents duplicate non-repeatable args, and saves config with summary', async () => {
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { config: InstanceDetail['instance']['Config'] };
+    currentDetail = {
+      ...currentDetail,
+      instance: { ...currentDetail.instance, Config: payload.config },
+    };
+    return currentDetail.instance;
+  };
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
+
+  const flagSelect = screen.getByLabelText('参数名') as HTMLSelectElement;
+  const valInput = screen.getByLabelText('参数值') as HTMLInputElement;
+  const addBtn = screen.getByRole('button', { name: '添加参数' });
+
+  // Attempt duplicate non-repeatable --ctx-size.
+  fireEvent.change(flagSelect, { target: { value: '--ctx-size' } });
+  fireEvent.input(valInput, { target: { value: '32768' } });
+  fireEvent.click(addBtn);
+  expect(screen.getByRole('alert').textContent).toContain('--ctx-size');
+  expect(screen.getByRole('alert').textContent).toContain('不可重复');
+
+  // Add two repeatable -ot entries.
+  fireEvent.change(flagSelect, { target: { value: '-ot' } });
+  fireEvent.input(valInput, { target: { value: 'blk.0=CPU' } });
+  fireEvent.click(addBtn);
+
+  fireEvent.input(valInput, { target: { value: 'blk.1=CPU' } });
+  fireEvent.click(addBtn);
+
+  // Move second -ot above first -ot.
+  const otRows = screen.getAllByText('-ot')
+    .map(el => el.closest('.arg-row'))
+    .filter((el): el is HTMLElement => el !== null);
+  expect(otRows).toHaveLength(2);
+  fireEvent.click(within(otRows[1]).getByRole('button', { name: '上移' }));
+
+  fireEvent.input(screen.getByLabelText('改动说明'), { target: { value: '添加 MoE 分层规则' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await screen.findByText('配置已保存并生成新修订');
+
+  const saveReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
+  const saved = saveReq?.body as { base_revision_id?: string; config: { Args: { flag: string; value: string }[] }; summary: string };
+  expect(saved.base_revision_id).toBe('rev-2');
+  expect(saved.summary).toBe('添加 MoE 分层规则');
+  const otSaved = saved.config.Args.filter(a => a.flag === '-ot').map(a => a.value);
+  expect(otSaved).toEqual(['blk.1=CPU', 'blk.0=CPU']);
+});
+
+it('enforces remote-session read-only restrictions on protected fields, non-remote args, unknown flags, autostart order, and delete', async () => {
+  handlers['POST /api/auth/login'] = () => ({
+    scope: 'remote',
+    session_token: 'sess-remote',
+    csrf_token: 'csrf-r0',
+    expires_at: 2000000000000,
+  });
+  await login('remote-token');
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByText(/当前为远程会话/);
+
+  // Autostart order and danger zone delete are both marked local-only and disabled in remote sessions.
+  const orderSection = screen.getByRole('region', { name: '开机自启与启动顺序' });
+  expect(within(orderSection).getByText('仅本机可改')).toBeTruthy();
+  expect(within(orderSection).getByRole('button', { name: '保存开机顺序' }).hasAttribute('disabled')).toBe(true);
+  expect((within(orderSection).getByLabelText('chatbot 开机自启') as HTMLInputElement).disabled).toBe(true);
+  expect(within(orderSection).getAllByRole('button', { name: '下移' })[0].hasAttribute('disabled')).toBe(true);
+
+  const dangerSection = screen.getByRole('region', { name: '删除实例' });
+  expect(within(dangerSection).getByText('仅本机可改')).toBeTruthy();
+  expect(within(dangerSection).getByRole('button', { name: '删除实例' }).hasAttribute('disabled')).toBe(true);
+
+  // Expand advanced config to inspect field-level remote restrictions.
+  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
+
+  expect((screen.getByLabelText(/模型路径/) as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText(/监听地址/) as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText(/工作目录/) as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText('变量名 1') as HTMLInputElement).disabled).toBe(true);
+
+  // Remote-editable --ctx-size remains enabled; non-remote --log-file and unknown --mystery-flag are disabled.
+  expect((screen.getByLabelText('--ctx-size 参数值') as HTMLInputElement).disabled).toBe(false);
+  expect((screen.getByLabelText('--log-file 参数值') as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText('--mystery-flag 参数值') as HTMLInputElement).disabled).toBe(true);
+  expect(screen.getAllByText('工具不了解该参数含义，仅本机可改').length).toBeGreaterThan(0);
+
+  // Addable select in remote mode only offers remote_editable flags (no --log-file, no --port, no --mystery-flag).
+  const flagOptions = [...(screen.getByLabelText('参数名') as HTMLSelectElement).options].map(o => o.value);
+  expect(flagOptions).toContain('--ctx-size');
+  expect(flagOptions).toContain('-ot');
+  expect(flagOptions).not.toContain('--log-file');
+  expect(flagOptions).not.toContain('--port');
+  expect(flagOptions).not.toContain('--mystery-flag');
+});
+
+it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and supports abandon and force_overwrite', async () => {
+  let rejectOnce = true;
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { force_overwrite?: boolean };
+    if (rejectOnce && !payload.force_overwrite) {
+      return {
+        status: 409,
+        body: {
+          code: 'manual_edit',
+          error: '服务定义已被手工修改',
+          manual_edit: {
+            BodyMismatch: true,
+            RecordMismatch: true,
+            DropInPaths: ['/home/u/.config/systemd/user/llm-chatbot.service.d/override.conf'],
+            Diff: '--- drop-in/override.conf\n+[Service]\n+Environment=FOO=bar',
+          },
+          diff: '--- current\n+++ expected\n-ExecStart=/old\n+ExecStart=/new',
+        },
+      };
+    }
+    return currentDetail.instance;
+  };
+  handlers['POST /api/instances/inst-1/rollback'] = () => currentDetail.instance;
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Trigger save -> 409 manual_edit modal displays BOTH main file diff and drop-in override diff.
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  const dialog = await screen.findByRole('dialog', { name: '检测到服务定义被手工修改' });
+  expect(dialog.textContent).toContain('主服务定义文件与工具生成的正文不一致');
+  expect(dialog.textContent).toContain('可能被恢复成了旧版文件');
+  expect(dialog.textContent).toContain('override.conf');
+  expect(dialog.textContent).toContain('主服务文件差异');
+  expect(dialog.textContent).toContain('+ExecStart=/new');
+  expect(dialog.textContent).toContain('drop-in 覆盖文件差异');
+  expect(dialog.textContent).toContain('+Environment=FOO=bar');
+
+  // Abandon closes modal without retrying.
+  fireEvent.click(within(dialog).getByRole('button', { name: '放弃' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(requests.filter(r => r.method === 'PUT' && r.path === '/api/instances/inst-1')).toHaveLength(1);
+
+  // Trigger again and click Overwrite & Continue -> retries with force_overwrite: true.
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  const dialog2 = await screen.findByRole('dialog', { name: '检测到服务定义被手工修改' });
+  rejectOnce = false;
+  fireEvent.click(within(dialog2).getByRole('button', { name: '覆盖并继续' }));
+  await screen.findByText('配置已保存并生成新修订');
+
+  const putCalls = requests.filter(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
+  expect((putCalls.at(-1)?.body as { force_overwrite?: boolean }).force_overwrite).toBe(true);
+
+  // Rollback to historical revision #1.
+  const revSection = screen.getByRole('region', { name: '历史配置修订' });
+  const rev1Row = within(revSection).getByText('#1').closest('tr')!;
+  fireEvent.click(within(rev1Row).getByRole('button', { name: '回退到此修订' }));
+  await screen.findByText(/已回退到此修订并保存配置/);
+  const rbReq = requests.find(r => r.method === 'POST' && r.path === '/api/instances/inst-1/rollback');
+  expect(rbReq?.body).toEqual({ revision_id: 'rev-1' });
+});
+
+it('updates autostart order and requires double confirmation with data-preservation notice before deleting', async () => {
+  handlers['PUT /api/instances/autostart-order'] = () => ({ ok: true });
+  handlers['DELETE /api/instances/inst-1'] = () => ({ ok: true });
+  const onNavigate = vi.fn();
+
+  render(<InstanceDetailPage instanceId="inst-1" onNavigate={onNavigate} />);
+  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
+
+  // Move chatbot down and disable writer's autostart.
+  const chatbotRow = within(orderSection).getByText('chatbot').closest('tr')!;
+  fireEvent.click(within(chatbotRow).getByRole('button', { name: '下移' }));
+  fireEvent.click(within(orderSection).getByLabelText('writer 开机自启'));
+  fireEvent.click(within(orderSection).getByRole('button', { name: '保存开机顺序' }));
+  await screen.findByText('开机自启与顺序已更新');
+
+  const orderReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/autostart-order');
+  expect(orderReq?.body).toEqual({
+    items: [
+      { InstanceID: 'inst-2', Autostart: false, StartOrder: 1 },
+      { InstanceID: 'inst-1', Autostart: true, StartOrder: 2 },
+    ],
+  });
+
+  // Delete instance with double confirmation.
+  fireEvent.click(screen.getByRole('button', { name: '删除实例' }));
+  const delDialog = await screen.findByRole('dialog', { name: '确认删除生产实例' });
+  expect(delDialog.textContent).toContain('保留模型权重文件和所有历史监控数据');
+
+  fireEvent.click(within(delDialog).getByRole('button', { name: '确认删除' }));
+  await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/'));
+  expect(requests.some(r => r.method === 'DELETE' && r.path === '/api/instances/inst-1')).toBe(true);
+});

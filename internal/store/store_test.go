@@ -1,0 +1,265 @@
+package store_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"local-llm-monitor/internal/store"
+)
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	s, err := store.Open(filepath.Join(t.TempDir(), "data", "monitor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func TestOpenCreatesWALSchemaAndConnectionPragmas(t *testing.T) {
+	s := openStore(t)
+	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1"} {
+		var got string
+		if err := s.DB().QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s = %q, %v", pragma, got, err)
+		}
+	}
+	for _, table := range []string{"framework_versions", "instances", "revisions", "takeover_proposals", "switch_jobs", "settings", "sessions", "series", "samples_2s", "samples_1m", "requests", "latency_1m"} {
+		var schema string
+		if err := s.DB().QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&schema); err != nil {
+			t.Fatalf("table %s: %v", table, err)
+		}
+		if (table == "samples_2s" || table == "samples_1m" || table == "latency_1m") && !strings.Contains(strings.ToUpper(schema), "WITHOUT ROWID") {
+			t.Fatalf("%s has a rowid", table)
+		}
+	}
+	// Keep one connection busy so the next query checks a newly opened connection.
+	first, err := s.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	var enabled int
+	if err := s.DB().QueryRow("PRAGMA foreign_keys").Scan(&enabled); err != nil || enabled != 1 {
+		t.Fatalf("new connection foreign_keys = %d, %v", enabled, err)
+	}
+}
+
+func TestActiveSwitchJobsReserveEachResource(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	insert := func(id, source, target, host string, port int) error {
+		return s.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.Exec(`INSERT INTO switch_jobs(id,source_unit,target_unit,listen_host,listen_port) VALUES(?,?,?,?,?)`, id, source, target, host, port)
+			return err
+		})
+	}
+	if err := insert("a", "old.service", "new.service", "127.0.0.1", 8200); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		source, target, host string
+		port                 int
+	}{
+		{"old.service", "other.service", "127.0.0.2", 8201}, {"other.service", "new.service", "127.0.0.2", 8201}, {"other.service", "other-new.service", "127.0.0.1", 8200},
+	} {
+		if err := insert("blocked", row.source, row.target, row.host, row.port); err == nil {
+			t.Fatal("active resource conflict accepted")
+		}
+	}
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE switch_jobs SET finished_at=1 WHERE id='a'")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert("b", "old.service", "new.service", "127.0.0.1", 8200); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSettingsSamplesAndRequests(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	if _, err := s.GetSetting(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing setting: %v", err)
+	}
+	for _, value := range []string{"cursor-1", "cursor-2"} {
+		if err := s.SetSetting(ctx, "journal_cursor", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.GetSetting(ctx, "journal_cursor"); err != nil || got != "cursor-2" {
+		t.Fatalf("setting = %q, %v", got, err)
+	}
+	id, err := s.EnsureSeries(ctx, "instance", "test-instance", "generation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.EnsureSeries(ctx, "instance", "test-instance", "generation")
+	if err != nil || again != id {
+		t.Fatalf("series = %d, %v", again, err)
+	}
+	zero, delta := 0.0, 40.0
+	samples := []store.Sample2s{
+		{SeriesID: id, TS: 2000, Value: &zero, Delta: &delta, DTMs: 2000},
+		{SeriesID: id, TS: 4000, Missing: true},
+	}
+	if err := s.InsertSamples2s(ctx, samples); err != nil {
+		t.Fatal(err)
+	}
+	var value, increment sql.NullFloat64
+	var missing bool
+	if err := s.DB().QueryRow("SELECT value,delta,missing FROM samples_2s WHERE ts=4000").Scan(&value, &increment, &missing); err != nil || value.Valid || increment.Valid || !missing {
+		t.Fatalf("missing sample = %v %v %v, %v", value, increment, missing, err)
+	}
+	if err := s.DB().QueryRow("SELECT value,delta,missing FROM samples_2s WHERE ts=2000").Scan(&value, &increment, &missing); err != nil || !value.Valid || value.Float64 != 0 || increment.Float64 != 40 || missing {
+		t.Fatalf("valid zero = %v %v %v, %v", value, increment, missing, err)
+	}
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO instances(id,name,unit_name) VALUES('test-instance','test','llm-test.service')")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ttft, itl, eval := 12.5, 20.0, 100.0
+	request := store.Request{InstanceID: "test-instance", InvocationID: "invocation-a", TaskID: 1, FinishedTS: 6000, TTFTMs: &ttft, TTFTNoQueue: true, ITLMs: &itl, PromptTokens: 8, PredictedTokens: 5, EvalMs: &eval}
+	for range 2 {
+		if err := s.InsertRequest(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request.InvocationID = "invocation-b"
+	if err := s.InsertRequest(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.DB().QueryRow("SELECT count(*) FROM requests").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("requests = %d, %v", count, err)
+	}
+	request.InstanceID = "nonexistent"
+	if err := s.InsertRequest(ctx, request); err == nil {
+		t.Fatal("foreign key violation ignored")
+	}
+}
+
+func TestWritesSerializeRollbackCancelAndClose(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	var active atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for range 40 {
+		wg.Go(func() {
+			errs <- s.Write(ctx, func(tx *sql.Tx) error {
+				if active.Add(1) != 1 {
+					t.Error("write callbacks overlap")
+				}
+				defer active.Add(-1)
+				_, err := tx.Exec("INSERT INTO settings(key,value,updated_at) VALUES('counter','1',0) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+				return err
+			})
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.GetSetting(ctx, "counter"); err != nil || got != "40" {
+		t.Fatalf("counter = %q, %v", got, err)
+	}
+	sentinel := errors.New("rollback")
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE settings SET value='wrong'")
+		if err != nil {
+			return err
+		}
+		return sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatal(err)
+	}
+	if got, err := s.GetSetting(ctx, "counter"); err != nil || got != "40" {
+		t.Fatalf("rollback counter = %q, %v", got, err)
+	}
+	entered, release, written := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() { written <- s.Write(ctx, func(tx *sql.Tx) error { close(entered); <-release; return nil }) }()
+	<-entered
+	cancelled, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := s.Write(cancelled, func(*sql.Tx) error { t.Error("cancelled write ran"); return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued cancellation: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	close(release)
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Write(ctx, func(*sql.Tx) error { return nil }); !errors.Is(err, store.ErrClosed) {
+		t.Fatalf("write after close: %v", err)
+	}
+}
+
+func TestUpgradeActiveInstanceNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data", "monitor.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ddl string
+	if err = db.DB().QueryRow("SELECT sql FROM sqlite_master WHERE name='instances'").Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	ddl = strings.Replace(ddl, "name TEXT, unit_name TEXT,", "name TEXT UNIQUE, unit_name TEXT UNIQUE,", 1)
+	err = db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, e := tx.Exec(`DROP TABLE instances; ` + ddl + `;
+ INSERT INTO instances(id,name,unit_name,deleted_at) VALUES('old','demo','llm-demo.service',1);
+ INSERT INTO revisions(id,instance_id) VALUES('r','old'); UPDATE instances SET current_revision_id='r';`)
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	insert := func(id, name, unit string) error {
+		return db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, e := tx.Exec("INSERT INTO instances(id,name,unit_name) VALUES(?,?,?)", id, name, unit)
+			return e
+		})
+	}
+	if err = insert("new", "demo", "llm-demo.service"); err != nil {
+		t.Fatal(err)
+	}
+	if insert("dup", "demo", "other") == nil || insert("dup", "other", "llm-demo.service") == nil {
+		t.Fatal("在用名称或服务名不再唯一")
+	}
+	var rev string
+	if err = db.DB().QueryRow("SELECT current_revision_id FROM instances JOIN revisions ON instances.id=revisions.instance_id WHERE instances.id='old'").Scan(&rev); err != nil || rev != "r" {
+		t.Fatal(rev, err)
+	}
+}

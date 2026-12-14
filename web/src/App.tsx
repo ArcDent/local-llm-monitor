@@ -1,0 +1,214 @@
+import { useCallback, useEffect, useState } from 'preact/hooks';
+import { api, ApiError } from './api/client';
+import { session, sessionReady } from './auth/session';
+import { t, type MessageKey } from './i18n';
+import { DashboardPage } from './pages/dashboard/DashboardPage';
+import { FrameworksPage } from './pages/frameworks/FrameworksPage';
+import { InstanceDetailPage } from './pages/instances/InstanceDetailPage';
+import { SettingsPage } from './pages/settings/SettingsPage';
+import { TakeoverPage } from './pages/takeover/TakeoverPage';
+import { setTheme, theme, type Theme } from './styles/theme';
+import './App.css';
+
+const themes: Theme[] = ['auto', 'light', 'dark'];
+const navItems: { path: string; label: MessageKey }[] = [
+  { path: '/', label: 'navDashboard' },
+  { path: '/takeover', label: 'navTakeover' },
+  { path: '/frameworks', label: 'navFrameworks' },
+  { path: '/settings', label: 'navSettings' },
+];
+
+let settled = false;
+void sessionReady.finally(() => {
+  settled = true;
+});
+
+function matchInstanceId(pathname: string): string | null {
+  const match = /^\/instances\/([^/]+)$/.exec(pathname);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function LoginScreen() {
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function handleSubmit(e: Event) {
+    e.preventDefault();
+    const trimmed = token.trim();
+    if (!trimmed) {
+      setError(t('loginRequired'));
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.login(trimmed);
+      setToken('');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t('loginFailed'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <main id="llm-monitor-root" class="login-wrap">
+    <form class="card login-card stack" onSubmit={e => void handleSubmit(e)}>
+      <div>
+        <h1>local-llm-monitor</h1>
+        <h2>{t('loginTitle')}</h2>
+        <p class="muted">{t('loginHint')}</p>
+      </div>
+
+      <div class="field">
+        <label for="login-token">{t('tokenInputLabel')}</label>
+        <input
+          id="login-token"
+          class="input mono"
+          type="password"
+          autoComplete="off"
+          value={token}
+          placeholder={t('tokenInputPlaceholder')}
+          disabled={busy}
+          onInput={e => setToken(e.currentTarget.value)}
+        />
+      </div>
+
+      {error && <div class="banner critical" role="alert">{error}</div>}
+
+      <div class="row">
+        <button type="submit" class="btn primary" disabled={busy}>
+          {t('loginButton')}
+        </button>
+        <div class="spacer" />
+        <select
+          class="theme"
+          aria-label={t('theme')}
+          value={theme.value}
+          onChange={e => setTheme(e.currentTarget.value as Theme)}
+        >
+          {themes.map(key => <option key={key} value={key}>{t(key)}</option>)}
+        </select>
+      </div>
+    </form>
+  </main>;
+}
+
+export function App() {
+  const [ready, setReady] = useState(settled || session.value !== null);
+  const [path, setPath] = useState(() => window.location.pathname || '/');
+  const [logoutBusy, setLogoutBusy] = useState(false);
+
+  useEffect(() => {
+    if (ready) return;
+    let active = true;
+    void sessionReady.finally(() => {
+      if (active) setReady(true);
+    });
+    return () => { active = false; };
+  }, [ready]);
+
+  useEffect(() => {
+    const onPopState = () => setPath(window.location.pathname || '/');
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((to: string) => {
+    if (to !== window.location.pathname) {
+      window.history.pushState(null, '', to);
+    }
+    setPath(to);
+  }, []);
+
+  async function handleLogout() {
+    setLogoutBusy(true);
+    try {
+      await api.logout();
+    } catch {
+      // Session state is cleared on 401/logout; keep shell responsive if offline.
+    } finally {
+      setLogoutBusy(false);
+    }
+  }
+
+  const currentSession = session.value;
+
+  if (!ready && !currentSession) {
+    return <main id="llm-monitor-root" class="app-loading">
+      <h1>local-llm-monitor</h1>
+      <p class="muted">{t('authChecking')}</p>
+    </main>;
+  }
+
+  if (!currentSession) {
+    return <LoginScreen />;
+  }
+
+  const instanceId = matchInstanceId(path);
+  let page;
+  if (path === '/takeover') {
+    page = <TakeoverPage onNavigate={navigate} />;
+  } else if (instanceId) {
+    page = <InstanceDetailPage instanceId={instanceId} onNavigate={navigate} />;
+  } else if (path === '/frameworks') {
+    page = <FrameworksPage />;
+  } else if (path === '/settings') {
+    page = <SettingsPage />;
+  } else {
+    page = <DashboardPage onNavigate={navigate} />;
+  }
+
+  const activeNav = path === '/takeover' || path === '/frameworks' || path === '/settings' ? path : '/';
+
+  return <div id="llm-monitor-root" class="app-shell">
+    <header class="app-nav">
+      <div class="app-nav-inner">
+        <a
+          class="app-brand"
+          href="/"
+          onClick={e => { e.preventDefault(); navigate('/'); }}
+        >
+          local-llm-monitor
+        </a>
+
+        <nav class="app-links" aria-label={t('mainNav')}>
+          {navItems.map(item => <a
+            key={item.path}
+            class="app-link"
+            href={item.path}
+            aria-current={activeNav === item.path && !instanceId ? 'page' : undefined}
+            onClick={e => { e.preventDefault(); navigate(item.path); }}
+          >
+            {t(item.label)}
+          </a>)}
+        </nav>
+
+        <div class="spacer" />
+
+        <div class="app-nav-right">
+          <span class={`badge ${currentSession.scope === 'local' ? 'good' : 'warning'}`}>
+            {currentSession.scope === 'local' ? t('scopeLocal') : t('scopeRemote')}
+          </span>
+          <select
+            class="theme"
+            aria-label={t('theme')}
+            value={theme.value}
+            onChange={e => setTheme(e.currentTarget.value as Theme)}
+          >
+            {themes.map(key => <option key={key} value={key}>{t(key)}</option>)}
+          </select>
+          <button type="button" class="btn sm" disabled={logoutBusy} onClick={() => void handleLogout()}>
+            {t('logout')}
+          </button>
+        </div>
+      </div>
+    </header>
+    {page}
+  </div>;
+}

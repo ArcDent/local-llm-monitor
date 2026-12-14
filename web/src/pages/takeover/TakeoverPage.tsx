@@ -1,0 +1,311 @@
+import { useCallback, useEffect, useState } from 'preact/hooks';
+import { api, ApiError } from '../../api/client';
+import type { ConfirmRequest, DiscoveredService, InstanceInfo, Proposal, SwitchJob } from '../../api/types';
+import { t } from '../../i18n';
+import { isJobTerminal, JobPanel } from './JobPanel';
+import { ProposalPanel } from './ProposalPanel';
+
+export interface TakeoverPageProps {
+  onNavigate?: (path: string) => void;
+}
+
+export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
+  const [services, setServices] = useState<DiscoveredService[]>([]);
+  const [instances, setInstances] = useState<InstanceInfo[]>([]);
+  const [jobs, setJobs] = useState<SwitchJob[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const [proposal, setProposal] = useState<{ unitName: string; data: Proposal } | null>(null);
+  const [previewBusy, setPreviewBusy] = useState('');
+  const [actionBusy, setActionBusy] = useState(false);
+  const [activeJob, setActiveJob] = useState<SwitchJob | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<InstanceInfo | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const [svcRes, instRes, jobRes] = await Promise.all([
+        api.services(),
+        api.instances(),
+        api.jobs(),
+      ]);
+      setServices(svcRes.services ?? []);
+      setInstances(instRes.instances ?? []);
+      const list = jobRes.jobs ?? [];
+      setJobs(list);
+      setActiveJob(prev => {
+        if (!prev) return list.find(j => !isJobTerminal(j.State)) ?? null;
+        return list.find(j => j.ID === prev.ID) ?? prev;
+      });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!activeJob || isJobTerminal(activeJob.State)) return;
+    let cancelled = false;
+    const jobId = activeJob.ID;
+    const timer = window.setTimeout(async () => {
+      try {
+        const latest = await api.job(jobId);
+        if (cancelled) return;
+        setActiveJob(latest);
+        setJobs(prev => [latest, ...prev.filter(j => j.ID !== latest.ID)]);
+        if (isJobTerminal(latest.State)) {
+          void loadAll();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : t('requestFailed'));
+        }
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeJob, loadAll]);
+
+  async function handlePreview(unitName: string) {
+    setPreviewBusy(unitName);
+    setError('');
+    try {
+      const data = await api.createProposal(unitName);
+      setProposal({ unitName, data });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+    } finally {
+      setPreviewBusy('');
+    }
+  }
+
+  async function handleConfirmSwitch(req: ConfirmRequest) {
+    setActionBusy(true);
+    setError('');
+    try {
+      // Only proposal_id, confirm_diffs and optional health_timeout_sec are submitted.
+      const job = await api.switchService({
+        proposal_id: req.proposal_id,
+        confirm_diffs: req.confirm_diffs,
+        health_timeout_sec: req.health_timeout_sec,
+      });
+      setActiveJob(job);
+      setJobs(prev => [job, ...prev.filter(j => j.ID !== job.ID)]);
+      setProposal(null);
+      if (isJobTerminal(job.State)) {
+        void loadAll();
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      // Refresh jobs because a synchronous backend switch failure may have recorded a rolled_back/failed job.
+      try {
+        const jobRes = await api.jobs();
+        const list = jobRes.jobs ?? [];
+        setJobs(list);
+        const match = list.find(j => j.ProposalID === req.proposal_id) ?? list[0] ?? null;
+        if (match) setActiveJob(match);
+      } catch {
+        // Keep the primary error visible.
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!restoreTarget) return;
+    const targetId = restoreTarget.instance.ID;
+    setActionBusy(true);
+    setError('');
+    try {
+      const job = await api.restore(targetId);
+      setRestoreTarget(null);
+      setActiveJob(job);
+      setJobs(prev => [job, ...prev.filter(j => j.ID !== job.ID)]);
+      if (isJobTerminal(job.State)) {
+        void loadAll();
+      }
+    } catch (err) {
+      setRestoreTarget(null);
+      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      try {
+        const jobRes = await api.jobs();
+        const list = jobRes.jobs ?? [];
+        setJobs(list);
+        const match = list.find(j => j.InstanceID === targetId && j.Direction === 'restore') ?? list[0] ?? null;
+        if (match) setActiveJob(match);
+      } catch {
+        // Keep the primary error visible.
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  const takenOver = instances.filter(item => Boolean(item.instance.Config.OriginalUnitName) && !item.instance.DeletedAt);
+
+  return <main class="wrap stack" aria-label={t('takeoverTitle')}>
+    <header class="page-head">
+      <div>
+        <h1>{t('takeoverTitle')}</h1>
+        <p>{t('takeoverSubtitle')}</p>
+      </div>
+      <div class="row">
+        <button type="button" class="btn" onClick={() => void loadAll()} disabled={loading}>
+          {t('refresh')}
+        </button>
+      </div>
+    </header>
+
+    {error && <div class="banner critical" role="alert">{error}</div>}
+
+    <section class="card stack-sm" aria-label={t('discoveredServices')}>
+      <div class="section-head">
+        <h2>{t('discoveredServices')}</h2>
+        {loading && <span class="muted">{t('loadingData')}</span>}
+      </div>
+      {!loading && !services.length ? <p class="muted">{t('noDiscoveredServices')}</p> : <div class="table-wrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>{t('pid')}</th>
+              <th>{t('serviceUnit')}</th>
+              <th>{t('runMode')}</th>
+              <th>{t('address')}</th>
+              <th>{t('modelsList')}</th>
+              <th>{t('binaryPath')}</th>
+              <th>{t('takeoverStatus')}</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {services.map(svc => {
+              const fallbackReason = svc.Mode === 'router'
+                ? t('ineligibleRouterFallback')
+                : t('ineligibleNonUnitFallback');
+              const reason = svc.IneligibleReason || fallbackReason;
+              const isPreviewing = Boolean(previewBusy) && previewBusy === svc.UnitName;
+              return <tr key={`${svc.PID}-${svc.UnitName}`}>
+                <td class="num">{svc.PID}</td>
+                <td class="mono">{svc.UnitName || t('noIndependentUnit')}</td>
+                <td>{svc.Mode === 'router' ? t('modeRouter') : t('modeDirect')}</td>
+                <td class="mono">{svc.ListenHost}:{svc.ListenPort}</td>
+                <td class="mono">{svc.Models?.length ? svc.Models.join(', ') : t('unavailable')}</td>
+                <td class="mono">{svc.BinaryPath}</td>
+                <td>
+                  {svc.TakeoverEligible
+                    ? <span class="badge good">{t('takeoverEligible')}</span>
+                    : <div class="stack-sm">
+                      <span class="badge warning">{t('takeoverIneligible')}</span>
+                      <span class="muted">{reason}</span>
+                    </div>}
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    class="btn sm primary"
+                    disabled={!svc.TakeoverEligible || !svc.UnitName || Boolean(previewBusy) || actionBusy}
+                    onClick={() => void handlePreview(svc.UnitName)}
+                  >
+                    {isPreviewing ? t('previewing') : t('previewTakeover')}
+                  </button>
+                </td>
+              </tr>;
+            })}
+          </tbody>
+        </table>
+      </div>}
+    </section>
+
+    {proposal && <ProposalPanel
+      key={proposal.data.proposal_id}
+      proposal={proposal.data}
+      unitName={proposal.unitName}
+      busy={actionBusy}
+      onConfirm={req => void handleConfirmSwitch(req)}
+      onCancel={() => setProposal(null)}
+    />}
+
+    <JobPanel activeJob={activeJob} jobs={jobs} onSelectJob={setActiveJob} />
+
+    <section class="card stack-sm" aria-label={t('takenOverInstances')}>
+      <h2>{t('takenOverInstances')}</h2>
+      {!takenOver.length ? <p class="muted">{t('noTakenOverInstances')}</p> : <div class="table-wrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>{t('instanceName')}</th>
+              <th>{t('managedUnit')}</th>
+              <th>{t('originalUnit')}</th>
+              <th>{t('address')}</th>
+              <th>{t('status')}</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {takenOver.map(item => {
+              const { instance, status } = item;
+              const detailPath = `/instances/${encodeURIComponent(instance.ID)}`;
+              return <tr key={instance.ID}>
+                <td>
+                  <a
+                    href={detailPath}
+                    onClick={e => {
+                      if (onNavigate) {
+                        e.preventDefault();
+                        onNavigate(detailPath);
+                      }
+                    }}
+                  >
+                    {instance.Config.Name}
+                  </a>
+                </td>
+                <td class="mono">{instance.UnitName}</td>
+                <td class="mono">{instance.Config.OriginalUnitName}</td>
+                <td class="mono">{instance.Config.ListenHost}:{instance.Config.ListenPort}</td>
+                <td><span class="badge">{t(status.State)}</span></td>
+                <td>
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={actionBusy}
+                    onClick={() => setRestoreTarget(item)}
+                  >
+                    {t('restoreOriginal')}
+                  </button>
+                </td>
+              </tr>;
+            })}
+          </tbody>
+        </table>
+      </div>}
+    </section>
+
+    {restoreTarget && <div class="modal-backdrop">
+      <div class="modal" role="dialog" aria-modal="true" aria-label={t('restoreModalTitle')}>
+        <h2>{t('restoreModalTitle')}</h2>
+        <p>{t('restoreModalBody', {
+          managedUnit: restoreTarget.instance.UnitName,
+          originalUnit: restoreTarget.instance.Config.OriginalUnitName,
+        })}</p>
+        <div class="modal-actions">
+          <button type="button" class="btn" onClick={() => setRestoreTarget(null)} disabled={actionBusy}>
+            {t('cancel')}
+          </button>
+          <button type="button" class="btn primary" onClick={() => void handleConfirmRestore()} disabled={actionBusy}>
+            {t('confirm')}
+          </button>
+        </div>
+      </div>
+    </div>}
+  </main>;
+}

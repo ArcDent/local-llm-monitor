@@ -1,0 +1,162 @@
+package instance
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+)
+
+type Instance struct {
+	ID, UnitName                             string
+	Config                                   InstanceConfig
+	CurrentRevisionID, LastHealthyRevisionID string
+	LastUnitRev                              int
+	LastUnitSHA256, NextStartBlockedReason   string
+	DeletedAt                                *int64
+	CreatedAt, UpdatedAt                     int64
+}
+
+type Revision struct {
+	ID, InstanceID string
+	RevNum         int
+	Summary        string
+	Config         InstanceConfig
+	StartSucceeded bool
+	CreatedAt      int64
+}
+
+const instanceQuery = `SELECT id,unit_name,name,framework_version_id,model_path,companion_paths_json,
+ listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,
+ autostart,start_order,source,original_unit_name,current_revision_id,COALESCE(last_healthy_revision_id,''),
+ last_unit_rev,last_unit_sha256,COALESCE(next_start_blocked_reason,''),deleted_at,created_at,updated_at FROM instances`
+
+func scanInstance(row interface{ Scan(...any) error }) (Instance, error) {
+	var i Instance
+	c := &i.Config
+	var paths, args, env, policy string
+	err := row.Scan(&i.ID, &i.UnitName, &c.Name, &c.FrameworkVersionID, &c.ModelPath, &paths,
+		&c.ListenHost, &c.ListenPort, &c.APIKeyFile, &args, &env, &c.WorkingDir, &policy, &c.Autostart, &c.StartOrder,
+		&c.Source, &c.OriginalUnitName, &i.CurrentRevisionID, &i.LastHealthyRevisionID, &i.LastUnitRev, &i.LastUnitSHA256,
+		&i.NextStartBlockedReason, &i.DeletedAt, &i.CreatedAt, &i.UpdatedAt)
+	if err != nil {
+		return i, err
+	}
+	for _, field := range []struct {
+		data string
+		dest any
+	}{{paths, &c.CompanionPaths}, {args, &c.Args}, {env, &c.Env}, {policy, &c.RestartPolicy}} {
+		if err := json.Unmarshal([]byte(field.data), field.dest); err != nil {
+			return i, err
+		}
+	}
+	return i, nil
+}
+
+func (s *Service) Get(ctx context.Context, id string) (Instance, error) {
+	return scanInstance(s.d.Store.DB().QueryRowContext(ctx, instanceQuery+" WHERE id=?", id))
+}
+
+func (s *Service) GetByName(ctx context.Context, name string) (Instance, error) {
+	return scanInstance(s.d.Store.DB().QueryRowContext(ctx, instanceQuery+" WHERE name=? AND deleted_at IS NULL", name))
+}
+
+func (s *Service) List(ctx context.Context, includeDeleted bool) ([]Instance, error) {
+	q := instanceQuery
+	if !includeDeleted {
+		q += " WHERE deleted_at IS NULL"
+	}
+	rows, err := s.d.Store.DB().QueryContext(ctx, q+" ORDER BY start_order,name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []Instance{}
+	for rows.Next() {
+		i, err := scanInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, i)
+	}
+	return list, rows.Err()
+}
+
+func (s *Service) ListRevisions(ctx context.Context, id string) ([]Revision, error) {
+	rows, err := s.d.Store.DB().QueryContext(ctx, `SELECT id,instance_id,rev_num,summary,config_json,start_succeeded,created_at
+ FROM revisions WHERE instance_id=? ORDER BY rev_num DESC`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []Revision{}
+	for rows.Next() {
+		var r Revision
+		var data string
+		if err := rows.Scan(&r.ID, &r.InstanceID, &r.RevNum, &r.Summary, &data, &r.StartSucceeded, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(data), &r.Config); err != nil {
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+func (s *Service) recordChanges(ctx context.Context, changes []*unitChange) error {
+	return s.d.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, ch := range changes {
+			i := ch.next
+			if i.DeletedAt != nil {
+				if _, err := tx.ExecContext(ctx, "UPDATE instances SET deleted_at=?,updated_at=?,autostart=0 WHERE id=?", *i.DeletedAt, *i.DeletedAt, i.ID); err != nil {
+					return err
+				}
+			} else if err := RecordRevision(ctx, tx, i, ch.summary); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func RecordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string) error {
+	c := i.Config
+	var status string
+	if err := tx.QueryRowContext(ctx, "SELECT probe_status FROM framework_versions WHERE id=?", c.FrameworkVersionID).Scan(&status); err != nil {
+		return err
+	}
+	if status != "ready" {
+		return errors.New("所选框架版本未就绪")
+	}
+	if i.LastUnitRev == 1 {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO instances(id,name,unit_name,created_at) VALUES(?,?,?,?)", i.ID, c.Name, i.UnitName, i.CreatedAt); err != nil {
+			return err
+		}
+	}
+	var snapshot, paths, args, env, policy string
+	for _, field := range []struct {
+		value  any
+		output *string
+	}{
+		{c, &snapshot}, {c.CompanionPaths, &paths}, {c.Args, &args}, {c.Env, &env}, {c.RestartPolicy, &policy},
+	} {
+		b, err := json.Marshal(field.value)
+		if err != nil {
+			return err
+		}
+		*field.output = string(b)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO revisions(id,instance_id,rev_num,summary,config_json,start_succeeded,created_at)
+ VALUES(?,?,?,?,?,0,?)`, i.CurrentRevisionID, i.ID, i.LastUnitRev, summary, snapshot, i.UpdatedAt); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE instances SET framework_version_id=?,model_path=?,companion_paths_json=?,
+ listen_host=?,listen_port=?,api_key_file=?,args_json=?,env_json=?,working_dir=?,restart_policy_json=?,
+ autostart=?,start_order=?,source=?,original_unit_name=?,current_revision_id=?,last_unit_rev=?,last_unit_sha256=?,
+ next_start_blocked_reason=?,updated_at=? WHERE id=?`,
+		c.FrameworkVersionID, c.ModelPath, paths, c.ListenHost, c.ListenPort, c.APIKeyFile, args, env, c.WorkingDir, policy,
+		c.Autostart, c.StartOrder, c.Source, c.OriginalUnitName, i.CurrentRevisionID, i.LastUnitRev, i.LastUnitSHA256,
+		i.NextStartBlockedReason, i.UpdatedAt, i.ID)
+	return err
+}

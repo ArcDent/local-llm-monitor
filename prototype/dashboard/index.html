@@ -1,0 +1,1195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>吞吐看板 · 原型</title>
+<!--
+  PROTOTYPE：一次性原型，只回答「生产实例的吞吐看板该长什么样」，不要并入业务代码。
+  吞吐看板布局，挂在独立原型页 prototype/dashboard/index.html 上，用 ?variant=D|A|B|C 切换：
+    D 合并版，默认打开：以 A 为主，B 的实例表压缩后放在大数字下面，点一行在所有图里突出这个实例；
+      显存和内存卡片悬停时弹出占用明细
+    A 指标总览：按指标分区，每张图里叠放所有实例
+    B 实例列表：先看实例，再展开单个实例的明细
+    C 时间轴：所有指标共用一条时间轴，悬停时一起对齐
+  也可以用底部浮动条或键盘左右方向键切换。
+  所有数字都是模拟的：四个生产实例，三个在跑、一个已停止；15 分钟和 1 小时范围每 2 秒滚动一次。
+  打开方式：直接双击本文件，或在仓库根目录运行 open prototype/dashboard/index.html
+-->
+<style>
+:root{
+  --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+.viz-root{
+  color-scheme: light;
+  --page:#f9f9f9; --surface:#ffffff; --ink:#191919; --ink-2:#666666;
+  --grid:#e7e7e7; --axis:#c2c2c2; --ring:rgba(11,11,11,.10); --wash:rgba(11,11,11,.045);
+  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --other:#c2c2c2;
+  --good:#0aac23; --warning:#fbb315; --serious:#f18a59; --critical:#dc3c3d;
+  --bar-bg:#191919; --bar-ink:#ffffff;
+}
+@media (prefers-color-scheme: dark){
+  :root:where(:not([data-theme="light"])) .viz-root{
+    color-scheme: dark;
+    --page:#0b0b0b; --surface:#191919; --ink:#efefef; --ink-2:#9c9c9c;
+    --grid:#303030; --axis:#474747; --ring:rgba(255,255,255,.10); --wash:rgba(255,255,255,.06);
+    --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --other:#555555;
+    --bar-bg:#efefef; --bar-ink:#111111;
+  }
+}
+:root[data-theme="dark"] .viz-root{
+  color-scheme: dark;
+  --page:#0b0b0b; --surface:#191919; --ink:#efefef; --ink-2:#9c9c9c;
+  --grid:#303030; --axis:#474747; --ring:rgba(255,255,255,.10); --wash:rgba(255,255,255,.06);
+  --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --other:#555555;
+  --bar-bg:#efefef; --bar-ink:#111111;
+}
+
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--page);color:var(--ink);font:13px/1.5 var(--font);-webkit-font-smoothing:antialiased}
+button,select{font:inherit;color:inherit}
+.wrap{max-width:1360px;margin:0 auto;padding:18px 32px 120px}
+.spacer{flex:1}
+.muted{color:var(--ink-2)}
+.num{font-variant-numeric:tabular-nums;font-weight:600}
+
+/* 顶栏 */
+.top{display:flex;align-items:center;gap:14px;padding:2px 0 18px;flex-wrap:wrap}
+.brand{font-weight:600;font-size:14px;letter-spacing:.01em}
+.host{color:var(--ink-2);font-size:12px}
+.pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:999px;box-shadow:inset 0 0 0 1px var(--ring);font-size:12px;color:var(--ink-2);background:var(--surface);white-space:nowrap}
+.pill.sim{color:var(--ink)}
+.live-dot{width:8px;height:8px;border-radius:50%;background:var(--good)}
+.live-dot.on{animation:pulse 2s ease-in-out infinite}
+.hist-dot{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--ink-2)}
+.pause{font-size:9px;letter-spacing:-1px;color:var(--ink-2)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+.btn{height:28px;padding:0 12px;border-radius:8px;border:0;background:var(--surface);box-shadow:inset 0 0 0 1px var(--ring);cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--wash)}
+.btn.primary{background:var(--ink);color:var(--surface);box-shadow:none}
+.btn.primary:hover{opacity:.88}
+.btn.sm{height:24px;padding:0 10px;font-size:12px}
+.btn[aria-pressed="true"]{box-shadow:inset 0 0 0 1px var(--ink)}
+select.theme{height:26px;border-radius:999px;border:0;box-shadow:inset 0 0 0 1px var(--ring);background:var(--surface);padding:0 8px;font-size:12px;cursor:pointer}
+
+/* 筛选行 */
+.filters{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.seg{display:inline-flex;padding:2px;border-radius:9px;background:var(--wash)}
+.seg button{height:26px;padding:0 12px;border:0;border-radius:7px;background:transparent;cursor:pointer;color:var(--ink-2)}
+.seg button[aria-pressed="true"]{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--ring)}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:7px;height:26px;padding:0 10px;border-radius:999px;border:0;background:transparent;box-shadow:inset 0 0 0 1px var(--ring);cursor:pointer}
+.chip[aria-pressed="false"]{opacity:.42}
+.chip .meta{color:var(--ink-2);font-size:12px}
+.key{display:inline-block;width:12px;height:2px;border-radius:1px;background:var(--c);vertical-align:middle;flex:none}
+
+/* 卡片与分区 */
+.section{margin-top:26px}
+.section > h2{font-size:12px;font-weight:600;color:var(--ink-2);margin:0 0 10px;letter-spacing:.06em;display:flex;gap:10px;align-items:baseline}
+.section > h2 .note{font-weight:400;letter-spacing:0}
+.grid{display:grid;gap:12px}
+.grid.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.grid.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:1000px){.grid.c2,.grid.c3{grid-template-columns:1fr}}
+.card{background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--ring);padding:14px 16px 10px;min-width:0}
+.card-h{display:flex;align-items:baseline;gap:8px;margin-bottom:4px}
+.card-h h3{margin:0;font-size:13px;font-weight:600}
+.card-h .unit{color:var(--ink-2);font-size:12px}
+.card-h .note{margin-left:auto;color:var(--ink-2);font-size:12px;text-align:right}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--ink-2);margin:2px 0 6px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.chart{position:relative;width:100%;min-height:24px}
+
+/* SVG 图形 */
+svg.cs{display:block;overflow:visible;font-family:var(--font)}
+.tick{font-size:11px;fill:var(--ink-2);font-variant-numeric:tabular-nums}
+.gridline{stroke:var(--grid);stroke-width:1}
+.baseline{stroke:var(--axis);stroke-width:1}
+.ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.area{stroke:none;opacity:.1}
+.st-area{stroke:none;opacity:.16}
+.xh{stroke:var(--ink-2);stroke-width:1}
+.dot{stroke:var(--surface);stroke-width:4;paint-order:stroke}
+.hl{fill:none;stroke-width:2}
+.endlab{font-size:11px;fill:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.ref{stroke:var(--ink-2);stroke-width:1.5;stroke-dasharray:6 4}
+.reflab{font-size:11px;fill:var(--ink-2)}
+.qline{stroke:var(--ink-2);stroke-width:1}
+.pf{opacity:.38}
+.tpill{fill:var(--ink)}
+.tpill-t{fill:var(--surface);font-size:11px;font-variant-numeric:tabular-nums}
+.hit{cursor:crosshair}
+
+/* 悬停提示 */
+.tip{position:fixed;z-index:50;pointer-events:none;background:var(--surface);color:var(--ink);border-radius:10px;box-shadow:0 0 0 1px var(--ring),0 8px 24px rgba(0,0,0,.14);padding:8px 10px;font-size:12px;min-width:160px}
+.tip .t{color:var(--ink-2);margin-bottom:4px;font-variant-numeric:tabular-nums}
+.tip .r{display:grid;grid-template-columns:14px auto 1fr;align-items:center;column-gap:8px;line-height:1.75}
+.tip .r b{font-weight:600;font-variant-numeric:tabular-nums}
+.tip .r span{color:var(--ink-2)}
+.tip .r.tot{border-top:1px solid var(--grid);margin-top:3px;padding-top:2px}
+
+/* 指标卡 */
+.tile .label{color:var(--ink-2);font-size:12px;display:flex;align-items:center;gap:6px}
+.tile .value{font-size:22px;font-weight:600;margin-top:2px;line-height:1.25}
+.tile .value small{font-size:12px;font-weight:500;color:var(--ink-2);margin-left:4px}
+.tile .sub{color:var(--ink-2);font-size:12px;margin-top:2px}
+.segbar{display:flex;gap:2px;height:8px;margin-top:10px}
+.segbar i{display:block;min-width:2px;border-radius:999px;font-style:normal}
+.segbar .free{background:var(--grid)}
+.segbar.tall{height:28px;margin-top:8px}
+.segbar.tall i{border-radius:4px;font-size:11px;font-weight:600;line-height:28px;padding-left:8px;white-space:nowrap;overflow:hidden}
+
+/* A：指标总览 */
+.hero{display:grid;grid-template-columns:minmax(250px,1.25fr) repeat(4,minmax(0,1fr));gap:12px}
+@media (max-width:1100px){.hero{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.hero .big{font-size:52px;font-weight:600;line-height:1.05;letter-spacing:-.01em;margin-top:6px}
+.hero .big small{font-size:15px;font-weight:500;color:var(--ink-2);margin-left:6px;letter-spacing:0}
+.speeds{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:12px}
+@media (max-width:1000px){.speeds{grid-template-columns:1fr 1fr}}
+
+/* B：实例列表 */
+.res{display:grid;grid-template-columns:1.25fr 1.25fr 1fr;gap:28px;padding:16px 18px 14px}
+@media (max-width:1000px){.res{grid-template-columns:1fr}}
+.rh{display:flex;align-items:baseline;gap:6px}
+.rh .label{color:var(--ink-2);font-size:12px;margin-right:auto}
+.big2{font-size:20px}
+.bar-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--ink-2);margin-top:8px}
+.bar-legend span{display:inline-flex;align-items:center;gap:5px}
+.sw{display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--c)}
+.tbl{width:100%;border-collapse:collapse}
+.tbl th{font-weight:500;color:var(--ink-2);font-size:12px;text-align:left;padding:8px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
+.tbl td{padding:10px;border-bottom:1px solid var(--grid);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:0}
+.tbl caption{caption-side:bottom;text-align:left;color:var(--ink-2);font-size:11px;padding-top:6px}
+.tbl.sum td,.tbl.sum th{padding:6px 8px}
+.tbl.sum th:not(:first-child),.tbl.sum td:not(:first-child){text-align:right}
+.itbl tbody tr{cursor:pointer}
+.itbl tbody tr:hover{background:var(--wash)}
+.itbl tbody tr.sel{background:var(--wash);box-shadow:inset 2px 0 0 var(--ink)}
+.itbl tbody tr.off td{color:var(--ink-2)}
+.iname{display:inline-flex;align-items:center;gap:8px}
+.iname b{font-weight:600}
+.isub{color:var(--ink-2);font-size:12px;margin-top:2px;padding-left:20px}
+.mcell{display:flex;align-items:center;gap:10px}
+.mcell .num{min-width:44px;text-align:right}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap}
+.share{display:block;height:4px;border-radius:999px;background:var(--grid);margin-top:5px;width:72px;overflow:hidden}
+.share i{display:block;height:100%;border-radius:999px;background:var(--c)}
+.detail{margin-top:12px}
+.dhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:4px 2px 10px}
+.dtitle{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:600}
+.dsub{color:var(--ink-2);font-size:12px;margin-top:2px}
+.addr{font-family:var(--mono);font-size:12px;color:var(--ink-2);background:var(--wash);padding:3px 8px;border-radius:6px}
+.conf{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}
+.conf span{font-size:12px;color:var(--ink-2);box-shadow:inset 0 0 0 1px var(--ring);border-radius:999px;padding:2px 10px;background:var(--surface)}
+.empty{padding:28px;text-align:center;color:var(--ink-2)}
+
+/* C：时间轴 */
+.summary{font-size:14px;margin:0 0 14px;color:var(--ink-2)}
+.summary b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.trace{background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--ring);overflow:hidden}
+.strip{display:grid;grid-template-columns:188px minmax(0,1fr);border-bottom:1px solid var(--grid)}
+.strip:last-child{border-bottom:0}
+.gut{position:relative;padding:8px 12px 8px 16px;border-right:1px solid var(--grid)}
+.gut .n{font-weight:600;font-size:12px}
+.gut .u{color:var(--ink-2);font-size:11px}
+.gut .vals{margin-top:4px;display:grid;gap:0}
+.gut .vals div{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-2);line-height:1.6;white-space:nowrap}
+.gut .vals b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;margin-left:auto}
+.gut .lane-lab{position:absolute;left:16px;right:12px;font-size:11px;color:var(--ink-2);display:flex;align-items:center;gap:6px;line-height:14px;white-space:nowrap}
+.plot{min-width:0;padding:4px 0}
+.lanes-key{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--ink-2);margin-top:4px}
+
+/* 聚焦某个实例时，其他实例淡化 */
+.dim{opacity:.16}
+.area.dim{opacity:.03}
+.st-area.dim{opacity:.05}
+.card-h h3 .u{font-weight:400;margin-left:6px}
+.sec-h{font-size:13px;font-weight:600;margin:0 0 10px}
+
+/* D：A 为主，实例表放在总览里 */
+.tile.hov{cursor:default}
+.tile.hov:hover{box-shadow:0 0 0 1px var(--ink-2)}
+.dtbl td{padding:8px 10px}
+.dtbl th{padding:6px 10px}
+.dtbl tbody tr{cursor:pointer}
+.dtbl tbody tr:hover{background:var(--wash)}
+.dtbl tbody tr.sel{background:var(--wash)}
+.dtbl tbody tr.off td{color:var(--ink-2)}
+.dtbl .xrow{cursor:default}
+.dtbl .xrow:hover{background:transparent}
+.dtbl .xrow td{padding:4px 10px 12px 30px;border-bottom:1px solid var(--grid)}
+.xin{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.xin .chipx{font-size:12px;box-shadow:inset 0 0 0 1px var(--ring);border-radius:999px;padding:2px 10px}
+
+/* 显存和内存的悬浮明细 */
+.pop{position:fixed;z-index:55;pointer-events:none;background:var(--surface);color:var(--ink);border-radius:12px;box-shadow:0 0 0 1px var(--ring),0 14px 36px rgba(0,0,0,.2);padding:14px 16px 12px;width:392px;font-size:12px}
+.pop .ph{display:flex;align-items:baseline;gap:8px}
+.pop .ph b{font-size:14px;font-weight:600}
+.pop .ph .num{margin-left:auto;font-size:14px}
+.pop .row{display:grid;grid-template-columns:14px 1fr auto;align-items:center;column-gap:8px;margin-top:9px}
+.pop .row .v{font-weight:600;font-variant-numeric:tabular-nums}
+.pop .brk{grid-column:2 / 4;color:var(--ink-2);margin-top:1px;line-height:1.55}
+.pop .brk em{font-style:normal;color:var(--ink);font-variant-numeric:tabular-nums}
+.pop .sep{height:1px;background:var(--grid);margin:10px 0 0}
+
+/* 原型切换条与提示 */
+.proto-bar{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:60;display:flex;align-items:center;gap:2px;padding:4px;border-radius:999px;background:var(--bar-bg);color:var(--bar-ink);box-shadow:0 8px 30px rgba(0,0,0,.28);font-size:12px;user-select:none}
+.proto-bar button{width:30px;height:30px;border-radius:50%;border:0;background:transparent;color:inherit;cursor:pointer;font-size:17px;line-height:1}
+.proto-bar button:hover{background:rgba(127,127,127,.28)}
+.proto-bar .lab{padding:0 10px;white-space:nowrap}
+.proto-bar .lab b{font-weight:700}
+.proto-bar .idx{opacity:.6;margin-left:6px}
+.toast{position:fixed;left:50%;bottom:72px;transform:translateX(-50%);background:var(--surface);box-shadow:0 0 0 1px var(--ring),0 8px 24px rgba(0,0,0,.14);border-radius:10px;padding:8px 12px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:70}
+.toast.on{opacity:1}
+</style>
+</head>
+<body class="viz-root">
+<div id="app"></div>
+<div id="tip" class="tip" hidden></div>
+<nav id="proto-bar" class="proto-bar" aria-label="原型布局切换"></nav>
+<script>
+'use strict';
+/* ===================== 基础工具 ===================== */
+const SVGNS='http://www.w3.org/2000/svg';
+function h(tag,attrs,...kids){
+  const el=document.createElement(tag);
+  if(attrs) for(const [k,v] of Object.entries(attrs)){
+    if(v==null||v===false) continue;
+    if(k==='class') el.className=v;
+    else if(k.startsWith('on')&&typeof v==='function') el.addEventListener(k.slice(2),v);
+    else el.setAttribute(k,v===true?'':String(v));
+  }
+  for(const kid of kids.flat(Infinity)){
+    if(kid==null||kid===false) continue;
+    el.append(kid instanceof Node?kid:document.createTextNode(String(kid)));
+  }
+  return el;
+}
+function sv(tag,attrs,text){
+  const el=document.createElementNS(SVGNS,tag);
+  if(attrs) for(const [k,v] of Object.entries(attrs)) if(v!=null) el.setAttribute(k,String(v));
+  if(text!=null) el.textContent=text;
+  return el;
+}
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function hashOf(...xs){let x=2166136261>>>0;for(const v of xs){const s=String(v);for(let i=0;i<s.length;i++){x^=s.charCodeAt(i);x=Math.imul(x,16777619);}x^=124;x=Math.imul(x,16777619);}return x>>>0;}
+const r01=(...xs)=>mulberry32(hashOf(...xs))();
+function vnoise(seed,x){const i=Math.floor(x),f=x-i,a=r01(seed,i),b=r01(seed,i+1),u=(1-Math.cos(Math.PI*f))/2;return a*(1-u)+b*u;}
+const lerp=(a,b,t)=>a+(b-a)*t;
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+function debounce(fn,ms){let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>fn(...a),ms);};}
+
+/* ===================== 格式化 ===================== */
+const NF=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:0});
+const fin=Number.isFinite;
+function fTok(v){if(!fin(v))return '—';if(v>=10000)return (v/1000).toFixed(1)+'K';if(v>=100)return NF.format(Math.round(v));if(v>=10)return v.toFixed(0);return v.toFixed(1);}
+function fSec(v){if(!fin(v))return '—';if(v<1)return Math.round(v*1000)+' ms';if(v<10)return v.toFixed(1)+' s';return Math.round(v)+' s';}
+function fMs(v){if(!fin(v))return '—';return (v<10?v.toFixed(1):Math.round(v))+' ms';}
+function fCount(v){if(!fin(v))return '—';if(v<10)return (Math.round(v*10)/10).toString();return NF.format(Math.round(v));}
+function fPct(v){return fin(v)?Math.round(v)+'%':'—';}
+function fGB(v){return fin(v)?v.toFixed(1)+' GB':'—';}
+function fW(v){return fin(v)?Math.round(v)+' W':'—';}
+function fC(v){return fin(v)?Math.round(v)+' °C':'—';}
+function fCore(v){return fin(v)?v.toFixed(1)+' 核':'—';}
+function fBig(v){if(v>=1e6)return (v/1e6).toFixed(1)+'M';if(v>=1e4)return (v/1e3).toFixed(1)+'K';return NF.format(Math.round(v));}
+function tickNum(v){if(v>=10000)return (v/1000)+'K';return NF.format(v);}
+function tickSec(v){if(v<1)return Math.round(v*1000)+' ms';return Math.round(v)+' s';}
+const p2=n=>String(n).padStart(2,'0');
+function fClock(t,sec){const d=new Date(t);return p2(d.getHours())+':'+p2(d.getMinutes())+(sec?':'+p2(d.getSeconds()):'');}
+function fDay(t){const d=new Date(t);return (d.getMonth()+1)+'月'+d.getDate()+'日';}
+function fStamp(t,key){return key==='15m'||key==='1h'?fClock(t,true):key==='24h'?fClock(t):fDay(t)+' '+fClock(t);}
+function xFmt(t,key){const d=new Date(t);if(key==='7d'||key==='30d')return (d.getMonth()+1)+'/'+d.getDate();return p2(d.getHours())+':'+p2(d.getMinutes());}
+function ago(relMs){const d=-relMs;if(d>=86400e3)return Math.round(d/86400e3)+' 天前';if(d>=3600e3)return Math.round(d/3600e3)+' 小时前';return Math.max(1,Math.round(d/60e3))+' 分钟前';}
+
+/* ===================== 模拟环境 ===================== */
+const T0=Date.now();
+const DAY=86400e3,HOUR=3600e3,MIN=60e3;
+const SAMPLE_START=-12*DAY; /* 假设工具 12 天前装好、开始采集 */
+const HOST={name:'home-linux',gpu:'RTX 4080 Laptop',vram:11.99,ram:62.0,cpu:'i9-13900H',cores:20};
+const OTHER={vram:0.27,ram:11.2}; /* 桌面和其他进程 */
+const INST=[
+  {id:'home-chatbot',slot:1,status:'running',fw:'llama.cpp',ver:'b12977',model:'demo_chatbot-9b-v3.2-cot-rl2',arch:'稠密 9B',quant:'Q6_K',tier:'速度优先',addr:'100.64.0.10:8200',ctx:'16K',par:1,vram:8.02,ram:0.9,note:'全部层在显存',lat:'日志解析',born:-12*DAY,gaps:[[-25*HOUR,-25*HOUR+2*MIN]]},
+  {id:'gpt-oss-20b',slot:2,status:'running',fw:'SGLang',ver:'main 1bad592',model:'gpt-oss-20b',arch:'MoE 21B · 激活 3.6B',quant:'MXFP4',tier:'多并发',addr:'127.0.0.1:30000',ctx:'32K',par:3,vram:2.45,ram:12.6,note:'Paged Experts · 部分专家在显存',lat:'原生指标',born:-4.2*DAY},
+  {id:'qwen3-30b-a3b',slot:3,status:'running',fw:'KTransformers',ver:'0.7.0',model:'Qwen3-30B-A3B',arch:'MoE 30B · 激活 3B',quant:'GGUF Q4_K_M',tier:'长上下文',addr:'127.0.0.1:30010',ctx:'64K',par:1,vram:0.95,ram:18.7,note:'LLAMAFILE · 专家在 CPU 上算',lat:'原生指标',born:-19*HOUR},
+  {id:'qwen3-next-80b',slot:4,status:'stopped',fw:'llama.cpp',ver:'b12977',model:'Qwen3-Next-80B-A3B',arch:'MoE 80B · 激活 3B',quant:'Q4_K_M',tier:'速度优先',addr:'127.0.0.1:8210',ctx:'32K',par:1,vram:3.3,ram:41.8,note:'专家全部放内存',lat:'日志解析',born:-9*DAY,died:-6*DAY},
+];
+const BY=Object.fromEntries(INST.map(i=>[i.id,i]));
+/* 每个实例的请求特征：gap 平均到达间隔秒，pf 提示处理速度，sp 单请求生成速度，gpu/cpu 为提示处理和生成时的占用 */
+const BEH={
+  'home-chatbot':{gap:70,burst:.25,prompt:[7200,7800],out:[26,62],pf:2410,pfJ:60,sp:54.6,spJ:.5,servers:1,cap:16384,cache:true,gpu:[93,62],cpu:[.15,.9,.9],peak:.9,avgP:7500,avgO:44,ttft:3.2},
+  'gpt-oss-20b':{gap:16,burst:.15,prompt:[300,3800],plog:true,out:[120,520],pf:1150,pfJ:120,sp:24,spJ:1.5,servers:3,cap:3*32768,gpu:[70,48],cpu:[1.05,.6,.6],peak:3.2,avgP:1300,avgO:300,ttft:1.3},
+  'qwen3-30b-a3b':{gap:95,burst:.1,prompt:[1800,14000],out:[180,900],pf:360,pfJ:25,sp:18.9,spJ:.7,servers:1,cap:65536,gpu:[25,12],cpu:[.2,13.8,13.4],peak:.55,avgP:7500,avgO:520,ttft:21},
+  'qwen3-next-80b':{servers:1,cap:32768,gpu:[40,22],cpu:[.2,12,11],peak:.6,avgP:5000,avgO:400,ttft:6.5,sp:16.5},
+};
+const RANGES={
+  '15m':{label:'15 分钟',span:900,step:2,live:true,smooth:5},
+  '1h':{label:'1 小时',span:3600,step:5,live:true,smooth:6},
+  '24h':{label:'24 小时',span:86400,step:60,live:false},
+  '7d':{label:'7 天',span:7*86400,step:600,live:false},
+  '30d':{label:'30 天',span:30*86400,step:3600,live:false},
+};
+const VARIANTS=[{key:'D',name:'A 为主 · 合并实例表'},{key:'A',name:'指标总览'},{key:'B',name:'实例列表'},{key:'C',name:'时间轴'}];
+/* 悬浮明细用的模拟数据：总量是实测口径，拆分是按模型参数估算的口径 */
+const VBRK={'home-chatbot':[['权重',6.6],['视觉投影',.86],['KV 缓存',.38],['计算缓冲',.18]],'gpt-oss-20b':[['注意力和共享层',1.1],['专家缓存',.7],['KV 缓存',.45],['计算缓冲',.2]],'qwen3-30b-a3b':[['注意力和共享层',.55],['KV 缓存',.28],['计算缓冲',.12]]};
+const RBRK={'home-chatbot':[['进程',.9]],'gpt-oss-20b':[['锁页专家副本',10.3],['进程',2.3]],'qwen3-30b-a3b':[['CPU 上的专家权重',16.9],['进程',1.8]]};
+const VOTHER=[['plasmashell','73 MB'],['ghostty','45 MB'],['kwin_wayland','23 MB'],['krdpserver','21 MB'],['其他 4 个','108 MB']];
+const ROTHER=[['java','4.2 GB'],['plasmashell','0.9 GB'],['node','0.6 GB'],['prometheus','0.5 GB'],['grafana','0.4 GB'],['其他','4.6 GB']];
+
+function aliveAt(inst,rel){
+  if(rel<SAMPLE_START||rel<inst.born) return false;
+  if(inst.died!=null&&rel>=inst.died) return false;
+  if(inst.gaps) for(const [a,b] of inst.gaps) if(rel>=a&&rel<b) return false;
+  return true;
+}
+
+/* 逐个请求模拟，供 15 分钟和 1 小时范围使用 */
+function genReqs(inst){
+  const b=BEH[inst.id],rng=mulberry32(hashOf('req',inst.id));
+  const start=T0-HOUR-10*MIN,end=T0+6*HOUR;
+  const free=new Array(b.servers).fill(start);
+  const out=[];let a=start;
+  for(;;){
+    let g=-Math.log(1-rng())*b.gap*1000; if(rng()<b.burst) g*=.08;
+    a+=g; if(a>end) break;
+    const prompt=Math.round(b.plog?Math.exp(lerp(Math.log(b.prompt[0]),Math.log(b.prompt[1]),rng())):lerp(b.prompt[0],b.prompt[1],rng()));
+    const ntok=Math.round(lerp(b.out[0],b.out[1],rng()));
+    let k=0; for(let j=1;j<free.length;j++) if(free[j]<free[k]) k=j;
+    const st=Math.max(a,free[k]);
+    const busy=free.filter((t,j)=>j!==k&&t>st).length;
+    const pf=b.pf+(rng()*2-1)*b.pfJ;
+    const sp=(b.sp+(rng()*2-1)*b.spJ)/(1+.16*busy);
+    const f=st+prompt/pf*1000+40, e=f+ntok/sp*1000;
+    free[k]=e;
+    out.push({a,s:st,f,e,prompt,ntok,sp,lane:k});
+  }
+  return out;
+}
+const REQS={};
+for(const inst of INST) if(inst.status==='running') REQS[inst.id]=genReqs(inst);
+
+function emptyM(n){const f=()=>new Float64Array(n).fill(NaN);return {gen:f(),pre:f(),run:f(),que:f(),kv:f(),itl:f(),cpu:f(),vram:f(),ram:f(),ttftP50:f(),ttftP95:f(),ttft:[],itlPts:[],reqs:null,speed:NaN};}
+/* 实时范围按滑动窗口取平均，和 Prometheus 的 rate 一样看一小段时间，而不是单个采样点 */
+function smoothInPlace(arr,w){
+  if(!(w>1)) return;
+  const src=Float64Array.from(arr);
+  for(let i=0;i<src.length;i++){if(!fin(src[i])) continue;let s=0,c=0;for(let j=Math.max(0,i-w+1);j<=i;j++) if(fin(src[j])){s+=src[j];c++;}arr[i]=s/c;}
+}
+function spanEach(t0,step,n,a,b,fn){
+  if(b<=t0||a>=t0+n*step||b<=a) return;
+  let i=Math.max(0,Math.floor((a-t0)/step));
+  const iEnd=Math.min(n-1,Math.floor((b-t0-1e-6)/step));
+  for(;i<=iEnd;i++){const lo=Math.max(a,t0+i*step),hi=Math.min(b,t0+(i+1)*step);if(hi>lo) fn(i,hi-lo);}
+}
+function machineFrom(D,gpuC){
+  const n=D.n,R=RANGES[D.key];
+  const gpu=new Float64Array(n).fill(NaN),pw=new Float64Array(n).fill(NaN),tp=new Float64Array(n).fill(NaN),ov=new Float64Array(n).fill(NaN),orm=new Float64Array(n).fill(NaN);
+  let temp=null; const alpha=1-Math.exp(-R.step/40);
+  for(let i=0;i<n;i++){
+    const t=D.times[i]; if(t-T0<SAMPLE_START) continue;
+    const k=Math.floor(t/D.step);
+    const u=clamp(3+gpuC[i]+(r01('g',D.key,k)-.5)*3,0,99);
+    const p=clamp(6+u*1.07+(r01('p',D.key,k)-.5)*3,4,125);
+    const target=40+p*.32; temp=temp==null?target:temp+(target-temp)*alpha;
+    gpu[i]=u; pw[i]=p; tp[i]=temp; ov[i]=OTHER.vram; orm[i]=OTHER.ram*(1+.02*(vnoise(7,t/600e3)-.5));
+  }
+  D.mach={gpu,power:pw,temp:tp,vram:ov,ram:orm};
+}
+function buildFine(key){
+  const R=RANGES[key],step=R.step*1000,n=R.span/R.step;
+  const t1=Math.floor(Date.now()/step)*step,t0=t1-n*step;
+  const times=new Float64Array(n); for(let i=0;i<n;i++) times[i]=t0+(i+1)*step;
+  const D={key,fine:true,step,n,t0,t1,times,inst:{},mach:{}};
+  const gpuC=new Float64Array(n),sec=step/1000;
+  for(const inst of INST){
+    const m=emptyM(n); D.inst[inst.id]=m;
+    if(inst.status!=='running') continue;
+    const b=BEH[inst.id],reqs=REQS[inst.id];
+    const gen=new Float64Array(n),pre=new Float64Array(n),act=new Float64Array(n),que=new Float64Array(n),kv=new Float64Array(n),pb=new Float64Array(n),db=new Float64Array(n),iS=new Float64Array(n),iW=new Float64Array(n);
+    let spTok=0,spTime=0; const tt=[],vis=[],ip=[];
+    for(let q=0;q<reqs.length;q++){
+      const r=reqs[q]; if(r.a>t1) break;
+      if(b.cache){const nx=reqs[q+1];const until=nx?Math.min(nx.s,t1):t1;spanEach(t0,step,n,r.s,until,(i,ov)=>{kv[i]+=ov*(r.prompt+r.ntok);});}
+      if(r.e<t0) continue;
+      vis.push(r);
+      spanEach(t0,step,n,r.a,Math.min(r.s,t1),(i,ov)=>{que[i]+=ov;});
+      spanEach(t0,step,n,r.s,Math.min(r.f,t1),(i,ov)=>{pre[i]+=ov*r.prompt/(r.f-r.s);pb[i]+=ov;act[i]+=ov;if(!b.cache)kv[i]+=ov*r.prompt;});
+      spanEach(t0,step,n,r.f,Math.min(r.e,t1),(i,ov)=>{const tk=ov*r.ntok/(r.e-r.f);gen[i]+=tk;db[i]+=ov;act[i]+=ov;iS[i]+=ov*1000/r.sp;iW[i]+=ov;spTok+=tk;spTime+=ov;if(!b.cache)kv[i]+=ov*(r.prompt+r.ntok/2);});
+      if(r.f>=t0&&r.f<=t1) tt.push({t:r.f,v:(r.f-r.a)/1000,prompt:r.prompt,wait:(r.s-r.a)/1000,ntok:r.ntok});
+      if(r.e>=t0&&r.e<=t1) ip.push({t:r.e,v:1000/r.sp,ntok:r.ntok,sp:r.sp});
+    }
+    for(let i=0;i<n;i++){
+      if(!aliveAt(inst,times[i]-T0)) continue;
+      m.gen[i]=gen[i]/sec; m.pre[i]=pre[i]/sec;
+      m.run[i]=act[i]/step; m.que[i]=que[i]/step;
+      m.kv[i]=kv[i]/step/b.cap*100;
+      m.itl[i]=iW[i]>0?iS[i]/iW[i]:NaN;
+      m.cpu[i]=Math.min(HOST.cores,b.cpu[0]+pb[i]/step*b.cpu[1]+db[i]/step*b.cpu[2]+(r01('c',inst.id,Math.floor(times[i]/step))-.5)*.1);
+      gpuC[i]+=Math.min(85,pb[i]/step*b.gpu[0]+db[i]/step*b.gpu[1]);
+      m.vram[i]=inst.vram; m.ram[i]=inst.ram*(1+.004*(vnoise(hashOf('r',inst.id),times[i]/300e3)-.5));
+    }
+    m.ttft=tt; m.itlPts=ip; m.reqs=vis; m.speed=spTime>0?spTok/spTime*1000:NaN;
+    for(const key2 of ['gen','pre','run','que','cpu']) smoothInPlace(m[key2],R.smooth);
+  }
+  smoothInPlace(gpuC,R.smooth);
+  machineFrom(D,gpuC);
+  return D;
+}
+function diurnal(hr){return .12+.88*Math.pow(.5-.5*Math.cos(2*Math.PI*(hr-4)/24),1.6);}
+function buildCoarse(key){
+  const R=RANGES[key],step=R.step*1000,n=R.span/R.step,sec=R.step;
+  const t1=Math.floor(T0/step)*step,t0=t1-n*step;
+  const times=new Float64Array(n); for(let i=0;i<n;i++) times[i]=t0+(i+1)*step;
+  const D={key,fine:false,step,n,t0,t1,times,inst:{},mach:{}};
+  const gpuC=new Float64Array(n);
+  for(const inst of INST){
+    const m=emptyM(n),b=BEH[inst.id]; D.inst[inst.id]=m;
+    let w=0,ws=0;
+    for(let i=0;i<n;i++){
+      const tm=times[i]-step/2; if(!aliveAt(inst,tm-T0)) continue;
+      const d=new Date(tm),hr=d.getHours()+d.getMinutes()/60;
+      const lvl=diurnal(hr)*(.65+.7*vnoise(hashOf('d',inst.id),tm/(5*HOUR)));
+      const reqs=b.peak*lvl*sec/60*(.8+.4*r01('c',inst.id,key,i));
+      const rps=reqs/sec,dur=b.ttft+b.avgO/b.sp,busy=rps*dur,util=Math.min(.98,busy/b.servers);
+      const has=reqs>.03,sp=b.sp/(1+.16*Math.max(0,busy-1));
+      m.gen[i]=rps*b.avgO; m.pre[i]=rps*b.avgP; m.run[i]=busy;
+      m.que[i]=util>.55?(util-.55)*b.servers:util*.04;
+      m.ttftP50[i]=has?b.ttft*(1+.7*util)*(.88+.24*r01('t',inst.id,key,i)):NaN;
+      m.ttftP95[i]=has?m.ttftP50[i]*(1.35+.5*r01('t9',inst.id,key,i)):NaN;
+      m.itl[i]=has?1000/sp*(.97+.06*r01('i',inst.id,key,i)):NaN;
+      if(has){w+=reqs;ws+=sp*reqs;}
+      m.kv[i]=b.cache?44+4*r01('k',inst.id,key,i):busy*(b.avgP+b.avgO/2)/b.cap*100;
+      const pf=util*(b.ttft/dur),df=util*(1-b.ttft/dur);
+      m.cpu[i]=b.cpu[0]+pf*b.cpu[1]+df*b.cpu[2];
+      gpuC[i]+=Math.min(85,pf*b.gpu[0]+df*b.gpu[1]);
+      m.vram[i]=inst.vram; m.ram[i]=inst.ram;
+    }
+    m.speed=w>0?ws/w:NaN;
+  }
+  machineFrom(D,gpuC);
+  return D;
+}
+const COARSE={};
+function getData(key){return RANGES[key].live?buildFine(key):(COARSE[key]||(COARSE[key]=buildCoarse(key)));}
+
+/* ===================== 数据小工具 ===================== */
+const hasData=m=>m.vram.some(fin);
+function visibleIds(D){return INST.filter(i=>!STATE.hidden.has(i.id)&&hasData(D.inst[i.id])).map(i=>i.id);}
+const colorFor=slot=>slot?`var(--s${slot})`:'var(--ink)';
+function seriesOf(D,metric,ids){return (ids||visibleIds(D)).map(id=>({id,name:id,slot:BY[id].slot,col:colorFor(BY[id].slot),vals:D.inst[id][metric]}));}
+function curK(D){return D.fine?Math.max(1,Math.round(30000/D.step)):1;}
+function lastAvg(arr,k){let s=0,c=0;for(let i=arr.length-1;i>=0&&c<k;i--){if(fin(arr[i])){s+=arr[i];c++;}}return c?s/c:NaN;}
+function rangeStats(arr){const v=[];for(const x of arr) if(fin(x)) v.push(x);if(!v.length) return null;v.sort((a,b)=>a-b);return {avg:v.reduce((a,b)=>a+b,0)/v.length,p95:v[Math.min(v.length-1,Math.floor(v.length*.95))],max:v[v.length-1],p50:v[Math.floor(v.length*.5)],n:v.length};}
+function partsOf(D,metric){
+  const parts=[];
+  for(const inst of INST){const v=D.inst[inst.id][metric][D.n-1];if(fin(v)) parts.push({name:inst.id,slot:inst.slot,v});}
+  const o=D.mach[metric][D.n-1]; if(fin(o)) parts.push({name:'其他进程',slot:0,v:o});
+  return parts;
+}
+function ttftStats(D,id){
+  const m=D.inst[id];
+  if(D.fine){const st=rangeStats(m.ttft.map(p=>p.v));return st;}
+  const st=rangeStats(m.ttftP50),st9=rangeStats(m.ttftP95);
+  return st?{p50:st.p50,p95:st9?st9.p50:NaN,max:st9?st9.max:NaN,n:st.n,avg:st.avg}:null;
+}
+
+/* ===================== 图表 ===================== */
+const CH={list:[]};
+const HOVER={t:null,active:false,pending:false};
+const TIP=document.getElementById('tip');
+function niceStep(raw){const e=Math.pow(10,Math.floor(Math.log10(raw)));const f=raw/e;return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*e;}
+function linScale(maxVal,minTop=1,nt=4){const m=Math.max(maxVal,minTop);const st=niceStep(m/nt);const top=Math.ceil(m/st-1e-9)*st;const ticks=[];for(let v=0;v<=top+1e-9;v+=st) ticks.push(+v.toFixed(10));return {top,ticks};}
+function intScale(maxVal){const top=Math.max(2,Math.ceil(maxVal*1.1));const st=top<=4?1:top<=8?2:Math.ceil(top/4);const t2=Math.ceil(top/st)*st;const ticks=[];for(let v=0;v<=t2;v+=st) ticks.push(v);return {top:t2,ticks};}
+/* 只取 1、2、5 开头的整数位，让对数轴的上下限贴近数据 */
+function nice125(v,up){const e=Math.pow(10,Math.floor(Math.log10(v))),f=v/e,st=[1,2,5,10];if(up){for(const s of st) if(f<=s+1e-9) return s*e;}else{for(let i=st.length-1;i>=0;i--) if(f>=st[i]-1e-9) return st[i]*e;}return v;}
+function logDomain(vals){const v=vals.filter(x=>x>0&&fin(x));if(!v.length) return [.1,10];let lo=Infinity,hi=-Infinity;for(const x of v){if(x<lo)lo=x;if(x>hi)hi=x;}lo=nice125(lo/1.15,false);hi=nice125(hi*1.15,true);if(hi<=lo) hi=lo*10;return [lo,hi];}
+function logTicks(dom,H){
+  const [lo,hi]=dom,dec=[];
+  for(let d=Math.pow(10,Math.ceil(Math.log10(lo)-1e-9));d<=hi*1.0001;d*=10) dec.push(+d.toPrecision(6));
+  const out=[];
+  for(const d of dec){out.push(d);if(H>=140&&dec.length<=3&&d*3<=hi*1.0001) out.push(+(d*3).toPrecision(6));}
+  if(H>=140&&dec.length<=3&&dec.length&&dec[0]*.3>=lo*.9999) out.unshift(+(dec[0]*.3).toPrecision(6));
+  if(out.length<2){out.unshift(lo);out.push(hi);}
+  return [...new Set(out)].sort((a,b)=>a-b);
+}
+/* 堆叠图的纵轴尽量贴着总量，避免顶部空一大截 */
+function tightScale(total,nt=4){const C=[.5,1,2,4,5,8,10,16,20,25,32,40,50,64,80,100,128,200,256,500,1000];for(const s of C){const k=Math.ceil(total/s-1e-9);if(k<=nt) return {top:k*s,ticks:Array.from({length:k+1},(_,i)=>i*s)};}return linScale(total,1,nt);}
+function xTicks(t0,t1,key){
+  const out=[];
+  if(key==='7d'||key==='30d'){
+    const days=key==='7d'?1:5;const d=new Date(t0);d.setHours(0,0,0,0);d.setDate(d.getDate()+1);
+    for(let t=d.getTime();t<=t1;){out.push(t);const nd=new Date(t);nd.setDate(nd.getDate()+days);t=nd.getTime();}
+    return out;
+  }
+  const iv=key==='15m'?180e3:key==='1h'?600e3:3*3600e3;
+  const off=new Date(t0).getTimezoneOffset()*60e3;
+  for(let t=Math.ceil((t0-off)/iv)*iv+off;t<=t1;t+=iv) out.push(t);
+  return out;
+}
+function frame(el,o){
+  const W=Math.max(220,el.clientWidth||600),H=o.height;
+  const padL=o.padL??44,padR=o.padR??12,padT=o.padT??10,padB=o.padB??22;
+  const pw=Math.max(10,W-padL-padR),ph=Math.max(4,H-padT-padB);
+  const [t0,t1]=o.xDomain;
+  const x=t=>padL+(t-t0)/(t1-t0)*pw;
+  let y;
+  if(o.log){const a=Math.log10(o.yDomain[0]),b=Math.log10(o.yDomain[1]);y=v=>padT+ph-(Math.log10(Math.max(v,o.yDomain[0]))-a)/(b-a)*ph;}
+  else{const [a,b]=o.yDomain;y=v=>padT+ph-(v-a)/(b-a)*ph;}
+  const svg=sv('svg',{width:W,height:H,viewBox:`0 0 ${W} ${H}`,class:'cs',role:'img','aria-label':o.aria||null});
+  const g=sv('g');
+  for(const tv of (o.yTicks||[])){
+    const yy=Math.round(y(tv))+.5;
+    const isBase=!o.log&&tv===o.yDomain[0];
+    g.append(sv('line',{x1:padL,x2:W-padR,y1:yy,y2:yy,class:isBase?'baseline':'gridline'}));
+    if(o.showY!==false&&padL>16) g.append(sv('text',{x:padL-8,y:yy+4,'text-anchor':'end',class:'tick'},o.yFmt(tv)));
+  }
+  for(const tt of (o.xTicks||[])){
+    const xx=x(tt); if(xx<padL+14||xx>W-padR-14) continue;
+    g.append(sv('text',{x:xx.toFixed(1),y:H-6,'text-anchor':'middle',class:'tick'},o.xFmt(tt)));
+  }
+  svg.append(g);
+  el.replaceChildren(svg);
+  return {svg,W,H,padL,padR,padT,padB,pw,ph,x,y,t0,t1};
+}
+function linePath(fr,times,vals,step){
+  let d='',pen=false;
+  for(let i=0;i<vals.length;i++){
+    const v=vals[i]; if(!fin(v)){pen=false;continue;}
+    const X=fr.x(times[i]).toFixed(1),Y=fr.y(v).toFixed(1);
+    if(!pen){d+=`M${X} ${Y}`;pen=true;} else if(step) d+=`H${X}V${Y}`; else d+=`L${X} ${Y}`;
+  }
+  return d;
+}
+function areaPath(fr,times,vals,base){
+  let d='',seg=[];const B=base.toFixed(1);
+  const flush=()=>{if(seg.length>1){d+=`M${seg[0][0]} ${B}`;for(const [X,Y] of seg) d+=`L${X} ${Y}`;d+=`L${seg[seg.length-1][0]} ${B}Z`;}seg=[];};
+  for(let i=0;i<vals.length;i++){const v=vals[i];if(!fin(v)){flush();continue;}seg.push([fr.x(times[i]).toFixed(1),fr.y(v).toFixed(1)]);}
+  flush();return d;
+}
+function stackedPaths(fr,times,layers){
+  const n=times.length,cum=new Float64Array(n),out=[];
+  for(const L of layers){
+    const lower=Float64Array.from(cum);
+    for(let i=0;i<n;i++){const v=L.vals[i];if(fin(v)) cum[i]+=v;}
+    let d='',top='',i=0;
+    while(i<n){
+      while(i<n&&!(L.vals[i]>0)) i++;
+      if(i>=n) break;
+      let j=i; while(j<n&&L.vals[j]>0) j++;
+      let a=`M${fr.x(times[i]).toFixed(1)} ${fr.y(cum[i]).toFixed(1)}`,tl=a;
+      for(let k=i+1;k<j;k++){const s2=`L${fr.x(times[k]).toFixed(1)} ${fr.y(cum[k]).toFixed(1)}`;a+=s2;tl+=s2;}
+      for(let k=j-1;k>=i;k--) a+=`L${fr.x(times[k]).toFixed(1)} ${fr.y(lower[k]).toFixed(1)}`;
+      d+=a+'Z';top+=tl;i=j;
+    }
+    out.push({d,top});
+  }
+  return out;
+}
+function keyEl(col){return h('i',{class:'key',style:`--c:${col}`});}
+function placeTip(e){
+  TIP.hidden=false;
+  const w=TIP.offsetWidth,hh=TIP.offsetHeight;
+  let x=e.clientX+16,y=e.clientY+16;
+  if(x+w>innerWidth-8) x=e.clientX-w-16;
+  if(y+hh>innerHeight-8) y=e.clientY-hh-16;
+  TIP.style.left=Math.max(8,x)+'px';TIP.style.top=Math.max(8,y)+'px';
+}
+function hideTip(){TIP.hidden=true;}
+function tipRow(col,value,name){return h('div',{class:'r'},col?keyEl(col):h('i'),h('b',null,value),h('span',null,name));}
+function syncCross(){
+  for(const en of CH.list){
+    en.layer.replaceChildren();
+    if(HOVER.t==null||HOVER.t<en.fr.t0||HOVER.t>en.fr.t1){if(en.onCross) en.onCross(null);continue;}
+    const X=en.fr.x(HOVER.t);
+    en.layer.append(sv('line',{x1:X,x2:X,y1:en.fr.padT,y2:en.fr.padT+en.fr.ph,class:'xh'}));
+    const idx=clamp(Math.round((HOVER.t-en.D.t0)/en.D.step)-1,0,en.D.n-1);
+    if(en.dots) for(const d of en.dots(idx)) en.layer.append(sv('circle',{cx:X,cy:d.y,r:4,class:'dot',style:`fill:${d.col}`}));
+    if(en.extra) en.extra(X,idx);
+    if(en.onCross) en.onCross(idx);
+  }
+}
+function leaveHover(){HOVER.active=false;HOVER.t=null;syncCross();hideTip();updateLive();if(HOVER.pending){HOVER.pending=false;renderView();}}
+function registerHover(fr,D,o){
+  const layer=sv('g');fr.svg.append(layer);
+  const en={fr,D,layer,series:o.series||[],fmt:o.fmt,title:o.title,onCross:null,extra:o.extra||null,dots:null};
+  if(!o.noDots) en.dots=idx=>{const out=[];let cum=0;for(const se of en.series){const v=se.vals[idx];if(!fin(v)) continue;cum+=v;out.push({y:fr.y(o.stacked?cum:v),col:se.col});}return out;};
+  CH.list.push(en);
+  if(o.noHit) return en;
+  const hit=sv('rect',{x:fr.padL,y:fr.padT,width:fr.pw,height:fr.ph,fill:'transparent',class:'hit'});
+  fr.svg.append(hit);
+  hit.addEventListener('pointerenter',()=>{HOVER.active=true;updateLive();});
+  hit.addEventListener('pointermove',e=>{
+    const bb=fr.svg.getBoundingClientRect(),px=e.clientX-bb.left,py=e.clientY-bb.top;
+    const t=fr.t0+(px-fr.padL)/fr.pw*(fr.t1-fr.t0);
+    const idx=clamp(Math.round((t-D.t0)/D.step)-1,0,D.n-1);
+    HOVER.t=D.times[idx];syncCross();
+    if(o.tip) o.tip(e,idx,px,py); else seriesTip(e,en,idx,o);
+  });
+  hit.addEventListener('pointerleave',()=>{if(o.onLeave) o.onLeave();leaveHover();});
+  return en;
+}
+function seriesTip(e,en,idx,o){
+  TIP.replaceChildren(h('div',{class:'t'},(en.title?en.title+' · ':'')+fStamp(en.D.times[idx],en.D.key)));
+  let tot=0,any=false;
+  for(const se of en.series){const v=se.vals[idx];if(!fin(v)) continue;any=true;tot+=v;TIP.append(tipRow(se.col,en.fmt(v),se.name));}
+  if(!any) TIP.append(h('div',{class:'r'},h('i'),h('span',null,'这一时刻没有数据'),h('span')));
+  else if(o.stacked) TIP.append(h('div',{class:'r tot'},h('i'),h('b',null,en.fmt(tot)),h('span',null,'合计')));
+  placeTip(e);
+}
+/* 先按数值算出线尾标签的位置：会挤在一起就整组不画，也不给它们留右边距，交给图例和悬停 */
+function planEndLabels(D,series,yMin,top,H,padT,padB){
+  const ph=H-padT-padB,yv=v=>padT+ph-(v-yMin)/(top-yMin)*ph,labs=[];
+  for(const se of series){let i=D.n-1;while(i>=0&&!fin(se.vals[i])) i--;if(i<D.n*.97) continue;labs.push({y:yv(se.vals[i]),v:se.vals[i],col:se.col});}
+  labs.sort((a,b)=>a.y-b.y);
+  if(!labs.length) return null;
+  for(let k=1;k<labs.length;k++) if(labs[k].y-labs[k-1].y<13) return null;
+  return labs;
+}
+function drawEndLabels(fr,labs,fmt){
+  const x=fr.W-fr.padR+8;
+  for(const L of labs){fr.svg.append(sv('line',{x1:x,x2:x+8,y1:L.y,y2:L.y,class:'ln',style:`stroke:${L.col}`}));fr.svg.append(sv('text',{x:x+12,y:L.y+4,class:'endlab'},fmt(L.v)));}
+}
+/* 聚焦：选中某个实例时，其他实例的线和点淡化，被选中的画在最上层 */
+const isDim=id=>!!(STATE.focus&&id!==STATE.focus&&(BY[id]||id==='other'));
+function chartLines(el,D,o){
+  const series=o.series.map(se=>({...se,col:se.col||colorFor(se.slot)}));
+  let max=0;for(const se of series) for(const v of se.vals) if(fin(v)&&v>max) max=v;
+  const sc=o.top!=null?{top:o.top,ticks:o.ticks||linScale(o.top,1,o.nt||4).ticks}:o.int?intScale(max):linScale(max*1.06,o.minTop||1,o.nt||4);
+  const yMin=o.yMin||0,H=o.height||164,padT=o.padT??10,padB=o.noX?6:22;
+  const plan=o.endLabels?planEndLabels(D,series.filter(se=>!isDim(se.id)),yMin,sc.top,H,padT,padB):null;
+  const fr=frame(el,{height:H,xDomain:[D.t0,D.t1],yDomain:[yMin,sc.top],yTicks:sc.ticks.filter(t=>t>=yMin),yFmt:o.tick||o.fmt,xTicks:o.noX?[]:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??44,padR:plan?62:12,padT,padB,aria:o.title?`${o.title}，模拟数据`:null});
+  const g=sv('g');
+  for(const se of [...series].sort((a,b)=>(a.id===STATE.focus)-(b.id===STATE.focus))){
+    const dc=isDim(se.id)?' dim':'';
+    if(o.area) g.append(sv('path',{d:areaPath(fr,D.times,se.vals,fr.y(yMin)),class:'area'+dc,style:`fill:${se.col}`}));
+    g.append(sv('path',{d:linePath(fr,D.times,se.vals,o.step),class:'ln'+dc,style:`stroke:${se.col}`}));
+  }
+  fr.svg.append(g);
+  if(plan) drawEndLabels(fr,plan,o.fmt);
+  return registerHover(fr,D,{series,fmt:o.fmt,title:o.title});
+}
+function refLine(fr,v,label){
+  const yy=fr.y(v);
+  fr.svg.append(sv('line',{x1:fr.padL,x2:fr.W-fr.padR,y1:yy,y2:yy,class:'ref'}));
+  fr.svg.append(sv('text',{x:fr.W-fr.padR,y:yy-5,'text-anchor':'end',class:'reflab'},label));
+}
+function chartStack(el,D,metric,total,o={}){
+  const layers=seriesOf(D,metric);
+  layers.push({id:'other',name:'其他进程',slot:0,col:'var(--other)',vals:D.mach[metric]});
+  const sc=tightScale(total,4);
+  if(o.nt===2) sc.ticks=[0,sc.top];
+  const fr=frame(el,{height:o.height||164,xDomain:[D.t0,D.t1],yDomain:[0,sc.top],yTicks:sc.ticks,yFmt:v=>String(v),xTicks:o.noX?[]:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??44,padR:12,padB:o.noX?6:22,aria:`${o.title||''}，按实例堆叠，模拟数据`});
+  const g=sv('g');
+  stackedPaths(fr,D.times,layers).forEach((p,k)=>{const L=layers[k],dc=isDim(L.id)?' dim':'';g.append(sv('path',{d:p.d,class:'st-area'+dc,style:`fill:${L.col}`}));g.append(sv('path',{d:p.top,class:'ln'+dc,style:`stroke:${L.col}`}));});
+  fr.svg.append(g);
+  refLine(fr,total,`总量 ${total.toFixed(total<20?1:0)} GB`);
+  return registerHover(fr,D,{series:layers,fmt:fGB,title:o.title,stacked:true});
+}
+function chartTTFT(el,D,o={}){
+  const ids=o.ids||visibleIds(D),H=o.height||164;
+  if(D.fine){
+    const pts=[];for(const id of ids){const col=colorFor(BY[id].slot);for(const p of D.inst[id].ttft) pts.push({...p,id,col});}
+    const dom=logDomain(pts.map(p=>p.v));
+    const fr=frame(el,{height:H,xDomain:[D.t0,D.t1],yDomain:dom,log:true,yTicks:logTicks(dom,H),yFmt:tickSec,xTicks:o.noX?[]:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??52,padR:12,padB:o.noX?6:22,aria:'首 token 延迟，每个点是一个请求，对数刻度，模拟数据'});
+    const g=sv('g');
+    pts.sort((a,b)=>(a.id===STATE.focus)-(b.id===STATE.focus));
+    for(const p of pts){p.cx=fr.x(p.t);p.cy=fr.y(p.v);g.append(sv('circle',{cx:p.cx.toFixed(1),cy:p.cy.toFixed(1),r:4,class:'dot'+(isDim(p.id)?' dim':''),style:`fill:${p.col}`}));}
+    fr.svg.append(g);
+    const hl=sv('g');fr.svg.append(hl);
+    const en=registerHover(fr,D,{series:[],noDots:true,title:'首 token 延迟',onLeave:()=>hl.replaceChildren(),tip:(e,idx,px,py)=>{
+      let best=null,bd=20*20;
+      for(const p of pts){const dx=p.cx-px,dy=p.cy-py,d2=dx*dx+dy*dy;if(d2<bd){bd=d2;best=p;}}
+      hl.replaceChildren();
+      if(!best){hideTip();return;}
+      hl.append(sv('circle',{cx:best.cx,cy:best.cy,r:7,class:'hl',style:`stroke:${best.col}`}));
+      TIP.replaceChildren(h('div',{class:'t'},'首 token 延迟 · '+fStamp(best.t,D.key)),tipRow(best.col,fSec(best.v),best.id),tipRow(null,NF.format(best.prompt),'提示 token'),tipRow(null,fSec(best.wait),'排队等待'));
+      placeTip(e);
+    }});
+    en.points=pts;
+    return en;
+  }
+  const series=ids.map(id=>({id,name:id,slot:BY[id].slot,col:colorFor(BY[id].slot),vals:D.inst[id].ttftP50,p95:D.inst[id].ttftP95}));
+  const all=[];for(const se of series) for(const v of se.vals) if(fin(v)) all.push(v);
+  const dom=logDomain(all);
+  const fr=frame(el,{height:H,xDomain:[D.t0,D.t1],yDomain:dom,log:true,yTicks:logTicks(dom,H),yFmt:tickSec,xTicks:o.noX?[]:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??52,padR:12,padB:o.noX?6:22,aria:'首 token 延迟中位数，对数刻度，模拟数据'});
+  const g=sv('g');for(const se of series) g.append(sv('path',{d:linePath(fr,D.times,se.vals),class:'ln'+(isDim(se.id)?' dim':''),style:`stroke:${se.col}`}));fr.svg.append(g);
+  return registerHover(fr,D,{series,fmt:fSec,title:'首 token 延迟',tip:(e,idx)=>{
+    TIP.replaceChildren(h('div',{class:'t'},'首 token 延迟 · '+fStamp(D.times[idx],D.key)));
+    let any=false;
+    for(const se of series){const v=se.vals[idx];if(!fin(v)) continue;any=true;TIP.append(tipRow(se.col,`${fSec(v)} / ${fSec(se.p95[idx])}`,se.name));}
+    TIP.append(any?h('div',{class:'r'},h('i'),h('span',null,'中位数 / P95'),h('span')):h('div',{class:'r'},h('i'),h('span',null,'这一时段没有请求'),h('span')));
+    placeTip(e);
+  }});
+}
+/* token 间隔：实时范围每个点是一个请求的平均间隔，历史范围画中位数的线 */
+function chartITL(el,D,o={}){
+  const ids=o.ids||visibleIds(D),H=o.height||164;
+  if(!D.fine) return chartLines(el,D,{series:seriesOf(D,'itl',ids),fmt:fMs,tick:String,height:H,noX:o.noX,padL:o.padL,nt:o.nt,title:'token 间隔',endLabels:!o.noX});
+  const pts=[];for(const id of ids){const col=colorFor(BY[id].slot);for(const p of D.inst[id].itlPts) pts.push({...p,id,col});}
+  let max=0;for(const p of pts) if(p.v>max) max=p.v;
+  const sc=linScale(max*1.1,10,o.nt||4);
+  const fr=frame(el,{height:H,xDomain:[D.t0,D.t1],yDomain:[0,sc.top],yTicks:sc.ticks,yFmt:String,xTicks:o.noX?[]:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??44,padR:12,padB:o.noX?6:22,aria:'token 间隔，每个点是一个请求，模拟数据'});
+  const g=sv('g');
+  pts.sort((a,b)=>(a.id===STATE.focus)-(b.id===STATE.focus));
+  for(const p of pts){p.cx=fr.x(p.t);p.cy=fr.y(p.v);g.append(sv('circle',{cx:p.cx.toFixed(1),cy:p.cy.toFixed(1),r:4,class:'dot'+(isDim(p.id)?' dim':''),style:`fill:${p.col}`}));}
+  fr.svg.append(g);
+  const hl=sv('g');fr.svg.append(hl);
+  const en=registerHover(fr,D,{series:[],noDots:true,title:'token 间隔',onLeave:()=>hl.replaceChildren(),tip:(e,idx,px,py)=>{
+    let best=null,bd=20*20;
+    for(const p of pts){const dx=p.cx-px,dy=p.cy-py,d2=dx*dx+dy*dy;if(d2<bd){bd=d2;best=p;}}
+    hl.replaceChildren();
+    if(!best){hideTip();return;}
+    hl.append(sv('circle',{cx:best.cx,cy:best.cy,r:7,class:'hl',style:`stroke:${best.col}`}));
+    TIP.replaceChildren(h('div',{class:'t'},'token 间隔 · 完成于 '+fStamp(best.t,D.key)),tipRow(best.col,fMs(best.v),best.id),tipRow(null,fTok(best.sp)+' tok/s','生成速度'),tipRow(null,NF.format(best.ntok),'生成 token'));
+    placeTip(e);
+  }});
+  en.points=pts;
+  return en;
+}
+function chartLanes(el,D,o={}){
+  const ids=visibleIds(D).filter(id=>D.inst[id].reqs);
+  const laneH=6,gap=2,gg=14,top=o.padT??34;
+  let y=top;
+  const groups=ids.map(id=>{const k=BEH[id].servers;const G={id,y0:y,k,col:colorFor(BY[id].slot),hgt:k*(laneH+gap)-gap};y+=G.hgt+gg;return G;});
+  const H=Math.max(top+20,y-gg+8);
+  const fr=frame(el,{height:H,xDomain:[D.t0,D.t1],yDomain:[0,1],yTicks:[],yFmt:()=>'',xTicks:[],padL:o.padL??44,padR:12,padT:0,padB:0,aria:'请求时间线，每段是一个请求，模拟数据'});
+  const g=sv('g'),marks=[];
+  const cx=t=>fr.x(clamp(t,D.t0,D.t1));
+  groups.forEach((G,gi)=>{
+    if(gi>0){const yy=Math.round(G.y0-gg/2)+.5;g.append(sv('line',{x1:fr.padL,x2:fr.W-fr.padR,y1:yy,y2:yy,class:'gridline'}));}
+    for(const r of D.inst[G.id].reqs){
+      if(r.e<D.t0||r.a>D.t1) continue;
+      const yy=G.y0+r.lane*(laneH+gap);
+      const xa=cx(r.a),xs=cx(r.s),xf=cx(r.f),xe=cx(r.e);
+      if(xs-xa>1.5) g.append(sv('line',{x1:xa.toFixed(1),x2:xs.toFixed(1),y1:yy+laneH/2,y2:yy+laneH/2,class:'qline'}));
+      if(r.s<D.t1) g.append(sv('rect',{x:xs.toFixed(1),y:yy,width:Math.max(1.5,xf-xs).toFixed(1),height:laneH,rx:2,class:'pf',style:`fill:${G.col}`}));
+      if(r.f<D.t1) g.append(sv('rect',{x:xf.toFixed(1),y:yy,width:Math.max(1.5,xe-xf).toFixed(1),height:laneH,rx:2,style:`fill:${G.col}`}));
+      marks.push({r,id:G.id,col:G.col,x0:xa,x1:xe,y0:yy,y1:yy+laneH});
+    }
+  });
+  fr.svg.append(g);
+  /* 图例放在泳道上方：实色是生成，浅色是提示处理，细线是排队 */
+  const key=sv('g',{class:'tick'});let kx=fr.padL;
+  for(const [lab,kind] of [['生成','solid'],['提示处理','light'],['排队等待','line']]){
+    if(kind==='line') key.append(sv('line',{x1:kx,x2:kx+12,y1:14,y2:14,class:'qline'}));
+    else key.append(sv('rect',{x:kx,y:11,width:12,height:6,rx:2,class:kind==='light'?'pf':null,style:'fill:var(--ink-2)'}));
+    key.append(sv('text',{x:kx+17,y:18,class:'tick'},lab));
+    kx+=17+lab.length*11+18;
+  }
+  fr.svg.append(key);
+  const hl=sv('g');fr.svg.append(hl);
+  const en=registerHover(fr,D,{series:[],noDots:true,title:'请求',onLeave:()=>hl.replaceChildren(),tip:(e,idx,px,py)=>{
+    let best=null;
+    for(const m of marks){if(px>=m.x0-3&&px<=m.x1+3&&py>=m.y0-4&&py<=m.y1+4){best=m;break;}}
+    hl.replaceChildren();
+    if(!best){hideTip();return;}
+    hl.append(sv('rect',{x:best.x0-2,y:best.y0-2,width:best.x1-best.x0+4,height:best.y1-best.y0+4,rx:3,class:'hl',style:`stroke:${best.col}`}));
+    const r=best.r,done=r.e<=D.t1;
+    TIP.replaceChildren(h('div',{class:'t'},'请求 · 到达 '+fClock(r.a,true)),tipRow(best.col,best.id,''),tipRow(null,fSec((r.s-r.a)/1000),'排队'),tipRow(null,fSec((r.f-r.a)/1000),'首 token 延迟'),tipRow(null,NF.format(r.prompt),'提示 token'),tipRow(null,done?NF.format(r.ntok):'生成中','生成 token'),tipRow(null,fTok(r.sp)+' tok/s','生成速度'));
+    placeTip(e);
+  }});
+  en.groups=groups;
+  return en;
+}
+function chartAxis(el,D,o={}){
+  const fr=frame(el,{height:30,xDomain:[D.t0,D.t1],yDomain:[0,1],yTicks:[],yFmt:()=>'',xTicks:xTicks(D.t0,D.t1,D.key),xFmt:t=>xFmt(t,D.key),padL:o.padL??44,padR:12,padT:2,padB:26});
+  const layer=sv('g');fr.svg.append(layer);
+  const en={fr,D,layer,series:[],dots:null,onCross:null,extra:(X,idx)=>{const lab=fStamp(D.times[idx],D.key);const w=lab.length*6.8+14;layer.append(sv('rect',{x:(X-w/2).toFixed(1),y:6,width:w.toFixed(1),height:20,rx:10,class:'tpill'}));layer.append(sv('text',{x:X.toFixed(1),y:20,'text-anchor':'middle',class:'tpill-t'},lab));}};
+  CH.list.push(en);
+  return en;
+}
+function spark(vals,col,w=88,hh=22){
+  const n=vals.length,m=Math.min(n,w/2|0),out=new Float64Array(m).fill(NaN);
+  for(let i=0;i<m;i++){const a=Math.floor(i*n/m),b=Math.floor((i+1)*n/m);let mx=NaN;for(let k=a;k<b;k++){const v=vals[k];if(fin(v)&&!(v<=mx)) mx=v;}out[i]=mx;}
+  let max=0;for(const v of out) if(fin(v)&&v>max) max=v;max=max||1;
+  const svg=sv('svg',{width:w,height:hh,class:'spark','aria-hidden':'true'});
+  let d='',pen=false;
+  for(let i=0;i<m;i++){const v=out[i];if(!fin(v)){pen=false;continue;}const X=(i/(m-1)*(w-2)+1).toFixed(1),Y=(hh-2-v/max*(hh-4)).toFixed(1);d+=(pen?'L':'M')+X+' '+Y;pen=true;}
+  svg.append(sv('path',{d,class:'ln',style:`stroke:${col};stroke-width:1.5`}));
+  return svg;
+}
+function segBar(parts,total,o={}){
+  const used=parts.reduce((s,p)=>s+p.v,0),free=Math.max(0,total-used),printed=new Set();
+  const bar=h('div',{class:'segbar'+(o.tall?' tall':''),role:'img','aria-label':parts.map(p=>`${p.name} ${p.v.toFixed(1)} GB`).join('，')+`，空闲 ${free.toFixed(1)} GB`});
+  for(const p of parts){
+    const blk=h('i',{style:`flex:${p.v} 1 0;background:${p.slot?`var(--s${p.slot})`:'var(--other)'}`,title:`${p.name} ${fGB(p.v)}`});
+    if(o.tall&&o.width){const px=p.v/total*o.width,lab=p.v.toFixed(1);if(px>lab.length*7+18){blk.textContent=lab;blk.style.color=p.slot===4?'#0b0b0b':p.slot?'#ffffff':'var(--ink)';printed.add(p.name);}}
+    bar.append(blk);
+  }
+  if(free>0) bar.append(h('i',{class:'free',style:`flex:${free} 1 0`,title:`空闲 ${fGB(free)}`}));
+  bar.printed=printed;bar.free=free;
+  return bar;
+}
+function statusEl(st,extra){
+  const M={running:{t:'运行中',c:'var(--good)',i:'dot'},starting:{t:'启动中',c:'var(--warning)',i:'half'},stopped:{t:'已停止',c:'var(--ink-2)',i:'sq'},failed:{t:'失败',c:'var(--critical)',i:'x'}}[st];
+  const ic=sv('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':'true'});
+  if(M.i==='dot') ic.append(sv('circle',{cx:5,cy:5,r:4,style:`fill:${M.c}`}));
+  else if(M.i==='half') ic.append(sv('path',{d:'M5 1a4 4 0 1 0 0 8z',style:`fill:${M.c}`}),sv('circle',{cx:5,cy:5,r:3.4,style:`fill:none;stroke:${M.c};stroke-width:1.2`}));
+  else if(M.i==='sq') ic.append(sv('rect',{x:1.5,y:1.5,width:7,height:7,rx:1.5,style:`fill:none;stroke:${M.c};stroke-width:1.5`}));
+  else ic.append(sv('path',{d:'M2 2L8 8M8 2L2 8',style:`stroke:${M.c};stroke-width:1.8;stroke-linecap:round`}));
+  return h('span',{class:'st'},ic,M.t,extra?h('span',{class:'muted'},' · '+extra):null);
+}
+function toast(msg){let t=document.getElementById('toast');if(!t){t=h('div',{id:'toast',class:'toast',role:'status'});document.body.append(t);}t.textContent=msg;t.classList.add('on');clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('on'),2000);}
+
+/* 卡片：先占位，挂进页面后再按实际宽度画 */
+let JOBS=[];
+/* 卡片标题只留名称和单位，不再放灰色说明文字 */
+function cardEl(title,unit,render,o={}){
+  const body=h('div',{class:'chart'});
+  const u=unit&&/^(tok\/s|ms|GB|%|W|°C|核|个)/.test(unit)?unit.split(' ')[0]:null;
+  const card=h('section',{class:'card'+(o.cls?' '+o.cls:'')},h('div',{class:'card-h'},h('h3',null,title,u?h('span',{class:'u'},u):null)));
+  if(o.legend&&!STATE.table) card.append(h('div',{class:'legend'},o.legend.map(it=>h('span',null,keyEl(it.col),it.name))));
+  card.append(body);
+  JOBS.push(()=>{if(STATE.table&&o.table) body.replaceChildren(o.table()); else render(body);});
+  return card;
+}
+function sumTable(D,rows,fmt){
+  const k=curK(D),tb=h('tbody');
+  for(const r of rows){const st=rangeStats(r.vals),cur=lastAvg(r.vals,k);tb.append(h('tr',null,h('td',null,h('span',{class:'iname'},keyEl(r.col||colorFor(r.slot)),r.name)),h('td',{class:'num'},fmt(cur)),h('td',{class:'num'},st?fmt(st.avg):'—'),h('td',{class:'num'},st?fmt(st.p95):'—'),h('td',{class:'num'},st?fmt(st.max):'—')));}
+  return h('table',{class:'tbl sum'},h('thead',null,h('tr',null,h('th',null,'实例'),h('th',null,'当前'),h('th',null,'平均'),h('th',null,'P95'),h('th',null,'最大'))),tb);
+}
+function ttftTable(D,ids){
+  const tb=h('tbody');
+  for(const id of ids){const st=ttftStats(D,id);tb.append(h('tr',null,h('td',null,h('span',{class:'iname'},keyEl(colorFor(BY[id].slot)),id)),h('td',{class:'num'},st?NF.format(st.n):'—'),h('td',{class:'num'},st?fSec(st.p50):'—'),h('td',{class:'num'},st?fSec(st.p95):'—'),h('td',{class:'num'},st?fSec(st.max):'—')));}
+  return h('table',{class:'tbl sum'},h('thead',null,h('tr',null,h('th',null,'实例'),h('th',null,D.fine?'请求数':'时段数'),h('th',null,'P50'),h('th',null,'P95'),h('th',null,'最大'))),tb);
+}
+function linesCard(D,title,unit,metric,o={}){
+  const se=()=>seriesOf(D,metric);
+  return cardEl(title,unit,el=>chartLines(el,D,{series:se(),fmt:o.fmt,tick:o.tick,step:o.step,top:o.top,ticks:o.ticks,int:o.int,endLabels:o.endLabels!==false,title}),{note:o.note,table:()=>sumTable(D,se(),o.fmt)});
+}
+function machCard(D,title,unit,metric,o={}){
+  const se=[{id:metric,name:'本机',slot:0,col:'var(--ink-2)',vals:D.mach[metric]}];
+  return cardEl(title,unit,el=>chartLines(el,D,{series:se,fmt:o.fmt,tick:o.tick,top:o.top,ticks:o.ticks,yMin:o.yMin,area:true,endLabels:true,title,height:o.height}),{table:()=>sumTable(D,se,o.fmt)});
+}
+function stackCard(D,title,metric,total){
+  return cardEl(title,'GB',el=>chartStack(el,D,metric,total,{title}),{note:'按实例堆叠',table:()=>sumTable(D,[...seriesOf(D,metric),{name:'其他进程',col:'var(--other)',vals:D.mach[metric]}],fGB)});
+}
+function ttftCard(D,o={}){
+  const ids=o.ids||visibleIds(D);
+  return cardEl('首 token 延迟',D.fine?'每个点是一个请求 · 对数刻度':'中位数 · 对数刻度',el=>chartTTFT(el,D,{ids,height:o.height}),{note:o.note,table:()=>ttftTable(D,ids)});
+}
+function itlTable(D,ids){
+  if(!D.fine) return sumTable(D,seriesOf(D,'itl',ids),fMs);
+  const tb=h('tbody');
+  for(const id of ids){const st=rangeStats(D.inst[id].itlPts.map(p=>p.v));tb.append(h('tr',null,h('td',null,h('span',{class:'iname'},keyEl(colorFor(BY[id].slot)),id)),h('td',{class:'num'},st?NF.format(st.n):'—'),h('td',{class:'num'},st?fMs(st.p50):'—'),h('td',{class:'num'},st?fMs(st.p95):'—'),h('td',{class:'num'},st?fMs(st.max):'—')));}
+  return h('table',{class:'tbl sum'},h('thead',null,h('tr',null,h('th',null,'实例'),h('th',null,'请求数'),h('th',null,'P50'),h('th',null,'P95'),h('th',null,'最大'))),tb);
+}
+function itlCard(D,o={}){
+  const ids=o.ids||visibleIds(D);
+  return cardEl('token 间隔',D.fine?'ms · 每个点是一个请求':'ms · 中位数',el=>chartITL(el,D,{ids,height:o.height}),{table:()=>itlTable(D,ids)});
+}
+
+/* ===================== 外壳：顶栏、筛选、切换条 ===================== */
+const STATE={variant:'D',range:'15m',hidden:new Set(),table:false,selected:'home-chatbot',theme:'auto',focus:null};
+try{const u=new URL(location.href);const v=(u.searchParams.get('variant')||'').toUpperCase();if(VARIANTS.some(x=>x.key===v)) STATE.variant=v;const r=u.searchParams.get('range');if(r&&RANGES[r]) STATE.range=r;}catch(e){}
+function setUrl(){try{const u=new URL(location.href);u.searchParams.set('variant',STATE.variant);u.searchParams.set('range',STATE.range);history.replaceState(null,'',u);}catch(e){}}
+function applyTheme(){if(STATE.theme==='auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme=STATE.theme;}
+function header(){
+  return h('header',{class:'top'},
+    h('div',{class:'brand',title:`${HOST.gpu} ${Math.round(HOST.vram)} GB · ${HOST.cpu} · 内存 ${Math.round(HOST.ram)} GB`},HOST.name),
+    h('div',{class:'spacer'}),
+    h('span',{class:'pill',id:'live'}),
+    h('span',{class:'pill sim',title:'这一页的所有数字都是模拟生成的'},simIcon(),'模拟数据'),
+    h('select',{class:'theme',name:'theme',id:'theme','aria-label':'主题',onchange:e=>{STATE.theme=e.target.value;applyTheme();}},[['auto','跟随系统'],['light','浅色'],['dark','深色']].map(([v,l])=>h('option',{value:v,selected:STATE.theme===v},l))),
+    h('button',{class:'btn primary',onclick:()=>toast('原型：这里会打开「开启生产」流程')},'开启生产'));
+}
+function simIcon(){const s=sv('svg',{width:12,height:12,viewBox:'0 0 12 12','aria-hidden':'true'});s.append(sv('circle',{cx:6,cy:6,r:4.5,style:'fill:none;stroke:currentColor;stroke-width:1.3;stroke-dasharray:2 1.6'}));return s;}
+function updateLive(){
+  const el=document.getElementById('live');if(!el) return;
+  el.replaceChildren();
+  if(!RANGES[STATE.range].live){el.append(h('span',{class:'hist-dot'}),'历史');return;}
+  if(HOVER.active) el.append(h('span',{class:'pause'},'▌▌'),'已暂停');
+  else el.append(h('span',{class:'live-dot on'}),'实时');
+}
+function filters(){
+  return h('div',{class:'filters'},
+    h('div',{class:'seg',role:'group','aria-label':'时间范围'},Object.entries(RANGES).map(([k,r])=>h('button',{'aria-pressed':String(STATE.range===k),onclick:()=>{STATE.range=k;setUrl();renderAll();}},r.label))),
+    h('div',{class:'chips',role:'group','aria-label':'实例'},INST.map(inst=>h('button',{class:'chip','aria-pressed':String(!STATE.hidden.has(inst.id)),title:`${inst.fw} ${inst.ver} · ${inst.model}`,onclick:()=>{STATE.hidden.has(inst.id)?STATE.hidden.delete(inst.id):STATE.hidden.add(inst.id);renderAll();}},keyEl(colorFor(inst.slot)),inst.id,inst.status!=='running'?h('span',{class:'meta'},'已停止'):null))),
+    h('div',{class:'spacer'}),
+    h('button',{class:'btn','aria-pressed':String(STATE.table),onclick:()=>{STATE.table=!STATE.table;renderAll();}},STATE.table?'切回图表':'表格视图'));
+}
+function bar(){
+  const b=document.getElementById('proto-bar'),i=VARIANTS.findIndex(v=>v.key===STATE.variant);
+  b.replaceChildren(
+    h('button',{'aria-label':'上一个布局',title:'上一个布局 ←',onclick:()=>cycle(-1)},'‹'),
+    h('span',{class:'lab'},'原型 ',h('b',null,VARIANTS[i].key),' · ',VARIANTS[i].name,h('span',{class:'idx'},`${i+1}/${VARIANTS.length}`)),
+    h('button',{'aria-label':'下一个布局',title:'下一个布局 →',onclick:()=>cycle(1)},'›'));
+}
+function cycle(d){const i=VARIANTS.findIndex(v=>v.key===STATE.variant);STATE.variant=VARIANTS[(i+d+VARIANTS.length)%VARIANTS.length].key;setUrl();renderView();bar();}
+document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('input,textarea,select,[contenteditable]')) return;if(e.key==='ArrowLeft') cycle(-1);else if(e.key==='ArrowRight') cycle(1);else if(e.key==='Escape'&&STATE.focus){STATE.focus=null;renderView();}});
+
+/* ===================== 布局 A：指标总览 ===================== */
+function heroTile(label,value,unit,sub,extra){return h('div',{class:'card tile'},h('div',{class:'label'},label),h('div',{class:'value'},value,unit?h('small',null,unit):null),sub?h('div',{class:'sub'},sub):null,extra||null);}
+function viewA(D){
+  const ids=visibleIds(D),k=curK(D);
+  const sum=metric=>ids.reduce((s,id)=>{const v=lastAvg(D.inst[id][metric],k);return s+(fin(v)?v:0);},0);
+  const span=D.fine?'近 30 秒':{'24h':'最近 1 分钟','7d':'最近 10 分钟','30d':'最近 1 小时'}[D.key];
+  const live=ids.filter(id=>BY[id].status==='running').length;
+  const vp=partsOf(D,'vram'),rp=partsOf(D,'ram'),vu=vp.reduce((s,p)=>s+p.v,0),ru=rp.reduce((s,p)=>s+p.v,0);
+  const root=h('div');
+  root.append(h('div',{class:'hero'},
+    h('div',{class:'card tile'},h('div',{class:'label'},'总生成吞吐'),h('div',{class:'big'},fTok(sum('gen')),h('small',null,'tok/s')),h('div',{class:'sub'},`${span} · ${live} 个实例合计`)),
+    heroTile('提示处理吞吐',fTok(sum('pre')),'tok/s',span),
+    heroTile('处理中 / 排队',`${fCount(sum('run'))} / ${fCount(sum('que'))}`,'个',span+'平均'),
+    heroTile('显存',vu.toFixed(1),`/ ${HOST.vram.toFixed(1)} GB`,`剩余 ${fGB(HOST.vram-vu)}`,segBar(vp,HOST.vram)),
+    heroTile('内存',ru.toFixed(1),`/ ${Math.round(HOST.ram)} GB`,`剩余 ${fGB(HOST.ram-ru)}`,segBar(rp,HOST.ram))));
+  const sec=(title,note,cls,cards,after)=>{const s=h('div',{class:'section'},h('h2',null,title,note?h('span',{class:'note'},note):null),h('div',{class:'grid '+cls},cards));if(after) s.append(after);return s;};
+  const speeds=h('div',{class:'speeds'},ids.map(id=>{const m=D.inst[id];return h('div',{class:'card tile'},h('div',{class:'label'},keyEl(colorFor(BY[id].slot)),id),h('div',{class:'value'},fTok(m.speed),h('small',null,'tok/s')),h('div',{class:'sub'},`生成速度 · ${BY[id].fw}`));}));
+  root.append(sec('吞吐','生成速度只算正在生成的时间，反映模型本身快慢','c2',[
+    linesCard(D,'生成吞吐','tok/s','gen',{fmt:fTok,tick:tickNum}),
+    linesCard(D,'提示处理吞吐','tok/s','pre',{fmt:fTok,tick:tickNum})],speeds));
+  root.append(sec('负载',null,'c3',[
+    linesCard(D,'处理中请求','个','run',{fmt:fCount,tick:String,int:true}),
+    linesCard(D,'排队请求','个','que',{fmt:fCount,tick:String,int:true}),
+    linesCard(D,'KV 缓存占用','%','kv',{fmt:fPct,tick:v=>v+'%',top:100,ticks:[0,25,50,75,100]})]));
+  root.append(sec('延迟','llama.cpp 的延迟来自日志解析，换版本后可能不可用','c2',[
+    ttftCard(D),
+    itlCard(D)]));
+  root.append(sec('资源',null,'c3',[
+    stackCard(D,'显存','vram',HOST.vram),
+    stackCard(D,'内存','ram',HOST.ram),
+    linesCard(D,'CPU 占用','核','cpu',{fmt:fCore,tick:String})]));
+  root.append(h('div',{class:'grid c3',style:'margin-top:12px'},
+    machCard(D,'GPU 利用率','%','gpu',{fmt:fPct,tick:v=>v+'%',top:100,ticks:[0,50,100]}),
+    machCard(D,'功耗','W','power',{fmt:fW,tick:String,top:125,ticks:[0,40,80,120]}),
+    machCard(D,'温度','°C','temp',{fmt:fC,tick:String,top:90,ticks:[30,60,90],yMin:30})));
+  return root;
+}
+
+/* ===================== 布局 B：实例列表 ===================== */
+function viewB(D){
+  const root=h('div'),k=curK(D);
+  /* 本机资源 */
+  const res=h('section',{class:'card res','aria-label':'本机资源'});
+  const resCol=(title,metric,total)=>{
+    const parts=partsOf(D,metric),used=parts.reduce((s,p)=>s+p.v,0);
+    const host=h('div'),leg=h('div',{class:'bar-legend'});
+    JOBS.push(()=>{const b=segBar(parts,total,{tall:true,width:host.clientWidth});host.replaceChildren(b);leg.replaceChildren(...parts.map(p=>h('span',null,h('i',{class:'sw',style:`--c:${p.slot?`var(--s${p.slot})`:'var(--other)'}`}),p.name,b.printed.has(p.name)?null:h('b',{class:'num'},' '+p.v.toFixed(1)))),h('span',null,h('i',{class:'sw',style:'--c:var(--grid)'}),'空闲',h('b',{class:'num'},' '+b.free.toFixed(1))));});
+    return h('div',null,h('div',{class:'rh'},h('span',{class:'label'},title),h('span',{class:'num big2'},used.toFixed(1)),h('span',{class:'muted'},`/ ${total.toFixed(total<20?1:0)} GB`)),host,leg);
+  };
+  const g=D.mach.gpu,gHost=h('div',{style:'margin-top:8px'});
+  JOBS.push(()=>gHost.replaceChildren(spark(g,'var(--ink-2)',Math.max(120,gHost.clientWidth),34)));
+  res.append(resCol('显存','vram',HOST.vram),resCol('内存','ram',HOST.ram),
+    h('div',null,h('div',{class:'rh'},h('span',{class:'label'},'GPU 利用率'),h('span',{class:'num big2'},fPct(lastAvg(g,k)))),gHost,h('div',{class:'bar-legend'},h('span',null,'功耗 ',h('b',{class:'num'},fW(lastAvg(D.mach.power,k)))),h('span',null,'温度 ',h('b',{class:'num'},fC(lastAvg(D.mach.temp,k)))))));
+  root.append(res);
+  /* 实例表 */
+  const tb=h('tbody');
+  const mcell=(vals,fmt,col,has)=>h('td',null,has?h('div',{class:'mcell'},h('span',{class:'num'},fmt(lastAvg(vals,k))),spark(vals,col)):h('span',{class:'muted'},'—'));
+  for(const inst of INST){
+    if(STATE.hidden.has(inst.id)) continue;
+    const m=D.inst[inst.id],has=hasData(m),col=colorFor(inst.slot),sel=STATE.selected===inst.id,running=inst.status==='running';
+    const pick=()=>{STATE.selected=inst.id;renderView();};
+    const st=ttftStats(D,inst.id);
+    tb.append(h('tr',{class:(sel?'sel ':'')+(running?'':'off'),tabindex:'0',onclick:pick,onkeydown:e=>{if(e.key==='Enter') pick();}},
+      h('td',null,h('div',{class:'iname'},keyEl(col),h('b',null,inst.id)),h('div',{class:'isub'},`${inst.fw} ${inst.ver} · ${inst.quant}`)),
+      h('td',null,statusEl(inst.status,running?null:ago(inst.died)),h('div',{class:'isub',style:'padding-left:16px'},inst.tier)),
+      mcell(m.gen,fTok,col,has&&running),mcell(m.pre,fTok,col,has&&running),
+      h('td',{class:'num'},st&&running?fSec(st.p50):'—'),
+      h('td',{class:'num'},has&&running?`${fCount(lastAvg(m.run,k))} / ${fCount(lastAvg(m.que,k))}`:'—'),
+      h('td',null,running?h('div',null,h('span',{class:'num'},fGB(inst.vram)),h('span',{class:'share',style:`--c:${col}`},h('i',{style:`width:${(inst.vram/HOST.vram*100).toFixed(1)}%`}))):h('span',{class:'muted'},'—')),
+      h('td',{class:'num'},running?fGB(inst.ram):'—'),
+      h('td',{style:'text-align:right'},h('button',{class:'btn sm',onclick:e=>{e.stopPropagation();toast(running?'原型：不会真的停止实例':'原型：这里会按上次的配置重新开启');}},running?'停止':'启动'))));
+  }
+  const cols=['实例','状态 · 档位',`生成吞吐 tok/s`,'提示处理 tok/s','首 token P50','处理中 / 排队','显存','内存',''];
+  root.append(h('section',{class:'card',style:'margin-top:12px;padding:6px 8px'},h('table',{class:'tbl itbl'},h('thead',null,h('tr',null,cols.map(c=>h('th',null,c)))),tb)));
+  /* 选中实例的明细 */
+  const inst=BY[STATE.selected]&&!STATE.hidden.has(STATE.selected)?BY[STATE.selected]:INST.find(i=>!STATE.hidden.has(i.id));
+  if(!inst) return root;
+  const m=D.inst[inst.id],col=colorFor(inst.slot),has=hasData(m);
+  const det=h('div',{class:'detail'});
+  det.append(h('div',{class:'dhead'},
+    h('div',null,h('div',{class:'dtitle'},keyEl(col),h('span',null,inst.id),statusEl(inst.status)),h('div',{class:'dsub'},`${inst.fw} ${inst.ver} · ${inst.model} · ${inst.quant} · ${inst.arch}`)),
+    h('div',{class:'spacer'}),h('code',{class:'addr'},inst.addr),
+    h('button',{class:'btn sm',onclick:()=>toast('原型：这里会打开参数编辑')},'调整配置'),
+    h('button',{class:'btn sm',onclick:()=>toast('原型：不会真的重启')},'重启')));
+  det.append(h('div',{class:'conf'},[`档位 ${inst.tier}`,`上下文 ${inst.ctx}`,`并发 ${inst.par}`,`显存 ${fGB(inst.vram)}`,`内存 ${fGB(inst.ram)}`,inst.note,`延迟来源 ${inst.lat}`].map(t=>h('span',null,t))));
+  if(!has){
+    det.append(h('div',{class:'card empty'},`这个实例${inst.status==='stopped'?ago(inst.died)+'已停止':''}，所选时间范围内没有数据。切到 7 天或 30 天可以看到它的历史。`));
+  }else{
+    const one=metric=>[{id:inst.id,name:inst.id,slot:inst.slot,col,vals:m[metric]}];
+    const oc=(title,unit,metric,o)=>cardEl(title,unit,el=>chartLines(el,D,{series:one(metric),fmt:o.fmt,tick:o.tick,area:o.area,step:o.step,int:o.int,top:o.top,ticks:o.ticks,endLabels:true,title,height:150}),{table:()=>sumTable(D,one(metric),o.fmt)});
+    const reqSeries=[{id:'run',name:'处理中',slot:inst.slot,col,vals:m.run},{id:'que',name:'排队',slot:0,col:'var(--ink-2)',vals:m.que}];
+    det.append(h('div',{class:'grid c3'},
+      oc('生成吞吐','tok/s','gen',{fmt:fTok,tick:tickNum,area:true}),
+      oc('提示处理吞吐','tok/s','pre',{fmt:fTok,tick:tickNum,area:true}),
+      ttftCard(D,{ids:[inst.id],height:150}),
+      itlCard(D,{ids:[inst.id],height:150}),
+      cardEl('请求','个',el=>chartLines(el,D,{series:reqSeries,fmt:fCount,tick:String,int:true,title:'请求',height:150}),{legend:reqSeries,table:()=>sumTable(D,reqSeries,fCount)}),
+      oc('KV 缓存占用','%','kv',{fmt:fPct,tick:v=>v+'%',top:100,ticks:[0,50,100]})));
+  }
+  root.append(det);
+  return root;
+}
+
+/* ===================== 布局 C：时间轴 ===================== */
+function viewC(D){
+  const root=h('div'),ids=visibleIds(D),k=curK(D);
+  let reqs=0,genTok=0,preTok=0;
+  for(const id of ids){const m=D.inst[id],b=BEH[id];let g=0;for(let i=0;i<D.n;i++){if(fin(m.gen[i])) g+=m.gen[i]*D.step/1000;if(fin(m.pre[i])) preTok+=m.pre[i]*D.step/1000;}genTok+=g;reqs+=D.fine?m.ttft.length:g/b.avgO;}
+  const vu=partsOf(D,'vram').reduce((s,p)=>s+p.v,0);
+  root.append(h('p',{class:'summary'},`近 ${RANGES[D.key].label}，${ids.length} 个实例共处理 `,h('b',null,NF.format(Math.round(reqs))),' 个请求，生成 ',h('b',null,fBig(genTok)),' token，处理提示 ',h('b',null,fBig(preTok)),' token。显存还剩 ',h('b',null,fGB(HOST.vram-vu)),'。'));
+  if(STATE.table){
+    const metrics=[['生成吞吐','gen',fTok],['提示处理吞吐','pre',fTok],['处理中请求','run',fCount],['排队请求','que',fCount],['KV 缓存占用','kv',fPct],['token 间隔','itl',fMs],['CPU 占用','cpu',fCore],['显存','vram',fGB],['内存','ram',fGB]];
+    const box=h('div',{class:'grid c3'});
+    for(const [t,mk,f] of metrics) box.append(h('section',{class:'card'},h('div',{class:'card-h'},h('h3',null,t)),sumTable(D,seriesOf(D,mk),f)));
+    box.append(h('section',{class:'card'},h('div',{class:'card-h'},h('h3',null,'首 token 延迟')),ttftTable(D,ids)));
+    root.append(box);return root;
+  }
+  const trace=h('div',{class:'trace'}),PADL=40;
+  const valRows=(series,fmt,idx)=>series.map(se=>{const v=idx==null?lastAvg(se.vals,k):se.vals[idx];return h('div',null,keyEl(se.col),se.name,h('b',null,fmt(v)));});
+  const strip=(name,unit,render,gutter)=>{
+    const plot=h('div',{class:'plot'}),vals=h('div',{class:'vals'}),gut=h('div',{class:'gut'},h('div',{class:'n'},name),unit?h('div',{class:'u'},unit):null,vals);
+    trace.append(h('div',{class:'strip'},gut,plot));
+    JOBS.push(()=>{const en=render(plot);if(gutter){const upd=idx=>vals.replaceChildren(...gutter(idx,en,gut));upd(null);en.onCross=upd;}});
+  };
+  const multi=(metric,fmt,tick,o={})=>{
+    const se=seriesOf(D,metric);
+    return [el=>chartLines(el,D,{series:se,fmt,tick,noX:true,padL:PADL,height:o.height||96,step:o.step,int:o.int,top:o.top,ticks:o.ticks,title:o.title,nt:2}),idx=>valRows(se,fmt,idx)];
+  };
+  const mach=(metric,fmt,tick,o)=>{
+    const se=[{id:metric,name:'本机',slot:0,col:'var(--ink-2)',vals:D.mach[metric]}];
+    return [el=>chartLines(el,D,{series:se,fmt,tick,noX:true,padL:PADL,height:o.height||56,area:true,top:o.top,ticks:o.ticks,yMin:o.yMin,title:o.title}),idx=>valRows(se,fmt,idx)];
+  };
+  strip('生成吞吐','tok/s',...multi('gen',fTok,tickNum,{height:120,title:'生成吞吐'}));
+  strip('提示处理吞吐','tok/s',...multi('pre',fTok,tickNum,{height:88,title:'提示处理吞吐'}));
+  if(D.fine){
+    strip('请求',null,el=>chartLanes(el,D,{padL:PADL}),(idx,en,gut)=>{
+      for(const lab of gut.querySelectorAll('.lane-lab')) lab.remove();
+      for(const G of en.groups) gut.append(h('div',{class:'lane-lab',style:`top:${(G.y0+G.hgt/2-7+4).toFixed(0)}px`},keyEl(G.col),G.id));
+      return [];
+    });
+  }else{
+    strip('处理中请求','个',...multi('run',fCount,String,{height:72,int:true,title:'处理中请求'}));
+  }
+  /* 逐请求的点：悬停时显示那一刻之前最近一个请求的值 */
+  const ptsGut=(field,arrKey,fmt)=>idx=>{
+    if(D.fine) return ids.map(id=>{const pts=D.inst[id][field];let v=NaN;if(idx==null){if(pts.length) v=pts[pts.length-1].v;}else{const t=D.times[idx];for(const p of pts){if(p.t<=t) v=p.v;else break;}}return h('div',null,keyEl(colorFor(BY[id].slot)),id,h('b',null,fmt(v)));});
+    return ids.map(id=>{const a=D.inst[id][arrKey];const v=idx==null?lastAvg(a,1):a[idx];return h('div',null,keyEl(colorFor(BY[id].slot)),id,h('b',null,fmt(v)));});
+  };
+  strip('首 token 延迟',D.fine?'最近一个请求 · 对数刻度':'中位数 · 对数刻度',el=>chartTTFT(el,D,{noX:true,padL:PADL,height:104}),ptsGut('ttft','ttftP50',fSec));
+  strip('token 间隔',D.fine?'ms · 最近一个请求':'ms · 中位数',el=>chartITL(el,D,{noX:true,padL:PADL,height:72,nt:2}),ptsGut('itlPts','itl',fMs));
+  strip('KV 缓存占用','%',...multi('kv',fPct,v=>v+'%',{height:64,top:100,ticks:[0,100],title:'KV 缓存占用'}));
+  strip('显存','GB · 按实例堆叠',el=>chartStack(el,D,'vram',HOST.vram,{noX:true,padL:PADL,height:84,title:'显存',nt:2}),idx=>{
+    const rows=[...seriesOf(D,'vram'),{name:'其他进程',col:'var(--other)',vals:D.mach.vram}];
+    return valRows(rows,v=>fin(v)?v.toFixed(1):'—',idx);
+  });
+  strip('GPU 利用率','%',...mach('gpu',fPct,v=>v+'%',{height:60,top:100,ticks:[0,100],title:'GPU 利用率'}));
+  strip('功耗','W',...mach('power',fW,String,{height:54,top:125,ticks:[0,120],title:'功耗'}));
+  strip('温度','°C',...mach('temp',fC,String,{height:54,top:90,ticks:[30,90],yMin:30,title:'温度'}));
+  const axis=h('div',{class:'plot',style:'padding:0'});
+  trace.append(h('div',{class:'strip'},h('div',{class:'gut'}),axis));
+  JOBS.push(()=>chartAxis(axis,D,{padL:PADL}));
+  root.append(trace);
+  return root;
+}
+
+/* ===================== 布局 D：A 为主，合并实例表 ===================== */
+const POP=h('div',{class:'pop',hidden:true,role:'tooltip'});document.body.append(POP);
+/* 鼠标在显存或内存卡片上停留时弹出占用明细，停留期间暂停滚动，免得面板被刷新打断 */
+function attachPop(el,build){
+  let t=null;
+  el.addEventListener('pointerenter',()=>{HOVER.active=true;updateLive();t=setTimeout(()=>{
+    POP.replaceChildren(build());POP.hidden=false;
+    const r=el.getBoundingClientRect(),w=POP.offsetWidth,hh=POP.offsetHeight;
+    const x=Math.max(8,Math.min(r.left,innerWidth-w-8));
+    let y=r.bottom+8;if(y+hh>innerHeight-8) y=Math.max(8,r.top-hh-8);
+    POP.style.left=x+'px';POP.style.top=y+'px';
+  },120);});
+  el.addEventListener('pointerleave',()=>{clearTimeout(t);POP.hidden=true;leaveHover();});
+}
+function memPop(kind,D){
+  const isV=kind==='vram',total=isV?HOST.vram:HOST.ram,parts=partsOf(D,kind);
+  const used=parts.reduce((s,p)=>s+p.v,0),free=Math.max(0,total-used);
+  /* 估算的拆分数字前面加 ≈，实测的总量不加 */
+  const brk=(items,est)=>h('div',{class:'brk'},items.map(([n,v],i)=>[i?' · ':'',n,' ',h('em',null,(est?'≈':'')+(typeof v==='number'?(v<1?String(+v.toFixed(2)):v.toFixed(1)):v))]));
+  const box=h('div');
+  box.append(h('div',{class:'ph'},h('b',null,isV?'显存':'内存'),h('span',{class:'num'},`${used.toFixed(1)} / ${total.toFixed(isV?1:0)} GB`)));
+  box.append(segBar(parts,total,{tall:true,width:360}));
+  for(const p of parts){
+    if(p.slot) box.append(h('div',{class:'row'},keyEl(colorFor(p.slot)),h('span',null,p.name),h('span',{class:'v'},fGB(p.v)),brk((isV?VBRK:RBRK)[p.name]||[],isV)));
+    else box.append(h('div',{class:'row'},h('i',{class:'sw',style:'--c:var(--other)'}),h('span',null,'其他进程'),h('span',{class:'v'},fGB(p.v)),brk(isV?VOTHER:ROTHER,false)));
+  }
+  box.append(h('div',{class:'sep'}));
+  if(isV){
+    box.append(h('div',{class:'row'},h('i',{class:'sw',style:'--c:var(--grid)'}),h('span',null,'空闲'),h('span',{class:'v'},fGB(free))));
+  }else{
+    const cache=Math.min(free,14.2);
+    box.append(h('div',{class:'row'},h('i',{class:'sw',style:'--c:var(--grid)'}),h('span',null,'可用'),h('span',{class:'v'},fGB(free)),h('div',{class:'brk'},'系统缓存 ',h('em',null,cache.toFixed(1)),' · 空闲 ',h('em',null,(free-cache).toFixed(1)))));
+    box.append(h('div',{class:'row'},h('i'),h('span',null,'swap'),h('span',{class:'v'},'0.0 / 39 GB')));
+  }
+  return box;
+}
+function instTableD(D){
+  const k=curK(D),tb=h('tbody');
+  const mcell=(vals,col,on)=>h('td',null,on?h('div',{class:'mcell'},h('span',{class:'num'},fTok(lastAvg(vals,k))),spark(vals,col,72,18)):'—');
+  for(const inst of INST){
+    if(STATE.hidden.has(inst.id)) continue;
+    const m=D.inst[inst.id],running=inst.status==='running',on=running&&hasData(m),col=colorFor(inst.slot),foc=STATE.focus===inst.id;
+    const toggle=()=>{STATE.focus=foc?null:inst.id;renderView();};
+    const st=ttftStats(D,inst.id);
+    tb.append(h('tr',{class:(foc?'sel ':'')+(running?'':'off'),style:foc?`box-shadow:inset 3px 0 0 ${col}`:null,tabindex:'0','aria-expanded':String(foc),title:'点一下在下面的图里突出这个实例，再点一下取消',onclick:toggle,onkeydown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}}},
+      h('td',null,h('span',{class:'iname'},keyEl(col),h('b',null,inst.id))),
+      h('td',null,statusEl(inst.status)),
+      mcell(m.gen,col,on),mcell(m.pre,col,on),
+      h('td',{class:'num'},on?fTok(m.speed):'—'),
+      h('td',{class:'num'},on&&st?fSec(st.p50):'—'),
+      h('td',{class:'num'},on?`${fCount(lastAvg(m.run,k))} / ${fCount(lastAvg(m.que,k))}`:'—'),
+      h('td',{class:'num'},running?fGB(inst.vram):'—'),
+      h('td',{style:'text-align:right'},h('button',{class:'btn sm',onclick:e=>{e.stopPropagation();toast(running?'原型：不会真的停止实例':'原型：这里会按上次的配置重新开启');}},running?'停止':'启动'))));
+    if(foc) tb.append(h('tr',{class:'xrow'},h('td',{colspan:'9'},h('div',{class:'xin'},
+      [`${inst.fw} ${inst.ver}`,inst.model,inst.quant,inst.arch,`档位 ${inst.tier}`,`上下文 ${inst.ctx}`,`并发 ${inst.par}`,inst.note].map(t=>h('span',{class:'chipx'},t)),
+      h('div',{class:'spacer'}),h('code',{class:'addr'},inst.addr),
+      h('button',{class:'btn sm',onclick:()=>toast('原型：这里会打开参数编辑')},'调整配置'),
+      h('button',{class:'btn sm',onclick:()=>toast('原型：不会真的重启')},'重启')))));
+  }
+  const cols=['实例','状态','生成吞吐 tok/s','提示处理 tok/s','生成速度 tok/s','首 token','处理中 / 排队','显存',''];
+  return h('section',{class:'card',style:'margin-top:12px;padding:4px 8px'},h('table',{class:'tbl dtbl'},h('thead',null,h('tr',null,cols.map(c=>h('th',null,c)))),tb));
+}
+function viewD(D){
+  const ids=visibleIds(D),k=curK(D);
+  const sum=metric=>ids.reduce((s,id)=>{const v=lastAvg(D.inst[id][metric],k);return s+(fin(v)?v:0);},0);
+  const vp=partsOf(D,'vram'),rp=partsOf(D,'ram'),vu=vp.reduce((s,p)=>s+p.v,0),ru=rp.reduce((s,p)=>s+p.v,0);
+  const vt=h('div',{class:'card tile hov'},h('div',{class:'label'},'显存'),h('div',{class:'value'},vu.toFixed(1),h('small',null,`/ ${HOST.vram.toFixed(1)} GB`)),segBar(vp,HOST.vram));
+  const rt=h('div',{class:'card tile hov'},h('div',{class:'label'},'内存'),h('div',{class:'value'},ru.toFixed(1),h('small',null,`/ ${Math.round(HOST.ram)} GB`)),segBar(rp,HOST.ram));
+  attachPop(vt,()=>memPop('vram',D));attachPop(rt,()=>memPop('ram',D));
+  const root=h('div');
+  root.append(h('div',{class:'hero'},
+    h('div',{class:'card tile'},h('div',{class:'label'},'总生成吞吐'),h('div',{class:'big'},fTok(sum('gen')),h('small',null,'tok/s'))),
+    heroTile('提示处理吞吐',fTok(sum('pre')),'tok/s'),
+    heroTile('处理中 / 排队',`${fCount(sum('run'))} / ${fCount(sum('que'))}`),
+    vt,rt));
+  root.append(instTableD(D));
+  const sec=(title,cls,cards)=>h('div',{class:'section'},h('h3',{class:'sec-h'},title),h('div',{class:'grid '+cls},cards));
+  root.append(sec('吞吐','c2',[linesCard(D,'生成吞吐','tok/s','gen',{fmt:fTok,tick:tickNum}),linesCard(D,'提示处理吞吐','tok/s','pre',{fmt:fTok,tick:tickNum})]));
+  root.append(sec('负载','c3',[linesCard(D,'处理中请求',null,'run',{fmt:fCount,tick:String,int:true}),linesCard(D,'排队请求',null,'que',{fmt:fCount,tick:String,int:true}),linesCard(D,'KV 缓存占用','%','kv',{fmt:fPct,tick:v=>v+'%',top:100,ticks:[0,25,50,75,100]})]));
+  root.append(sec('延迟','c2',[ttftCard(D),itlCard(D)]));
+  root.append(sec('资源','c3',[stackCard(D,'显存','vram',HOST.vram),stackCard(D,'内存','ram',HOST.ram),linesCard(D,'CPU 占用','核','cpu',{fmt:fCore,tick:String})]));
+  root.append(h('div',{class:'grid c3',style:'margin-top:12px'},
+    machCard(D,'GPU 利用率','%','gpu',{fmt:fPct,tick:v=>v+'%',top:100,ticks:[0,50,100]}),
+    machCard(D,'功耗','W','power',{fmt:fW,tick:String,top:125,ticks:[0,40,80,120]}),
+    machCard(D,'温度','°C','temp',{fmt:fC,tick:String,top:90,ticks:[30,60,90],yMin:30})));
+  return root;
+}
+
+/* ===================== 渲染 ===================== */
+function renderView(){
+  const main=document.getElementById('main');if(!main) return;
+  const D=getData(STATE.range);
+  CH.list=[];JOBS=[];hideTip();POP.hidden=true;
+  const view=STATE.variant==='A'?viewA(D):STATE.variant==='B'?viewB(D):STATE.variant==='C'?viewC(D):viewD(D);
+  main.replaceChildren(view);
+  for(const j of JOBS) j();
+  updateLive();
+}
+function renderAll(){
+  document.getElementById('app').replaceChildren(h('div',{class:'wrap'},header(),filters(),h('main',{id:'main'})));
+  renderView();bar();
+}
+applyTheme();renderAll();
+setInterval(()=>{if(!RANGES[STATE.range].live) return;if(HOVER.active){HOVER.pending=true;return;}renderView();},2000);
+addEventListener('resize',debounce(renderView,150));
+</script>
+</body>
+</html>
