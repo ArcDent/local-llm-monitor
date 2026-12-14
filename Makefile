@@ -2,7 +2,7 @@ VERSION ?= dev
 BINARY ?= local-llm-monitor
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build build-web build-go test test-go test-web clean
+.PHONY: build build-web build-go test test-go test-web test-integration clean
 
 build-web:
 	npm --prefix web run build
@@ -17,6 +17,9 @@ test-go:
 
 test-web:
 	npm --prefix web test
+
+test-integration:
+	./internal/testutil/linux-integration.sh ./...
 
 test: build-web test-go test-web
 

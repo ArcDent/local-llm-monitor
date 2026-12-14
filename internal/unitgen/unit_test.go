@@ -62,6 +62,11 @@ WantedBy=default.target
 	if err != nil || strings.Contains(text, "ExecStartPost=") || !strings.Contains(text, "After=network-online.target\n") {
 		t.Fatalf("未安装工具时的模板: %v\n%s", err, text)
 	}
+	spec.Documentation = []string{"https://example.org/doc%20a", "man:llama-server(1)"}
+	text, _, _, err = RenderInstanceUnit(spec)
+	if err != nil || !strings.Contains(text, "Documentation=https://example.org/doc%%20a\nDocumentation=man:llama-server(1)\n") {
+		t.Fatalf("Documentation 渲染异常: %v\n%s", err, text)
+	}
 }
 
 func TestPostShellWordsAndDirectiveBoundaries(t *testing.T) {
@@ -77,6 +82,8 @@ func TestPostShellWordsAndDirectiveBoundaries(t *testing.T) {
 	}
 	for _, set := range []func(*UnitSpec){
 		func(s *UnitSpec) { s.Description = "x\nWants=bad.service" },
+		func(s *UnitSpec) { s.Documentation = []string{"https://example.org\nWants=bad.service"} },
+		func(s *UnitSpec) { s.Documentation = []string{`https://example.org\`} },
 		func(s *UnitSpec) { s.AfterUnits = []string{"x\r"} },
 		func(s *UnitSpec) { s.WorkingDir = "a\x00" },
 		func(s *UnitSpec) { s.ToolBinaryPath = "tool\n" },

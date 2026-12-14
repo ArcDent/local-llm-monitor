@@ -29,26 +29,33 @@ type Revision struct {
 const instanceQuery = `SELECT id,unit_name,name,framework_version_id,model_path,companion_paths_json,
  listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,
  autostart,start_order,source,original_unit_name,current_revision_id,COALESCE(last_healthy_revision_id,''),
- last_unit_rev,last_unit_sha256,COALESCE(next_start_blocked_reason,''),deleted_at,created_at,updated_at FROM instances`
+ last_unit_rev,last_unit_sha256,COALESCE(next_start_blocked_reason,''),deleted_at,created_at,updated_at,
+ COALESCE(description,''),COALESCE(documentation_json,'[]') FROM instances`
 
 func scanInstance(row interface{ Scan(...any) error }) (Instance, error) {
 	var i Instance
 	c := &i.Config
-	var paths, args, env, policy string
+	var paths, args, env, policy, docs string
 	err := row.Scan(&i.ID, &i.UnitName, &c.Name, &c.FrameworkVersionID, &c.ModelPath, &paths,
 		&c.ListenHost, &c.ListenPort, &c.APIKeyFile, &args, &env, &c.WorkingDir, &policy, &c.Autostart, &c.StartOrder,
 		&c.Source, &c.OriginalUnitName, &i.CurrentRevisionID, &i.LastHealthyRevisionID, &i.LastUnitRev, &i.LastUnitSHA256,
-		&i.NextStartBlockedReason, &i.DeletedAt, &i.CreatedAt, &i.UpdatedAt)
+		&i.NextStartBlockedReason, &i.DeletedAt, &i.CreatedAt, &i.UpdatedAt, &c.Description, &docs)
 	if err != nil {
 		return i, err
+	}
+	if docs == "" {
+		docs = "[]"
 	}
 	for _, field := range []struct {
 		data string
 		dest any
-	}{{paths, &c.CompanionPaths}, {args, &c.Args}, {env, &c.Env}, {policy, &c.RestartPolicy}} {
+	}{{paths, &c.CompanionPaths}, {args, &c.Args}, {env, &c.Env}, {policy, &c.RestartPolicy}, {docs, &c.Documentation}} {
 		if err := json.Unmarshal([]byte(field.data), field.dest); err != nil {
 			return i, err
 		}
+	}
+	if len(c.Documentation) == 0 {
+		c.Documentation = nil
 	}
 	return i, nil
 }
@@ -134,12 +141,16 @@ func RecordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string)
 			return err
 		}
 	}
-	var snapshot, paths, args, env, policy string
+	var snapshot, paths, args, env, policy, docs string
+	docList := c.Documentation
+	if docList == nil {
+		docList = []string{}
+	}
 	for _, field := range []struct {
 		value  any
 		output *string
 	}{
-		{c, &snapshot}, {c.CompanionPaths, &paths}, {c.Args, &args}, {c.Env, &env}, {c.RestartPolicy, &policy},
+		{c, &snapshot}, {c.CompanionPaths, &paths}, {c.Args, &args}, {c.Env, &env}, {c.RestartPolicy, &policy}, {docList, &docs},
 	} {
 		b, err := json.Marshal(field.value)
 		if err != nil {
@@ -154,9 +165,9 @@ func RecordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string)
 	_, err := tx.ExecContext(ctx, `UPDATE instances SET framework_version_id=?,model_path=?,companion_paths_json=?,
  listen_host=?,listen_port=?,api_key_file=?,args_json=?,env_json=?,working_dir=?,restart_policy_json=?,
  autostart=?,start_order=?,source=?,original_unit_name=?,current_revision_id=?,last_unit_rev=?,last_unit_sha256=?,
- next_start_blocked_reason=?,updated_at=? WHERE id=?`,
+ next_start_blocked_reason=?,updated_at=?,description=?,documentation_json=? WHERE id=?`,
 		c.FrameworkVersionID, c.ModelPath, paths, c.ListenHost, c.ListenPort, c.APIKeyFile, args, env, c.WorkingDir, policy,
 		c.Autostart, c.StartOrder, c.Source, c.OriginalUnitName, i.CurrentRevisionID, i.LastUnitRev, i.LastUnitSHA256,
-		i.NextStartBlockedReason, i.UpdatedAt, i.ID)
+		i.NextStartBlockedReason, i.UpdatedAt, c.Description, docs, i.ID)
 	return err
 }

@@ -56,6 +56,10 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := migrateInstanceUnitMeta(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := migrateInstanceNames(db); err != nil {
 		db.Close()
 		return nil, err
@@ -70,6 +74,46 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// 旧库缺少单元元数据列时在表重建或正常打开前幂等补列，保持 SELECT * 列顺序一致。
+func migrateInstanceUnitMeta(db *sql.DB) error {
+	ctx := context.Background()
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='instances')`).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info('instances')`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"description", "ALTER TABLE instances ADD COLUMN description TEXT NOT NULL DEFAULT ''"},
+		{"documentation_json", "ALTER TABLE instances ADD COLUMN documentation_json TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		if cols[col.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, col.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SQLite 不能直接删除表内的 UNIQUE 约束。重建表时仅在这条连接上暂停外键检查。

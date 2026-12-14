@@ -382,12 +382,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       <p class="muted">{t('dangerZoneHint')}</p>
     </section>
 
-    {manualEdit && <ManualEditModal
-      detail={manualEdit.detail}
+    <ManualEditModal
+      detail={manualEdit?.detail ?? null}
       busy={busy}
       onOverwrite={() => void handleOverwriteConfirm()}
       onAbandon={() => setManualEdit(null)}
-    />}
+    />
 
     {deleteOpen && <div class="modal-backdrop">
       <div class="modal" role="dialog" aria-modal="true" aria-label={t('deleteModalTitle')}>

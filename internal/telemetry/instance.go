@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -152,12 +153,10 @@ func (c *InstanceCollector) framework(ctx context.Context, cfg instance.Instance
 			return err
 		}
 		var slots []struct {
-			Capacity   int  `json:"n_ctx"`
-			Prompt     int  `json:"n_prompt_tokens"`
-			Processing bool `json:"is_processing"`
-			Next       struct {
-				Decoded int `json:"n_decoded"`
-			} `json:"next_token"`
+			Capacity   int           `json:"n_ctx"`
+			Prompt     int           `json:"n_prompt_tokens"`
+			Processing bool          `json:"is_processing"`
+			Next       slotNextToken `json:"next_token"`
 		}
 		if json.Unmarshal(b, &slots) != nil || len(slots) == 0 {
 			return errors.New("无法解析 /slots")
@@ -206,6 +205,43 @@ func sleepEnabled(args []instance.ArgEntry) bool {
 		}
 	}
 	return false
+}
+
+type slotNextToken struct {
+	Decoded int
+}
+
+func (n *slotNextToken) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		n.Decoded = 0
+		return nil
+	}
+	type tokenEntry struct {
+		Decoded int `json:"n_decoded"`
+	}
+	switch trimmed[0] {
+	case '{':
+		var one tokenEntry
+		if err := json.Unmarshal(trimmed, &one); err != nil {
+			return err
+		}
+		n.Decoded = one.Decoded
+		return nil
+	case '[':
+		var list []tokenEntry
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		sum := 0
+		for _, entry := range list {
+			sum += entry.Decoded
+		}
+		n.Decoded = sum
+		return nil
+	default:
+		return errors.New("next_token 格式无效")
+	}
 }
 func readCounters(get func(string) ([]byte, error)) (counters, error) {
 	var m counters

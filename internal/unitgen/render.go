@@ -10,6 +10,7 @@ type EnvPair struct{ Key, Value string }
 
 type UnitSpec struct {
 	InstanceID, InstanceName, Description                              string
+	Documentation                                                      []string
 	Revision                                                           int
 	BinaryPath                                                         string
 	Args                                                               []string
@@ -44,14 +45,26 @@ func RenderInstanceUnit(spec UnitSpec) (content string, fullSHA256 string, bodyS
 			return "", "", "", fmt.Errorf("%s 不能以续行符结尾", field.name)
 		}
 	}
+	for _, doc := range spec.Documentation {
+		if err := checkText(doc); err != nil {
+			return "", "", "", fmt.Errorf("Documentation: %w", err)
+		}
+		if strings.HasSuffix(doc, `\`) {
+			return "", "", "", fmt.Errorf("Documentation 不能以续行符结尾")
+		}
+	}
 	command, err := FormatExecStart(spec.BinaryPath, spec.Args)
 	if err != nil {
 		return "", "", "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `[Unit]
-Description=%s
-After=%s
+	fmt.Fprintf(&b, "[Unit]\nDescription=%s\n", literalPercent(description))
+	for _, doc := range spec.Documentation {
+		if doc != "" {
+			fmt.Fprintf(&b, "Documentation=%s\n", literalPercent(doc))
+		}
+	}
+	fmt.Fprintf(&b, `After=%s
 StartLimitIntervalSec=%d
 StartLimitBurst=%d
 
@@ -59,7 +72,7 @@ StartLimitBurst=%d
 Type=exec
 TimeoutStartSec=%d
 WorkingDirectory=%s
-`, literalPercent(description), literalPercent(after), spec.StartLimitIntervalSec, spec.StartLimitBurst, spec.HealthTimeoutSec+30, literalPercent(spec.WorkingDir))
+`, literalPercent(after), spec.StartLimitIntervalSec, spec.StartLimitBurst, spec.HealthTimeoutSec+30, literalPercent(spec.WorkingDir))
 	for _, pair := range spec.Env {
 		assignment, err := FormatEnvironment(pair.Key, pair.Value)
 		if err != nil {

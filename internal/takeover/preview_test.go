@@ -36,7 +36,7 @@ func TestPreview(t *testing.T) {
 	for _, name := range []string{"m", "vision", "key"} {
 		write(t, root+"/"+name, "fixture")
 	}
-	write(t, root+"/preset", "[*]\nctx-size = 32\nmetrics = true\n[chatbot]\nmodel=m\nmmproj=vision\nctx-size=64\nparallel=2\n")
+	write(t, root+"/preset", "[*]\nctx-size = 32\nmetrics = true\nload-on-startup = true\n[chatbot]\nmodel=m\nmmproj=vision\nctx-size=64\nparallel=2\nload-on-startup = true\n")
 	proc(t, d, 20, 1, "old.service",
 		[]string{"--models-preset", "preset", "--port", "9000", "--api-key-file", "key", "-c", "128", "--custom"},
 		[]string{"EXTRA=" + root + "/real path", "UNRELATED=not-for-export", "LD_LIBRARY_PATH=" + root})
@@ -48,7 +48,7 @@ func TestPreview(t *testing.T) {
 	u := m.units["old.service"]
 	u.DropInPaths = []string{root + "/a", root + "/b"}
 	m.units[u.Name] = u
-	write(t, u.FragmentPath, "[Unit]\nDocumentation=https://example.org\nStartLimitIntervalSec=1min\nStartLimitBurst=3\n[Service]\nWorkingDirectory=%h\nExecStart=%h/llama-server\nRestart=on-failure\nRestartSec=1\n")
+	write(t, u.FragmentPath, "[Unit]\nDescription=Chatbot LLM Service\nDocumentation=https://example.org\nDocumentation=man:llama-server(1)\nStartLimitIntervalSec=1min\nStartLimitBurst=3\n[Service]\nWorkingDirectory=%h\nExecStart=%h/llama-server\nRestart=on-failure\nRestartSec=1\n")
 	write(t, root+"/a", "[Service]\nRestartSec=4s\nEnvironment=\"EXTRA=%h/real path\"\n")
 	write(t, root+"/b", "[Service]\nUMask=0027\n")
 	list, err := NewDiscoverer(d).Scan(t.Context())
@@ -68,7 +68,9 @@ func TestPreview(t *testing.T) {
 	v := preview()
 	c := v.Config
 	if !v.Equivalent || len(v.ExternalFieldChecks) != 4 || len(v.ModelArgDiffs) != 0 ||
-		!slices.Contains(v.IgnoredDirectives, "Documentation") || c.ModelPath != root+"/m" || c.WorkingDir != root ||
+		len(v.IgnoredDirectives) != 0 || c.Description != "Chatbot LLM Service" ||
+		!slices.Equal(c.Documentation, []string{"https://example.org", "man:llama-server(1)"}) ||
+		c.ModelPath != root+"/m" || c.WorkingDir != root ||
 		c.APIKeyFile != root+"/key" || c.ListenPort != 9000 || len(c.Env) != 1 || c.Env[0].Value != root+"/real path" ||
 		c.RestartPolicy.RestartSec != 4 || c.RestartPolicy.StartLimitIntervalSec != 60 || c.RestartPolicy.UMask != "0027" {
 		t.Fatalf("预览不等价 %+v", v)
@@ -120,4 +122,86 @@ func TestPreviewDependenciesDefaultsAndPortValidation(t *testing.T) {
 	if len(preview().Blockers) == 0 {
 		t.Fatal("无法解析的监听地址未阻断")
 	}
+}
+
+func TestPreviewTimeoutStopFailureModeAndPresetOnlyKeys(t *testing.T) {
+	d := direct(t)
+	s := NewSwitcher(d)
+	ctx := t.Context()
+	preview := func() TakeoverPreview { p, e := s.CreateProposal(ctx, oldUnit); check(t, e); return p.Preview }
+
+	write(t, d.ProcRoot+"/override", "[Unit]\nDescription=Orig Service\nDocumentation=https://example.org/a\nDocumentation=https://example.org/b\n[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\nTimeoutStopFailureMode=terminate\n")
+	v := preview()
+	if !v.Equivalent || len(v.Blockers) != 0 || len(v.IgnoredDirectives) != 0 {
+		t.Fatalf("terminate 应静默忽略并保持等价: %+v", v)
+	}
+	if v.Config.Description != "Orig Service" || !slices.Equal(v.Config.Documentation, []string{"https://example.org/a", "https://example.org/b"}) {
+		t.Fatalf("未保留 Description/Documentation: %+v", v.Config)
+	}
+
+	for _, mode := range []string{"abort", "kill"} {
+		write(t, d.ProcRoot+"/override", "[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\nTimeoutStopFailureMode="+mode+"\n")
+		v = preview()
+		notes := strings.Join(v.IgnoredDirectives, " ")
+		if v.Equivalent || len(v.Blockers) != 0 || !strings.Contains(notes, "TimeoutStopFailureMode="+mode) {
+			t.Fatalf("%s 应在预览提示且取消等价: blockers=%v notes=%q eq=%v", mode, v.Blockers, notes, v.Equivalent)
+		}
+	}
+
+	write(t, d.ProcRoot+"/override", "[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\nTimeoutStopFailureMode=bogus\n")
+	v = preview()
+	if !strings.Contains(strings.Join(v.Blockers, ","), "TimeoutStopFailureMode") {
+		t.Fatalf("非法 TimeoutStopFailureMode 未阻断: %v", v.Blockers)
+	}
+
+	// 验证接管切换写出的托管单元保留原文并给 Description 加上托管标注。
+	mach, _ := setup(t, false)
+	write(t, mach.d.ProcRoot+"/override", "[Unit]\nDescription=Orig Service\nDocumentation=https://example.org/a\nDocumentation=https://example.org/b\n[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\n")
+	sw := NewSwitcher(mach.d)
+	p, err := sw.CreateProposal(ctx, oldUnit)
+	check(t, err)
+	j, err := sw.StartSwitch(ctx, ConfirmRequest{ProposalID: p.ID, HealthTimeoutSec: 5})
+	check(t, err)
+	if j.State != "completed" {
+		t.Fatalf("切换未完成: %+v", j)
+	}
+	unitBytes, err := os.ReadFile(mach.d.ProcRoot + "/" + j.TargetUnit)
+	check(t, err)
+	unitText := string(unitBytes)
+	for _, want := range []string{
+		"Description=Orig Service (managed by local-llm-monitor)\n",
+		"Documentation=https://example.org/a\n",
+		"Documentation=https://example.org/b\n",
+	} {
+		if !strings.Contains(unitText, want) {
+			t.Fatalf("托管单元缺少 %q:\n%s", want, unitText)
+		}
+	}
+	saved, err := mach.d.Instances.Get(ctx, j.InstanceID)
+	check(t, err)
+	if saved.Config.Description != "Orig Service" || !slices.Equal(saved.Config.Documentation, []string{"https://example.org/a", "https://example.org/b"}) {
+		t.Fatalf("入库实例未保留 Description/Documentation: %+v", saved.Config)
+	}
+
+	// 验证 models.ini 里的 load-on-startup 标为预设专用键并在展开时跳过。
+	ini, err := ParseModelsINI([]byte("[*]\nload-on-startup = true\nmetrics = true\n[chatbot]\nmodel = m\nload-on-startup = false\nparallel = 2\n"))
+	check(t, err)
+	for _, list := range [][]string{
+		flagNames(ini.Global), flagNames(ini.Models["chatbot"]),
+	} {
+		if slices.Contains(list, "--load-on-startup") {
+			t.Fatalf("load-on-startup 不应展开成命令行参数: %v", list)
+		}
+	}
+	if !slices.Equal(flagNames(ini.Global), []string{"--metrics"}) || !slices.Equal(flagNames(ini.Models["chatbot"]), []string{"--model", "--parallel"}) {
+		t.Fatalf("预设展开结果异常: %+v", ini)
+	}
+}
+
+func flagNames(a args) []string {
+	out := make([]string, 0, len(a))
+	for _, item := range a {
+		out = append(out, item.Flag)
+	}
+	return out
 }

@@ -61,18 +61,28 @@ func (m *manager) Close() error {
 }
 
 func (m *manager) EnableUnit(ctx context.Context, name string) error {
+	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
+	defer cancel()
 	_, _, err := m.conn.EnableUnitFilesContext(ctx, []string{name}, false, false)
 	return err
 }
 
 func (m *manager) DisableUnit(ctx context.Context, name string) error {
+	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
+	defer cancel()
 	_, err := m.conn.DisableUnitFilesContext(ctx, []string{name}, false)
 	return err
 }
 
-func (m *manager) DaemonReload(ctx context.Context) error { return m.conn.ReloadContext(ctx) }
+func (m *manager) DaemonReload(ctx context.Context) error {
+	ctx, cancel := withDefaultTimeout(ctx, defaultReloadTimeout)
+	defer cancel()
+	return m.conn.ReloadContext(ctx)
+}
 
 func (m *manager) VerifyUnit(ctx context.Context, unitPath string) error {
+	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
+	defer cancel()
 	out, err := exec.CommandContext(ctx, "systemd-analyze", "--user", "verify", unitPath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("校验 %s: %w: %s", unitPath, err, strings.TrimSpace(string(out)))
@@ -81,6 +91,8 @@ func (m *manager) VerifyUnit(ctx context.Context, unitPath string) error {
 }
 
 func (m *manager) GetUnitProperties(ctx context.Context, name string) (UnitProperties, error) {
+	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
+	defer cancel()
 	values, err := m.conn.GetAllPropertiesContext(ctx, name)
 	if err != nil {
 		return UnitProperties{}, err

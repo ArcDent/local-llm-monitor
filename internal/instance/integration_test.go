@@ -18,6 +18,7 @@ import (
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil"
 	"local-llm-monitor/internal/unitgen"
 )
 
@@ -63,6 +64,7 @@ func waitReady() int {
 func TestLinuxHosting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	testutil.AcquireSystemdLock(t, ctx)
 	runtime := os.Getenv("XDG_RUNTIME_DIR")
 	if runtime == "" {
 		t.Fatal("需要 XDG_RUNTIME_DIR")
@@ -84,7 +86,7 @@ func TestLinuxHosting(t *testing.T) {
 	reg := framework.NewRegistry(st, cat)
 	v, err := reg.Register(ctx, bin, nil)
 	check(t, err)
-	m, err := systemd.NewManager(context.Background())
+	m, err := systemd.NewManager(ctx)
 	check(t, err)
 	t.Cleanup(func() { m.Close() })
 	tool, err := os.Executable()
@@ -154,7 +156,12 @@ func TestLinuxHosting(t *testing.T) {
 	}
 	_, err = s.Start(ctx, b.ID)
 	check(t, err)
-	check(t, <-started)
+	select {
+	case err = <-started:
+		check(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	if _, err := os.Stat(filepath.Join(dir, "b-after-a")); err != nil {
 		t.Fatal("B 未等 A 健康就绪就开始启动")
 	}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { HostSnapshot, RemoteConfig, RemoteStatus, Scope } from '../../api/types';
+import { ModalFrame } from '../../components/ModalFrame';
 import { session } from '../../auth/session';
 import { t } from '../../i18n';
 import { HardwareSection } from './HardwareSection';
@@ -246,13 +247,11 @@ export function SettingsPage() {
       </div>
     </section>
 
-    {confirmReset && <div class="modal-backdrop">
-      <div
-        class="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={confirmReset === 'local' ? t('confirmResetLocalTitle') : t('confirmResetRemoteTitle')}
-      >
+    <ModalFrame
+      open={Boolean(confirmReset)}
+      label={confirmReset === 'local' ? t('confirmResetLocalTitle') : t('confirmResetRemoteTitle')}
+    >
+      {confirmReset && <>
         <h2>{confirmReset === 'local' ? t('confirmResetLocalTitle') : t('confirmResetRemoteTitle')}</h2>
         <p>{confirmReset === 'local' ? t('confirmResetLocalBody') : t('confirmResetRemoteBody')}</p>
         <div class="modal-actions">
@@ -263,7 +262,7 @@ export function SettingsPage() {
             {t('confirm')}
           </button>
         </div>
-      </div>
-    </div>}
+      </>}
+    </ModalFrame>
   </main>;
 }

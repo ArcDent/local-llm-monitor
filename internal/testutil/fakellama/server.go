@@ -14,17 +14,26 @@ type Config struct {
 	Args                                             []string
 	NCtx, PromptTokens, Port                         int
 	LoadDelay, PromptDelay, TokenInterval, SleepIdle time.Duration
-	FailHealth                                       bool
+	FailHealth, NextTokenArray                       bool
 	LogWriter                                        io.Writer
 }
 
+type nextTokenState struct {
+	Decoded int `json:"n_decoded"`
+}
+
 type slotState struct {
-	NCtx          int  `json:"n_ctx"`
-	NPromptTokens int  `json:"n_prompt_tokens"`
-	Processing    bool `json:"is_processing"`
-	Next          struct {
-		Decoded int `json:"n_decoded"`
-	} `json:"next_token"`
+	NCtx          int            `json:"n_ctx"`
+	NPromptTokens int            `json:"n_prompt_tokens"`
+	Processing    bool           `json:"is_processing"`
+	Next          nextTokenState `json:"next_token"`
+}
+
+type arraySlotState struct {
+	NCtx          int              `json:"n_ctx"`
+	NPromptTokens int              `json:"n_prompt_tokens"`
+	Processing    bool             `json:"is_processing"`
+	Next          []nextTokenState `json:"next_token"`
 }
 
 type Server struct {
@@ -91,6 +100,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.sleepCalls++
 		}
 		s.lastActivity = time.Now()
+		if s.cfg.NextTokenArray {
+			respond(w, 200, []arraySlotState{{
+				NCtx: s.slot.NCtx, NPromptTokens: s.slot.NPromptTokens, Processing: s.slot.Processing,
+				Next: []nextTokenState{s.slot.Next},
+			}})
+			return
+		}
 		respond(w, 200, []slotState{s.slot})
 	case "/v1/chat/completions":
 		s.complete(w, r)

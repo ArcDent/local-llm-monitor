@@ -99,7 +99,9 @@ func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRe
 	if direction == "switch" {
 		if err := o.prepare(ctx, req); err != nil {
 			o.ErrorMessage = "切换准备失败，未停止来源服务"
-			err = errors.Join(err, o.finish(context.WithoutCancel(ctx), "failed"))
+			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			err = errors.Join(err, o.finish(finishCtx, "failed"))
 			return o.SwitchJob, err
 		}
 	}
@@ -250,18 +252,21 @@ func (o *operation) run(ctx context.Context, recovering bool) error {
 		err = o.autostart(ctx, false)
 	}
 	if err != nil {
-		return o.rollback(context.WithoutCancel(ctx))
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(2*time.Minute, o.timeout()+2*time.Minute))
+		defer cancel()
+		return o.rollback(rollbackCtx)
 	}
-	ctx = context.WithoutCancel(ctx)
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	if o.Direction == "restore" {
-		if err = o.step(ctx, "refresh_chain"); err == nil {
-			err = o.refreshChain(ctx)
+		if err = o.step(finishCtx, "refresh_chain"); err == nil {
+			err = o.refreshChain(finishCtx)
 		}
 		if err != nil {
 			o.ErrorMessage = "原服务已恢复，请在本机核对并刷新自启顺序: " + auth.ScrubText(err.Error())
 		}
 	}
-	return o.finish(ctx, "completed")
+	return o.finish(finishCtx, "completed")
 }
 
 func (o *operation) rollback(ctx context.Context) error {

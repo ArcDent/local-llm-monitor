@@ -67,6 +67,10 @@ func TestValidateConfig(t *testing.T) {
 		func(x *InstanceConfig) { x.WorkingDir = "x\n" },
 		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "X", Value: "x\x7f"}} },
 		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "LLAMA_API_KEY", Value: "x"}} },
+		func(x *InstanceConfig) { x.Description = "bad\nline" },
+		func(x *InstanceConfig) { x.Description = `bad\` },
+		func(x *InstanceConfig) { x.Documentation = []string{"https://ok", "bad\nline"} },
+		func(x *InstanceConfig) { x.Documentation = []string{`https://bad\`} },
 	} {
 		x := config()
 		edit(&x)
@@ -108,6 +112,8 @@ func TestValidateRemotePatch(t *testing.T) {
 		func(x *InstanceConfig) { x.RestartPolicy.RestartSec++ },
 		func(x *InstanceConfig) { x.Source = "other" },
 		func(x *InstanceConfig) { x.OriginalUnitName = "other" },
+		func(x *InstanceConfig) { x.Description = "remote-desc" },
+		func(x *InstanceConfig) { x.Documentation = []string{"https://example.org"} },
 		func(x *InstanceConfig) { x.Args = x.Args[1:] },
 		func(x *InstanceConfig) { x.Args[1].Value = "new" },
 		func(x *InstanceConfig) { x.Args = append(x.Args, ArgEntry{"--log-file", "new"}) },

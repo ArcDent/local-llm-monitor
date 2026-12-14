@@ -35,6 +35,8 @@ type InstanceConfig struct {
 	Autostart                           bool
 	StartOrder                          int
 	Source, OriginalUnitName            string
+	Description                         string
+	Documentation                       []string
 }
 
 var instanceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -53,9 +55,19 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 	if p.RestartSec < 0 || p.StartLimitBurst < 0 || p.StartLimitIntervalSec < 0 || p.TimeoutStopSec < 0 || p.HealthTimeoutSec < 0 {
 		return fmt.Errorf("重启和超时设置不能为负数")
 	}
-	paths := []string{cfg.ModelPath, cfg.WorkingDir, cfg.APIKeyFile, cfg.ListenHost, cfg.OriginalUnitName, p.UMask}
-	if _, err := unitgen.ExpectedDBusArgv(v.BinaryPath, append(paths, cfg.CompanionPaths...)); err != nil {
+	paths := []string{cfg.ModelPath, cfg.WorkingDir, cfg.APIKeyFile, cfg.ListenHost, cfg.OriginalUnitName, p.UMask, cfg.Description}
+	paths = append(paths, cfg.CompanionPaths...)
+	paths = append(paths, cfg.Documentation...)
+	if _, err := unitgen.ExpectedDBusArgv(v.BinaryPath, paths); err != nil {
 		return fmt.Errorf("实例路径或专用字段: %w", err)
+	}
+	if strings.HasSuffix(cfg.Description, `\`) {
+		return fmt.Errorf("Description 不能以续行符结尾")
+	}
+	for _, doc := range cfg.Documentation {
+		if strings.HasSuffix(doc, `\`) {
+			return fmt.Errorf("Documentation 不能以续行符结尾")
+		}
 	}
 	for _, e := range cfg.Env {
 		if e.Key == "LLAMA_API_KEY" || e.Key == "LLAMA_ARG_API_KEY" {
@@ -150,6 +162,8 @@ func ValidateRemotePatch(current, proposed InstanceConfig, v framework.Framework
 		current.RestartPolicy != proposed.RestartPolicy ||
 		current.Source != proposed.Source ||
 		current.OriginalUnitName != proposed.OriginalUnitName ||
+		current.Description != proposed.Description ||
+		!slices.Equal(current.Documentation, proposed.Documentation) ||
 		current.Autostart != proposed.Autostart ||
 		current.StartOrder != proposed.StartOrder {
 		return fmt.Errorf("仅本机可修改推理参数以外的实例设置")

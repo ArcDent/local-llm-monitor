@@ -186,3 +186,40 @@ func TestImagesRequireProjectorAndIdleMonitoringDoesNotWakeModel(t *testing.T) {
 		t.Fatalf("sleep calls metric = %v", got)
 	}
 }
+
+func TestNextTokenArrayShape(t *testing.T) {
+	s := fakellama.NewServer(fakellama.Config{
+		APIKey: testKey, NCtx: 16384, PromptTokens: 8,
+		PromptDelay: 5 * time.Millisecond, TokenInterval: 10 * time.Millisecond,
+		NextTokenArray: true,
+	})
+	type arraySlot struct {
+		NCtx          int  `json:"n_ctx"`
+		NPromptTokens int  `json:"n_prompt_tokens"`
+		Processing    bool `json:"is_processing"`
+		Next          []struct {
+			Decoded int `json:"n_decoded"`
+		} `json:"next_token"`
+	}
+	read := func() arraySlot {
+		t.Helper()
+		r := call(s, "/slots", testKey, "")
+		var values []arraySlot
+		if err := json.Unmarshal(r.Body.Bytes(), &values); err != nil || r.Code != 200 || len(values) != 1 {
+			t.Fatalf("array slots = %s, %v", r.Body.String(), err)
+		}
+		return values[0]
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- call(s, "/v1/chat/completions", testKey, `{"messages":[{"role":"user","content":"synthetic prompt"}],"max_tokens":6}`)
+	}()
+	await(t, func() bool { cur := read(); return cur.Processing && len(cur.Next) == 1 && cur.Next[0].Decoded >= 2 })
+	if resp := <-done; resp.Code != 200 {
+		t.Fatalf("completion = %s", resp.Body.String())
+	}
+	idle := read()
+	if idle.Processing || len(idle.Next) != 1 || idle.Next[0].Decoded != 0 || idle.NPromptTokens != 14 {
+		t.Fatalf("idle array slot = %+v", idle)
+	}
+}

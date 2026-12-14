@@ -1,6 +1,7 @@
 package takeover
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -56,6 +57,8 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 				delete(fields, key)
 			} else if key == "After" || key == "WantedBy" {
 				fields[key] = append(fields[key], strings.Fields(val)...)
+			} else if key == "Documentation" {
+				fields[key] = append(fields[key], val)
 			} else {
 				fields[key] = []string{val}
 			}
@@ -95,8 +98,19 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 		case "WorkingDirectory", "ExecStart":
 		case "Type":
 			valid = val == "simple" || val == "exec"
-		case "Description", "Documentation":
-			v.IgnoredDirectives = append(v.IgnoredDirectives, key)
+		case "Description":
+			v.Config.Description = val
+		case "Documentation":
+			v.Config.Documentation = append([]string(nil), values...)
+		case "TimeoutStopFailureMode":
+			switch val {
+			case "terminate":
+			case "abort", "kill":
+				policyChanged = true
+				v.IgnoredDirectives = append(v.IgnoredDirectives, fmt.Sprintf("原服务设置了 TimeoutStopFailureMode=%s，托管后沿用默认 terminate", val))
+			default:
+				valid = false
+			}
 		case "After":
 			valid = !slices.ContainsFunc(values, func(word string) bool { return word != "network-online.target" })
 		case "WantedBy":

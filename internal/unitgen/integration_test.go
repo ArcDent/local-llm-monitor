@@ -17,10 +17,13 @@ import (
 	"time"
 
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil"
 )
 
 func TestRealUnitRoundTrip(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	testutil.AcquireSystemdLock(t, ctx)
 	dir := t.TempDir()
 	binary := buildStandIn(t, dir)
 	tool := filepath.Join(dir, "tool 'quoted' \"x\" \\ %h ${HOME} `false`; 模型")
@@ -43,7 +46,7 @@ func TestRealUnitRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := systemd.NewManager(context.Background())
+	m, err := systemd.NewManager(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +88,7 @@ func TestRealUnitRoundTrip(t *testing.T) {
 		if err != nil || p.ActiveState != "active" || p.MainPID == 0 || p.MainPID == previousPID {
 			t.Fatalf("工具存在=%t: %+v, %v", withTool, p, err)
 		}
-		got := readStandIn(t, filepath.Join(dir, fmt.Sprintf("%d.json", p.MainPID)))
+		got := readStandIn(t, ctx, filepath.Join(dir, fmt.Sprintf("%d.json", p.MainPID)))
 		if !slices.Equal(got.Args, want) || !reflect.DeepEqual(got.Env, wantEnv) {
 			t.Fatalf("工具存在=%t，替身收到: %+v，预期 %q %q", withTool, got, want, wantEnv)
 		}
@@ -99,7 +102,7 @@ func TestRealUnitRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		if withTool {
-			post := readStandIn(t, filepath.Join(dir, "post.json"))
+			post := readStandIn(t, ctx, filepath.Join(dir, "post.json"))
 			wantPost := []string{tool, "wait-ready", "--host", spec.ProbeHost, "--port", "8080", "--main-pid", fmt.Sprint(p.MainPID), "--timeout", "180"}
 			if !slices.Equal(post.Args, wantPost) {
 				t.Fatalf("就绪工具收到 %q，预期 %q", post.Args, wantPost)
@@ -204,10 +207,11 @@ type observation struct {
 	Env  map[string]string
 }
 
-func readStandIn(t *testing.T, path string) observation {
+func readStandIn(t *testing.T, ctx context.Context, path string) observation {
 	t.Helper()
 	var got observation
-	deadline := time.Now().Add(5 * time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	for {
 		data, err := os.ReadFile(path)
 		if err == nil {
@@ -216,9 +220,13 @@ func readStandIn(t *testing.T, path string) observation {
 			}
 			return got
 		}
-		if !os.IsNotExist(err) || time.Now().After(deadline) {
+		if !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("等待替身输出 %s 超时: %v", path, waitCtx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }

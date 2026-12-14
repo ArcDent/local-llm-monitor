@@ -19,6 +19,11 @@ type ModelsINI struct {
 	Models map[string][]instance.ArgEntry
 }
 
+// llama.cpp 路由预设文件专用键，不对应 llama-server 命令行参数，展开单模型参数时跳过。
+var presetOnlyKeys = map[string]bool{
+	"load-on-startup": true,
+}
+
 func ParseModelsINI(data []byte) (ModelsINI, error) {
 	ini := ModelsINI{Models: map[string]args{}}
 	section := ""
@@ -40,7 +45,11 @@ func ParseModelsINI(data []byte) (ModelsINI, error) {
 		if !ok || section == "" || key == "" {
 			return ini, errors.New("预设必须在段内使用 参数=值")
 		}
-		key = "--" + strings.TrimLeft(key, "-")
+		rawKey := strings.TrimLeft(key, "-")
+		if presetOnlyKeys[rawKey] {
+			continue
+		}
+		key = "--" + rawKey
 		v = strings.TrimSpace(v)
 		if key == "--api-key" {
 			return ModelsINI{}, errors.New("预设不能含明文 API key")

@@ -63,7 +63,7 @@ export function ProposalPanel({ proposal, unitName, busy, onConfirm, onCancel }:
     onConfirm(req);
   }
 
-  return <section class="card stack" aria-label={t('proposalTitle')}>
+  return <section class="card stack panel-enter" aria-label={t('proposalTitle')}>
     <div class="section-head">
       <div class="row">
         <h2>{t('proposalTitle')}</h2>
