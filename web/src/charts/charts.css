@@ -1,0 +1,31 @@
+.chart-card .card-h { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.chart-card h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.chart-card h3 span { color: var(--ink-2); font-size: 12px; font-weight: 400; margin-left: 4px; }
+.view-btn { margin-left: auto; padding: 2px 4px; background: transparent; border: 0; font-size: 12px; color: var(--ink-2); }
+.view-btn:hover { color: var(--ink); background: var(--wash); border-radius: 4px; }
+.legend { display: flex; gap: 4px 14px; flex-wrap: wrap; margin: 2px 0 6px; color: var(--ink-2); font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.legend strong { font-weight: 500; color: var(--ink); }
+.key { display: inline-block; width: 12px; height: 2px; border-radius: 1px; background: currentColor; flex: none; }
+.key.dash { background: repeating-linear-gradient(to right, currentColor 0 4px, transparent 4px 7px); }
+.dim { opacity: .18; }
+.chart { position: relative; }
+.plot { display: block; cursor: crosshair; overflow: visible; }
+.ln { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.stack-fill { opacity: .16; }
+.dot { stroke: var(--surface); stroke-width: 3; paint-order: stroke; }
+.tick, .end-label { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.end-label { fill: var(--ink); font-weight: 600; }
+.readout { position: absolute; top: 4px; z-index: 2; pointer-events: none; background: var(--surface); border-radius: 10px; box-shadow: 0 0 0 1px var(--ring), 0 8px 24px #0002; padding: 8px 10px; min-width: 150px; max-width: 95%; font-size: 12px; font-variant-numeric: tabular-nums; }
+.readout time { color: var(--ink-2); }
+.readout div { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.readout b { margin-left: auto; }
+.spark .ln { stroke-width: 1.6; }
+.segbar { display: block; margin-top: 10px; background: var(--grid); border-radius: 4px; }
+.segbar rect { stroke: var(--surface); stroke-width: 1; }
+.segbar text { font-size: 11px; font-weight: 600; fill: var(--surface); }
+.chart-table { max-height: 224px; overflow: auto; }
+.chart-table :is(th, td) { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding: 5px 8px; }
+.chart-table :first-child:is(th, td) { text-align: left; position: sticky; left: 0; background: var(--surface); }
+.chart-table thead { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.no-data { display: grid; place-items: center; height: 164px; color: var(--ink-2); }
