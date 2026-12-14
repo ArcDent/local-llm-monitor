@@ -3,3 +3,16 @@
 /TODOLIST-DONE.md
 /todolist-done/
 /openspec/
+
+/待办
+/.claude
+
+# 构建与依赖产物
+/local-llm-monitor
+/bin/
+/node_modules/
+/web/node_modules/
+/web/dist/
+/.gocache/
+*.test
+coverage.out
