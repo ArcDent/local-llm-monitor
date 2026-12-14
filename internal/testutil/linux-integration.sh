@@ -17,4 +17,4 @@ trap 'rm -rf "$bin"' EXIT
 CGO_ENABLED=0 go build -o "$bin/fake-llama-server" ./internal/testutil/cmd/fake-llama-server
 CGO_ENABLED=0 go build -o "$bin/fake-nvidia-smi" ./internal/testutil/cmd/fake-nvidia-smi
 export PATH="$bin:$PATH"
-go test -tags linux_integration "$@"
+go test -tags linux_integration -p 1 "$@"

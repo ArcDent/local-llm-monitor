@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { ConfirmRequest, DiscoveredService, InstanceInfo, Proposal, SwitchJob } from '../../api/types';
+import { ModalFrame } from '../../components/ModalFrame';
 import { t } from '../../i18n';
 import { isJobTerminal, JobPanel } from './JobPanel';
 import { ProposalPanel } from './ProposalPanel';
@@ -290,8 +291,8 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       </div>}
     </section>
 
-    {restoreTarget && <div class="modal-backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-label={t('restoreModalTitle')}>
+    <ModalFrame open={Boolean(restoreTarget)} label={t('restoreModalTitle')}>
+      {restoreTarget && <>
         <h2>{t('restoreModalTitle')}</h2>
         <p>{t('restoreModalBody', {
           managedUnit: restoreTarget.instance.UnitName,
@@ -305,7 +306,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
             {t('confirm')}
           </button>
         </div>
-      </div>
-    </div>}
+      </>}
+    </ModalFrame>
   </main>;
 }

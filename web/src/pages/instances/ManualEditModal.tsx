@@ -1,23 +1,24 @@
 import type { ApiFailure } from '../../api/types';
+import { ModalFrame } from '../../components/ModalFrame';
 import { t } from '../../i18n';
 
 interface Props {
-  detail: ApiFailure;
+  detail: ApiFailure | null;
   busy: boolean;
   onOverwrite: () => void;
   onAbandon: () => void;
 }
 
 export function ManualEditModal({ detail, busy, onOverwrite, onAbandon }: Props) {
-  const report = detail.manual_edit;
+  const report = detail?.manual_edit;
   const dropIns = report?.DropInPaths ?? [];
-  const mainDiff = detail.diff?.trim() ? detail.diff : '';
+  const mainDiff = detail?.diff?.trim() ? detail.diff : '';
   const dropInDiff = report?.Diff?.trim() ? report.Diff : '';
   const bothDistinct = Boolean(mainDiff && dropInDiff && mainDiff !== dropInDiff);
   const singleDiff = mainDiff || dropInDiff;
 
-  return <div class="modal-backdrop">
-    <div class="modal stack-sm" role="dialog" aria-modal="true" aria-label={t('manualEditTitle')}>
+  return <ModalFrame open={Boolean(detail)} label={t('manualEditTitle')} className="stack-sm">
+    {detail && <>
       <h2>{t('manualEditTitle')}</h2>
       <p class="muted">{t('manualEditIntro')}</p>
 
@@ -57,6 +58,6 @@ export function ManualEditModal({ detail, busy, onOverwrite, onAbandon }: Props)
           {t('overwriteContinue')}
         </button>
       </div>
-    </div>
-  </div>;
+    </>}
+  </ModalFrame>;
 }

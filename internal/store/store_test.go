@@ -263,3 +263,46 @@ func TestUpgradeActiveInstanceNames(t *testing.T) {
 		t.Fatal(rev, err)
 	}
 }
+
+func TestUpgradeInstanceUnitMetadataColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data", "monitor.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, e := tx.Exec(`DROP TABLE instances;
+CREATE TABLE instances (
+ id TEXT PRIMARY KEY, name TEXT, unit_name TEXT,
+ framework_version_id TEXT REFERENCES framework_versions(id), model_path TEXT,
+ companion_paths_json TEXT, listen_host TEXT, listen_port INTEGER, api_key_file TEXT,
+ args_json TEXT, env_json TEXT, working_dir TEXT, restart_policy_json TEXT,
+ autostart INTEGER, start_order INTEGER, source TEXT, original_unit_name TEXT,
+ current_revision_id TEXT REFERENCES revisions(id), last_healthy_revision_id TEXT REFERENCES revisions(id),
+ last_unit_rev INTEGER, last_unit_sha256 TEXT, next_start_blocked_reason TEXT,
+ deleted_at INTEGER, created_at INTEGER, updated_at INTEGER
+);
+INSERT INTO instances(id,name,unit_name) VALUES('legacy','demo','llm-demo.service');`)
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reopened, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var desc, docs string
+		if err := reopened.DB().QueryRow("SELECT description, documentation_json FROM instances WHERE id='legacy'").Scan(&desc, &docs); err != nil || desc != "" || docs != "[]" {
+			reopened.Close()
+			t.Fatalf("迁移后列值异常: desc=%q docs=%q err=%v", desc, docs, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

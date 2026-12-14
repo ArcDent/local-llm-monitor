@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from './api/client';
 import { session, sessionReady } from './auth/session';
+import { useSlidingGlider } from './components/useSlidingGlider';
 import { t, type MessageKey } from './i18n';
 import { DashboardPage } from './pages/dashboard/DashboardPage';
 import { FrameworksPage } from './pages/frameworks/FrameworksPage';
@@ -8,6 +9,7 @@ import { InstanceDetailPage } from './pages/instances/InstanceDetailPage';
 import { SettingsPage } from './pages/settings/SettingsPage';
 import { TakeoverPage } from './pages/takeover/TakeoverPage';
 import { setTheme, theme, type Theme } from './styles/theme';
+import './styles/motion.css';
 import './App.css';
 
 const themes: Theme[] = ['auto', 'light', 'dark'];
@@ -103,6 +105,13 @@ export function App() {
   const [ready, setReady] = useState(settled || session.value !== null);
   const [path, setPath] = useState(() => window.location.pathname || '/');
   const [logoutBusy, setLogoutBusy] = useState(false);
+  const navRef = useRef<HTMLElement>(null);
+  const navGliderRef = useRef<HTMLSpanElement>(null);
+
+  const instanceId = matchInstanceId(path);
+  const activeNav = path === '/takeover' || path === '/frameworks' || path === '/settings' ? path : '/';
+  const currentSession = session.value;
+  useSlidingGlider(navRef, navGliderRef, '.app-link[aria-current="page"]', currentSession && !instanceId ? activeNav : null);
 
   useEffect(() => {
     if (ready) return;
@@ -137,8 +146,6 @@ export function App() {
     }
   }
 
-  const currentSession = session.value;
-
   if (!ready && !currentSession) {
     return <main id="llm-monitor-root" class="app-loading">
       <h1>local-llm-monitor</h1>
@@ -150,7 +157,6 @@ export function App() {
     return <LoginScreen />;
   }
 
-  const instanceId = matchInstanceId(path);
   let page;
   if (path === '/takeover') {
     page = <TakeoverPage onNavigate={navigate} />;
@@ -164,7 +170,7 @@ export function App() {
     page = <DashboardPage onNavigate={navigate} />;
   }
 
-  const activeNav = path === '/takeover' || path === '/frameworks' || path === '/settings' ? path : '/';
+  const pageKey = instanceId ? `/instances/${instanceId}` : activeNav;
 
   return <div id="llm-monitor-root" class="app-shell">
     <header class="app-nav">
@@ -177,7 +183,8 @@ export function App() {
           local-llm-monitor
         </a>
 
-        <nav class="app-links" aria-label={t('mainNav')}>
+        <nav ref={navRef} class="app-links" aria-label={t('mainNav')}>
+          <span ref={navGliderRef} class="nav-glider" aria-hidden="true" />
           {navItems.map(item => <a
             key={item.path}
             class="app-link"
@@ -209,6 +216,6 @@ export function App() {
         </div>
       </div>
     </header>
-    {page}
+    <div key={pageKey} class="view-pane">{page}</div>
   </div>;
 }

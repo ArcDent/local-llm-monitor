@@ -43,6 +43,8 @@ export interface InstanceConfig {
   StartOrder: number;
   Source: string;
   OriginalUnitName: string;
+  Description?: string;
+  Documentation?: string[] | null;
 }
 export interface Instance {
   ID: string;

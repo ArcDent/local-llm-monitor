@@ -1,0 +1,470 @@
+/*
+ * Fast, hardware-accelerated UI & window motion primitives.
+ * Inspired by antigravity-usage-monitor: 90ms-240ms cubic-bezier easing, zero sluggish bounce,
+ * GPU-composited transforms, and full prefers-reduced-motion fallback.
+ */
+
+:root {
+  --ease-fast: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-modern: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-instant: 90ms;
+  --dur-fast: 160ms;
+  --dur-normal: 220ms;
+  --dur-morph: 200ms;
+}
+
+@keyframes llm-view-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes llm-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes llm-pop-in-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes llm-modal-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.972);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes llm-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes llm-row-expand-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes llm-readout-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* --- Page & panel entry --- */
+.view-pane {
+  animation: llm-view-in var(--dur-normal) var(--ease-modern);
+}
+
+.panel-enter {
+  animation: llm-view-in var(--dur-morph) var(--ease-modern);
+}
+
+.login-card {
+  animation: llm-modal-in var(--dur-normal) var(--ease-modern);
+}
+
+.advanced-panel {
+  animation: llm-row-expand-in 180ms var(--ease-modern);
+}
+
+/* --- Tactile controls & interactive surfaces --- */
+.btn,
+select.theme,
+.pill,
+.app-link,
+.view-btn,
+.dashboard .chip,
+.dashboard .seg button {
+  transition:
+    background-color var(--dur-fast) var(--ease-modern),
+    color var(--dur-fast) var(--ease-modern),
+    box-shadow var(--dur-fast) var(--ease-modern),
+    opacity var(--dur-fast) var(--ease-modern),
+    transform var(--dur-instant) var(--ease-fast);
+}
+
+.btn:active:not(:disabled),
+.app-link:active,
+.view-btn:active,
+.dashboard .chip:active,
+.dashboard .seg button:active,
+.preset-card:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.card {
+  transition:
+    box-shadow var(--dur-fast) var(--ease-modern),
+    background-color var(--dur-fast) var(--ease-modern);
+}
+
+.dtbl tr[tabindex] {
+  transition:
+    background-color var(--dur-fast) var(--ease-modern),
+    box-shadow var(--dur-fast) var(--ease-modern),
+    color var(--dur-fast) var(--ease-modern);
+}
+
+.dtbl .expanded-inner {
+  animation: llm-row-expand-in 180ms var(--ease-modern);
+}
+
+.banner {
+  animation: llm-row-expand-in 160ms var(--ease-modern);
+}
+
+/* --- Modal backdrop blur & dialog pop-in / retract-out --- */
+.modal-backdrop {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: llm-backdrop-in var(--dur-fast) var(--ease-modern);
+  transition: opacity 140ms var(--ease-modern);
+}
+
+.modal-backdrop.is-closing {
+  opacity: 0;
+  pointer-events: none;
+  animation: none;
+}
+
+.modal {
+  transform-origin: center center;
+  animation: llm-modal-in var(--dur-morph) var(--ease-modern);
+  transition:
+    opacity 140ms var(--ease-modern),
+    transform 150ms var(--ease-modern);
+}
+
+.modal-backdrop.is-closing .modal {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.975);
+  animation: none;
+}
+
+/* --- Floating resource breakdown window: pop-in, geometry morph, directional swap, retract close --- */
+.dashboard .pop {
+  position: fixed;
+  z-index: 40;
+  top: 0;
+  left: 0;
+  right: auto;
+  background: var(--surface);
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px var(--ring), 0 16px 40px rgba(0, 0, 0, 0.22);
+  padding: 14px 16px;
+  width: min(392px, calc(100vw - 24px));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  max-height: 65vh;
+  overflow: auto;
+  contain: layout style;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: top right;
+  animation: llm-pop-in var(--dur-morph) var(--ease-modern);
+}
+
+.dashboard .pop.is-above {
+  transform-origin: bottom right;
+  animation-name: llm-pop-in-up;
+}
+
+.dashboard .pop.is-instant {
+  animation: none !important;
+}
+
+.dashboard .pop.is-morphing {
+  overflow: hidden;
+  will-change: left, top, width, height;
+  transition:
+    left var(--dur-morph) var(--ease-modern),
+    top var(--dur-morph) var(--ease-modern),
+    width var(--dur-morph) var(--ease-modern),
+    height var(--dur-morph) var(--ease-modern),
+    opacity 140ms var(--ease-modern),
+    transform 150ms var(--ease-modern);
+}
+
+.dashboard .pop.is-closing {
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.98);
+  animation: none;
+  will-change: opacity, transform;
+  transition:
+    opacity 140ms var(--ease-modern),
+    transform 150ms var(--ease-modern);
+}
+
+.dashboard .pop.is-above.is-closing {
+  transform: translate3d(0, 4px, 0) scale(0.98);
+}
+
+.pop-content {
+  min-width: 0;
+}
+
+.pop-content.is-content-enter-from {
+  opacity: 0.16;
+  transform: translate3d(var(--llm-swap-x, 0px), 0, 0);
+  transition: none;
+}
+
+.pop-content.is-content-entering {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: opacity, transform;
+  transition:
+    opacity 170ms var(--ease-modern),
+    transform var(--dur-morph) var(--ease-modern);
+}
+
+/* --- Sliding pill gliders (top navigation & dashboard range segmented control) --- */
+.app-links,
+.dashboard .seg {
+  position: relative;
+}
+
+.nav-glider,
+.seg-glider {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--glider-w, 0px);
+  height: var(--glider-h, 0px);
+  transform: translate3d(var(--glider-x, 0px), var(--glider-y, 0px), 0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.nav-glider {
+  border-radius: 8px;
+  background: var(--wash);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.seg-glider {
+  border-radius: 7px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--ring), 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.app-links.has-glider > .nav-glider,
+.dashboard .seg.has-glider > .seg-glider {
+  opacity: 1;
+}
+
+.nav-glider.is-ready,
+.seg-glider.is-ready {
+  transition:
+    transform var(--dur-normal) var(--ease-modern),
+    width var(--dur-normal) var(--ease-modern),
+    height 180ms var(--ease-modern),
+    opacity 140ms var(--ease-modern);
+}
+
+.app-links:hover > .nav-glider,
+.app-links:focus-within > .nav-glider,
+.dashboard .seg:hover > .seg-glider,
+.dashboard .seg:focus-within > .seg-glider {
+  will-change: transform, width;
+}
+
+.app-links > .app-link,
+.dashboard .seg > button {
+  position: relative;
+  z-index: 1;
+}
+
+.app-links.has-glider > .app-link[aria-current="page"] {
+  background: transparent;
+  box-shadow: none;
+}
+
+.dashboard .seg.has-glider > button[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
+}
+
+/* --- Odometer vertical rolling digits (preserves pure textContent via ::before reel) --- */
+.od-text {
+  display: inline-flex;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-digit {
+  display: inline-block;
+  position: relative;
+  height: 1.08em;
+  line-height: 1.08em;
+  overflow: hidden;
+  vertical-align: bottom;
+  font-variant-numeric: tabular-nums;
+}
+
+.od-sr {
+  display: inline-block;
+  color: transparent;
+  line-height: 1.08em;
+}
+
+.od-reel {
+  position: absolute;
+  inset: 0;
+  display: block;
+  transform: translate3d(0, calc(var(--od-val, 0) * -1.08em), 0);
+  transition: transform 160ms var(--ease-fast);
+  will-change: transform;
+  pointer-events: none;
+  user-select: none;
+}
+
+.od-reel::before {
+  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
+  white-space: pre;
+  display: block;
+  line-height: 1.08em;
+  text-align: center;
+  color: inherit;
+}
+
+.od-static {
+  display: inline-block;
+  line-height: 1.08em;
+  white-space: pre;
+}
+
+/* --- Chart motion & smooth hover readout --- */
+.dim,
+.legend span,
+.segbar g {
+  transition: opacity var(--dur-fast) var(--ease-modern);
+}
+
+.segbar rect {
+  transition:
+    x var(--dur-normal) var(--ease-modern),
+    width var(--dur-normal) var(--ease-modern),
+    opacity var(--dur-fast) var(--ease-modern);
+}
+
+.segbar text {
+  transition: x var(--dur-normal) var(--ease-modern);
+}
+
+.chart .readout {
+  left: 0;
+  right: auto;
+  will-change: transform, opacity;
+  transition: opacity 140ms var(--ease-modern);
+}
+
+.chart .readout.is-open {
+  animation: llm-readout-in 140ms var(--ease-modern);
+}
+
+.chart .readout.is-tracking {
+  transition:
+    transform 125ms var(--ease-modern),
+    opacity 140ms var(--ease-modern);
+}
+
+.chart .crosshair .dot {
+  transition:
+    cx 90ms var(--ease-fast),
+    cy 90ms var(--ease-fast),
+    opacity var(--dur-fast) var(--ease-modern);
+}
+
+/* --- Respect prefers-reduced-motion everywhere --- */
+@media (prefers-reduced-motion: reduce) {
+  .view-pane,
+  .panel-enter,
+  .login-card,
+  .advanced-panel,
+  .dtbl .expanded-inner,
+  .banner,
+  .modal-backdrop,
+  .modal,
+  .dashboard .pop,
+  .chart .readout.is-open {
+    animation: none !important;
+  }
+
+  .btn,
+  select.theme,
+  .pill,
+  .app-link,
+  .view-btn,
+  .dashboard .chip,
+  .dashboard .seg button,
+  .preset-card,
+  .card,
+  .dtbl tr[tabindex],
+  .modal-backdrop,
+  .modal,
+  .dashboard .pop.is-morphing,
+  .dashboard .pop.is-closing,
+  .pop-content.is-content-entering,
+  .nav-glider.is-ready,
+  .seg-glider.is-ready,
+  .od-reel,
+  .dim,
+  .legend span,
+  .segbar g,
+  .segbar rect,
+  .segbar text,
+  .chart .readout,
+  .chart .readout.is-tracking,
+  .chart .crosshair .dot {
+    transition: none !important;
+  }
+
+  .od-reel {
+    display: none !important;
+  }
+
+  .od-sr {
+    color: inherit !important;
+  }
+}

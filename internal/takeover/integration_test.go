@@ -21,6 +21,7 @@ import (
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil"
 	"local-llm-monitor/internal/testutil/fakellama"
 )
 
@@ -28,6 +29,9 @@ type interrupted struct{ systemd.Manager }
 
 func (interrupted) EnableUnit(context.Context, string) error { panic("interrupted before enable") }
 func TestLinuxTakeover(t *testing.T) {
+	lockCtx, releaseLock := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer releaseLock()
+	testutil.AcquireSystemdLock(t, lockCtx)
 	for _, scenario := range []string{"switch_restore", "auth_rollback", "recover"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -36,13 +40,19 @@ func TestLinuxTakeover(t *testing.T) {
 			s := NewSwitcher(d)
 			var p Proposal
 			var err error
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-				p, err = s.CreateProposal(ctx, old)
+			propCtx, propCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer propCancel()
+			for {
+				p, err = s.CreateProposal(propCtx, old)
 				if err == nil {
 					break
 				}
+				select {
+				case <-propCtx.Done():
+					t.Fatalf("等待创建接管快照超时: %v (last=%v)", propCtx.Err(), err)
+				case <-time.After(100 * time.Millisecond):
+				}
 			}
-			check(t, err)
 			req := ConfirmRequest{ProposalID: p.ID, ConfirmDiffs: true, HealthTimeoutSec: 10}
 			assertLive := func(on, off string) {
 				t.Helper()
@@ -129,7 +139,7 @@ func linuxFixture(t *testing.T, ctx context.Context, auth bool) (SwitchDeps, str
 	const prefix = "llmmon-test-"
 	old := prefix + strings.ToLower(rand.Text()) + ".service"
 	managed := prefix + old
-	m, e := systemd.NewManager(context.Background())
+	m, e := systemd.NewManager(ctx)
 	check(t, e)
 	t.Cleanup(func() {
 		defer m.Close()

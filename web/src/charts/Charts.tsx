@@ -1,10 +1,19 @@
 import type { Signal } from '@preact/signals';
-import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { TimeRange } from '../api/types';
 import { t } from '../i18n';
+import { canAnimateInBrowser } from '../components/motion';
 import { areaPath, axisScale, instanceColor, linePath, stackLayers } from './geometry';
 import type { Sample, Scale, Series } from './geometry';
 import { formatSample, readAt, tableRows, timeLabel, timeTicks } from './data';
+import {
+  createMultiSeriesMorphController,
+  extractContinuousBand,
+  extractContinuousPoints,
+  pointsToNormalizedCubicSegs,
+  type MultiSeriesMorphController,
+  type SeriesMorphItem,
+} from './motion';
 import './charts.css';
 
 export interface ChartFrame {
@@ -117,10 +126,53 @@ function Cursor({ frame, series, x, y, stacked }: ChartProps & { x: Scale; y: Sc
   </g>;
 }
 
-function Readout({ frame, series }: ChartProps) {
+function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: number }) {
   const ts = frame.cursor.value;
+  const elRef = useRef<HTMLDivElement>(null);
+  const trackingRef = useRef(false);
+  const rafRef = useRef(0);
+
+  useLayoutEffect(() => {
+    if (rafRef.current) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    const el = elRef.current;
+    if (ts === null || !el) {
+      trackingRef.current = false;
+      return;
+    }
+    const cx = x(ts);
+    const tipW = el.offsetWidth || 168;
+    const preferRight = cx + 12 + tipW <= width - 4;
+    const rawX = preferRight ? cx + 12 : cx - tipW - 12;
+    const clampedX = Math.max(4, Math.min(Math.max(4, width - tipW - 4), rawX));
+    el.style.transform = `translate3d(${Math.round(clampedX)}px, 0, 0)`;
+
+    if (!trackingRef.current) {
+      el.classList.remove('is-tracking');
+      el.classList.add('is-open');
+      if (canAnimateInBrowser(el)) {
+        rafRef.current = window.requestAnimationFrame(() => {
+          rafRef.current = 0;
+          trackingRef.current = true;
+          el.classList.add('is-tracking');
+        });
+      } else {
+        trackingRef.current = true;
+      }
+    } else {
+      el.classList.add('is-tracking');
+    }
+  }, [ts, x, width, series]);
+
+  useEffect(() => () => {
+    if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
+  }, []);
+
   if (ts === null) return null;
-  return <div class="readout" style={ts > (frame.start + frame.end) / 2 ? { left: 4 } : { right: 4 }}>
+  const fallbackX = ts > (frame.start + frame.end) / 2 ? 4 : Math.max(4, width - 168);
+  return <div ref={elRef} class="readout is-open" style={{ transform: `translate3d(${Math.round(fallbackX)}px, 0, 0)` }}>
     <time>{timeLabel(ts, frame.range)}</time>
     {series.map(s => <div><i class="key" style={{ background: color(s) }} />{label(s)}
       <b>{values(readAt(s, ts))}</b></div>)}
@@ -131,18 +183,100 @@ function Plot(props: ChartProps) {
   const { frame, title, series, stacked, area, log, limit } = props;
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(560);
+  const prevWidthRef = useRef(560);
+  const morphRef = useRef<MultiSeriesMorphController | null>(null);
+  if (!morphRef.current) morphRef.current = createMultiSeriesMorphController();
+  const pathRefs = useRef(new Map<string, { line: SVGPathElement | null; area: SVGPathElement | null }>());
+
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(([entry]) => setWidth(Math.max(220, entry.contentRect.width)));
     observer.observe(box.current!);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => () => morphRef.current?.cancel(), []);
+
   const layers = series.map(s => s.points);
   const fills = stacked ? stackLayers(layers) : area ? layers.map(p => stackLayers([p])[0]) : null;
   const { y, ticks } = axisScale(fills ?? layers, top, bottom, log, limit);
-  const curves = series.map((s, i) => ({ s, points: fills?.[i] ?? s.points, fill: fills?.[i] }));
   const right = width - 12;
+  const spanX = Math.max(1, right - left);
   const x = (ts: number) => left + (ts - frame.start) / (frame.end - frame.start) * (right - left);
+
+  const curves = series.map((s, i) => {
+    const points = fills?.[i] ?? s.points;
+    const fill = fills?.[i];
+    const gap = s.step ? s.step * 1.5 : Infinity;
+    const scatter = s.kind === 'scatter';
+    const key = `${s.id}:${s.kind ?? ''}`;
+    return {
+      s,
+      key,
+      points,
+      fill,
+      gap,
+      scatter,
+      finalLineD: scatter ? '' : linePath(points, x, y, gap),
+      finalAreaD: fill ? areaPath(fill, x, y, gap) : '',
+    };
+  });
+
+  useLayoutEffect(() => {
+    const resized = prevWidthRef.current !== width;
+    prevWidthRef.current = width;
+    const items: SeriesMorphItem[] = [];
+    for (const c of curves) {
+      if (c.scatter) continue;
+      const refs = pathRefs.current.get(c.key);
+      if (!refs?.line && !refs?.area) continue;
+      let nextTopSegs = null;
+      let nextBaseSegs = null;
+      if (c.fill && stacked) {
+        const band = extractContinuousBand(c.fill, x, y, c.gap);
+        if (band) {
+          nextTopSegs = pointsToNormalizedCubicSegs(band.top, bottom, { leftX: left, spanX });
+          nextBaseSegs = pointsToNormalizedCubicSegs(band.base, bottom, { leftX: left, spanX });
+        }
+      } else {
+        const pts = extractContinuousPoints(c.points, x, y, c.gap);
+        if (pts) {
+          nextTopSegs = pointsToNormalizedCubicSegs(pts, bottom, { leftX: left, spanX });
+        }
+      }
+      items.push({
+        key: c.key,
+        lineEl: refs.line,
+        areaEl: refs.area,
+        nextTopSegs,
+        nextBaseSegs,
+        finalLineD: c.finalLineD,
+        finalAreaD: c.finalAreaD,
+      });
+    }
+    morphRef.current?.morphSeries({
+      containerEl: box.current,
+      items,
+      leftX: left,
+      spanX,
+      bottomY: bottom,
+      skipMorph: resized,
+    });
+  }, [series, frame.start, frame.end, frame.range, width, stacked, area, log, limit]);
+
+  function setSeriesPathRef(key: string, kind: 'line' | 'area', el: SVGPathElement | null) {
+    let rec = pathRefs.current.get(key);
+    if (!rec) {
+      if (!el) return;
+      rec = { line: null, area: null };
+      pathRefs.current.set(key, rec);
+    }
+    rec[kind] = el;
+    if (!rec.line && !rec.area) {
+      pathRefs.current.delete(key);
+    }
+  }
+
   function move(e: MouseEvent) {
     const rect = box.current!.getBoundingClientRect();
     const px = (e.clientX - rect.left) * width / (rect.width || width);
@@ -158,13 +292,11 @@ function Plot(props: ChartProps) {
         <text class="tick" x={left - 7} y={y(v) + 4} text-anchor="end">{+v.toPrecision(4)}</text>
       </g>)}
       <TimeAxis frame={frame} x={x} right={right} />
-      {curves.sort((a, b) => Number(a.s.id === frame.focus) - Number(b.s.id === frame.focus)).map(({ s, points, fill }) => {
-        const gap = s.step ? s.step * 1.5 : Infinity;
-        const scatter = s.kind === 'scatter';
-        return <g class={dim(s, frame)} data-series={s.id}>
-          {fill && <path class="stack-fill" fill={color(s)} d={areaPath(fill, x, y, gap)} />}
-          {!scatter && <path class="ln" stroke={color(s)} stroke-dasharray={s.kind === 'P95' ? '5 3' : undefined}
-            stroke-width={s.id === frame.focus ? 2.8 : 2} d={linePath(points, x, y, gap)} />}
+      {curves.sort((a, b) => Number(a.s.id === frame.focus) - Number(b.s.id === frame.focus)).map(({ s, key, points, fill, gap, scatter, finalLineD, finalAreaD }) => {
+        return <g key={key} class={dim(s, frame)} data-series={s.id}>
+          {fill && <path ref={el => setSeriesPathRef(key, 'area', el)} class="stack-fill" fill={color(s)} d={finalAreaD} />}
+          {!scatter && <path ref={el => setSeriesPathRef(key, 'line', el)} class="ln" stroke={color(s)} stroke-dasharray={s.kind === 'P95' ? '5 3' : undefined}
+            stroke-width={s.id === frame.focus ? 2.8 : 2} d={finalLineD} />}
           {points.map((p, i) => {
             if (p.value === null) return null;
             const isolated = (points[i - 1]?.value == null || p.ts - points[i - 1].ts > gap) &&
@@ -182,7 +314,7 @@ function Plot(props: ChartProps) {
       </g>}
       <Cursor {...props} x={x} y={y} />
     </svg>
-    <Readout {...props} />
+    <Readout {...props} x={x} width={width} />
   </div>;
 }
 

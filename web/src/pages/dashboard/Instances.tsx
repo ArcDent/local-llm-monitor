@@ -40,18 +40,20 @@ function Details({ item, onNavigate, refresh }: Pick<Props, 'onNavigate' | 'refr
   const path = `/instances/${encodeURIComponent(instance.ID)}`;
   const reason = status.Reason || instance.NextStartBlockedReason || status.TailLogs || t('unavailable');
   return <tr class="expanded"><td colSpan={9}>
-    <div class="config">
-      <span>{t(c.Autostart ? 'autostart' : 'manual')}</span>
-      {c.Args?.map(({ flag, value }) => numericArgs[flag] && /^-?\d+$/.test(value) &&
-        <span>{t(numericArgs[flag], { value })}</span>)}
-      <div class="spacer" />
-      <button class="btn sm" disabled={pending || status.State === 'unavailable'} onClick={changeState}>{t(stop ? 'stop' : 'start')}</button>
-      <a class="btn sm" href={path} onClick={e => {
-        if (onNavigate) { e.preventDefault(); onNavigate(path); }
-      }}>{t('details')}</a>
+    <div class="expanded-inner">
+      <div class="config">
+        <span>{t(c.Autostart ? 'autostart' : 'manual')}</span>
+        {c.Args?.map(({ flag, value }) => numericArgs[flag] && /^-?\d+$/.test(value) &&
+          <span>{t(numericArgs[flag], { value })}</span>)}
+        <div class="spacer" />
+        <button class="btn sm" disabled={pending || status.State === 'unavailable'} onClick={changeState}>{t(stop ? 'stop' : 'start')}</button>
+        <a class="btn sm" href={path} onClick={e => {
+          if (onNavigate) { e.preventDefault(); onNavigate(path); }
+        }}>{t('details')}</a>
+      </div>
+      {status.State === 'failed' && <div class="failure">{t('failure')} <span>{reason}</span></div>}
+      {error && <div role="alert">{error}</div>}
     </div>
-    {status.State === 'failed' && <div class="failure">{t('failure')} <span>{reason}</span></div>}
-    {error && <div role="alert">{error}</div>}
   </td></tr>;
 }
 

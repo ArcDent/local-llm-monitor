@@ -16,11 +16,13 @@ import (
 
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil"
 )
 
 func TestLinuxCgroupAndJournalResume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	testutil.AcquireSystemdLock(t, ctx)
 	inst, props, url := startFakeUnit(t, ctx)
 	db := openStore(t)
 	check(t, db.Write(ctx, func(tx *sql.Tx) error {
@@ -34,16 +36,24 @@ func TestLinuxCgroupAndJournalResume(t *testing.T) {
 		if !s.Missing && s.CPUPct != nil && s.MemoryBytes != nil && *s.MemoryBytes > 0 {
 			break
 		}
-		if ctx.Err() != nil {
-			t.Fatal(s)
+		select {
+		case <-ctx.Done():
+			t.Fatal(s, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	start := func() func() {
 		child, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- NewLogFollower(LogFollowerDeps{Store: db}).Run(child) }()
-		return func() { stop(); <-done }
+		return func() {
+			stop()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("等待日志跟随器退出超时")
+			}
+		}
 	}
 	request := func() {
 		req, err := http.NewRequestWithContext(ctx, "POST", url+"/v1/chat/completions", strings.NewReader(`{"max_tokens":4}`))
@@ -64,7 +74,11 @@ func TestLinuxCgroupAndJournalResume(t *testing.T) {
 	// 等待首个完整请求，避免把子进程刚启动当成 journalctl 已经开始跟随。
 	for count() == 0 {
 		request()
-		time.Sleep(400 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("等待首个完整请求写入超时: %v", ctx.Err())
+		case <-time.After(400 * time.Millisecond):
+		}
 	}
 	stop()
 	n := count()
@@ -74,7 +88,11 @@ func TestLinuxCgroupAndJournalResume(t *testing.T) {
 	stop = start()
 	defer stop()
 	for count() == n {
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("等待离线请求补入超时: %v", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	next, err := db.GetSetting(ctx, "journal_cursor")
 	check(t, err)
@@ -96,7 +114,7 @@ func startFakeUnit(t *testing.T, ctx context.Context) (instance.Instance, system
 			t.Fatalf("编译替身: %v: %s", err, out)
 		}
 	}
-	m, err := systemd.NewManager(context.Background())
+	m, err := systemd.NewManager(ctx)
 	check(t, err)
 	t.Cleanup(func() { m.Close() })
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

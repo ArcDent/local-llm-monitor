@@ -79,7 +79,7 @@ export function JobPanel({ activeJob, jobs, onSelectJob }: Props) {
   const manualCmd = activeJob ? extractManualRecoveryCmd(activeJob) : '';
 
   return <div class="stack">
-    {activeJob && <section class="card stack" aria-label={t('jobProgressTitle')}>
+    {activeJob && <section class="card stack panel-enter" aria-label={t('jobProgressTitle')}>
       <div class="section-head">
         <div class="row">
           <h2>{t('jobProgressTitle')}</h2>

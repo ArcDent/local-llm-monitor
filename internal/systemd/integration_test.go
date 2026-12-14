@@ -9,19 +9,23 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"local-llm-monitor/internal/testutil"
 )
 
 func TestPrivateUserManager(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	testutil.AcquireSystemdLock(t, ctx)
 	// 即使测试机装有会话总线，也只允许这次测试走用户管理器私有连接。
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "no-bus"))
-	m, err := NewManager(context.Background())
+	m, err := NewManager(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close() })
 	path := installTestService(t, m)
 	name := filepath.Base(path)
-	ctx := t.Context()
 	if err := m.VerifyUnit(ctx, path); err != nil {
 		t.Fatal(err)
 	}

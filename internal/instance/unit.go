@@ -71,12 +71,28 @@ func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []str
 		env = append([]unitgen.EnvPair{{Key: "LD_LIBRARY_PATH", Value: strings.Join(v.LibPaths, ":")}}, env...)
 	}
 	return unitgen.UnitSpec{
-		InstanceID: i.ID, InstanceName: c.Name, Revision: i.LastUnitRev + 1,
+		InstanceID: i.ID, InstanceName: c.Name, Description: managedDescription(c), Documentation: c.Documentation, Revision: i.LastUnitRev + 1,
 		BinaryPath: v.BinaryPath, Args: args, Env: env, WorkingDir: c.WorkingDir,
 		AfterUnits: after, ToolBinaryPath: s.d.ToolBinaryPath, ProbeHost: ProbeHost(c.ListenHost), ListenPort: c.ListenPort,
 		RestartSec: p.RestartSec, StartLimitBurst: p.StartLimitBurst, StartLimitIntervalSec: p.StartLimitIntervalSec,
 		TimeoutStopSec: p.TimeoutStopSec, HealthTimeoutSec: p.HealthTimeoutSec, UMask: p.UMask,
 	}
+}
+
+const managedDescriptionTag = " (managed by local-llm-monitor)"
+
+func managedDescription(c InstanceConfig) string {
+	desc := strings.TrimSpace(c.Description)
+	if c.Source != "takeover" {
+		return desc
+	}
+	if desc == "" {
+		desc = c.Name
+	}
+	if strings.HasSuffix(desc, managedDescriptionTag) {
+		return desc
+	}
+	return desc + managedDescriptionTag
 }
 
 func compare(spec unitgen.UnitSpec, p systemd.UnitProperties) error {

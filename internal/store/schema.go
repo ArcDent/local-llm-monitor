@@ -8,7 +8,8 @@ const instanceColumns = `(
  autostart INTEGER, start_order INTEGER, source TEXT, original_unit_name TEXT,
  current_revision_id TEXT REFERENCES revisions(id), last_healthy_revision_id TEXT REFERENCES revisions(id),
  last_unit_rev INTEGER, last_unit_sha256 TEXT, next_start_blocked_reason TEXT,
- deleted_at INTEGER, created_at INTEGER, updated_at INTEGER
+ deleted_at INTEGER, created_at INTEGER, updated_at INTEGER,
+ description TEXT NOT NULL DEFAULT '', documentation_json TEXT NOT NULL DEFAULT '[]'
 );
 `
 

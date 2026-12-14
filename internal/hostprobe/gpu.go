@@ -45,7 +45,11 @@ type nvidiaCard struct {
 		Free  string `xml:"free"`
 	} `xml:"fb_memory_usage"`
 	Utilization string `xml:"utilization>gpu_util"`
-	Power       string `xml:"gpu_power_readings>power_draw"`
+	Power       struct {
+		Draw    string `xml:"power_draw"`
+		Instant string `xml:"instant_power_draw"`
+		Average string `xml:"average_power_draw"`
+	} `xml:"gpu_power_readings"`
 	Temperature string `xml:"temperature>gpu_temp"`
 	Processes   []struct {
 		PID    int    `xml:"pid"`
@@ -104,7 +108,7 @@ func probeNVIDIA(ctx context.Context, runner CommandRunner) (gpus []GPUInfo, has
 		gpu := GPUInfo{
 			Index: index, Vendor: "NVIDIA", Name: card.Name, DriverVersion: document.Driver, ComputeCap: card.ComputeCap,
 			TotalVRAMBytes: mibBytes(card.Memory.Total), UsedVRAMBytes: mibBytes(card.Memory.Used), FreeVRAMBytes: mibBytes(card.Memory.Free),
-			UtilizationPct: optionalNumber(card.Utilization), PowerWatts: optionalNumber(card.Power), TempC: optionalNumber(card.Temperature),
+			UtilizationPct: optionalNumber(card.Utilization), PowerWatts: firstOptionalNumber(card.Power.Draw, card.Power.Instant, card.Power.Average), TempC: optionalNumber(card.Temperature),
 			TelemetrySupported: true,
 		}
 		for _, proc := range card.Processes {
@@ -130,4 +134,13 @@ func optionalNumber(text string) *float64 {
 		return nil
 	}
 	return &value
+}
+
+func firstOptionalNumber(values ...string) *float64 {
+	for _, text := range values {
+		if v := optionalNumber(text); v != nil {
+			return v
+		}
+	}
+	return nil
 }

@@ -37,15 +37,13 @@
 .dashboard .latency-notice { margin-bottom: 10px; }
 .dtbl .failure, .dashboard [role=alert] { margin-top: 8px; color: var(--critical); overflow-wrap: anywhere; white-space: pre-wrap; }
 .resource { position: relative; }
-.resource[tabindex]:hover { box-shadow: 0 0 0 1px var(--ink-2); }
-.dashboard .pop { position: absolute; z-index: 5; top: 100%; right: 0; background: var(--surface); border-radius: 12px; box-shadow: 0 0 0 1px var(--ring), 0 14px 36px #0003; padding: 14px 16px; width: min(392px, calc(100vw - 32px)); font-size: 12px; font-variant-numeric: tabular-nums; max-height: 65vh; overflow: auto; }
+.resource[tabindex]:hover, .resource.is-open { box-shadow: 0 0 0 1px var(--ink-2); }
 .pop header { display: flex; justify-content: space-between; font-size: 14px; }
 .pop ul { margin: 0; padding: 0; }
 .pop li { display: grid; grid-template-columns: 14px 1fr auto; align-items: center; column-gap: 8px; margin-top: 9px; overflow-wrap: anywhere; }
 .pop .parts { grid-column: 2/4; color: var(--ink-2); margin-top: 1px; line-height: 1.55; }
 .pop em { font-style: normal; color: var(--ink); }
 .pop .sep { border-top: 1px solid var(--grid); padding-top: 9px; }
-@media (max-width: 1000px) { .dashboard .vram .pop { left: 0; right: auto; } }
 .instance-box.empty { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; padding: 28px; }
 .st.stopped::before { border: 1.5px solid currentColor; border-radius: 2px; background: none; }
 .st.starting::before { border: 1px solid var(--warning); background: linear-gradient(90deg, var(--warning) 50%, transparent 50%); }

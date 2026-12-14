@@ -13,6 +13,7 @@ import (
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil/fakellama"
 )
 
 type transport func(*http.Request) *http.Response
@@ -211,4 +212,94 @@ func TestLoopbackForMetricsAndSlots(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
+}
+
+func TestSlotsNextTokenShapes(t *testing.T) {
+	serveSlots := func(body string, processing int) InstanceSample {
+		t.Helper()
+		c := NewInstanceCollector(InstanceCollectorDeps{Transport: transport(func(r *http.Request) *http.Response {
+			w := httptest.NewRecorder()
+			switch r.URL.Path {
+			case "/metrics":
+				fmt.Fprintf(w, "llamacpp:tokens_predicted_total 10\nllamacpp:tokens_predicted_seconds_total 1\nllamacpp:prompt_tokens_total 50\nllamacpp:requests_processing %d\nllamacpp:requests_deferred 0\n", processing)
+			case "/slots":
+				w.WriteString(body)
+			default:
+				w.WriteHeader(404)
+			}
+			return w.Result()
+		})})
+		s, err := c.CollectOnce(t.Context(), testInstance(), systemd.UnitProperties{InvocationID: "inv"}, nil, time.Unix(2, 0))
+		check(t, err)
+		return s
+	}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantKV  float64
+		wantErr bool
+	}{
+		{"object", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":true,"next_token":{"n_decoded":20}}]`, 0.3, false},
+		{"array_sum", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":true,"next_token":[{"n_decoded":15},{"n_decoded":25}]}]`, 0.4, false},
+		{"array_empty", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":false,"next_token":[]}]`, 0.2, false},
+		{"null", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":false,"next_token":null}]`, 0.2, false},
+		{"invalid_scalar", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":false,"next_token":123}]`, 0, true},
+		{"invalid_array_item", `[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":false,"next_token":[{"n_decoded":"bad"}]}]`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serveSlots(tc.body, 1)
+			if tc.wantErr {
+				if !s.Missing || s.Reason != "无法解析 /slots" {
+					t.Fatalf("got %+v, want parse error", s)
+				}
+				return
+			}
+			if s.Missing || s.KVRatio == nil || *s.KVRatio != tc.wantKV {
+				t.Fatalf("got %+v, want kv=%v", s, tc.wantKV)
+			}
+		})
+	}
+
+	t.Run("array_live_throughput", func(t *testing.T) {
+		bodies := []string{
+			`[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":true,"next_token":[{"n_decoded":10},{"n_decoded":20}]}]`,
+			`[{"n_ctx":200,"n_prompt_tokens":40,"is_processing":true,"next_token":[{"n_decoded":30},{"n_decoded":40}]}]`,
+		}
+		idx := 0
+		c := NewInstanceCollector(InstanceCollectorDeps{Transport: transport(func(r *http.Request) *http.Response {
+			w := httptest.NewRecorder()
+			switch r.URL.Path {
+			case "/metrics":
+				w.WriteString("llamacpp:tokens_predicted_total 0\nllamacpp:tokens_predicted_seconds_total 0\nllamacpp:prompt_tokens_total 40\nllamacpp:requests_processing 1\nllamacpp:requests_deferred 0\n")
+			case "/slots":
+				w.WriteString(bodies[idx])
+				idx++
+			default:
+				w.WriteHeader(404)
+			}
+			return w.Result()
+		})})
+		p := systemd.UnitProperties{InvocationID: "inv"}
+		s0, err := c.CollectOnce(t.Context(), testInstance(), p, nil, time.Unix(2, 0))
+		check(t, err)
+		s1, err := c.CollectOnce(t.Context(), testInstance(), p, nil, time.Unix(4, 0))
+		check(t, err)
+		if s0.Missing || s1.Missing || s1.GenerationThroughput == nil || s1.GenerationThroughput.PerSecond() != 20 {
+			t.Fatalf("s0=%+v s1=%+v", s0, s1)
+		}
+	})
+
+	t.Run("fakellama_array_shape", func(t *testing.T) {
+		srv := fakellama.NewServer(fakellama.Config{NextTokenArray: true, NCtx: 200, PromptTokens: 40})
+		c := NewInstanceCollector(InstanceCollectorDeps{Transport: transport(func(r *http.Request) *http.Response {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			return w.Result()
+		})})
+		s, err := c.CollectOnce(t.Context(), testInstance(), systemd.UnitProperties{InvocationID: "inv"}, nil, time.Unix(2, 0))
+		check(t, err)
+		if s.Missing || s.KVRatio == nil || *s.KVRatio != 0 {
+			t.Fatalf("got %+v", s)
+		}
+	})
 }

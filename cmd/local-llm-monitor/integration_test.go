@@ -25,6 +25,7 @@ import (
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
 	"local-llm-monitor/internal/telemetry"
+	"local-llm-monitor/internal/testutil"
 	"local-llm-monitor/internal/unitgen"
 )
 
@@ -51,11 +52,12 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
+	testutil.AcquireSystemdLock(t, ctx)
 	runtime := os.Getenv("XDG_RUNTIME_DIR")
 	if !filepath.IsAbs(runtime) {
 		t.Fatal("需要 systemd 用户运行目录")
 	}
-	m, err := systemd.NewManager(context.Background())
+	m, err := systemd.NewManager(ctx)
 	check(err)
 	t.Cleanup(func() { m.Close() })
 	exe, err := os.Executable()
@@ -146,12 +148,14 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	modelPID := pid(unit)
 	wait := func(ok func() bool) {
 		t.Helper()
-		deadline := time.Now().Add(15 * time.Second)
+		waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer waitCancel()
 		for !ok() {
-			if time.Now().After(deadline) {
-				t.Fatal("等待工具就绪超时")
+			select {
+			case <-waitCtx.Done():
+				t.Fatalf("等待工具就绪超时: %v", waitCtx.Err())
+			case <-time.After(100 * time.Millisecond):
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	ready := func() bool { return exec.CommandContext(ctx, exe, "status").Run() == nil }
@@ -218,7 +222,7 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	}
 	latest := func() int64 {
 		var ts int64
-		check(db.DB().QueryRow("SELECT coalesce(max(ts),0) FROM samples_2s").Scan(&ts))
+		check(db.DB().QueryRowContext(ctx, "SELECT coalesce(max(ts),0) FROM samples_2s").Scan(&ts))
 		return ts
 	}
 	wait(func() bool { return latest() != 0 })
@@ -229,7 +233,11 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	}
 	check(m.StopUnit(ctx, name, 20*time.Second))
 	gap := time.Now().UnixMilli()
-	time.Sleep(4200 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(4200 * time.Millisecond):
+	}
 	check(m.StartUnit(ctx, name, 20*time.Second))
 	wait(ready)
 	wait(func() bool { return latest() > gap })

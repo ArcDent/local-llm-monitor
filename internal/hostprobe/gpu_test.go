@@ -124,3 +124,58 @@ func TestProbeGPUsAllCardsAndUnavailableMetrics(t *testing.T) {
 		t.Fatalf("second GPU = %+v", gpus[1])
 	}
 }
+
+func TestProbeGPUsPowerDrawFallbackOrder(t *testing.T) {
+	base := string(fixture(t, "nvidia-smi.xml"))
+	const oldTag = "<gpu_power_readings><power_draw>85.00 W</power_draw><power_limit>150.00 W</power_limit></gpu_power_readings>"
+	for _, tc := range []struct {
+		name      string
+		readings  string
+		wantNil   bool
+		wantWatts float64
+	}{
+		{
+			name:      "prefer_power_draw",
+			readings:  "<gpu_power_readings><power_draw>85.00 W</power_draw><instant_power_draw>91.50 W</instant_power_draw><average_power_draw>77.25 W</average_power_draw></gpu_power_readings>",
+			wantWatts: 85.00,
+		},
+		{
+			name:      "fallback_to_instant_when_legacy_na",
+			readings:  "<gpu_power_readings><power_draw>N/A</power_draw><instant_power_draw>91.50 W</instant_power_draw><average_power_draw>77.25 W</average_power_draw></gpu_power_readings>",
+			wantWatts: 91.50,
+		},
+		{
+			name:      "fallback_to_instant_when_legacy_absent",
+			readings:  "<gpu_power_readings><instant_power_draw>64.25 W</instant_power_draw><average_power_draw>58.00 W</average_power_draw></gpu_power_readings>",
+			wantWatts: 64.25,
+		},
+		{
+			name:      "fallback_to_average_when_instant_na",
+			readings:  "<gpu_power_readings><instant_power_draw>N/A</instant_power_draw><average_power_draw>77.25 W</average_power_draw></gpu_power_readings>",
+			wantWatts: 77.25,
+		},
+		{
+			name:     "all_na",
+			readings: "<gpu_power_readings><power_draw>N/A</power_draw><instant_power_draw>N/A</instant_power_draw><average_power_draw>N/A</average_power_draw></gpu_power_readings>",
+			wantNil:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := strings.Replace(base, oldTag, tc.readings, 1)
+			runner := commandFunc(func(context.Context, string, ...string) ([]byte, error) { return []byte(doc), nil })
+			gpus, available, _, err := hostprobe.ProbeGPUs(context.Background(), runner, t.TempDir())
+			if err != nil || !available || len(gpus) != 1 {
+				t.Fatalf("GPUs = %+v, available = %v, err = %v", gpus, available, err)
+			}
+			if tc.wantNil {
+				if gpus[0].PowerWatts != nil {
+					t.Fatalf("PowerWatts = %v, want nil", *gpus[0].PowerWatts)
+				}
+				return
+			}
+			if gpus[0].PowerWatts == nil || *gpus[0].PowerWatts != tc.wantWatts {
+				t.Fatalf("PowerWatts = %v, want %v", gpus[0].PowerWatts, tc.wantWatts)
+			}
+		})
+	}
+}

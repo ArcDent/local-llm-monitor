@@ -54,7 +54,8 @@ func main() {
 	server := fakellama.NewServer(fakellama.Config{
 		APIKey: os.Getenv("FAKE_LLAMA_API_KEY"), MMProj: os.Getenv("FAKE_LLAMA_MMPROJ"),
 		LoadDelay: duration("FAKE_LLAMA_LOAD_DELAY"), FailHealth: os.Getenv("FAKE_LLAMA_FAIL_HEALTH") == "1",
-		SleepIdle: duration("FAKE_LLAMA_SLEEP_IDLE"), Port: port, Args: os.Args, LogWriter: os.Stdout,
+		NextTokenArray: os.Getenv("FAKE_LLAMA_NEXT_TOKEN_ARRAY") == "1",
+		SleepIdle:      duration("FAKE_LLAMA_SLEEP_IDLE"), Port: port, Args: os.Args, LogWriter: os.Stdout,
 	})
 	log.Fatal(http.ListenAndServe(addr, server))
 }
