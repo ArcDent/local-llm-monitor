@@ -1,0 +1,274 @@
+package httpapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+
+	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/framework"
+	"local-llm-monitor/internal/hostprobe"
+	"local-llm-monitor/internal/instance"
+	"local-llm-monitor/internal/store"
+	"local-llm-monitor/internal/takeover"
+	"local-llm-monitor/internal/telemetry"
+	"local-llm-monitor/web"
+)
+
+type Deps struct {
+	Auth      *auth.Manager
+	Store     *store.Store
+	Broker    *telemetry.EventBroker
+	Host      *hostprobe.Prober
+	Registry  *framework.Registry
+	Instances *instance.Service
+	Switcher  *takeover.Switcher
+}
+type Server struct {
+	Deps
+	listeners DualListener
+	mu        sync.Mutex
+	remote    RemoteConfig
+}
+type object = map[string]any
+
+func NewServer(d Deps) *Server { return &Server{Deps: d} }
+func (a *Server) Start(ctx context.Context, port int) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	data, err := a.Store.GetSetting(ctx, "remote")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if data != "" {
+		if err = json.Unmarshal([]byte(data), &a.remote); err != nil {
+			return err
+		}
+	}
+	cfg := RemoteConfig{Listen: "127.0.0.1:" + strconv.Itoa(port)}
+	if err = a.listeners.Start(port, a.Handler(auth.Local, cfg)); err != nil {
+		return err
+	}
+	// 远程配置失效时仍能从本机进入设置页修复。
+	if a.remote.Enabled {
+		if _, err = a.Auth.EnableRemoteToken(ctx); err != nil {
+			a.listeners.Close()
+			return err
+		}
+		_ = a.listeners.SetRemote(a.remote, a.Handler(auth.Remote, a.remote))
+	}
+	return nil
+}
+
+func (a *Server) Close() { a.listeners.Close() }
+func (a *Server) RemoteStatus() object {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return object{"config": a.remote, "status": a.listeners.Status()}
+}
+
+func (a *Server) ConfigureRemote(ctx context.Context, cfg RemoteConfig) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var token string
+	var err error
+	if cfg.Enabled {
+		if err = ValidateRemoteListen(cfg, nil); err != nil {
+			return "", err
+		}
+		if token, err = a.Auth.EnableRemoteToken(ctx); err != nil {
+			return "", err
+		}
+	}
+	apply := func(c RemoteConfig) error { return a.listeners.SetRemote(c, a.Handler(auth.Remote, c)) }
+	data, _ := json.Marshal(cfg)
+	if err = apply(cfg); err == nil {
+		err = a.Store.SetSetting(ctx, "remote", string(data))
+	}
+	if err != nil {
+		_ = apply(a.remote)
+		return "", err
+	}
+	a.remote = cfg
+	return token, nil
+}
+
+func write(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, code, msg string) {
+	write(w, status, object{"error": msg, "code": code})
+}
+
+func unauthorized(w http.ResponseWriter) { fail(w, 401, "unauthorized", "请先登录") }
+func decode(r *http.Request, v any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
+		return errBody
+	}
+	return nil
+}
+
+var errBody = errors.New("请求字段或格式不正确")
+
+const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+
+func hosts(scope string, cfg RemoteConfig) (map[string]bool, string) {
+	scheme, standard := "http", "80"
+	if scope == auth.Remote && cfg.TLSCert != "" {
+		scheme, standard = "https", "443"
+	}
+	set := map[string]bool{}
+	ap, err := netip.ParseAddrPort(cfg.Listen)
+	if err != nil {
+		return set, scheme
+	}
+	port := strconv.Itoa(int(ap.Port()))
+	names := []string{"127.0.0.1", "localhost"}
+	if scope == auth.Remote {
+		names = append([]string{ap.Addr().String()}, cfg.AllowedHosts...)
+	}
+	for _, name := range names {
+		if n, p, e := net.SplitHostPort(name); e == nil {
+			if p != port {
+				continue
+			}
+			name = n
+		}
+		addr := net.JoinHostPort(strings.ToLower(name), port)
+		set[addr] = true
+		if standard == port {
+			set[strings.TrimSuffix(addr, ":"+port)] = true
+		}
+	}
+	return set, scheme
+}
+
+func (a *Server) Handler(scope string, cfg RemoteConfig) http.Handler {
+	allowed, scheme := hosts(scope, cfg)
+	mux := a.routes(scope)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Referrer-Policy", "no-referrer")
+		host := strings.ToLower(r.Host)
+		if !allowed[host] {
+			fail(w, 403, "host", "不允许的访问地址")
+			return
+		}
+		changing := r.Method != "GET" && r.Method != "HEAD"
+		p := r.URL.Path
+		if !changing && p != "/api" && !strings.HasPrefix(p, "/api/") {
+			static(w, p)
+			return
+		}
+		if r.Method == "GET" && p == "/api/events" {
+			a.events(w, r, scope)
+			return
+		}
+		login := r.Method == "POST" && p == "/api/auth/login"
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !login && (!ok || token == "" || len(r.Header.Values("Authorization")) != 1) {
+			unauthorized(w)
+			return
+		}
+		if changing {
+			origin, ok := strings.CutPrefix(r.Header.Get("Origin"), scheme+"://")
+			standard := ":80"
+			if scheme == "https" {
+				standard = ":443"
+			}
+			if !ok || len(r.Header.Values("Origin")) != 1 || !allowed[origin] || strings.TrimSuffix(origin, standard) != strings.TrimSuffix(host, standard) {
+				fail(w, 403, "origin", "请求来源不匹配")
+				return
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if login {
+			a.login(w, r, scope)
+			return
+		}
+		s, err := a.Auth.ValidateSession(r.Context(), scope, token)
+		if err != nil {
+			unauthorized(w)
+			return
+		}
+		if changing && !(r.Method == "POST" && p == "/api/auth/sse-ticket") {
+			if len(r.Header.Values("X-CSRF-Token")) != 1 || !a.Auth.ConsumeCSRF(s.ID, r.Header.Get("X-CSRF-Token")) {
+				fail(w, 403, "csrf", "跨站令牌无效或已使用")
+				return
+			}
+			next := a.Auth.IssueCSRF(s.ID)
+			h.Set("X-Next-CSRF-Token", next)
+			if r.Method == "POST" && p == "/api/auth/csrf" {
+				write(w, 200, object{"csrf_token": next})
+				return
+			}
+		}
+		if _, pattern := mux.Handler(r); pattern == "" || path.Clean(p) != p {
+			fail(w, 404, "not_found", "接口不存在")
+			return
+		}
+		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
+	})
+}
+
+type sessionKey struct{}
+
+func static(w http.ResponseWriter, p string) {
+	name := strings.TrimPrefix(p, "/")
+	data, err := fs.ReadFile(web.DistFS, name)
+	if err != nil {
+		name = "index.html"
+		data, err = fs.ReadFile(web.DistFS, name)
+	}
+	if err != nil {
+		fail(w, 404, "not_found", "页面未构建")
+		return
+	}
+	w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
+	w.Write(data)
+}
+
+func (a *Server) login(w http.ResponseWriter, r *http.Request, scope string) {
+	var input struct{ Token, Code string }
+	if decode(r, &input) != nil || (input.Token == "") == (input.Code == "") {
+		fail(w, 400, "bad_request", errBody.Error())
+		return
+	}
+	var s auth.Session
+	var token string
+	var err error
+	if input.Code != "" {
+		if scope != auth.Local {
+			unauthorized(w)
+			return
+		}
+		s, token, err = a.Auth.ExchangeLoginCode(input.Code)
+	} else {
+		s, token, err = a.Auth.LoginWithToken(r.Context(), scope, input.Token)
+	}
+	if err != nil {
+		unauthorized(w)
+		return
+	}
+	write(w, 200, object{"session_token": token, "scope": s.Scope, "expires_at": s.ExpiresAt, "csrf_token": a.Auth.IssueCSRF(s.ID)})
+}

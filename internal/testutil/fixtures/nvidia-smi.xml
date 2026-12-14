@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<nvidia_smi_log>
+ <timestamp>Sun Dec 13 12:00:00 2026</timestamp>
+ <driver_version>615.78</driver_version>
+ <attached_gpus>1</attached_gpus>
+ <gpu id="00000000:01:00.0">
+  <product_name>NVIDIA GeForce RTX 4080 Laptop GPU</product_name>
+  <uuid>GPU-00000000-0000-0000-0000-000000000001</uuid>
+  <compute_capability>8.9</compute_capability>
+  <fb_memory_usage><total>12288 MiB</total><reserved>256 MiB</reserved><used>4096 MiB</used><free>7936 MiB</free></fb_memory_usage>
+  <utilization><gpu_util>42 %</gpu_util><memory_util>18 %</memory_util></utilization>
+  <temperature><gpu_temp>62 C</gpu_temp></temperature>
+  <gpu_power_readings><power_draw>85.00 W</power_draw><power_limit>150.00 W</power_limit></gpu_power_readings>
+  <processes>
+   <process_info><pid>4101</pid><type>C</type><process_name>/opt/fixtures/llama-server</process_name><used_memory>3072 MiB</used_memory></process_info>
+   <process_info><pid>4102</pid><type>G</type><process_name>/opt/fixtures/desktop</process_name><used_memory>512 MiB</used_memory></process_info>
+   <process_info><pid>4103</pid><type>C+G</type><process_name>/opt/fixtures/viewer</process_name><used_memory>256 MiB</used_memory></process_info>
+  </processes>
+ </gpu>
+</nvidia_smi_log>

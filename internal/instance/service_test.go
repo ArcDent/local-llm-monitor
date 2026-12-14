@@ -1,0 +1,254 @@
+package instance
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"local-llm-monitor/internal/framework"
+	"local-llm-monitor/internal/store"
+	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/testutil"
+	"local-llm-monitor/internal/unitgen"
+)
+
+type manager struct {
+	systemd.Manager
+	dir          string
+	props        map[string]systemd.UnitProperties
+	calls        []string
+	mismatch     bool
+	verifyErr    error
+	duringVerify func(string)
+}
+
+func (m *manager) VerifyUnit(_ context.Context, path string) error {
+	m.calls = append(m.calls, "verify")
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if m.duringVerify != nil {
+		m.duringVerify(path)
+	}
+	return m.verifyErr
+}
+
+func (m *manager) DaemonReload(context.Context) error {
+	m.calls = append(m.calls, "reload")
+	return nil
+}
+
+var quoted = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+func (m *manager) GetUnitProperties(_ context.Context, name string) (systemd.UnitProperties, error) {
+	m.calls = append(m.calls, "read")
+	p := m.props[name]
+	data, err := os.ReadFile(filepath.Join(m.dir, name))
+	if err != nil {
+		return p, err
+	}
+	_, cmd, _ := strings.Cut(string(data), "\nExecStart=")
+	cmd, _, _ = strings.Cut(cmd, "\n")
+	var args []string
+	for _, word := range quoted.FindAllString(cmd, -1) {
+		a, err := strconv.Unquote(word)
+		if err != nil {
+			return p, err
+		}
+		args = append(args, strings.ReplaceAll(a, "%%", "%"))
+	}
+	if m.mismatch {
+		args = append(args, "--extra")
+	}
+	p.ExecStart = [][]string{args}
+	return p, nil
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	check(t, err)
+	return string(data)
+}
+
+func setup(t *testing.T) (Deps, *manager, InstanceConfig) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "monitor.db"))
+	check(t, err)
+	t.Cleanup(func() { st.Close() })
+	c, err := framework.LoadParamCatalog("llama.cpp")
+	check(t, err)
+	registry := framework.NewRegistry(st, c)
+	path := filepath.Join(dir, "llama-server")
+	help, err := testutil.LoadFixture("llama-b12977-help.txt")
+	check(t, err)
+	check(t, os.WriteFile(path, []byte("#!/bin/sh\ncat <<'EOF'\n"+string(help)+"\nEOF\n"), 0700))
+	v, err := registry.Register(t.Context(), path, []string{"/lib/llama"})
+	check(t, err)
+	cfg := config()
+	cfg.FrameworkVersionID = v.ID
+	m := &manager{dir: filepath.Join(dir, "units"), props: map[string]systemd.UnitProperties{}}
+	return Deps{Store: st, Registry: registry, Catalog: c, Manager: m, Locker: NewOpLocker(), UnitDir: m.dir, ToolBinaryPath: "/bin/tool"}, m, cfg
+}
+
+func TestSaveRevision(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	cfg.CompanionPaths = []string{"/model/proj"}
+	cfg.APIKeyFile = "/path/key"
+	cfg.Env = []unitgen.EnvPair{{Key: "X", Value: "$HOME"}}
+	cfg.Args = []ArgEntry{{"-ot", "one"}, {"-ot", "two"}, {"--metrics", ""}, {"-c", "80"}}
+	a, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	if a.UnitName != "llm-test-1.service" || !slices.Equal(m.calls, []string{"verify", "reload", "read"}) {
+		t.Fatalf("%+v %v", a, m.calls)
+	}
+	text := read(t, filepath.Join(m.dir, a.UnitName))
+	for _, want := range []string{`"--mmproj" "/model/proj"`, `"--api-key-file" "/path/key"`, `"-ot" "one" "-ot" "two" "--metrics" "-c" "80"`, `Environment="LD_LIBRARY_PATH=/lib/llama"`, `Environment="X=$HOME"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("缺少 %s: %s", want, text)
+		}
+	}
+	next := cfg
+	next.Args = slices.Clone(cfg.Args)
+	next.Args[3].Value = "100"
+	b, err := s.SaveConfig(ctx, a.ID, next, SaveOptions{Summary: "调整上下文", Remote: true})
+	check(t, err)
+	got, err := s.GetByName(ctx, cfg.Name)
+	check(t, err)
+	list, err := s.List(ctx, false)
+	check(t, err)
+	if !reflect.DeepEqual(b, got) || !reflect.DeepEqual(list, []Instance{b}) || b.LastUnitRev != 2 || b.LastUnitSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(read(t, filepath.Join(m.dir, a.UnitName))))) {
+		t.Fatalf("实例与文件记录不一致 %+v %+v", b, got)
+	}
+	revs, err := s.ListRevisions(ctx, a.ID)
+	check(t, err)
+	if len(revs) != 2 || revs[0].ID != b.CurrentRevisionID || revs[0].Summary != "调整上下文" || revs[1].ID != a.CurrentRevisionID || !reflect.DeepEqual(revs[1].Config, cfg) {
+		t.Fatalf("快照: %+v", revs)
+	}
+	restored, err := s.RollbackToRevision(ctx, a.ID, a.CurrentRevisionID, SaveOptions{})
+	check(t, err)
+	if restored.LastUnitRev != 3 || !reflect.DeepEqual(restored.Config, cfg) {
+		t.Fatal(restored)
+	}
+	if _, err := s.RollbackToLastHealthy(ctx, a.ID, SaveOptions{}); err == nil {
+		t.Error("没有成功记录却可以回退")
+	}
+	next.ModelPath = "other"
+	if _, err := s.SaveConfig(ctx, a.ID, next, SaveOptions{Remote: true}); err == nil {
+		t.Error("远程绕过专用字段限制")
+	}
+}
+
+func TestManualEditsAndFailedSave(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	a, err := s.Create(ctx, cfg, "a")
+	check(t, err)
+	path := filepath.Join(d.UnitDir, a.UnitName)
+	first := read(t, path)
+	cfg.Args = []ArgEntry{{"-c", "100"}}
+	b, err := s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
+	check(t, err)
+	second := read(t, path)
+	cfg.Args[0].Value = "200"
+	for _, text := range []string{second + "# manual\n", first} {
+		check(t, os.WriteFile(path, []byte(text), 0600))
+		_, err := s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
+		var e *ManualEditError
+		if !errors.As(err, &e) || !e.Report.RecordMismatch || !strings.Contains(e.Diff, `"200"`) || read(t, path) != text {
+			t.Fatalf("未拦截或未展示待写内容: %v", err)
+		}
+	}
+	check(t, os.WriteFile(path, []byte(second), 0600))
+	check(t, os.Mkdir(path+".d", 0700))
+	override := filepath.Join(path+".d", "override.conf")
+	check(t, os.WriteFile(override, []byte("[Service]\nRestart=no\n"), 0600))
+	m.props[a.UnitName] = systemd.UnitProperties{DropInPaths: []string{"/other.conf"}}
+	_, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{Remote: true, ForceOverwrite: true})
+	var e *ManualEditError
+	if !errors.As(err, &e) || len(e.Report.DropInPaths) != 2 || !strings.Contains(e.Report.Diff, "Restart=no") {
+		t.Fatalf("未返回覆盖文件: %v", err)
+	}
+	delete(m.props, a.UnitName)
+	check(t, os.Remove(override))
+	m.verifyErr = errors.New("校验失败")
+	for pass := 0; pass < 2; pass++ {
+		_, err := s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
+		if err == nil || read(t, path) != second {
+			t.Fatalf("校验失败时未还原文件: %v", err)
+		}
+		m.verifyErr = nil
+		m.mismatch = true
+	}
+	m.mismatch = false
+	got, err := s.Get(ctx, a.ID)
+	check(t, err)
+	if got.CurrentRevisionID != b.CurrentRevisionID {
+		t.Fatal("拒绝的保存更新了修订")
+	}
+	check(t, os.WriteFile(path, []byte(first), 0600))
+	check(t, os.WriteFile(override, []byte("[Service]\nRestart=no\n"), 0600))
+	got, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{ForceOverwrite: true})
+	check(t, err)
+	if _, err := os.Stat(override); !os.IsNotExist(err) || got.LastUnitRev != 3 {
+		t.Fatal("确认覆盖后仍有生效的覆盖文件，或修订号错误")
+	}
+}
+
+func TestManualEditDuringVerify(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	a, err := s.Create(ctx, cfg, "a")
+	check(t, err)
+	m.duringVerify = func(path string) { check(t, os.WriteFile(path, []byte("# edited while verifying"), 0600)) }
+	_, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
+	var edits *ManualEditError
+	if !errors.As(err, &edits) || read(t, filepath.Join(d.UnitDir, a.UnitName)) != "# edited while verifying" {
+		t.Fatalf("校验失败后覆盖了并发手改: %v", err)
+	}
+}
+
+func TestSaveConflictAndFrameworkRemovedDuringPublish(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	i, e := s.Create(ctx, cfg, "create")
+	check(t, e)
+	next, e := s.SaveConfig(ctx, i.ID, cfg, SaveOptions{BaseRevisionID: i.CurrentRevisionID})
+	check(t, e)
+	if _, e = s.SaveConfig(ctx, i.ID, cfg, SaveOptions{BaseRevisionID: i.CurrentRevisionID}); !errors.Is(e, ErrRevisionConflict) {
+		t.Fatal(e)
+	}
+	if e = s.apply(ctx, &i, SaveOptions{BaseRevisionID: i.CurrentRevisionID}, nil, "", ""); !errors.Is(e, ErrRevisionConflict) {
+		t.Fatal(e)
+	}
+	check(t, s.Delete(ctx, next.ID))
+	m.duringVerify = func(string) { check(t, d.Registry.Remove(ctx, cfg.FrameworkVersionID)) }
+	if _, e = s.Create(ctx, cfg, "recreate"); e == nil {
+		t.Fatal("保存了已删除的框架")
+	}
+	if _, e = os.Stat(filepath.Join(d.UnitDir, i.UnitName)); !os.IsNotExist(e) {
+		t.Fatal("残留服务文件", e)
+	}
+}

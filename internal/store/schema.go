@@ -1,0 +1,74 @@
+package store
+
+const instanceColumns = `(
+ id TEXT PRIMARY KEY, name TEXT, unit_name TEXT,
+ framework_version_id TEXT REFERENCES framework_versions(id), model_path TEXT,
+ companion_paths_json TEXT, listen_host TEXT, listen_port INTEGER, api_key_file TEXT,
+ args_json TEXT, env_json TEXT, working_dir TEXT, restart_policy_json TEXT,
+ autostart INTEGER, start_order INTEGER, source TEXT, original_unit_name TEXT,
+ current_revision_id TEXT REFERENCES revisions(id), last_healthy_revision_id TEXT REFERENCES revisions(id),
+ last_unit_rev INTEGER, last_unit_sha256 TEXT, next_start_blocked_reason TEXT,
+ deleted_at INTEGER, created_at INTEGER, updated_at INTEGER
+);
+`
+
+const schema = `
+CREATE TABLE IF NOT EXISTS framework_versions (
+ id TEXT PRIMARY KEY, framework TEXT, version TEXT, binary_path TEXT,
+ lib_paths_json TEXT, binary_digest TEXT, capabilities_json TEXT, unknown_flags_json TEXT,
+ probe_status TEXT, probe_error TEXT, created_at INTEGER, updated_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS instances ` + instanceColumns + `
+CREATE UNIQUE INDEX IF NOT EXISTS instances_active_name ON instances(name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS instances_active_unit ON instances(unit_name) WHERE deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS revisions (
+ id TEXT PRIMARY KEY, instance_id TEXT REFERENCES instances(id), rev_num INTEGER,
+ summary TEXT, config_json TEXT, start_succeeded INTEGER, created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS revisions_instance ON revisions(instance_id, rev_num);
+CREATE TABLE IF NOT EXISTS takeover_proposals (
+ id TEXT PRIMARY KEY, source_unit TEXT, source_digest TEXT, snapshot_json TEXT,
+ diffs_json TEXT, blockers_json TEXT, expires_at INTEGER, consumed_at INTEGER, created_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS switch_jobs (
+ id TEXT PRIMARY KEY, proposal_id TEXT REFERENCES takeover_proposals(id), direction TEXT,
+ source_unit TEXT NOT NULL, target_unit TEXT NOT NULL, instance_id TEXT REFERENCES instances(id),
+ source_was_enabled INTEGER, listen_host TEXT NOT NULL, listen_port INTEGER NOT NULL,
+ state TEXT, step TEXT, error_message TEXT, tail_logs TEXT,
+ created_at INTEGER, updated_at INTEGER, finished_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_source ON switch_jobs(source_unit) WHERE finished_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_target ON switch_jobs(target_unit) WHERE finished_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_listen ON switch_jobs(listen_host, listen_port) WHERE finished_at IS NULL;
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+ id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, scope TEXT, token_gen INTEGER,
+ created_at INTEGER, last_seen_at INTEGER, expires_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS series (
+ id INTEGER PRIMARY KEY, object_type TEXT NOT NULL, object_id TEXT NOT NULL, metric TEXT NOT NULL,
+ UNIQUE(object_type, object_id, metric)
+);
+CREATE TABLE IF NOT EXISTS samples_2s (
+ series_id INTEGER NOT NULL REFERENCES series(id), ts INTEGER NOT NULL,
+ value REAL, delta REAL, dt_ms INTEGER, missing INTEGER NOT NULL,
+ PRIMARY KEY(series_id, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS samples_1m (
+ series_id INTEGER NOT NULL REFERENCES series(id), ts_min INTEGER NOT NULL,
+ sum REAL, dt_ms INTEGER, avg REAL, max REAL, count INTEGER,
+ PRIMARY KEY(series_id, ts_min)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS requests (
+ id INTEGER PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id),
+ invocation_id TEXT NOT NULL, task_id INTEGER NOT NULL, finished_ts INTEGER NOT NULL,
+ ttft_ms REAL, ttft_no_queue INTEGER, itl_ms REAL, prompt_tokens INTEGER, predicted_tokens INTEGER, eval_ms REAL,
+ UNIQUE(instance_id, invocation_id, task_id, finished_ts)
+);
+CREATE INDEX IF NOT EXISTS requests_finished ON requests(finished_ts);
+CREATE TABLE IF NOT EXISTS latency_1m (
+ instance_id TEXT NOT NULL REFERENCES instances(id), ts_min INTEGER NOT NULL,
+ ttft_buckets_json TEXT, itl_buckets_json TEXT, ttft_no_queue INTEGER, count INTEGER,
+ PRIMARY KEY(instance_id, ts_min)
+) WITHOUT ROWID;
+`

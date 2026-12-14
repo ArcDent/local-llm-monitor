@@ -1,0 +1,31 @@
+llama.cpp b12977 (synthetic help excerpt)
+--version                              show version and build info
+-h, --help                             print usage and exit
+-m, --model FNAME                      model path (LLAMA_ARG_MODEL)
+--host HOST                            listen address (LLAMA_ARG_HOST)
+--port PORT                            listen port (LLAMA_ARG_PORT)
+--api-key KEY                          API key (LLAMA_API_KEY)
+--api-key-file FNAME                   API key file
+--mmproj FILE                          multimodal projector path
+--fit [on|off]                         fit model to device memory (LLAMA_ARG_FIT)
+--fit-target MiB                       target free memory (LLAMA_ARG_FIT_TARGET)
+--n-cpu-moe N                          number of MoE layers on CPU
+--moe-cache-mib MiB                    MoE cache size
+-ot, --override-tensor PATTERN=BUFFER   override tensor buffer type (repeatable)
+--lora FNAME                           load LoRA adapter (repeatable)
+--override-kv KEY=TYPE:VALUE            override model metadata (repeatable)
+--tools STRING                         local tool definitions
+--mcp-servers-json FILE                MCP server configuration path
+--models-preset FILE                   model preset INI (LLAMA_MODELS_PRESET)
+--models-dir DIR                       directory containing models (LLAMA_MODELS_DIR)
+--alias NAME                           public model name
+--model-url URL                        model download URL
+-hf, --hf-repo REPO                    Hugging Face model repository
+--mmproj-url URL                       projector download URL
+--log-file FILE                        log file path
+-c, --ctx-size N                       context size
+-np, --parallel N                      parallel slots
+-ngl, --n-gpu-layers N                  GPU layers
+--metrics                              enable Prometheus metrics
+--slots                                enable slots endpoint
+--sleep-idle-seconds N                 sleep after idle time
