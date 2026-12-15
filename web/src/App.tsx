@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from './api/client';
 import { session, sessionReady } from './auth/session';
+import { viewTransition } from './components/motion';
 import { useSlidingGlider } from './components/useSlidingGlider';
 import { t, type MessageKey } from './i18n';
 import { DashboardPage } from './pages/dashboard/DashboardPage';
@@ -33,6 +34,10 @@ function matchInstanceId(pathname: string): string | null {
   } catch {
     return match[1];
   }
+}
+
+function navIndex(path: string) {
+  return matchInstanceId(path) ? null : Math.max(0, navItems.findIndex(item => item.path === path));
 }
 
 function LoginScreen() {
@@ -101,17 +106,37 @@ function LoginScreen() {
   </main>;
 }
 
-export function App() {
-  const [ready, setReady] = useState(settled || session.value !== null);
-  const [path, setPath] = useState(() => window.location.pathname || '/');
-  const [logoutBusy, setLogoutBusy] = useState(false);
+function Navigation({ active, navigate }: { active: string | null; navigate: (path: string) => void }) {
   const navRef = useRef<HTMLElement>(null);
   const navGliderRef = useRef<HTMLSpanElement>(null);
+  useSlidingGlider(navRef, navGliderRef, '.app-link[aria-current="page"]', active);
+  return <nav ref={navRef} class="app-links" aria-label={t('mainNav')}>
+    <span ref={navGliderRef} class="nav-glider" aria-hidden="true" />
+    {navItems.map(item => <a
+      key={item.path}
+      class="app-link"
+      href={item.path}
+      aria-current={active === item.path ? 'page' : undefined}
+      onClick={e => { e.preventDefault(); navigate(item.path); }}
+    >
+      {t(item.label)}
+    </a>)}
+  </nav>;
+}
+
+export function App() {
+  const [ready, setReady] = useState(settled || session.value !== null);
+  const [{ path, transition }, setRoute] = useState({ path: window.location.pathname || '/', transition: 'fade' });
+  const setPath = useCallback((next: string) => {
+    setRoute(prev => prev.path === next ? prev : {
+      path: next, transition: viewTransition(navIndex(prev.path), navIndex(next)),
+    });
+  }, []);
+  const [logoutBusy, setLogoutBusy] = useState(false);
 
   const instanceId = matchInstanceId(path);
-  const activeNav = path === '/takeover' || path === '/frameworks' || path === '/settings' ? path : '/';
+  const activeNav = navItems[navIndex(path) ?? 0].path;
   const currentSession = session.value;
-  useSlidingGlider(navRef, navGliderRef, '.app-link[aria-current="page"]', currentSession && !instanceId ? activeNav : null);
 
   useEffect(() => {
     if (ready) return;
@@ -126,14 +151,14 @@ export function App() {
     const onPopState = () => setPath(window.location.pathname || '/');
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [setPath]);
 
   const navigate = useCallback((to: string) => {
     if (to !== window.location.pathname) {
       window.history.pushState(null, '', to);
     }
     setPath(to);
-  }, []);
+  }, [setPath]);
 
   async function handleLogout() {
     setLogoutBusy(true);
@@ -183,18 +208,7 @@ export function App() {
           local-llm-monitor
         </a>
 
-        <nav ref={navRef} class="app-links" aria-label={t('mainNav')}>
-          <span ref={navGliderRef} class="nav-glider" aria-hidden="true" />
-          {navItems.map(item => <a
-            key={item.path}
-            class="app-link"
-            href={item.path}
-            aria-current={activeNav === item.path && !instanceId ? 'page' : undefined}
-            onClick={e => { e.preventDefault(); navigate(item.path); }}
-          >
-            {t(item.label)}
-          </a>)}
-        </nav>
+        <Navigation active={instanceId ? null : activeNav} navigate={navigate} />
 
         <div class="spacer" />
 
@@ -216,6 +230,6 @@ export function App() {
         </div>
       </div>
     </header>
-    <div key={pageKey} class="view-pane">{page}</div>
+    <div key={pageKey} class="view-pane" data-transition={transition}>{page}</div>
   </div>;
 }

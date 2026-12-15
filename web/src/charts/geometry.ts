@@ -15,10 +15,49 @@ export interface Series {
 }
 export type Scale = (value: number) => number;
 
-export function instanceColor(id: string) {
+const slotCount = 12;
+function preferredSlot(id: string) {
   let hash = 2166136261;
   for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
-  return `var(--s${((hash ^ (hash >>> 8)) & 7) + 1})`;
+  return ((hash ^ (hash >>> 12)) >>> 0) % slotCount;
+}
+
+const slotColor = (slot: number) => `var(--s${slot + 1})`;
+export function instanceColor(id: string) {
+  return slotColor(preferredSlot(id));
+}
+
+export function assignInstanceColors(ids: Iterable<string>, previous?: ReadonlyMap<string, string>, memory?: ReadonlyMap<string, string>) {
+  const ordered = [...new Set(ids)].sort();
+  const colors = new Map<string, string>();
+  const used = new Set<string>();
+  // Keep visible colors first; a returning instance can reclaim only a free color.
+  for (const palette of [previous, memory]) {
+    if (!palette) continue;
+    for (const id of ordered) {
+      const color = palette.get(id);
+      if (!color || used.has(color) || colors.has(id)) continue;
+      colors.set(id, color);
+      used.add(color);
+    }
+  }
+  let overflow = 0;
+  for (const id of ordered) {
+    if (colors.has(id)) continue;
+    const start = preferredSlot(id);
+    let color = '';
+    for (let offset = 0; offset < slotCount; offset++) {
+      color = slotColor((start + offset) % slotCount);
+      if (!used.has(color)) break;
+    }
+    while (used.has(color)) {
+      const hue = (++overflow * 137.50776405) % 360;
+      color = `hsl(${hue.toFixed(5)} 70% var(--series-lightness))`;
+    }
+    used.add(color);
+    colors.set(id, color);
+  }
+  return colors;
 }
 
 export function placeLabels(ys: number[], min: number, max: number, gap = 14) {

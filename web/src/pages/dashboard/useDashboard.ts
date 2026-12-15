@@ -1,9 +1,10 @@
 import { useSignal } from '@preact/signals';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
 import type { HostSnapshot, MetricKey, MetricSeries, RangeResponse, TelemetryEvent, TimeRange } from '../../api/types';
 import { connectTelemetryStream, requestKey, sessionReady, type StreamStatus } from '../../auth/session';
 import { isLive } from '../../charts';
+import { hiddenCharts, loadChartPreferences } from '../../charts/preferences';
 import { historyIDs, type DashboardData } from './model';
 
 const key = (m: MetricKey) => `${m.ObjectType}/${m.ObjectID}/${m.Metric}`;
@@ -38,9 +39,8 @@ function append(history: RangeResponse, event: TelemetryEvent): RangeResponse {
     for (const r of event.Requests) if (r.FinishedTS >= start && !seen.has(requestKey(r))) requests.push(r);
     requests.sort((a, b) => a.FinishedTS - b.FinishedTS);
   }
-  const latencyUnavailable = event.LatencyUnavailable
-    ? { ...(history.LatencyUnavailable ?? {}), ...event.LatencyUnavailable }
-    : (history.LatencyUnavailable ?? null);
+  // The scheduler sends the full set, including an empty object after recovery.
+  const latencyUnavailable = event.LatencyUnavailable == null ? history.LatencyUnavailable : { ...event.LatencyUnavailable };
   return { ...history, StartTS: start, EndTS: end, Series: series, Requests: requests,
     Latency: history.Latency?.filter(p => p.TS >= start) ?? null,
     LatencyUnavailable: latencyUnavailable };
@@ -49,18 +49,25 @@ function append(history: RangeResponse, event: TelemetryEvent): RangeResponse {
 export function useDashboard(range: TimeRange) {
   const data = useSignal<DashboardData | null>(null);
   const status = useSignal<StreamStatus>('connecting');
+  useEffect(() => {
+    void sessionReady.then(loadChartPreferences).catch(() => { /* Keep the last known selection. */ });
+  }, []);
   const [failed, setFailed] = useState(false);
   const [retry, reload] = useState(0);
-  useEffect(() => {
-    let disposed = false, disconnect: (() => void) | undefined;
+  const loadId = useRef(0);
+  const instancesSeq = useRef(0);
+  useLayoutEffect(() => {
+    const id = loadId.current;
+    const stale = () => id !== loadId.current;
+    let disconnect: (() => void) | undefined;
     let hostTimer: number | undefined;
     function scheduleHostRetry(attempt: number) {
-      if (disposed || attempt >= MAX_HOST_RETRIES) return;
+      if (stale() || attempt >= MAX_HOST_RETRIES) return;
       hostTimer = window.setTimeout(async () => {
-        if (disposed) return;
+        if (stale()) return;
         try {
           const nextHost = await api.host();
-          if (disposed) return;
+          if (stale()) return;
           const current = data.peek();
           if (current && current.range === range) {
             data.value = { ...current, host: nextHost };
@@ -69,45 +76,47 @@ export function useDashboard(range: TimeRange) {
             scheduleHostRetry(attempt + 1);
           }
         } catch {
-          if (!disposed) scheduleHostRetry(attempt + 1);
+          if (!stale()) scheduleHostRetry(attempt + 1);
         }
       }, HOST_RETRY_MS);
     }
     setFailed(false);
-    data.value = null;
     status.value = 'connecting';
     async function load() {
       await sessionReady;
-      if (disposed) return;
+      if (stale()) return;
       const width = Math.min(1360, window.innerWidth);
+      const seq = ++instancesSeq.current;
       const [history, { instances }, { frameworks }, host] = await Promise.all([
         api.range(range, Math.round(width > 1000 ? width / 2 : width)), api.instances(), api.frameworks(), api.host(),
       ]);
-      if (disposed) return;
+      if (stale()) return;
       const names = new Map(instances.map(({ instance }) => [instance.ID, instance.Config.Name]));
       const archived = [...historyIDs(history)].filter(id => !names.has(id));
       // The list omits deleted instances, but detail retains their original names.
       const details = await Promise.allSettled(archived.map(api.instance));
-      if (disposed) return;
+      if (stale()) return;
       for (const result of details) if (result.status === 'fulfilled') {
         const { instance } = result.value;
         names.set(instance.ID, instance.Config.Name);
       }
-      data.value = { range, history, instances, names, frameworks: frameworks ?? [], host };
+      // A start or stop can refresh the visible table while history is still loading.
+      const latest = seq === instancesSeq.current ? instances : data.peek()?.instances ?? instances;
+      data.value = { range, history, initialEndTS: history.EndTS, instances: latest, names, frameworks: frameworks ?? [], host };
       if (isHostUnready(host)) scheduleHostRetry(0);
       let lastRefresh = history.EndTS;
       let refreshing = false;
       if (isLive(range)) disconnect = connectTelemetryStream(history.EndTS - 1,
         event => {
           const current = data.peek();
-          if (disposed || !current) return;
+          if (stale() || !current) return;
           data.value = { ...current, history: append(current.history, event) };
           // Status is not in the stream. Coalesce bursts of backfilled events.
           if (!refreshing && event.TS - lastRefresh >= 15000) {
             refreshing = true;
             refreshInstances().catch(() => {
               const latest = data.peek();
-              if (!disposed && latest) data.value = { ...latest, instances: latest.instances.map(i => ({
+              if (!stale() && latest) data.value = { ...latest, instances: latest.instances.map(i => ({
                 ...i, status: { ...i.status, State: 'unavailable' },
               })) };
             }).finally(() => {
@@ -115,14 +124,16 @@ export function useDashboard(range: TimeRange) {
               refreshing = false;
             });
           }
-        }, state => { if (!disposed) status.value = state; });
+        }, state => { if (!stale()) status.value = state; });
     }
-    load().catch(() => { if (!disposed) setFailed(true); });
-    return () => { disposed = true; window.clearTimeout(hostTimer); disconnect?.(); };
+    load().catch(() => { if (!stale()) setFailed(true); });
+    return () => { loadId.current++; window.clearTimeout(hostTimer); disconnect?.(); };
   }, [range, retry]);
   async function refreshInstances() {
+    const seq = ++instancesSeq.current;
     const { instances } = await api.instances();
-    if (data.value?.range === range) data.value = { ...data.value, instances };
+    const current = data.peek();
+    if (seq === instancesSeq.current && current) data.value = { ...current, instances };
   }
-  return { data, status, failed, refreshInstances, retry: () => reload(n => n + 1) };
+  return { data, status, hiddenCharts: hiddenCharts.value, failed, refreshInstances, retry: () => reload(n => n + 1) };
 }

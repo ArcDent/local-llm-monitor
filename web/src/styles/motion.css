@@ -89,8 +89,19 @@
 }
 
 /* --- Page & panel entry --- */
+@keyframes llm-page-in {
+  from { opacity: 0; transform: var(--page-from, none); }
+  to { opacity: 1; transform: none; }
+}
+
+.app-shell { overflow-x: clip; }
+.view-pane[data-transition="slide-left"] { --page-from: translate3d(14px, 0, 0); }
+.view-pane[data-transition="slide-right"] { --page-from: translate3d(-14px, 0, 0); }
+.view-pane[data-transition="drill-in"] { --page-from: scale(.985) translate3d(0, 8px, 0); }
+.view-pane[data-transition="drill-out"] { --page-from: scale(1.012) translate3d(0, -4px, 0); }
 .view-pane {
-  animation: llm-view-in var(--dur-normal) var(--ease-modern);
+  transform-origin: 50% 15vh;
+  animation: llm-page-in var(--dur-normal) var(--ease-modern);
 }
 
 .panel-enter {
@@ -392,21 +403,25 @@ select.theme,
   transition: x var(--dur-normal) var(--ease-modern);
 }
 
-.chart .readout {
+.chart .readout-position {
+  position: absolute;
+  top: 4px;
   left: 0;
-  right: auto;
-  will-change: transform, opacity;
-  transition: opacity 140ms var(--ease-modern);
+  z-index: 2;
+  width: max-content;
+  max-width: 95%;
+  pointer-events: none;
+  will-change: transform;
 }
 
 .chart .readout.is-open {
+  position: static;
+  max-width: 100%;
   animation: llm-readout-in 140ms var(--ease-modern);
 }
 
-.chart .readout.is-tracking {
-  transition:
-    transform 125ms var(--ease-modern),
-    opacity 140ms var(--ease-modern);
+.chart .readout-position.is-tracking {
+  transition: transform 125ms var(--ease-modern);
 }
 
 .chart .crosshair .dot {
@@ -454,8 +469,7 @@ select.theme,
   .segbar g,
   .segbar rect,
   .segbar text,
-  .chart .readout,
-  .chart .readout.is-tracking,
+  .chart .readout-position.is-tracking,
   .chart .crosshair .dot {
     transition: none !important;
   }

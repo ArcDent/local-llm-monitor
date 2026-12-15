@@ -25,7 +25,7 @@ const framework: FrameworkVersion = {
       remote_editable: true,
       conflicts: null,
       hardware_req: null,
-      description: 'context length',
+      description: '上下文长度（由框架提供）',
     },
     '--parallel': {
       canonical: '--parallel',
@@ -130,7 +130,7 @@ const framework: FrameworkVersion = {
       remote_editable: false,
       conflicts: null,
       hardware_req: null,
-      description: 'log output path',
+      description: '日志输出文件路径',
     },
     '--port': {
       canonical: '--port',
@@ -149,7 +149,7 @@ const framework: FrameworkVersion = {
     },
   },
   unknown_flags: [
-    { flag: '--mystery-flag', remote_editable: false, description: '工具不了解此参数的含义，禁止远程修改' },
+    { flag: '--mystery-flag', remote_editable: false, description: 'Use custom experimental weights' },
   ],
   probe_status: 'ready',
   probe_error: '',
@@ -246,6 +246,7 @@ const secondInstance: InstanceInfo = {
   instance: {
     ...makeDetail().instance,
     ID: 'inst-2',
+    CurrentRevisionID: 'rev-writer',
     UnitName: 'llm-writer.service',
     Config: {
       ...makeDetail().instance.Config,
@@ -358,7 +359,7 @@ it('handles lifecycle controls, crash loop & failure logs, command preview, and 
   await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(true));
 });
 
-it('shows three presets and Chinese param descriptions by default, keeps advanced config collapsed, and saves preset with base_revision_id', async () => {
+it('shows three presets and collapsed server-provided descriptions, keeps advanced config collapsed, and saves preset with base_revision_id', async () => {
   handlers['PUT /api/instances/inst-1'] = ({ body }) => {
     const payload = body as { config: InstanceDetail['instance']['Config']; base_revision_id?: string };
     currentDetail = {
@@ -378,15 +379,22 @@ it('shows three presets and Chinese param descriptions by default, keeps advance
   const longCtxBtn = within(presetsGroup).getByRole('button', { name: /长上下文/ });
   expect(longCtxBtn).toBeTruthy();
 
-  // Current parameter list shows Chinese descriptions & access badges.
   const summarySection = screen.getByLabelText('当前参数清单');
+  const toggle = within(summarySection).getByRole('button', { name: /当前参数清单/ });
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(toggle.textContent).toContain('3 项参数');
+  expect(toggle.textContent).toContain('1 项未知');
+  expect(summarySection.querySelector('.param-summary-list')).toBeNull();
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(summarySection.querySelectorAll('[data-summary-flag]')).toHaveLength(3);
   expect(summarySection.textContent).toContain('--ctx-size');
-  expect(summarySection.textContent).toContain('上下文长度');
+  expect(summarySection.textContent).toContain('上下文长度（由框架提供）');
   expect(summarySection.textContent).toContain('--log-file');
   expect(summarySection.textContent).toContain('日志输出文件');
-  expect(summarySection.textContent).toContain('仅本机可改');
+  expect(summarySection.textContent).not.toContain('仅本机可改');
   expect(summarySection.textContent).toContain('--mystery-flag');
-  expect(summarySection.textContent).toContain('工具不了解该参数含义，仅本机可改');
+  expect(summarySection.textContent).toContain('Use custom experimental weights');
 
   // Advanced config is collapsed by default.
   const advToggle = screen.getByRole('button', { name: '高级配置' });
@@ -421,6 +429,41 @@ it('shows three presets and Chinese param descriptions by default, keeps advance
   expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
   expect(screen.getByLabelText('参数名')).toBeTruthy();
   expect(screen.getByLabelText(/模型路径/)).toBeTruthy();
+});
+
+it('uses a published short flag and preserves an existing supported alias when applying a preset', async () => {
+  const caps = framework.capabilities!;
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities: {
+    '-c': caps['--ctx-size'], '--parallel': caps['--parallel'], '-np': caps['--parallel'],
+  } }] });
+  currentDetail.instance.Config.Args = [{ flag: '--ctx-size', value: '8192' }, { flag: '-np', value: '1' }];
+  handlers['PUT /api/instances/inst-1'] = () => currentDetail.instance;
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  fireEvent.click(await screen.findByRole('button', { name: /多并发/ }));
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await screen.findByText('配置已保存并生成新修订');
+  expect(requests.find(r => r.method === 'PUT')?.body).toMatchObject({ config: { Args: [
+    { flag: '-c', value: '16384' }, { flag: '-np', value: '4' },
+  ] } });
+});
+
+it('disables unsupported instance parameters with an explanation in each option', async () => {
+  const reasons = {
+    '--api-prefix': '自定义接口前缀', '--ssl-key-file': 'HTTPS', '--ssl-cert-file': 'HTTPS',
+    '--control-vector-layer-range': '两个独立参数值',
+  };
+  const capabilities = Object.fromEntries(Object.keys(reasons).map(flag => [flag, {
+    ...framework.capabilities!['--log-file'], canonical: flag,
+  }]));
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities }] });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  fireEvent.click(await screen.findByRole('button', { name: '高级配置' }));
+  const select = screen.getByLabelText('参数名') as HTMLSelectElement;
+  for (const [flag, reason] of Object.entries(reasons)) {
+    const option = [...select.options].find(item => item.value === flag)!;
+    expect(option.disabled).toBe(true);
+    expect(option.textContent).toContain(reason);
+  }
 });
 
 it('preserves lifecycle action errors across post-action refresh and handles 409 revision_conflict with refresh prompt', async () => {
@@ -505,50 +548,49 @@ it('supports repeatable args ordering, prevents duplicate non-repeatable args, a
   expect(otSaved).toEqual(['blk.1=CPU', 'blk.0=CPU']);
 });
 
-it('enforces remote-session read-only restrictions on protected fields, non-remote args, unknown flags, autostart order, and delete', async () => {
+it('allows remote editing, with common flags first, searchable advanced and unknown flags, and protected fields separate', async () => {
   handlers['POST /api/auth/login'] = () => ({
-    scope: 'remote',
-    session_token: 'sess-remote',
-    csrf_token: 'csrf-r0',
-    expires_at: 2000000000000,
+    scope: 'remote', session_token: 'sess-remote', csrf_token: 'csrf-r0', expires_at: 2000000000000,
   });
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities: {
+    ...framework.capabilities, '--ctx-size': { ...framework.capabilities!['--ctx-size'], common: true },
+  }, unknown_flags: [...framework.unknown_flags!, { flag: '--extra', description: 'Read a custom directory' }] }] });
+  handlers['PUT /api/instances/inst-1'] = () => currentDetail.instance;
   await login('remote-token');
-
   render(<InstanceDetailPage instanceId="inst-1" />);
-  await screen.findByText(/当前为远程会话/);
-
-  // Autostart order and danger zone delete are both marked local-only and disabled in remote sessions.
-  const orderSection = screen.getByRole('region', { name: '开机自启与启动顺序' });
-  expect(within(orderSection).getByText('仅本机可改')).toBeTruthy();
-  expect(within(orderSection).getByRole('button', { name: '保存开机顺序' }).hasAttribute('disabled')).toBe(true);
-  expect((within(orderSection).getByLabelText('chatbot 开机自启') as HTMLInputElement).disabled).toBe(true);
-  expect(within(orderSection).getAllByRole('button', { name: '下移' })[0].hasAttribute('disabled')).toBe(true);
-
-  const dangerSection = screen.getByRole('region', { name: '删除实例' });
-  expect(within(dangerSection).getByText('仅本机可改')).toBeTruthy();
-  expect(within(dangerSection).getByRole('button', { name: '删除实例' }).hasAttribute('disabled')).toBe(true);
-
-  // Expand advanced config to inspect field-level remote restrictions.
+  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
+  expect(screen.queryByText(/仅本机可改|仅限本机/)).toBeNull();
+  expect(within(orderSection).getByRole('button', { name: '保存开机顺序' }).hasAttribute('disabled')).toBe(false);
+  expect((within(orderSection).getByLabelText('chatbot 开机自启') as HTMLInputElement).disabled).toBe(false);
+  expect(within(orderSection).getAllByRole('button', { name: '下移' })[0].hasAttribute('disabled')).toBe(false);
+  expect(screen.getByRole('button', { name: '删除实例' }).hasAttribute('disabled')).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
-
-  expect((screen.getByLabelText(/模型路径/) as HTMLInputElement).disabled).toBe(true);
-  expect((screen.getByLabelText(/监听地址/) as HTMLInputElement).disabled).toBe(true);
-  expect((screen.getByLabelText(/工作目录/) as HTMLInputElement).disabled).toBe(true);
-  expect((screen.getByLabelText('变量名 1') as HTMLInputElement).disabled).toBe(true);
-
-  // Remote-editable --ctx-size remains enabled; non-remote --log-file and unknown --mystery-flag are disabled.
-  expect((screen.getByLabelText('--ctx-size 参数值') as HTMLInputElement).disabled).toBe(false);
-  expect((screen.getByLabelText('--log-file 参数值') as HTMLInputElement).disabled).toBe(true);
-  expect((screen.getByLabelText('--mystery-flag 参数值') as HTMLInputElement).disabled).toBe(true);
-  expect(screen.getAllByText('工具不了解该参数含义，仅本机可改').length).toBeGreaterThan(0);
-
-  // Addable select in remote mode only offers remote_editable flags (no --log-file, no --port, no --mystery-flag).
-  const flagOptions = [...(screen.getByLabelText('参数名') as HTMLSelectElement).options].map(o => o.value);
-  expect(flagOptions).toContain('--ctx-size');
-  expect(flagOptions).toContain('-ot');
-  expect(flagOptions).not.toContain('--log-file');
-  expect(flagOptions).not.toContain('--port');
-  expect(flagOptions).not.toContain('--mystery-flag');
+  for (const label of [/模型路径/, /监听地址/, /工作目录/, '变量名 1', '--ctx-size 参数值', '--log-file 参数值', '--mystery-flag 参数值']) {
+    expect((screen.getByLabelText(label) as HTMLInputElement).disabled).toBe(false);
+  }
+  fireEvent.input(screen.getByLabelText('--log-file 参数值'), { target: { value: '/tmp/changed.log' } });
+  const select = screen.getByLabelText('参数名') as HTMLSelectElement;
+  const flags = () => [...select.options].map(o => o.value);
+  expect(flags()).toEqual(['', '--ctx-size']);
+  fireEvent.click(screen.getByRole('button', { name: '展开其他已知参数（7）' }));
+  expect(flags()).toEqual(expect.arrayContaining(['-ot', '--log-file']));
+  expect(flags()).not.toContain('--port');
+  expect(flags()).not.toContain('--mystery-flag');
+  fireEvent.click(screen.getByRole('button', { name: '展开未知参数（2）' }));
+  expect(flags()).toContain('--mystery-flag');
+  fireEvent.click(screen.getByRole('button', { name: '收起未知参数（2）' }));
+  fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'CUSTOM DIR' } });
+  expect(flags()).toEqual(['', '--extra']);
+  fireEvent.change(select, { target: { value: '--extra' } });
+  expect(screen.getByText('Read a custom directory')).toBeTruthy();
+  fireEvent.input(screen.getByLabelText('参数值'), { target: { value: '/models/new' } });
+  fireEvent.click(screen.getByRole('button', { name: '添加参数' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await screen.findByText('配置已保存并生成新修订');
+  const saved = requests.find(r => r.method === 'PUT')?.body as { config: { Args: unknown[] } };
+  expect(saved.config.Args).toEqual(expect.arrayContaining([
+    { flag: '--log-file', value: '/tmp/changed.log' }, { flag: '--extra', value: '/models/new' },
+  ]));
 });
 
 it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and supports abandon and force_overwrite', async () => {
@@ -613,6 +655,15 @@ it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and s
   expect(rbReq?.body).toEqual({ revision_id: 'rev-1' });
 });
 
+it('keeps the server conflict message and asks for a fresh configuration before reordering', async () => {
+  handlers['PUT /api/instances/autostart-order'] = () => ({
+    status: 409, body: { code: 'revision_conflict', error: 'writer 的配置已被修改' },
+  });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  fireEvent.click(await screen.findByRole('button', { name: '保存开机顺序' }));
+  expect((await screen.findByRole('alert')).textContent).toMatch(/writer 的配置已被修改.*刷新页面.*最新配置.*调整顺序/);
+});
+
 it('updates autostart order and requires double confirmation with data-preservation notice before deleting', async () => {
   handlers['PUT /api/instances/autostart-order'] = () => ({ ok: true });
   handlers['DELETE /api/instances/inst-1'] = () => ({ ok: true });
@@ -631,8 +682,8 @@ it('updates autostart order and requires double confirmation with data-preservat
   const orderReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/autostart-order');
   expect(orderReq?.body).toEqual({
     items: [
-      { InstanceID: 'inst-2', Autostart: false, StartOrder: 1 },
-      { InstanceID: 'inst-1', Autostart: true, StartOrder: 2 },
+      { InstanceID: 'inst-2', BaseRevisionID: 'rev-writer', Autostart: false, StartOrder: 1 },
+      { InstanceID: 'inst-1', BaseRevisionID: 'rev-2', Autostart: true, StartOrder: 2 },
     ],
   });
 
@@ -644,4 +695,23 @@ it('updates autostart order and requires double confirmation with data-preservat
   fireEvent.click(within(delDialog).getByRole('button', { name: '确认删除' }));
   await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/'));
   expect(requests.some(r => r.method === 'DELETE' && r.path === '/api/instances/inst-1')).toBe(true);
+});
+
+it('shows editable known flags first and replaces obsolete descriptions in legacy framework records', async () => {
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework,
+    unknown_flags: [{ flag: '--mystery-flag', description: '工具不了解此参数的含义，禁止远程修改' }],
+  }] });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  fireEvent.click(await screen.findByRole('button', { name: '高级配置' }));
+  const select = screen.getByLabelText('参数名') as HTMLSelectElement;
+  const flags = () => [...select.options].map(o => o.value);
+  expect(flags()).toEqual(expect.arrayContaining(['--ctx-size', '--log-file']));
+  expect(flags()).not.toContain('--port');
+  expect(flags()).not.toContain('--mystery-flag');
+  expect(screen.getByText(/刷新探测.*更新参数分类/)).toBeTruthy();
+  expect(screen.getByText('暂未获取参数说明，请点击刷新探测获取')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '展开未知参数（1）' }));
+  expect(flags()).toContain('--mystery-flag');
+  fireEvent.change(select, { target: { value: '--mystery-flag' } });
+  expect(screen.queryByText(/禁止远程修改/)).toBeNull();
 });

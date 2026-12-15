@@ -96,7 +96,7 @@ export interface SaveConfig {
   force_overwrite?: boolean;
   base_revision_id?: string;
 }
-export interface AutostartOrderItem { InstanceID: string; Autostart: boolean; StartOrder: number }
+export interface AutostartOrderItem { InstanceID: string; BaseRevisionID: string; Autostart: boolean; StartOrder: number }
 
 export type TimeRange = '15m' | '1h' | '24h' | '7d' | '30d';
 export interface TelemetryRequest {
@@ -224,6 +224,7 @@ export interface ParamDef {
   min: number | null;
   max: number | null;
   repeatable: boolean;
+  common?: boolean;
   protected: boolean;
   remote_editable: boolean;
   conflicts: string[] | null;
@@ -235,6 +236,7 @@ export interface FrameworkVersion {
   id: string;
   framework: string;
   binary_path: string;
+  real_path?: string;
   lib_paths: string[] | null;
   binary_digest: string;
   version: string;
@@ -251,6 +253,61 @@ export interface RefreshDiff {
   added_flags: string[] | null;
   removed_flags: string[] | null;
   affected_instances: string[] | null;
+}
+
+export interface FrameworkDir { dir: string; default_dir: string; is_custom: boolean }
+export interface CompanionAsset {
+  id: number;
+  name: string;
+  size: number;
+  digest: string;
+  has_digest: boolean;
+}
+export interface ReleaseAsset extends CompanionAsset {
+  backend: string;
+  recommended: boolean;
+  recommend_reason: string;
+  companion_asset: CompanionAsset | null;
+  total_size: number;
+  installable: boolean;
+  unavailable_reason: string;
+}
+export interface FrameworkRelease {
+  tag: string;
+  name: string;
+  prerelease: boolean;
+  published_at: string;
+  html_url: string;
+  assets: ReleaseAsset[];
+}
+export interface DownloadJob {
+  id: string;
+  tag: string;
+  asset_id: number;
+  asset_name: string;
+  companion_asset_name: string;
+  target_dir: string;
+  state: 'queued' | 'downloading' | 'verifying' | 'extracting' | 'registering' | 'done' | 'failed' | 'cancelled';
+  stage_detail: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  main_sha256_ok: boolean;
+  companion_sha256_ok: boolean;
+  framework_version_id: string;
+  error: string;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+export interface DiscoveredFramework {
+  binary_path: string;
+  real_path: string;
+  sources: ('framework_dir' | 'path' | 'common_dir' | 'running')[];
+  lib_paths: string[] | null;
+  registered: boolean;
+  registered_id: string;
+  registered_version: string;
+  running_pids: number[] | null;
 }
 
 export interface DiscoveredService {

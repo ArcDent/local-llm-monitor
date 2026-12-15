@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { canAnimateInBrowser } from './motion';
 
 const CLOSE_MS = 160;
@@ -11,32 +11,58 @@ interface Props {
   children: ComponentChildren;
 }
 
-/**
- * Animated modal shell: renders backdrop blur + pop-in on open, plays a 140ms retract fade-out
- * in real browsers while removing dialog semantics immediately, and unmounts synchronously in jsdom
- * or reduced-motion environments.
- */
 export function ModalFrame({ open, label, className = '', children }: Props) {
   const [rendered, setRendered] = useState(open);
-  const [closing, setClosing] = useState(false);
   const snapshot = useRef<ComponentChildren>(children);
-  const labelRef = useRef(label);
   const backdropRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  if (open) {
-    snapshot.current = children;
-    labelRef.current = label;
-  }
+  if (open) snapshot.current = children;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    const previousFocus = document.activeElement;
+    // Each confirmation puts cancel or abandon first. Never trigger a primary or destructive action on Escape.
+    const cancel = () => dialog.querySelector<HTMLButtonElement>('.modal-actions > button:first-child:not(.primary, .danger, :disabled)');
+    const focusable = () => [...dialog.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]')]
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled, input[type="hidden"]') && !el.closest('[hidden], [inert]'));
+    const focusInside = () => (cancel() ?? focusable()[0] ?? dialog).focus();
+    const guardFocus = (e: FocusEvent) => {
+      if (!dialog.contains(e.target as Node)) focusInside();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancel()?.click();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        const items = focusable();
+        const index = items.findIndex(el => el === document.activeElement);
+        const next = e.shiftKey ? items[index - 1] ?? items.at(-1) : items[index + 1] ?? items[0];
+        (next ?? dialog).focus();
+      }
+    };
+    focusInside();
+    document.addEventListener('focusin', guardFocus);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('focusin', guardFocus);
+      document.removeEventListener('keydown', onKeyDown, true);
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected && !previousFocus.matches(':disabled')) {
+        previousFocus.focus();
+      }
+    };
+  }, [open]);
+
+  useLayoutEffect(() => {
     if (open) {
-      setClosing(false);
       setRendered(true);
       return;
     }
     if (!rendered) return;
     if (!canAnimateInBrowser(backdropRef.current)) {
-      setClosing(false);
       setRendered(false);
       return;
     }
@@ -47,27 +73,30 @@ export function ModalFrame({ open, label, className = '', children }: Props) {
     ) {
       document.activeElement.blur();
     }
-    setClosing(true);
-    const timer = window.setTimeout(() => {
-      setClosing(false);
-      setRendered(false);
-    }, CLOSE_MS);
+    const timer = window.setTimeout(() => setRendered(false), CLOSE_MS);
     return () => window.clearTimeout(timer);
   }, [open, rendered]);
 
   if (!open && !rendered) return null;
 
-  const isClosing = !open && closing;
   return <div
-    ref={backdropRef}
-    class={`modal-backdrop${isClosing ? ' is-closing' : ''}`}
-    aria-hidden={isClosing ? 'true' : undefined}
+    ref={el => {
+      backdropRef.current = el;
+      if (!el) return;
+      el.toggleAttribute('inert', !open);
+      el.inert = !open;
+    }}
+    class={`modal-backdrop${open ? '' : ' is-closing'}`}
+    aria-hidden={open ? undefined : 'true'}
+    onClickCapture={e => { if (!open) { e.preventDefault(); e.stopPropagation(); } }}
   >
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       class={`modal ${className}`.trim()}
-      role={isClosing ? undefined : 'dialog'}
-      aria-modal={isClosing ? undefined : 'true'}
-      aria-label={isClosing ? undefined : (open ? label : labelRef.current)}
+      role={open ? 'dialog' : undefined}
+      aria-modal={open ? 'true' : undefined}
+      aria-label={open ? label : undefined}
     >
       {open ? children : snapshot.current}
     </div>

@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact';
-import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
+import { useLayoutEffect, useRef } from 'preact/hooks';
 import { canAnimateInBrowser } from './motion';
 
 /**
@@ -13,7 +13,6 @@ export function useSlidingGlider(
   activeSelector: string,
   activeKey: string | null,
 ) {
-  const readyArmed = useRef(false);
   const rafId = useRef(0);
 
   const sync = () => {
@@ -31,8 +30,7 @@ export function useSlidingGlider(
     glider.style.setProperty('--glider-h', `${target.offsetHeight}px`);
     track.classList.add('has-glider');
 
-    if (!readyArmed.current) {
-      readyArmed.current = true;
+    if (!rafId.current && !glider.classList.contains('is-ready')) {
       if (canAnimateInBrowser(track)) {
         rafId.current = window.requestAnimationFrame(() => {
           rafId.current = 0;
@@ -46,14 +44,14 @@ export function useSlidingGlider(
 
   useLayoutEffect(sync, [activeKey, activeSelector]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const track = trackRef.current;
-    if (!track || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(sync);
-    observer.observe(track);
+    if (!track) return;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
+    observer?.observe(track);
     window.addEventListener('resize', sync);
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       window.removeEventListener('resize', sync);
       if (rafId.current) {
         window.cancelAnimationFrame(rafId.current);

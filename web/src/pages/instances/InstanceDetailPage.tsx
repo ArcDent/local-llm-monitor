@@ -1,7 +1,7 @@
+import { useSignal } from '@preact/signals';
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { ApiFailure, FrameworkVersion, InstanceConfig, InstanceDetail, InstanceInfo, Rollback } from '../../api/types';
-import { session } from '../../auth/session';
 import { t } from '../../i18n';
 import { ArgsEditor } from './ArgsEditor';
 import { AutostartOrderCard } from './AutostartOrderCard';
@@ -31,10 +31,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const [error, setError] = useState('');
   const [revisionConflict, setRevisionConflict] = useState(false);
   const [notice, setNotice] = useState('');
-  const [manualEdit, setManualEdit] = useState<{ detail: ApiFailure; pending: PendingWrite } | null>(null);
+  const manualEdit = useSignal<{ detail: ApiFailure; pending: PendingWrite } | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
-
-  const isRemote = session.value?.scope === 'remote';
 
   const loadAll = useCallback(async (preserveError = false) => {
     setLoading(true);
@@ -106,19 +104,19 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
         ...(summary ? { summary } : {}),
         ...(forceOverwrite ? { force_overwrite: true } : {}),
       });
-      setManualEdit(null);
+      manualEdit.value = null;
       setNotice(t('saveConfigSuccess'));
       await loadAll();
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
-        setManualEdit({ detail: err.detail, pending: { kind: 'save', config, summary } });
+        manualEdit.value = { detail: err.detail, pending: { kind: 'save', config, summary } };
       } else if (err instanceof ApiError && err.status === 409 && err.code === 'revision_conflict') {
-        setManualEdit(null);
+        manualEdit.value = null;
         setRevisionConflict(true);
         setError(err.message || t('revisionConflictError'));
       } else {
-        setManualEdit(null);
+        manualEdit.value = null;
         setError(err instanceof ApiError ? err.message : t('requestFailed'));
       }
       return false;
@@ -135,14 +133,14 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     try {
       const payload: Rollback = forceOverwrite ? { ...body, force_overwrite: true } : body;
       await api.rollback(instanceId, payload);
-      setManualEdit(null);
+      manualEdit.value = null;
       setNotice('last_healthy' in body ? t('rollbackLastHealthyDone') : t('rollbackSavedRestartHint'));
       await loadAll();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
-        setManualEdit({ detail: err.detail, pending: { kind: 'rollback', body } });
+        manualEdit.value = { detail: err.detail, pending: { kind: 'rollback', body } };
       } else {
-        setManualEdit(null);
+        manualEdit.value = null;
         setError(err instanceof ApiError ? err.message : t('requestFailed'));
       }
     } finally {
@@ -151,8 +149,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   }
 
   async function handleOverwriteConfirm() {
-    if (!manualEdit) return;
-    const { pending } = manualEdit;
+    if (!manualEdit.value || busy) return;
+    const { pending } = manualEdit.value;
     if (pending.kind === 'save') {
       await executeSave(pending.config, pending.summary, true);
     } else {
@@ -161,7 +159,6 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   }
 
   async function handleConfirmDelete() {
-    if (isRemote) return;
     setBusy(true);
     setError('');
     setRevisionConflict(false);
@@ -308,7 +305,6 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     <ArgsEditor
       config={cfg}
       framework={fw}
-      isRemote={isRemote}
       busy={busy}
       onSave={(nextConfig, summaryText) => executeSave(nextConfig, summaryText, false)}
     />
@@ -365,7 +361,6 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     <AutostartOrderCard
       currentInstanceId={instance.ID}
       instances={allInstances}
-      isRemote={isRemote}
       onSaved={() => loadAll()}
     />
 
@@ -373,9 +368,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       <div class="section-head">
         <div class="row">
           <h2>{t('dangerZoneTitle')}</h2>
-          {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
         </div>
-        <button type="button" class="btn danger" disabled={busy || isRemote} onClick={() => setDeleteOpen(true)}>
+        <button type="button" class="btn danger" disabled={busy} onClick={() => setDeleteOpen(true)}>
           {t('deleteInstance')}
         </button>
       </div>
@@ -383,10 +377,10 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     </section>
 
     <ManualEditModal
-      detail={manualEdit?.detail ?? null}
+      detail={manualEdit.value?.detail ?? null}
       busy={busy}
       onOverwrite={() => void handleOverwriteConfirm()}
-      onAbandon={() => setManualEdit(null)}
+      onAbandon={() => { manualEdit.value = null; }}
     />
 
     {deleteOpen && <div class="modal-backdrop">

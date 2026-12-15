@@ -20,6 +20,11 @@ function clearSession() {
   session.value = null;
 }
 
+function networkError(err: unknown) {
+  const detail = err instanceof Error && err.message ? `：${err.message}` : '';
+  return new ApiError(0, { code: 'network_error', error: t('networkError') + detail });
+}
+
 async function send<T>(path: string, method: string, body?: unknown, csrf?: string): Promise<T> {
   const token = bearer;
   const headers = new Headers();
@@ -29,15 +34,35 @@ async function send<T>(path: string, method: string, body?: unknown, csrf?: stri
   }
   if (csrf) headers.set('X-CSRF-Token', csrf);
   if (body !== undefined) headers.set('Content-Type', 'application/json');
-  const res = await fetch(`/api/${path}`, {
-    method, headers, body: JSON.stringify(body), credentials: 'omit', mode: 'same-origin', redirect: 'error',
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/${path}`, {
+      method, headers, body: JSON.stringify(body), credentials: 'omit', mode: 'same-origin', redirect: 'error',
+    });
+  } catch (err) {
+    throw networkError(err);
+  }
   if (token === bearer) {
     if (res.status === 401) clearSession();
     else if (csrf) csrfToken = res.headers.get('X-Next-CSRF-Token');
   }
-  if (!res.ok) throw new ApiError(res.status, await res.json());
-  return res.json();
+  if (!res.ok) {
+    const fallback = res.clone();
+    let failure: ApiFailure;
+    try {
+      failure = await res.json();
+    } catch {
+      const text = (await fallback.text().catch(() => '')).trim().slice(0, 180);
+      failure = { code: 'http_error', error: `HTTP ${res.status} ${text || res.statusText}`.trim() };
+    }
+    throw new ApiError(res.status, failure);
+  }
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err instanceof TypeError) throw networkError(err);
+    throw new ApiError(res.status, { code: 'http_error', error: `HTTP ${res.status} ${t('invalidResponse')}` });
+  }
 }
 
 function accept({ scope, expires_at, csrf_token }: AuthInfo) {

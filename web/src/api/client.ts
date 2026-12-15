@@ -12,8 +12,17 @@ export const api = {
   frameworks: () => get<{ frameworks: T.FrameworkVersion[] | null }>('frameworks'),
   registerFramework: (binary_path: string, lib_paths: string[] = []) =>
     write<T.FrameworkVersion>('frameworks', 'POST', { binary_path, lib_paths }),
-  refreshFramework: (key: string) => write<T.RefreshDiff>(`frameworks/${id(key)}/refresh`),
+  refreshFramework: (key: string, force = true) => write<T.RefreshDiff>(`frameworks/${id(key)}/refresh${force ? '?force=1' : ''}`),
   deleteFramework: (key: string) => write<T.OK>(`frameworks/${id(key)}`, 'DELETE'),
+
+  frameworkDir: () => get<T.FrameworkDir>('frameworks/dir'),
+  setFrameworkDir: (dir: string) => write<T.FrameworkDir>('frameworks/dir', 'PUT', { dir }),
+  frameworkReleases: (refresh = false) => get<{ cached: boolean; fetched_at: number; releases: T.FrameworkRelease[] }>(
+    `frameworks/releases${refresh ? '?refresh=1' : ''}`),
+  downloadFramework: (tag: string, asset_id: number) => write<T.DownloadJob>('frameworks/downloads', 'POST', { tag, asset_id }),
+  frameworkDownloads: () => get<{ jobs: T.DownloadJob[] }>('frameworks/downloads'),
+  cancelFrameworkDownload: (key: string) => write<T.DownloadJob>(`frameworks/downloads/${id(key)}`, 'DELETE'),
+  discoverFrameworks: () => get<{ truncated: boolean; candidates: T.DiscoveredFramework[] }>('frameworks/discover'),
 
   instance: (key: string) => get<T.InstanceDetail>(instance(key)),
   revisions: (key: string) => get<T.Revisions>(`${instance(key)}/revisions`),
@@ -38,6 +47,8 @@ export const api = {
   range: (range: T.TimeRange, maxPoints = 1000) =>
     get<T.RangeResponse>(`telemetry/range?range=${range}&max_points=${maxPoints}`),
   breakdown: () => get<T.ResourceBreakdown>('telemetry/breakdown'),
+  dashboardCharts: () => get<{ hidden: string[] }>('settings/dashboard-charts'),
+  setDashboardCharts: (hidden: string[]) => write<{ hidden: string[] }>('settings/dashboard-charts', 'PUT', { hidden }),
   remote: () => get<T.RemoteStatus>('settings/remote'),
   setRemote: (body: T.RemoteConfig) => write<T.RemoteStatus>('settings/remote', 'POST', body),
   resetToken,
