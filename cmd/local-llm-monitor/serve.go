@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -74,7 +75,14 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 		return errors.New("未完成的切换任务恢复失败，请检查本机服务状态")
 	}
 	probe := hostprobe.NewProber(hostprobe.Config{})
-	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw})
+	dirs := &framework.FrameworkDirManager{Store: db, Paths: p}
+	downloader := &framework.Downloader{Dirs: dirs, Registry: sw.Registry, Host: probe}
+	if err = downloader.RecoverOnStart(parent); err != nil {
+		return fmt.Errorf("恢复数据库中的下载任务失败：%w", err)
+	}
+	defer downloader.Close()
+	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
+		FrameworksDir: dirs, Downloader: downloader, Discoverer: framework.NewDiscoverer(dirs, sw.Registry)})
 	if err = api.Start(parent, port); err != nil {
 		return err
 	}

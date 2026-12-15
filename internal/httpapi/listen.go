@@ -158,7 +158,11 @@ func bindTCP(addr, dev string) (net.Listener, error) {
 			return err
 		}
 	}
-	l, err := lc.Listen(context.Background(), "tcp", addr)
+	network := "tcp"
+	if ap, err := netip.ParseAddrPort(addr); err == nil && ap.Addr().Is4() {
+		network = "tcp4"
+	}
+	l, err := lc.Listen(context.Background(), network, addr)
 	if err != nil || dev == "" {
 		return l, err
 	}
@@ -168,6 +172,10 @@ func bindTCP(addr, dev string) (net.Listener, error) {
 type DualListener struct {
 	mu            sync.Mutex
 	local, remote *http.Server
+	remoteLn      net.Listener
+	remoteCfg     RemoteConfig
+	remoteHandler http.Handler
+	draining      map[*http.Server]bool
 	timer         *time.Timer
 	status        string
 	retry         time.Duration
@@ -185,7 +193,20 @@ func (d *DualListener) Status() string {
 }
 
 func serve(l net.Listener, h http.Handler) *http.Server {
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	s := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	streams, stop := context.WithCancel(context.Background())
+	s.RegisterOnShutdown(stop)
+	s.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 切换监听时只通知旧实时推送退出，普通请求仍可写完响应。
+		if r.URL.Path == "/api/events" {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stopWatching := context.AfterFunc(streams, cancel)
+			defer stopWatching()
+			r = r.WithContext(ctx)
+		}
+		h.ServeHTTP(w, r)
+	})
 	go s.Serve(l)
 	return s
 }
@@ -207,68 +228,136 @@ func (d *DualListener) Start(port int, h http.Handler) error {
 	return nil
 }
 
-func (d *DualListener) stopRemote() {
+func (d *DualListener) stopRetry() {
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
 	}
-	if d.remote != nil {
-		d.remote.Close()
-		d.remote = nil
-	}
-	d.status = "disabled"
 }
 
 func (d *DualListener) Close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.stopRemote()
+	d.stopRetry()
+	if d.remote != nil {
+		d.remoteLn.Close()
+		d.remote.Close()
+		d.remote, d.remoteLn, d.remoteHandler = nil, nil, nil
+	}
+	for srv := range d.draining {
+		srv.Close()
+	}
 	if d.local != nil {
 		d.local.Close()
 		d.local = nil
 	}
+	d.status = "disabled"
 }
 
 func (d *DualListener) SetRemote(cfg RemoteConfig, h http.Handler) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.local == nil {
+		d.mu.Unlock()
 		return net.ErrClosed
 	}
-	d.stopRemote()
+	old, ln := d.remote, d.remoteLn
+	var err error
 	if !cfg.Enabled {
-		return nil
+		d.stopRetry()
+		d.remote, d.remoteLn, d.remoteHandler = nil, nil, nil
+		d.status = "disabled"
+	} else {
+		err = d.startRemote(cfg, h, d.retry)
 	}
-	return d.startRemote(cfg, h, d.retry)
+	if old == nil || old == d.remote {
+		d.mu.Unlock()
+		return err
+	}
+	ln.Close()
+	old.SetKeepAlivesEnabled(false)
+	if d.draining == nil {
+		d.draining = make(map[*http.Server]bool)
+	}
+	d.draining[old] = true
+	d.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if old.Shutdown(ctx) != nil {
+			old.Close()
+		}
+		d.mu.Lock()
+		delete(d.draining, old)
+		d.mu.Unlock()
+	}()
+	return err
+}
+
+func listenOverlaps(oldAddr, newAddr string) bool {
+	oldHost, oldPort, err := net.SplitHostPort(oldAddr)
+	newHost, newPort, newErr := net.SplitHostPort(newAddr)
+	if err != nil || newErr != nil || oldPort != newPort {
+		return false
+	}
+	if oldHost == "" || newHost == "" {
+		return true
+	}
+	a, err := netip.ParseAddr(oldHost)
+	b, newErr := netip.ParseAddr(newHost)
+	if err != nil || newErr != nil {
+		return false
+	}
+	a, b = a.Unmap(), b.Unmap()
+	// 同端口涉及通配地址时先释放旧监听，不依赖本机的双栈设置。
+	return a == b || a.IsUnspecified() || b.IsUnspecified()
 }
 
 func (d *DualListener) startRemote(cfg RemoteConfig, h http.Handler, delay time.Duration) error {
 	dev, tc, err := boundary(cfg, d.lookup)
-	var l net.Listener
 	if err == nil {
+		cfg.Listen = netip.MustParseAddrPort(cfg.Listen).String()
+		overlap := d.remote != nil && listenOverlaps(d.remoteCfg.Listen, cfg.Listen)
+		if overlap {
+			d.remoteLn.Close()
+		}
+		var l net.Listener
 		l, err = d.bind(cfg.Listen, dev)
+		if err == nil {
+			d.stopRetry()
+			if tc != nil {
+				l = tls.NewListener(l, tc)
+			}
+			d.remote, d.remoteLn, d.remoteCfg, d.remoteHandler = serve(l, h), l, cfg, h
+			d.status = "listening"
+			return nil
+		}
+		if overlap {
+			d.remote, d.remoteLn = nil, nil
+			// 旧端口已经释放，按旧配置重新校验加密边界后再绑定。
+			restoreErr := d.startRemote(d.remoteCfg, d.remoteHandler, d.retry)
+			return errors.Join(err, restoreErr)
+		}
+	}
+	if d.remote != nil {
+		return err
 	}
 	if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.ENODEV) {
+		d.stopRetry()
 		d.status = "waiting_for_address"
 		var timer *time.Timer
 		timer = time.AfterFunc(delay, func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if d.timer == timer {
+				d.timer = nil
 				d.startRemote(cfg, h, min(delay*2, time.Minute))
 			}
 		})
 		d.timer = timer
 		return nil
 	}
-	if err != nil {
+	if d.timer == nil {
 		d.status = "error"
-		return err
 	}
-	if tc != nil {
-		l = tls.NewListener(l, tc)
-	}
-	d.remote = serve(l, h)
-	d.status = "listening"
-	return nil
+	return err
 }

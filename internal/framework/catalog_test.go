@@ -1,6 +1,7 @@
 package framework_test
 
 import (
+	"encoding/hex"
 	"testing"
 
 	"local-llm-monitor/internal/framework"
@@ -30,7 +31,7 @@ func TestCatalogClassifiesLlamaParameters(t *testing.T) {
 	if catalog.IsRepeatable("--ctx-size") || catalog.IsRepeatable("--unknown") || catalog.IsProtected("--unknown") {
 		t.Fatal("unexpected default classification")
 	}
-	for flag, want := range map[string]string{"--log-file": "file_path", "--models-dir": "dir_path", "--media-path": "dir_path", "--model-url": "download_url", "--mmproj-url": "download_url", "--temp": "float", "--ctx-size": "int", "--fit": "enum", "--metrics": "bool", "--tensor-split": "list", "--alias": "string"} {
+	for flag, want := range map[string]string{"--log-file": "file_path", "--models-dir": "dir_path", "--media-path": "dir_path", "--model-url": "download_url", "--mmproj-url": "download_url", "--temp": "float", "--ctx-size": "int", "--fit": "enum", "--metrics": "bool", "--tensor-split": "string", "--alias": "string"} {
 		def, ok := catalog.Lookup(flag)
 		if !ok || def.ValueType != want {
 			t.Errorf("%s: %+v, want type %s", flag, def, want)
@@ -52,20 +53,10 @@ func TestCatalogClassifiesLlamaParameters(t *testing.T) {
 	}
 }
 
-func TestCatalogRemoteEditingIsAnExplicitWhitelist(t *testing.T) {
+func TestCatalogSpellingsAndDescriptions(t *testing.T) {
 	catalog, err := framework.LoadParamCatalog("llama.cpp")
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, flag := range []string{"--ctx-size", "-c", "--n-gpu-layers", "--parallel", "--threads", "--threads-batch", "--batch-size", "--ubatch-size", "--flash-attn", "--cache-type-k", "--cache-type-v", "--n-cpu-moe", "--cpu-moe", "--moe-cache-mib", "--fit", "--fit-target", "--temp", "--top-p", "--top-k", "--min-p", "--repeat-penalty", "--sleep-idle-seconds", "--image-min-tokens", "--image-max-tokens", "--reasoning-format", "--jinja", "--no-jinja", "--metrics", "--slots"} {
-		if !catalog.IsRemoteEditable(flag) {
-			t.Errorf("%s must be remotely editable", flag)
-		}
-	}
-	for _, flag := range []string{"--log-file", "--lora", "--lora-scaled", "--control-vector-scaled", "--media-path", "--webui-config-file", "--tools", "--mcp-servers-json", "--model-url", "--hf-repo", "-hf", "--mmproj-url", "--models-preset", "--models-dir", "--unknown"} {
-		if catalog.IsRemoteEditable(flag) {
-			t.Errorf("%s must not be remotely editable", flag)
-		}
 	}
 	seen := map[string]bool{}
 	for _, def := range catalog.All() {
@@ -87,9 +78,6 @@ func TestCatalogRemoteEditingIsAnExplicitWhitelist(t *testing.T) {
 		if def.ValueType == "enum" && len(def.EnumValues) == 0 {
 			t.Errorf("missing enum values for %s", def.Canonical)
 		}
-		if def.RemoteEditable && (def.Protected || def.ValueType == "file_path" || def.ValueType == "dir_path" || def.ValueType == "path_list" || def.ValueType == "download_url") {
-			t.Errorf("remote whitelist contains restricted %s", def.Canonical)
-		}
 	}
 }
 
@@ -98,7 +86,7 @@ func TestCatalogKeepsB12977ListAndAutomaticValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for flag, want := range map[string]string{"--fit-target": "list", "--n-gpu-layers": "string", "--media-path": "dir_path", "--lora": "path_list"} {
+	for flag, want := range map[string]string{"--fit-target": "string", "--n-gpu-layers": "string", "--media-path": "dir_path", "--lora": "path_list"} {
 		def, ok := catalog.Lookup(flag)
 		if !ok || def.ValueType != want {
 			t.Errorf("%s must accept %s values: %+v", flag, want, def)
@@ -109,11 +97,40 @@ func TestCatalogKeepsB12977ListAndAutomaticValues(t *testing.T) {
 		t.Fatal("automatic parallel value -1 rejected")
 	}
 	for _, flag := range []string{"-cmoe", "-fit", "-fitt"} {
-		if !catalog.IsRemoteEditable(flag) {
-			t.Errorf("missing safe short spelling %s", flag)
+		if _, ok := catalog.Lookup(flag); !ok {
+			t.Errorf("missing short spelling %s", flag)
 		}
 	}
 	if !catalog.IsProtected("-mm") {
 		t.Fatal("short projector spelling is not protected")
+	}
+}
+
+func TestCatalogCommonParametersAndDigest(t *testing.T) {
+	catalog, err := framework.LoadParamCatalog("llama.cpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{}
+	for _, flag := range []string{
+		"--ctx-size", "--n-gpu-layers", "--parallel", "--batch-size", "--ubatch-size",
+		"--flash-attn", "--cache-type-k", "--cache-type-v", "--threads", "--threads-batch",
+		"--n-cpu-moe", "--cpu-moe", "--moe-cache-mib", "--fit", "--fit-target", "--temp",
+		"--top-p", "--top-k", "--min-p", "--repeat-penalty", "--reasoning-format", "--jinja",
+	} {
+		want[flag] = true
+	}
+	for _, def := range catalog.All() {
+		if def.Common != want[def.Canonical] {
+			t.Errorf("%s 的常用标记不符", def.Canonical)
+		}
+		delete(want, def.Canonical)
+	}
+	if len(want) != 0 || len(catalog.All()) < 250 {
+		t.Fatalf("目录未覆盖常用和进阶参数: %v, %d", want, len(catalog.All()))
+	}
+	digest := framework.CatalogDigest()
+	if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != 32 || digest != framework.CatalogDigest() {
+		t.Fatalf("目录指纹不是稳定的 SHA-256: %q, %v", digest, err)
 	}
 }

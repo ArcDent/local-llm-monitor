@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,11 @@ import (
 
 //go:embed llamacpp_params.json
 var llamaParams []byte
+
+// CatalogDigest 同时标识内置参数说明和帮助解析规则。
+func CatalogDigest() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(llamaParams)+"\x00"+helpParserVersion)))
+}
 
 type ParamDef struct {
 	Canonical      string   `json:"canonical"`
@@ -18,6 +24,7 @@ type ParamDef struct {
 	Min            *float64 `json:"min"`
 	Max            *float64 `json:"max"`
 	Repeatable     bool     `json:"repeatable"`
+	Common         bool     `json:"common"`
 	Protected      bool     `json:"protected"`
 	RemoteEditable bool     `json:"remote_editable"`
 	Conflicts      []string `json:"conflicts"`

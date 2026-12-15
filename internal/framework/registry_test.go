@@ -300,6 +300,19 @@ func TestRefreshCompanionAndRecovery(t *testing.T) {
 	}
 }
 
+func waitForProbe(t *testing.T, marker string) {
+	t.Helper()
+	for deadline := time.Now().Add(4 * time.Second); ; {
+		if _, err := os.Stat(marker); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("探测未开始", marker)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestSlowRefreshCannotOverwriteNewerProbe(t *testing.T) {
 	ctx := t.Context()
 	r, _ := openRegistry(t)
@@ -316,15 +329,7 @@ fi
 `+scriptOutput("2", "--slow"))
 	done := make(chan error, 1)
 	go func() { _, e := r.RefreshIfChanged(ctx, initial.ID); done <- e }()
-	for deadline := time.Now().Add(4 * time.Second); ; {
-		if _, err = os.Stat(path + ".waiting"); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("旧探测未开始")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForProbe(t, path+".waiting")
 	next := writeBinary(t, filepath.Join(dir, "new"), scriptOutput("3", "--latest"))
 	if err = os.Rename(next, path); err != nil {
 		t.Fatal(err)
@@ -342,5 +347,265 @@ fi
 	got, err := r.Get(ctx, initial.ID)
 	if err != nil || got.Version != "b3" || got.BinaryDigest != fresh.Version.BinaryDigest {
 		t.Fatal(got, err)
+	}
+}
+
+func TestOldFailureCannotDisplaceNewProbe(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	dir := t.TempDir()
+	path := writeBinary(t, filepath.Join(dir, "llama-server"), scriptOutput("1", "--old"))
+	v, err := r.Register(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addInstance(t, db, v.ID, "affected", `[{"flag":"--old"}]`, "", nil)
+	writeBinary(t, path, `touch "$0.old"
+while [ ! -f "$0.fail" ]; do sleep 0.01; done
+exit 1`)
+	old := make(chan error, 1)
+	go func() { _, err := r.Refresh(ctx, v.ID, true); old <- err }()
+	waitForProbe(t, path+".old")
+	next := writeBinary(t, filepath.Join(dir, "new"), `if [ "$1" = "--help" ]; then
+  touch "$0.new"
+  while [ ! -f "$0.finish" ]; do sleep 0.01; done
+fi
+`+scriptOutput("3", "--latest"))
+	if err = os.Rename(next, path); err != nil {
+		t.Fatal(err)
+	}
+	fresh := make(chan error, 1)
+	go func() { _, err := r.Refresh(ctx, v.ID, true); fresh <- err }()
+	waitForProbe(t, path+".new")
+	if err = os.WriteFile(path+".fail", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-old; err == nil {
+		t.Fatal("旧程序失败却报告成功")
+	}
+	if current, err := r.Get(ctx, v.ID); err != nil || current.UpdatedAt != v.UpdatedAt || current.ProbeStatus != "ready" {
+		t.Error("旧程序探测失败覆盖了登记", current, err)
+	}
+	// 模拟先前通过摘要复核的失败写入在新探测期间才提交。
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_versions SET probe_status='failed',probe_error='old',updated_at=updated_at+1 WHERE id=?`, v.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".finish", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-fresh; err != nil {
+		t.Fatal(err)
+	}
+	current, err := r.Get(ctx, v.ID)
+	if err != nil || current.ProbeStatus != "ready" || current.Version != "b3" || current.ProbeError != "" {
+		t.Fatal(current, err)
+	}
+	var reason string
+	if err := db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='affected'`).Scan(&reason); err != nil || !strings.Contains(reason, "--old") {
+		t.Fatal("重试未更新受影响实例", reason, err)
+	}
+}
+
+func TestRefreshReprobesCatalogChangesAndForcedRefresh(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	dir := t.TempDir()
+	path := writeBinary(t, filepath.Join(dir, "llama-server"), "echo probe >> \"$0.calls\"\n"+scriptOutput("12977", "--ctx-size N    context\n--future N    actual help\n"))
+	v, err := r.Register(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "framework_catalog_digest:" + v.ID
+	if got, err := db.GetSetting(ctx, key); err != nil || got != framework.CatalogDigest() {
+		t.Fatalf("登记时未保存参数目录指纹: %s, %v", got, err)
+	}
+	for _, test := range []struct {
+		name         string
+		fingerprint  string
+		force, stale bool
+	}{
+		{name: "missing fingerprint", stale: true},
+		{name: "old catalog", fingerprint: "old", stale: true},
+		{name: "matching catalog", fingerprint: framework.CatalogDigest()},
+		{name: "forced stale result", fingerprint: framework.CatalogDigest(), force: true, stale: true},
+		{name: "forced unchanged result", fingerprint: framework.CatalogDigest(), force: true},
+		{name: "new fingerprint with identical result", fingerprint: "old"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.fingerprint == "" {
+				if err := db.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`DELETE FROM settings WHERE key=?`, key)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := db.SetSetting(ctx, key, test.fingerprint); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.stale {
+				if err := db.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE framework_versions SET capabilities_json='{"--ctx-size":{"canonical":"--ctx-size","common":false,"description":"old context"}}',unknown_flags_json='[{"flag":"--future","description":"old help","remote_editable":false}]' WHERE id=?`, v.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(path + ".calls")
+			if err != nil {
+				t.Fatal(err)
+			}
+			diff, err := r.Refresh(ctx, v.ID, test.force)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path + ".calls")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantProbe := test.force || test.fingerprint != framework.CatalogDigest()
+			if (len(after) > len(before)) != wantProbe || wantProbe && strings.Count(string(after[len(before):]), "probe") != 2 {
+				t.Fatalf("探测调用不符: %q -> %q", before, after)
+			}
+			if len(diff.AddedFlags) != 0 || len(diff.RemovedFlags) != 0 {
+				t.Fatalf("仅说明和常用标记变化不应产生拼写差异: %+v", diff)
+			}
+			if diff.Changed != (test.force || test.stale) || diff.Version.BinaryDigest != v.BinaryDigest || !diff.Version.Capabilities["--ctx-size"].Common || len(diff.Version.UnknownFlags) != 1 || diff.Version.UnknownFlags[0].Description != "actual help" {
+				t.Fatalf("目录刷新结果错误: %+v", diff)
+			}
+			persisted, err := r.Get(ctx, v.ID)
+			if err != nil || !reflect.DeepEqual(persisted, diff.Version) {
+				t.Fatalf("更新后的版本未持久化: %+v, %v", persisted, err)
+			}
+			fingerprint, err := db.GetSetting(ctx, key)
+			if err != nil || fingerprint != framework.CatalogDigest() {
+				t.Fatalf("目录指纹未保存: %q, %v", fingerprint, err)
+			}
+		})
+	}
+}
+
+func TestConcurrentCatalogRefresh(t *testing.T) {
+	t.Run("catalog", func(t *testing.T) { concurrentRefresh(t, false) })
+	t.Run("forced", func(t *testing.T) { concurrentRefresh(t, true) })
+}
+
+func concurrentRefresh(t *testing.T, force bool) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	path := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), "echo probe >> \"$0.calls\"\nsleep 0.03\n"+scriptOutput("12977", "--ctx-size N    context"))
+	v, err := r.Register(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !force {
+		if err = db.SetSetting(ctx, "framework_catalog_digest:"+v.ID, "old"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	var results [2]framework.RefreshDiff
+	for i := range 2 {
+		go func() {
+			<-start
+			diff, err := r.Refresh(ctx, v.ID, force)
+			results[i] = diff
+			if err == nil && (diff.Version.ProbeStatus != "ready" || diff.Version.UpdatedAt <= v.UpdatedAt) {
+				err = errors.New("未返回最新的探测结果")
+			}
+			done <- err
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if !reflect.DeepEqual(results[0], results[1]) || force && !results[0].Changed {
+		t.Error("并发请求没有共享本轮结果", results)
+	}
+	if data, err := os.ReadFile(path + ".calls"); err != nil || strings.Count(string(data), "probe") != 4 {
+		t.Fatalf("首次登记和并发刷新各应调用一次 --version 和 --help：%s %v", data, err)
+	}
+}
+
+func TestRegistryReadsLegacyDescriptionsWithoutPersisting(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	const caps = `{"--ctx-size":{"canonical":"--ctx-size"}}`
+	const unknown = `[{"flag":"--old","description":"工具不了解此参数的含义，禁止远程修改"}]`
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO framework_versions VALUES('id','llama.cpp','b6000','/binary','[]','',?,?,'ready','',0,0)`, caps, unknown)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Get(ctx, "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := r.List(ctx)
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(v, list[0]) || !v.Capabilities["--ctx-size"].Common || v.Capabilities["--ctx-size"].Description == "" || v.UnknownFlags[0].Description != "" {
+		t.Fatal(v, list, err)
+	}
+	var a, b string
+	if err := db.DB().QueryRow(`SELECT capabilities_json,unknown_flags_json FROM framework_versions`).Scan(&a, &b); err != nil || a != caps || b != unknown {
+		t.Fatal("读取时改写了历史登记", err)
+	}
+}
+
+func TestRefreshBlocksRemovedDraftFlag(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	path := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("6000", "--draft-max N    maximum draft\n--draft-min N    minimum draft"))
+	v, err := r.Register(ctx, path, nil)
+	if err != nil || len(v.Capabilities) != 2 {
+		t.Fatal("旧版参数不应被过滤", v, err)
+	}
+	addInstance(t, db, v.ID, "draft", `[{"flag":"--draft-max","value":"4"}]`, "", nil)
+	writeBinary(t, path, scriptOutput("12977", "--draft-max N    REMOVED: use --spec-draft-n-max\n--draft-min N    (REMOVED)"))
+	diff, err := r.Refresh(ctx, v.ID, false)
+	if err != nil || !reflect.DeepEqual(diff.AffectedInstances, []string{"draft"}) || len(diff.RemovedFlags) != 2 {
+		t.Fatal(diff, err)
+	}
+	var reason string
+	if err := db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='draft'`).Scan(&reason); err != nil || !strings.Contains(reason, "--draft-max") {
+		t.Fatal(reason, err)
+	}
+}
+
+func TestRefreshBlocksIncompatibleLogColors(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	legacy := scriptOutput("6000", "--log-colors    enable colors")
+	path := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), legacy)
+	v, err := r.Register(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addInstance(t, db, v.ID, "legacy", `[{"flag":"--log-colors","value":""}]`, "", nil)
+	addInstance(t, db, v.ID, "modern", `[{"flag":"--log-colors","value":"on"}]`, "", nil)
+	for _, tc := range []struct{ body, blocked string }{
+		{scriptOutput("12977", "--log-colors [on|off|auto]    log colors"), "legacy"},
+		{legacy, "modern"},
+	} {
+		writeBinary(t, path, tc.body)
+		diff, err := r.RefreshIfChanged(ctx, v.ID)
+		if err != nil || !reflect.DeepEqual(diff.AffectedInstances, []string{tc.blocked}) || len(diff.RemovedFlags) != 0 {
+			t.Fatal(diff, err)
+		}
+		for _, name := range []string{"legacy", "modern"} {
+			var reason string
+			err = db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id=?`, name).Scan(&reason)
+			if err != nil || strings.Contains(reason, "--log-colors") != (name == tc.blocked) {
+				t.Fatal(name, reason, err)
+			}
+		}
 	}
 }

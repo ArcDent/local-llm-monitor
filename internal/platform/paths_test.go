@@ -15,7 +15,8 @@ func TestResolvePaths(t *testing.T) {
 	get := func(k string) string { return env[k] }
 	want := platform.Paths{
 		ConfigDir: "/home/tester/.config/local-llm-monitor", SecretsDir: "/home/tester/.config/local-llm-monitor/secrets",
-		DataDir: "/home/tester/.local/share/local-llm-monitor", DBPath: "/home/tester/.local/share/local-llm-monitor/monitor.db",
+		FrameworksDir: "/home/tester/.local/share/local-llm-monitor/frameworks",
+		DataDir:       "/home/tester/.local/share/local-llm-monitor", DBPath: "/home/tester/.local/share/local-llm-monitor/monitor.db",
 		RuntimeDir: "/run/user/1000/local-llm-monitor", LockPath: "/run/user/1000/local-llm-monitor/serve.lock",
 		ControlSocketPath: "/run/user/1000/local-llm-monitor/ctl.sock", SystemdUserDir: "/home/tester/.config/systemd/user",
 	}
@@ -25,7 +26,7 @@ func TestResolvePaths(t *testing.T) {
 	}
 	env["XDG_CONFIG_HOME"], env["XDG_DATA_HOME"] = "/config", "/data"
 	got, err = platform.ResolvePathsWithEnv(get, "/home/tester")
-	if err != nil || got.ConfigDir != "/config/local-llm-monitor" || got.DBPath != "/data/local-llm-monitor/monitor.db" || got.SystemdUserDir != "/config/systemd/user" {
+	if err != nil || got.ConfigDir != "/config/local-llm-monitor" || got.DBPath != "/data/local-llm-monitor/monitor.db" || got.FrameworksDir != "/data/local-llm-monitor/frameworks" || got.SystemdUserDir != "/config/systemd/user" {
 		t.Fatalf("XDG paths = %+v, %v", got, err)
 	}
 	if got.LockPath != want.LockPath || got.ControlSocketPath != want.ControlSocketPath {
