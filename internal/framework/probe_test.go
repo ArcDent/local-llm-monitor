@@ -97,7 +97,7 @@ func TestProbeReportsLibraryErrorsAndTimeouts(t *testing.T) {
 }
 
 func TestProbeKeepsPaddedAliasesAndDoesNotInventSupportedSpellings(t *testing.T) {
-	help := "-ngl,  --gpu-layers, --n-gpu-layers N     layers\n--no-jinja                              disable templates\n-future,    --future-option N             unknown\n"
+	help := "-ngl,  --gpu-layers, --n-gpu-layers N     layers\n--no-jinja                              disable templates\n--fim-qwen-1.5b-default                 preset\n-future,    --future-option N             unknown\n"
 	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", help))
 	result, err := framework.ProbeBinary(context.Background(), binary, nil, 0)
 	if err != nil {
@@ -110,12 +110,95 @@ func TestProbeKeepsPaddedAliasesAndDoesNotInventSupportedSpellings(t *testing.T)
 	if !reflect.DeepEqual(unknown, []string{"--future-option", "-future"}) {
 		t.Fatalf("padded aliases lost: %v", unknown)
 	}
-	for _, flag := range []string{"-ngl", "--gpu-layers", "--n-gpu-layers", "--no-jinja"} {
+	for _, flag := range []string{"-ngl", "--gpu-layers", "--n-gpu-layers", "--no-jinja", "--fim-qwen-1.5b-default"} {
 		if _, ok := result.Capabilities[flag]; !ok {
 			t.Errorf("missing spelling %s", flag)
 		}
 	}
 	if _, ok := result.Capabilities["--jinja"]; ok {
 		t.Fatal("unadvertised positive spelling became supported")
+	}
+}
+
+func TestProbeExtractsIndentedMultilineUnknownDescriptions(t *testing.T) {
+	help := `----- common params -----
+  -future,  --future-option [ARG]      first   line:
+                                      second line mentioning --not-advertised
+                                      - auto: select automatically
+  --future-wrapped VERY_LONG_ARGUMENT_NAME
+                                      wrapped description
+                                      more detail
+
+                                      detached text must not leak
+                                      --detached-reference is not advertised
+  --empty
+  common params:
+                                      section text must not leak
+  --future-last N                      final option
+  ----- server params -----
+                                      another section must not leak
+`
+	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", help))
+	result, err := framework.ProbeBinary(t.Context(), binary, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"-future":          "first line: second line mentioning --not-advertised - auto: select automatically",
+		"--future-option":  "first line: second line mentioning --not-advertised - auto: select automatically",
+		"--future-wrapped": "wrapped description more detail",
+		"--empty":          "来自程序帮助的未收录参数",
+		"--future-last":    "final option",
+	}
+	got := map[string]string{}
+	for _, flag := range result.UnknownFlags {
+		got[flag.Flag] = flag.Description
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("多行帮助提取错误: %+v", got)
+	}
+}
+
+func TestProbeLimitsUnknownDescriptionByRunes(t *testing.T) {
+	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", "--future N    "+strings.Repeat("说明", 200)))
+	result, err := framework.ProbeBinary(t.Context(), binary, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.UnknownFlags) != 1 || len([]rune(result.UnknownFlags[0].Description)) > 280 || !strings.HasPrefix(result.UnknownFlags[0].Description, "说明") {
+		t.Fatalf("未知参数说明未按字符截断: %+v", result.UnknownFlags)
+	}
+}
+
+func TestProbeSkipsRemovedHelpBlocks(t *testing.T) {
+	help := `--draft, --draft-max N     REMOVED: use --spec-draft-n-max
+--draft-min N              this flag has been removed
+--spec-ngram-size-n N
+                           deprecated and removed
+--old-unknown              (Removed) use a different option
+--old-alias                [REMOVED] use --other instead
+--obsolete                 this argument was
+                           removed in b12977
+--old-option               option removed
+--cleanup N                the cache is removed on exit
+--expire N                 number of entries
+                           removed from the cache
+--purge N
+                           removed from the cache when idle
+--future N                 entries will be removed on exit
+--log-colors               enable log colors`
+	path := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", help))
+	got, err := framework.ProbeBinary(t.Context(), path, nil, 0)
+	var kept []string
+	for _, f := range got.UnknownFlags {
+		kept = append(kept, f.Flag)
+	}
+	if err != nil || len(got.Capabilities) != 1 || got.Capabilities["--log-colors"].ValueType != "bool" || !reflect.DeepEqual(kept, []string{"--cleanup", "--expire", "--future", "--purge"}) {
+		t.Fatal(got, err)
+	}
+	writeBinary(t, path, scriptOutput("12977", "--log-colors [on|off|auto]    log colors"))
+	got, err = framework.ProbeBinary(t.Context(), path, nil, 0)
+	if err != nil || got.Capabilities["--log-colors"].ValueType != "enum" {
+		t.Fatal(got, err)
 	}
 }

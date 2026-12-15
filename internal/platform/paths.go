@@ -7,7 +7,7 @@ import (
 )
 
 type Paths struct {
-	ConfigDir, SecretsDir, DataDir, DBPath, RuntimeDir, LockPath, ControlSocketPath, SystemdUserDir string
+	ConfigDir, SecretsDir, DataDir, FrameworksDir, DBPath, RuntimeDir, LockPath, ControlSocketPath, SystemdUserDir string
 }
 
 func ResolvePaths() (Paths, error) {
@@ -38,6 +38,7 @@ func ResolvePathsWithEnv(getenv func(string) string, homeDir string) (Paths, err
 		SystemdUserDir: filepath.Join(config, "systemd", "user"),
 	}
 	p.SecretsDir = filepath.Join(p.ConfigDir, "secrets")
+	p.FrameworksDir = filepath.Join(p.DataDir, "frameworks")
 	p.DBPath = filepath.Join(p.DataDir, "monitor.db")
 	p.LockPath = filepath.Join(p.RuntimeDir, "serve.lock")
 	p.ControlSocketPath = filepath.Join(p.RuntimeDir, "ctl.sock")

@@ -3,6 +3,7 @@ package takeover
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"testing"
 
@@ -47,6 +48,8 @@ func TestPorts(t *testing.T) {
 		{"0200007F", "", "127.0.0.1", true},
 		{"", "00000000000000000000000000000000", "127.0.0.1", false},
 		{"", "00000000000000000000000001000000", "::1", false},
+		{"", "00000000000000000000000001000000", "0.0.0.0", true},
+		{"00000000", "", "::1", true},
 		{"", "0000000000000000FFFF00000100007F", "127.0.0.1", false},
 	} {
 		for f, addr := range map[string]string{"tcp": tt.v4, "tcp6": tt.v6} {
@@ -60,6 +63,36 @@ func TestPorts(t *testing.T) {
 		check(t, e)
 		if free != tt.free {
 			t.Fatal(tt)
+		}
+	}
+}
+
+func TestAddressOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"0.0.0.0", "0.0.0.0", true},
+		{"0.0.0.0", "127.0.0.1", true},
+		{"0.0.0.0", "192.0.2.1", true},
+		{"0.0.0.0", "::ffff:192.0.2.1", true},
+		{"0.0.0.0", "::1", false},
+		{"0.0.0.0", "fe80::1", false},
+		{"127.0.0.1", "127.0.0.1", true},
+		{"127.0.0.1", "192.0.2.1", false},
+		{"127.0.0.1", "::ffff:127.0.0.1", true},
+		{"127.0.0.1", "::ffff:192.0.2.1", false},
+		{"127.0.0.1", "::1", false},
+		{"::", "::", true},
+		{"::", "::1", true},
+		{"::", "0.0.0.0", true},
+		{"::", "127.0.0.1", true},
+		{"::1", "::1", true},
+		{"::1", "fe80::1", false},
+	} {
+		a, b := netip.MustParseAddr(tc.a), netip.MustParseAddr(tc.b)
+		if addrsOverlap(a, b) != tc.want || addrsOverlap(b, a) != tc.want {
+			t.Errorf("%s 与 %s 重叠应为 %t", a, b, tc.want)
 		}
 	}
 }

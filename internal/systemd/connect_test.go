@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
@@ -32,13 +33,14 @@ func serveAuth(t *testing.T, peer net.Conn) {
 	}
 }
 
-func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
+func connectTestBus(t *testing.T, subscribeDelay time.Duration) (Manager, error, []string) {
+	t.Helper()
 	var (
 		mu      sync.Mutex
 		peers   []net.Conn
 		methods []string
 	)
-	m, err := connectWithTimeout(t.Context(), 2*time.Second, func(hctx context.Context) (*dbus.Conn, error) {
+	m, err := connectWithTimeout(t.Context(), 2*time.Second, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
 			client, peer := net.Pipe()
 			t.Cleanup(func() { peer.Close(); client.Close() })
@@ -58,6 +60,9 @@ func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
 						mu.Lock()
 						methods = append(methods, member)
 						mu.Unlock()
+						if member == "Subscribe" {
+							time.Sleep(subscribeDelay)
+						}
 						reply := dbus.Message{
 							Type:    dbus.TypeMethodReply,
 							Headers: map[dbus.HeaderField]dbus.Variant{dbus.FieldReplySerial: dbus.MakeVariant(msg.Serial())},
@@ -70,12 +75,17 @@ func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
 			return client, nil
 		})
 	})
+	mu.Lock()
+	defer mu.Unlock()
+	return m, err, methods
+}
+
+func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
+	m, err, methods := connectTestBus(t, 0)
 	if err != nil {
 		t.Fatalf("私有直连握手失败: %v", err)
 	}
 	defer m.Close()
-	mu.Lock()
-	defer mu.Unlock()
 	for _, method := range methods {
 		if method == "Hello" {
 			t.Fatalf("私有连接不应发送 Hello，收到调用序列: %v", methods)
@@ -86,9 +96,52 @@ func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
 	}
 }
 
+func TestSubscribeAtHandshakeDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, delay := range []time.Duration{2*time.Second - 1, 2 * time.Second} {
+			m, err, methods := connectTestBus(t, delay)
+			if len(methods) != 4 || methods[3] != "Subscribe" {
+				t.Fatal(methods)
+			}
+			if delay == 2*time.Second {
+				if m != nil || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("握手已到期却返回 %v, %v", m, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if !m.(*manager).conn.(*sd.Conn).Connected() {
+				t.Fatal("握手成功后连接被超时监听关闭")
+			}
+			m.Close()
+		}
+	})
+}
+
+func TestConnectTimeoutWhenPeerStopsReading(t *testing.T) {
+	start := time.Now()
+	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
+		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
+			// net.Pipe 没有写缓冲，对端读完 BEGIN 就停止，第一次 AddMatch 必然阻塞。
+			client, peer := net.Pipe()
+			watchdog := time.AfterFunc(2*time.Second, func() { peer.Close() })
+			t.Cleanup(func() { watchdog.Stop(); peer.Close(); client.Close() })
+			go serveAuth(t, peer)
+			return client, nil
+		})
+	})
+	if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed > time.Second {
+		t.Fatalf("握手写入未按时中止: %v, %v", elapsed, err)
+	}
+}
+
 func TestConnectTimeoutWhenAuthStalls(t *testing.T) {
 	start := time.Now()
-	_, err := connectWithTimeout(t.Context(), 120*time.Millisecond, func(hctx context.Context) (*dbus.Conn, error) {
+	_, err := connectWithTimeout(t.Context(), 120*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
 			client, peer := net.Pipe()
 			t.Cleanup(func() { peer.Close(); client.Close() })
@@ -111,7 +164,7 @@ func TestConnectTimeoutWhenSubscribeStalls(t *testing.T) {
 		count int
 	)
 	start := time.Now()
-	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (*dbus.Conn, error) {
+	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
 			client, peer := net.Pipe()
 			t.Cleanup(func() { peer.Close(); client.Close() })

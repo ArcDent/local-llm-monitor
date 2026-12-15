@@ -151,7 +151,6 @@ function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: nu
 
     if (!trackingRef.current) {
       el.classList.remove('is-tracking');
-      el.classList.add('is-open');
       if (canAnimateInBrowser(el)) {
         rafRef.current = window.requestAnimationFrame(() => {
           rafRef.current = 0;
@@ -171,11 +170,12 @@ function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: nu
   }, []);
 
   if (ts === null) return null;
-  const fallbackX = ts > (frame.start + frame.end) / 2 ? 4 : Math.max(4, width - 168);
-  return <div ref={elRef} class="readout is-open" style={{ transform: `translate3d(${Math.round(fallbackX)}px, 0, 0)` }}>
-    <time>{timeLabel(ts, frame.range)}</time>
-    {series.map(s => <div><i class="key" style={{ background: color(s) }} />{label(s)}
-      <b>{values(readAt(s, ts))}</b></div>)}
+  return <div ref={elRef} class="readout-position">
+    <div class="readout is-open">
+      <time>{timeLabel(ts, frame.range)}</time>
+      {series.map(s => <div><i class="key" style={{ background: color(s) }} />{label(s)}
+        <b>{values(readAt(s, ts))}</b></div>)}
+    </div>
   </div>;
 }
 

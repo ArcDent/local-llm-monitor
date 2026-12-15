@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,19 +19,15 @@ import (
 	"local-llm-monitor/internal/unitgen"
 )
 
-func (a *Server) routes(scope string) *http.ServeMux {
+func (a *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
-	register := func(localOnly bool, patterns ...string) {
+	register := func(patterns ...string) {
 		for _, pattern := range patterns {
 			mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if localOnly && scope != auth.Local {
-					fail(w, 403, "local_only", "请到本机操作")
-					return
-				}
 				s := r.Context().Value(sessionKey{}).(auth.Session)
 				v, err := a.handle(r, s)
 				if err != nil {
-					apiError(w, err, scope)
+					apiError(w, err)
 					return
 				}
 				if v == nil {
@@ -40,15 +37,18 @@ func (a *Server) routes(scope string) *http.ServeMux {
 			})
 		}
 	}
-	register(false, "GET /api/auth/me", "POST /api/auth/logout", "POST /api/auth/sse-ticket",
+	register("GET /api/auth/me", "POST /api/auth/logout", "POST /api/auth/sse-ticket",
 		"GET /api/host", "POST /api/host/reprobe", "GET /api/frameworks", "GET /api/instances", "GET /api/instances/{id}", "GET /api/instances/{id}/revisions", "GET /api/instances/{id}/command-preview",
 		"POST /api/instances/{id}/start", "POST /api/instances/{id}/stop", "POST /api/instances/{id}/restart", "PUT /api/instances/{id}", "POST /api/instances/{id}/rollback",
 		"GET /api/takeover/services", "GET /api/takeover/jobs", "GET /api/takeover/jobs/{id}", "POST /api/takeover/proposals", "POST /api/takeover/switch", "POST /api/takeover/restore/{id}", "GET /api/telemetry/range", "GET /api/telemetry/breakdown", "GET /api/settings/remote")
-	register(true, "PUT /api/instances/autostart-order", "DELETE /api/instances/{id}", "POST /api/frameworks", "POST /api/frameworks/{id}/refresh", "DELETE /api/frameworks/{id}", "POST /api/settings/remote", "POST /api/settings/tokens/local/reset", "POST /api/settings/tokens/remote/reset")
+	register("PUT /api/instances/autostart-order", "DELETE /api/instances/{id}", "POST /api/frameworks", "POST /api/frameworks/{id}/refresh", "DELETE /api/frameworks/{id}", "POST /api/settings/remote", "POST /api/settings/tokens/local/reset", "POST /api/settings/tokens/remote/reset")
+	register("GET /api/settings/dashboard-charts", "PUT /api/settings/dashboard-charts",
+		"GET /api/frameworks/dir", "PUT /api/frameworks/dir", "GET /api/frameworks/discover", "GET /api/frameworks/releases",
+		"GET /api/frameworks/downloads", "POST /api/frameworks/downloads", "DELETE /api/frameworks/downloads/{id}")
 	return mux
 }
 
-func apiError(w http.ResponseWriter, err error, scope string) {
+func apiError(w http.ResponseWriter, err error) {
 	var edit *instance.ManualEditError
 	var conflict *instance.ConflictError
 	switch {
@@ -58,6 +58,8 @@ func apiError(w http.ResponseWriter, err error, scope string) {
 		write(w, 409, object{"code": "manual_edit", "error": edit.Error(), "manual_edit": report, "diff": safeDiff(edit.Diff)})
 	case errors.Is(err, instance.ErrRevisionConflict):
 		fail(w, 409, "revision_conflict", instance.ErrRevisionConflict.Error())
+	case errors.Is(err, instance.ErrFrameworkChanged):
+		fail(w, 409, "framework_changed", instance.ErrFrameworkChanged.Error())
 	case errors.As(err, &conflict):
 		write(w, 409, object{"code": "conflict", "error": "已有操作正在进行", "owner": conflict.Owner})
 	case errors.Is(err, sql.ErrNoRows):
@@ -66,8 +68,6 @@ func apiError(w http.ResponseWriter, err error, scope string) {
 		fail(w, 400, "bad_request", errBody.Error())
 	case errors.Is(err, needTLS):
 		fail(w, 400, "tls_required", needTLS.Error())
-	case scope == auth.Remote && strings.Contains(err.Error(), "仅本机"):
-		fail(w, 403, "local_only", "这类设置只能在本机修改")
 	default:
 		fail(w, 400, "operation_failed", auth.ScrubText(err.Error()))
 	}
@@ -79,7 +79,6 @@ func safeDiff(diff string) string {
 
 func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 	ctx, id := r.Context(), r.PathValue("id")
-	remote := s.Scope == auth.Remote
 	svc := a.Instances
 	sw := a.Switcher
 	switch r.Pattern {
@@ -94,6 +93,67 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		return a.Host.Snapshot(), nil
 	case "POST /api/host/reprobe":
 		return a.Host.ProbeAll(ctx)
+	case "GET /api/settings/dashboard-charts":
+		hidden := []string{}
+		data, err := a.Store.GetSetting(ctx, "dashboard_charts")
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		} else if err == nil {
+			err = json.Unmarshal([]byte(data), &hidden)
+		}
+		if hidden == nil {
+			hidden = []string{}
+		}
+		return object{"hidden": hidden}, err
+	case "PUT /api/settings/dashboard-charts":
+		var in struct {
+			Hidden []string `json:"hidden"`
+		}
+		if decode(r, &in) != nil || in.Hidden == nil {
+			return nil, errBody
+		}
+		seen := map[string]bool{}
+		hidden := []string{}
+		for _, name := range in.Hidden {
+			switch name {
+			case "generation_throughput", "prompt_throughput", "requests_processing", "requests_queued", "kv_ratio", "ttft", "itl", "vram", "memory", "cpu", "gpu", "power", "temp":
+			default:
+				return nil, errBody
+			}
+			if !seen[name] {
+				hidden = append(hidden, name)
+				seen[name] = true
+			}
+		}
+		data, _ := json.Marshal(hidden)
+		return object{"hidden": hidden}, a.Store.SetSetting(ctx, "dashboard_charts", string(data))
+	case "GET /api/frameworks/dir":
+		return a.FrameworksDir.Get(ctx)
+	case "PUT /api/frameworks/dir":
+		var in struct {
+			Dir *string `json:"dir"`
+		}
+		if decode(r, &in) != nil || in.Dir == nil {
+			return nil, errBody
+		}
+		return a.FrameworksDir.Set(ctx, *in.Dir)
+	case "GET /api/frameworks/discover":
+		return a.Discoverer.Scan(ctx)
+	case "GET /api/frameworks/releases":
+		return a.Downloader.Releases(ctx, r.URL.Query().Get("refresh") == "1")
+	case "GET /api/frameworks/downloads":
+		return object{"jobs": a.Downloader.Jobs()}, nil
+	case "POST /api/frameworks/downloads":
+		var in struct {
+			Tag     string `json:"tag"`
+			AssetID int64  `json:"asset_id"`
+		}
+		if decode(r, &in) != nil || in.Tag == "" || in.AssetID <= 0 {
+			return nil, errBody
+		}
+		return a.Downloader.Start(ctx, in.Tag, in.AssetID)
+	case "DELETE /api/frameworks/downloads/{id}":
+		return a.Downloader.Cancel(ctx, id)
 	case "GET /api/frameworks":
 		v, err := a.Registry.List(ctx)
 		for i := range v {
@@ -112,7 +172,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		v.ProbeError = safeReason(v.ProbeError)
 		return v, err
 	case "POST /api/frameworks/{id}/refresh":
-		diff, err := a.Registry.RefreshIfChanged(ctx, id)
+		diff, err := a.Registry.Refresh(ctx, id, r.URL.Query().Get("force") == "1")
 		diff.Version.ProbeError = safeReason(diff.Version.ProbeError)
 		return diff, err
 	case "DELETE /api/frameworks/{id}":
@@ -179,10 +239,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 			restoreMaskedEnv(in.Config.Env, current.Config.Env)
 		}
 		restoreMaskedArgs(in.Config.Args, current.Config.Args)
-		if remote && in.Config.Name != current.Config.Name {
-			return nil, errors.New("仅本机可改实例设置")
-		}
-		i, err := svc.SaveConfig(ctx, id, *in.Config, instance.SaveOptions{BaseRevisionID: in.BaseRevisionID, Remote: remote, Summary: in.Summary, ForceOverwrite: in.Force})
+		i, err := svc.SaveConfig(ctx, id, *in.Config, instance.SaveOptions{BaseRevisionID: in.BaseRevisionID, Summary: in.Summary, ForceOverwrite: in.Force})
 		clean(&i.Config)
 		return i, err
 	case "POST /api/instances/{id}/rollback":
@@ -194,7 +251,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		if decode(r, &in) != nil || in.Last == (in.Revision != "") {
 			return nil, errBody
 		}
-		opts := instance.SaveOptions{Remote: remote, ForceOverwrite: in.Force}
+		opts := instance.SaveOptions{ForceOverwrite: in.Force}
 		var i instance.Instance
 		var err error
 		if in.Last {
@@ -210,6 +267,11 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		if decode(r, &in) != nil || len(in.Items) == 0 {
 			return nil, errBody
+		}
+		for _, item := range in.Items {
+			if item.BaseRevisionID == "" {
+				return nil, errBody
+			}
 		}
 		return nil, svc.SetAutostartOrder(ctx, in.Items)
 	case "DELETE /api/instances/{id}":
@@ -376,22 +438,8 @@ func (a *Server) preview(ctx context.Context, id string) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--model", c.ModelPath, "--host", c.ListenHost, "--port", strconv.Itoa(c.ListenPort)}
-	if c.APIKeyFile != "" {
-		args = append(args, "--api-key-file", c.APIKeyFile)
-	}
-	for _, p := range c.CompanionPaths {
-		args = append(args, "--mmproj", p)
-	}
-	for _, x := range c.Args {
-		if sensitive(x.Flag) {
-			continue
-		}
-		args = append(args, x.Flag)
-		if x.Value != "" || v.Capabilities[x.Flag].ValueType != "bool" && v.Capabilities[x.Flag].ValueType != "" {
-			args = append(args, x.Value)
-		}
-	}
+	c.Args = slices.DeleteFunc(c.Args, func(x instance.ArgEntry) bool { return sensitive(x.Flag) })
+	args := a.Instances.CommandArgs(c, v)
 	cmd, err := unitgen.FormatExecStart(v.BinaryPath, args)
 	return object{"command": cmd}, err
 }

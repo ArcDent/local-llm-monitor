@@ -2,11 +2,13 @@ package takeover
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"local-llm-monitor/internal/instance"
@@ -214,6 +217,15 @@ func TestSwitchRestore(t *testing.T) {
 		t.Fatal("未互斥")
 	}
 	lease.Release()
+	var duringSmoke instance.Instance
+	s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil && duringSmoke.ID == "" {
+			var err error
+			duringSmoke, err = s.Instances.GetByName(ctx, "old")
+			check(t, err)
+		}
+		return m.RoundTrip(r)
+	})
 	j, e := s.StartSwitch(ctx, req)
 	check(t, e)
 	if m.lastTimeout != 32*time.Second || j.State != "completed" || strings.Join(m.events, " ") != "verify:llm-old stop:old start:llm-old health:llm-old auth:llm-old text:llm-old image:llm-old enable:llm-old disable:old" {
@@ -224,8 +236,15 @@ func TestSwitchRestore(t *testing.T) {
 	revs, e := s.Instances.ListRevisions(ctx, i.ID)
 	check(t, e)
 	if !i.Config.Autostart || i.LastUnitRev != 1 || i.LastUnitSHA256 == "" ||
-		i.CurrentRevisionID != i.LastHealthyRevisionID || len(revs) != 1 || !revs[0].StartSucceeded || !slices.Equal(i.Config.Args, revs[0].Config.Args) {
-		t.Fatal(i)
+		i.CurrentRevisionID != i.LastHealthyRevisionID || len(revs) != 2 || !revs[0].StartSucceeded || !slices.Equal(i.Config.Args, revs[0].Config.Args) ||
+		revs[0].ID != i.CurrentRevisionID || !revs[0].Config.Autostart || revs[0].Summary != "接管切换完成并开启开机自启" ||
+		revs[1].ID != duringSmoke.CurrentRevisionID || duringSmoke.Config.Autostart || revs[1].Config.Autostart || revs[1].StartSucceeded ||
+		revs[0].RevNum != revs[1].RevNum+1 {
+		t.Fatal(i, revs)
+	}
+	duringSmoke.Config.Args = append(duringSmoke.Config.Args, instance.ArgEntry{Flag: "--threads", Value: "4"})
+	if _, err := s.Instances.SaveConfig(ctx, i.ID, duringSmoke.Config, instance.SaveOptions{BaseRevisionID: duringSmoke.CurrentRevisionID}); !errors.Is(err, instance.ErrRevisionConflict) {
+		t.Fatal("冒烟期间读取的旧修订不应能关闭自启", err)
 	}
 	cfg := i.Config
 	cfg.Name = "later"
@@ -250,6 +269,18 @@ func TestSwitchRestore(t *testing.T) {
 	if strings.Contains(string(data), newUnit) {
 		t.Fatal("未刷新启动顺序")
 	}
+	current, e := s.Instances.Get(ctx, i.ID)
+	check(t, e)
+	revs, e = s.Instances.ListRevisions(ctx, i.ID)
+	check(t, e)
+	if current.CurrentRevisionID == i.CurrentRevisionID || current.Config.Autostart || len(revs) != 3 || revs[0].RevNum != revs[1].RevNum+1 ||
+		revs[0].ID != current.CurrentRevisionID || revs[0].Config.Autostart || revs[0].Summary != "恢复原服务后关闭开机自启" || !revs[1].Config.Autostart {
+		t.Fatal(current, revs)
+	}
+	i.Config.Args = append(i.Config.Args, instance.ArgEntry{Flag: "--threads", Value: "4"})
+	if _, e := s.Instances.SaveConfig(ctx, i.ID, i.Config, instance.SaveOptions{BaseRevisionID: i.CurrentRevisionID}); !errors.Is(e, instance.ErrRevisionConflict) {
+		t.Fatal("旧页面未触发版本冲突", e)
+	}
 	before := len(m.events)
 	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
@@ -260,6 +291,54 @@ func TestSwitchRestore(t *testing.T) {
 	check(t, e)
 	if len(all) != 2 {
 		t.Fatal(all)
+	}
+}
+
+func TestRestoreFinishRetriesExpiredAutostartWrite(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	j, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	i, err := s.Instances.Get(ctx, j.InstanceID)
+	check(t, err)
+	cfg := i.Config
+	cfg.Name, cfg.OriginalUnitName = "later", ""
+	cfg.StartOrder++
+	cfg.ListenPort++
+	later, err := s.Instances.Create(ctx, cfg, "later")
+	check(t, err)
+	write(t, m.d.ProcRoot+"/"+later.UnitName, "# manual")
+	o := operation{Switcher: s, i: i, SwitchJob: SwitchJob{
+		ID: "restore-expired", Direction: "restore", InstanceID: i.ID, SourceUnit: newUnit, TargetUnit: oldUnit,
+		ListenHost: i.Config.ListenHost, ListenPort: i.Config.ListenPort,
+	}}
+	check(t, o.lock())
+	defer o.lease.Release()
+	check(t, o.insert(ctx))
+	check(t, o.step(ctx, "refresh_chain"))
+	check(t, m.DisableUnit(ctx, newUnit))
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	writeErr := o.refreshChain(expired)
+	if !errors.Is(writeErr, context.DeadlineExceeded) {
+		t.Fatal("应模拟写入自启修订超时", writeErr)
+	}
+	before, err := s.Instances.Get(ctx, i.ID)
+	check(t, err)
+	if !before.Config.Autostart || before.CurrentRevisionID != i.CurrentRevisionID {
+		t.Fatal("超时事务不应提交", before)
+	}
+	check(t, o.finishAfterWriteFailure(expired, "completed", writeErr))
+	after, err := s.Instances.Get(ctx, i.ID)
+	check(t, err)
+	revs, err := s.Instances.ListRevisions(ctx, i.ID)
+	check(t, err)
+	job, err := s.GetJob(ctx, o.ID)
+	check(t, err)
+	if job.State != "completed" || !strings.Contains(job.ErrorMessage, "刷新自启顺序") || after.Config.Autostart || after.CurrentRevisionID == i.CurrentRevisionID ||
+		o.i.CurrentRevisionID != after.CurrentRevisionID || len(revs) != 3 || revs[0].ID != after.CurrentRevisionID || revs[0].Config.Autostart {
+		t.Fatal(job, after, revs)
 	}
 }
 
@@ -324,6 +403,81 @@ func TestRollback(t *testing.T) {
 	}
 }
 
+type slowSwitch struct{ *machine }
+
+func (m slowSwitch) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	p, err := m.machine.GetUnitProperties(ctx, name)
+	p.TimeoutStopUSec = 180_000_000
+	return p, err
+}
+
+func (m slowSwitch) StopUnit(ctx context.Context, name string, timeout time.Duration) error {
+	if name == newUnit {
+		select {
+		case <-time.After(140 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(timeout):
+			return context.DeadlineExceeded
+		}
+	}
+	return m.machine.StopUnit(ctx, name, timeout)
+}
+
+func (m slowSwitch) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	time.Sleep(8 * time.Second)
+	return m.machine.StartUnit(ctx, name, timeout)
+}
+
+func TestSwitchTimeoutLimits(t *testing.T) {
+	var o operation
+	seconds := int64(9223372037)
+	o.i.Config.RestartPolicy.HealthTimeoutSec = int(min(seconds, int64(math.MaxInt)))
+	if got := o.timeout(); got != 24*time.Hour {
+		t.Fatal("健康检查超时越界", got)
+	}
+	if got := stopBudget(math.MaxUint64); got != 24*time.Hour {
+		t.Fatal("停止超时越界", got)
+	}
+	if got := timeoutBudget(math.MaxInt64-time.Second, portWaitTimeout); got != math.MaxInt64 {
+		t.Fatal("累计超时溢出", got)
+	}
+	m, req := setup(t, false)
+	req.HealthTimeoutSec = 86401
+	if _, err := NewSwitcher(m.d).StartSwitch(t.Context(), req); err == nil || len(m.events) != 0 {
+		t.Fatal("超过上限的超时应在切换前拒绝", err, m.events)
+	}
+}
+
+func TestRollbackAfterLongStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, req := setup(t, false)
+		req.HealthTimeoutSec = 10
+		m.d.Manager = slowSwitch{m}
+		m.badAuth = newUnit
+		m.d.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/health" {
+				deadline, ok := r.Context().Deadline()
+				if !ok || time.Until(deadline) != 2*time.Second {
+					t.Errorf("%s 启动耗时 8 秒后，健康检查剩余 %v", m.active, time.Until(deadline))
+				}
+			} else if m.active == oldUnit {
+				// 鉴权与文本冒烟各用 55 秒，不应挤占对方的时间。
+				select {
+				case <-time.After(55 * time.Second):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			return m.RoundTrip(r)
+		})
+		j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+		if err == nil || j.State != "rolled_back" || m.active != oldUnit || !slices.Contains(m.events, "text:old") {
+			t.Fatal(j, m.events, err)
+		}
+	})
+}
+
 func TestRecover(t *testing.T) {
 	for _, state := range []string{"completed", "external_restored", "rolled_back", "rollback_failed"} {
 		t.Run(state, func(t *testing.T) {
@@ -362,6 +516,24 @@ func TestRecover(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinishAfterDeadlineReleasesSwitch(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	o := operation{Switcher: s, SwitchJob: SwitchJob{ID: "expired", Direction: "switch", SourceUnit: oldUnit, TargetUnit: newUnit, ListenHost: "127.0.0.1", ListenPort: 8200}}
+	check(t, o.insert(ctx))
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	check(t, o.finish(expired, "rollback_failed"))
+	j, err := s.GetJob(ctx, o.ID)
+	check(t, err)
+	if j.FinishedAt == nil || j.State != "rollback_failed" {
+		t.Fatal(j)
+	}
+	_, err = s.StartSwitch(ctx, req)
+	check(t, err)
 }
 
 func TestReloadDriftKeepsOriginalRunning(t *testing.T) {
@@ -535,8 +707,10 @@ func TestRestoreDifferentPortsAndRollback(t *testing.T) {
 }
 
 func TestRestoreChainWarningsAndLocks(t *testing.T) {
-	for _, changed := range []bool{false, true} {
-		t.Run(strconv.FormatBool(changed), func(t *testing.T) {
+	for _, scenario := range []string{"unaffected", "edited-successor", "rollback-edited-successor"} {
+		t.Run(scenario, func(t *testing.T) {
+			changed := scenario != "unaffected"
+			rollback := scenario == "rollback-edited-successor"
 			m, r := setup(t, false)
 			s := NewSwitcher(m.d)
 			ctx := t.Context()
@@ -572,10 +746,16 @@ func TestRestoreChainWarningsAndLocks(t *testing.T) {
 					t.Fatal("任务提前释放实例锁")
 				}
 			}
+			wantState := "completed"
+			if rollback {
+				wantState = "rolled_back"
+				check(t, m.DisableUnit(ctx, newUnit))
+				m.badAuth = oldUnit
+			}
 			restored, e := s.StartRestore(ctx, i.ID)
-			check(t, e)
-			if restored.State != "completed" || restored.FinishedAt == nil || (restored.ErrorMessage != "") != changed || checked == changed {
-				t.Fatal(restored, checked)
+			if (e != nil) != rollback || restored.State != wantState || restored.FinishedAt == nil ||
+				(restored.ErrorMessage != "") != changed || changed && !strings.Contains(restored.ErrorMessage, "刷新自启顺序") || checked == changed {
+				t.Fatal(restored, checked, e)
 			}
 			current, e := s.Instances.Get(ctx, i.ID)
 			check(t, e)
@@ -626,4 +806,76 @@ case "$*" in *--output-fields=_PID,PRIORITY,MESSAGE*) echo '{"_PID":"22","MESSAG
 	if !strings.Contains(got, "load error") || strings.Contains(got, "case") {
 		t.Fatal(got)
 	}
+}
+
+func TestRecoverDeletedInstance(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	j, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	check(t, s.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE switch_jobs SET state='running',finished_at=NULL WHERE id=?", j.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE instances SET deleted_at=1 WHERE id=?", j.InstanceID)
+		return err
+	}))
+	m.events = nil
+	jobs, err := s.RecoverPendingJobs(ctx)
+	check(t, err)
+	stored, err := s.GetJob(ctx, j.ID)
+	check(t, err)
+	if len(jobs) != 1 || stored.State != "failed" || stored.FinishedAt == nil || !strings.Contains(stored.ErrorMessage, "关联生产实例已删除") || len(m.events) != 0 {
+		t.Fatal(jobs, stored, m.events)
+	}
+}
+
+func TestRestoreRollbackRecordsChangedAutostart(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	p, err := s.proposal(ctx, req.ProposalID)
+	check(t, err)
+	ver, err := s.Registry.Register(ctx, p.Preview.BinaryPath, p.Preview.LibPaths)
+	check(t, err)
+	cfg := p.Preview.Config
+	cfg.Name, cfg.OriginalUnitName, cfg.FrameworkVersionID = "a", "", ver.ID
+	cfg.ListenPort, cfg.Autostart = 8199, true
+	first, err := s.Instances.Create(ctx, cfg, "a")
+	check(t, err)
+	j, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	before, err := s.Instances.Get(ctx, j.InstanceID)
+	check(t, err)
+	cfg.Name, cfg.ListenPort, cfg.StartOrder = "c", 8201, before.Config.StartOrder+1
+	last, err := s.Instances.Create(ctx, cfg, "c")
+	check(t, err)
+	checkAfter := func(unit, predecessor string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(m.d.ProcRoot, unit))
+		check(t, err)
+		if !strings.Contains(string(data), "\nAfter=network-online.target "+predecessor+"\n") {
+			t.Fatalf("%s 的前驱应为 %s: %s", unit, predecessor, data)
+		}
+	}
+	checkAfter(newUnit, first.UnitName)
+	checkAfter(last.UnitName, newUnit)
+	// 模拟用户在 systemd 里关掉自启，数据库里的旧配置仍是开启状态。
+	check(t, m.DisableUnit(ctx, newUnit))
+	check(t, s.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE instances SET next_start_blocked_reason='保留' WHERE id=?", before.ID)
+		return err
+	}))
+	m.badAuth = oldUnit
+	j, err = s.StartRestore(ctx, before.ID)
+	if err == nil || j.State != "rolled_back" {
+		t.Fatal(j, err)
+	}
+	after, err := s.Instances.Get(ctx, before.ID)
+	check(t, err)
+	if after.Config.Autostart || after.CurrentRevisionID == before.CurrentRevisionID || after.NextStartBlockedReason != "保留" {
+		t.Fatal(after)
+	}
+	checkAfter(last.UnitName, first.UnitName)
 }

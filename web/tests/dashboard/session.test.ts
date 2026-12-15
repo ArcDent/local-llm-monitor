@@ -155,8 +155,9 @@ it('keeps Go field casing and sends only the allowed chapter 8 operation bodies'
   expect(await api.range('7d', 505)).toEqual(range);
   await api.registerFramework('/bin/test', ['/lib']);
   await api.refreshFramework('v1');
+  await api.refreshFramework('v2', false);
   await api.deleteFramework('v1');
-  await api.setAutostartOrder([{ InstanceID: 'i', Autostart: true, StartOrder: 2 }]);
+  await api.setAutostartOrder([{ InstanceID: 'i', BaseRevisionID: 'rev-i', Autostart: true, StartOrder: 2 }]);
   await api.createProposal('llm.service');
   await api.switchService({ proposal_id: 'p' });
   await api.restore('job');
@@ -165,9 +166,10 @@ it('keeps Go field casing and sends only the allowed chapter 8 operation bodies'
   expect(fetchMock.mock.calls.slice(1).map(([url, init]) => [init?.method, url, init?.body])).toEqual([
     ['GET', '/api/telemetry/range?range=7d&max_points=505', undefined],
     ['POST', '/api/frameworks', '{"binary_path":"/bin/test","lib_paths":["/lib"]}'],
-    ['POST', '/api/frameworks/v1/refresh', undefined],
+    ['POST', '/api/frameworks/v1/refresh?force=1', undefined],
+    ['POST', '/api/frameworks/v2/refresh', undefined],
     ['DELETE', '/api/frameworks/v1', undefined],
-    ['PUT', '/api/instances/autostart-order', '{"items":[{"InstanceID":"i","Autostart":true,"StartOrder":2}]}'],
+    ['PUT', '/api/instances/autostart-order', '{"items":[{"InstanceID":"i","BaseRevisionID":"rev-i","Autostart":true,"StartOrder":2}]}'],
     ['POST', '/api/takeover/proposals', '{"unit_name":"llm.service"}'],
     ['POST', '/api/takeover/switch', '{"proposal_id":"p"}'],
     ['POST', '/api/takeover/restore/job', undefined],
@@ -175,4 +177,16 @@ it('keeps Go field casing and sends only the allowed chapter 8 operation bodies'
     ['POST', '/api/auth/logout', undefined],
   ]);
   expect(session.value).toBeNull();
+});
+
+it('preserves network details and HTTP status for non-JSON and empty errors', async () => {
+  const { api } = await import('../../src/api/client');
+  fetchMock.mockResolvedValueOnce(json(loggedIn)).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    .mockResolvedValueOnce(new Response('Bad gateway', { status: 502 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await api.login('manual');
+  await expect(api.frameworks()).rejects.toMatchObject({ status: 0, code: 'network_error',
+    message: expect.stringMatching(/无法连接服务端.*Failed to fetch/) });
+  await expect(api.frameworks()).rejects.toMatchObject({ status: 502, code: 'http_error', message: 'HTTP 502 Bad gateway' });
+  await expect(api.frameworks()).rejects.toMatchObject({ status: 503, code: 'http_error', message: 'HTTP 503' });
 });

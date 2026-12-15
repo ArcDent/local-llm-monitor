@@ -4,7 +4,7 @@ import { fireEvent, render, screen, within } from '@testing-library/preact';
 import type { RangeResponse } from '../../src/api/types';
 import {
   ChartCard, SegmentBar, Sparkline, type ChartFrame, type Sample,
-  axisScale, areaPath, instanceColor, linePath, placeLabels, stackLayers,
+  axisScale, areaPath, assignInstanceColors, instanceColor, linePath, placeLabels, stackLayers,
   latencySeries, readAt, tableRows, formatSample,
 } from '../../src/charts';
 
@@ -82,7 +82,10 @@ it('shares a crosshair, keeps top legends without curve end-labels, marks no-que
   fireEvent.mouseMove(svg, { clientX: 300 });
   expect(frame.cursor.value).toBe(2000);
   expect(container.querySelectorAll('.crosshair')).toHaveLength(3);
-  expect(latency.querySelector('.readout')?.textContent).toContain('10 不含排队');
+  const readout = latency.querySelector<HTMLElement>('.readout.is-open')!;
+  expect(readout.textContent).toContain('10 不含排队');
+  expect(readout.style.transform).toBe('');
+  expect(readout.parentElement!.style.transform).toBe('translate3d(309px, 0, 0)');
   expect(load.querySelector('.readout')?.textContent).toContain('不可用');
   fireEvent.mouseLeave(svg);
   expect(frame.cursor.value).toBeNull();
@@ -95,10 +98,12 @@ it('shares a crosshair, keeps top legends without curve end-labels, marks no-que
   expect(within(latency).getByRole('img')).toBeTruthy();
 });
 
-it('keeps the four D instances distinct on light and dark cards', async () => {
+it('keeps all twelve slots distinct and readable on light and dark cards', async () => {
   const ids = ['home-chatbot', 'gpt-oss-20b', 'qwen3-30b-a3b', 'qwen3-next-80b'];
-  const colors = ids.map(instanceColor);
-  expect(new Set(colors).size).toBe(4);
+  expect(new Set(ids.map(instanceColor)).size).toBe(4);
+  ids.push(...Array.from({ length: 8 }, (_, i) => `instance-${i}`));
+  const colors = [...assignInstanceColors(ids).values()];
+  expect(new Set(colors).size).toBe(12);
   const fs = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
   const css = fs.readFileSync('src/styles/theme.css', 'utf8');
   const shades = colors.map(color => {
@@ -106,7 +111,7 @@ it('keeps the four D instances distinct on light and dark cards', async () => {
     return css.match(new RegExp(`${name}: light-dark\\((#[a-f0-9]{6}), (#[a-f0-9]{6})\\)`))!.slice(1);
   });
   for (const mode of [0, 1]) {
-    expect(new Set(shades.map(pair => pair[mode])).size).toBe(4);
+    expect(new Set(shades.map(pair => pair[mode])).size).toBe(12);
     for (const pair of shades) {
       const [r, g, b] = pair[mode].slice(1).match(/../g)!.map(x => parseInt(x, 16) / 255)
         .map(x => x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4);
@@ -114,4 +119,17 @@ it('keeps the four D instances distinct on light and dark cards', async () => {
       expect(mode ? (luminance + .05) / .05972 : 1.05 / (luminance + .05)).toBeGreaterThan(3);
     }
   }
+});
+
+it('probes colliding slots in sorted order, ignores duplicates and distributes overflow by golden angle', () => {
+  const ids = Array.from({ length: 48 }, (_, i) => `llm-${i}`);
+  const repeated = ids.filter(id => instanceColor(id) === instanceColor(ids[0]));
+  expect(repeated.length).toBeGreaterThan(1);
+  const palette = assignInstanceColors([...ids, ids[0]]);
+  expect(palette).toEqual(assignInstanceColors([...ids].reverse()));
+  expect(new Set(palette.values()).size).toBe(ids.length);
+  expect([...palette.values()].slice(12).every(color => color.startsWith('hsl('))).toBe(true);
+  const prior = assignInstanceColors([repeated[1]]);
+  expect(assignInstanceColors(repeated, prior).get(repeated[1])).toBe(prior.get(repeated[1]));
+  expect(new Set(assignInstanceColors(repeated, prior).values()).size).toBe(repeated.length);
 });

@@ -27,10 +27,11 @@ func (p RestartPolicy) defaults() RestartPolicy {
 	if p.StartLimitBurst == 0 {
 		p.StartLimitBurst = 10
 	}
-	if p.TimeoutStopSec == 0 {
+	// 停止和撤销删除会直接使用旧修订，不经过保存时的秒数校验。
+	if p.TimeoutStopSec <= 0 || p.TimeoutStopSec > maxPolicySeconds {
 		p.TimeoutStopSec = 60
 	}
-	if p.HealthTimeoutSec == 0 {
+	if p.HealthTimeoutSec <= 0 || p.HealthTimeoutSec > maxPolicySeconds {
 		p.HealthTimeoutSec = 180
 	}
 	if p.UMask == "" {
@@ -49,9 +50,7 @@ func ProbeHost(host string) string {
 	return host
 }
 
-func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []string) unitgen.UnitSpec {
-	c := i.Config
-	p := c.RestartPolicy.defaults()
+func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) []string {
 	args := []string{"--model", c.ModelPath, "--host", c.ListenHost, "--port", strconv.Itoa(c.ListenPort)}
 	if c.APIKeyFile != "" {
 		args = append(args, "--api-key-file", c.APIKeyFile)
@@ -61,11 +60,18 @@ func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []str
 	}
 	for _, a := range c.Args {
 		args = append(args, a.Flag)
-		def, ok := s.d.Catalog.Lookup(a.Flag)
-		if a.Value != "" || ok && def.ValueType != "bool" {
+		def, ok := paramDefinition(v, s.d.Catalog, a.Flag)
+		if ok && def.ValueType != "bool" || !ok && a.Value != "" {
 			args = append(args, a.Value)
 		}
 	}
+	return args
+}
+
+func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []string) unitgen.UnitSpec {
+	c := i.Config
+	p := c.RestartPolicy.defaults()
+	args := s.CommandArgs(c, v)
 	env := c.Env
 	if len(v.LibPaths) > 0 {
 		env = append([]unitgen.EnvPair{{Key: "LD_LIBRARY_PATH", Value: strings.Join(v.LibPaths, ":")}}, env...)
@@ -117,6 +123,8 @@ func (e *ManualEditError) Error() string {
 
 type unitChange struct {
 	previousState                        string
+	validatedAt                          *int64
+	wasRunning                           bool
 	wasEnabled, toggle, toggled, removed bool
 	next                                 Instance
 	spec                                 unitgen.UnitSpec
@@ -280,7 +288,8 @@ func (s *Service) planDelete(ctx context.Context, i Instance) (*unitChange, erro
 	if err != nil {
 		return nil, err
 	}
-	return &unitChange{path: path, next: i, before: before, wasEnabled: strings.HasPrefix(p.UnitFileState, "enabled")}, nil
+	return &unitChange{path: path, next: i, before: before, wasEnabled: strings.HasPrefix(p.UnitFileState, "enabled"),
+		wasRunning: p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading")}, nil
 }
 
 func (s *Service) setEnabled(ctx context.Context, name string, enable bool) error {
@@ -325,7 +334,43 @@ func (s *Service) undo(ctx context.Context, touched []*unitChange) (err error) {
 		}
 	}
 	err = errors.Join(err, s.d.Manager.DaemonReload(cleanup))
+	for _, ch := range touched {
+		if !ch.wasRunning || ch.next.DeletedAt == nil {
+			continue
+		}
+		if e := s.restoreDeleted(context.WithoutCancel(ctx), ch); e != nil {
+			err = errors.Join(err, fmt.Errorf("原生产实例 %s 自动恢复失败，请手动检查运行状态：%w", ch.next.Config.Name, e))
+		}
+	}
 	return err
+}
+
+func (s *Service) restoreDeleted(ctx context.Context, ch *unitChange) error {
+	check, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	name := ch.next.UnitName
+	until := time.Now().Add(time.Second)
+	for {
+		p, err := s.d.Manager.GetUnitProperties(check, name)
+		if err != nil {
+			return err
+		}
+		if p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading") {
+			return nil
+		}
+		if p.ActiveState != "deactivating" || time.Now().After(until) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := ch.unchanged(ch.before); err != nil {
+		return err
+	}
+	policy := ch.next.Config.RestartPolicy.defaults()
+	timeout := time.Duration(policy.HealthTimeoutSec) * time.Second
+	restore, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+	return s.d.Manager.StartUnit(restore, name, timeout)
 }
 
 func (s *Service) publish(ctx context.Context, changes []*unitChange, commit func() error) (err error) {
@@ -344,14 +389,15 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 	}()
 	for _, ch := range changes {
 		if ch.next.DeletedAt != nil {
+			// 停止作业可能已被 systemd 接受，即使请求随后被取消。
+			touched = append(touched, ch)
 			if err := s.stopLocked(ctx, ch.next); err != nil {
 				return err
 			}
+			ch.toggled = ch.wasEnabled
 			if err := m.DisableUnit(ctx, ch.next.UnitName); err != nil {
 				return err
 			}
-			ch.toggled = ch.wasEnabled
-			touched = append(touched, ch)
 			if err := ch.unchanged(ch.before); err != nil {
 				return err
 			}

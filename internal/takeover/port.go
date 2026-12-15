@@ -12,6 +12,15 @@ import (
 	"strings"
 )
 
+func addrsOverlap(target, existing netip.Addr) bool {
+	target, existing = target.Unmap(), existing.Unmap()
+	if target.Is4() != existing.Is4() {
+		// /proc/net/tcp6 不提供 IPV6_V6ONLY，按双栈通配监听处理 ::。
+		return target == netip.IPv6Unspecified() || existing == netip.IPv6Unspecified()
+	}
+	return target == existing || target.IsUnspecified() || existing.IsUnspecified()
+}
+
 func listeners(root, host string, port int) (map[string]bool, error) {
 	if host == "localhost" {
 		host = "127.0.0.1"
@@ -20,7 +29,6 @@ func listeners(root, host string, port int) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	ip = ip.Unmap()
 	sockets := map[string]bool{}
 	for _, table := range []string{"tcp", "tcp6"} {
 		data, err := os.ReadFile(filepath.Join(root, "net", table))
@@ -58,8 +66,7 @@ func listeners(root, host string, port int) (map[string]bool, error) {
 				binary.BigEndian.PutUint32(raw[i:], binary.NativeEndian.Uint32(raw[i:]))
 			}
 			addr, _ := netip.AddrFromSlice(raw)
-			addr = addr.Unmap()
-			if addr == ip || addr.IsUnspecified() || ip.IsUnspecified() {
+			if addrsOverlap(ip, addr) {
 				sockets["socket:["+fields[9]+"]"] = true
 			}
 		}

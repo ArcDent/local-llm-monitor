@@ -1,3 +1,4 @@
+import { useSignal } from '@preact/signals';
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { ConfirmRequest, DiscoveredService, InstanceInfo, Proposal, SwitchJob } from '../../api/types';
@@ -21,7 +22,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
   const [previewBusy, setPreviewBusy] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [activeJob, setActiveJob] = useState<SwitchJob | null>(null);
-  const [restoreTarget, setRestoreTarget] = useState<InstanceInfo | null>(null);
+  const restoreTarget = useSignal<InstanceInfo | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -123,20 +124,20 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
   }
 
   async function handleConfirmRestore() {
-    if (!restoreTarget) return;
-    const targetId = restoreTarget.instance.ID;
+    if (!restoreTarget.value || actionBusy) return;
+    const targetId = restoreTarget.value.instance.ID;
     setActionBusy(true);
     setError('');
     try {
       const job = await api.restore(targetId);
-      setRestoreTarget(null);
+      restoreTarget.value = null;
       setActiveJob(job);
       setJobs(prev => [job, ...prev.filter(j => j.ID !== job.ID)]);
       if (isJobTerminal(job.State)) {
         void loadAll();
       }
     } catch (err) {
-      setRestoreTarget(null);
+      restoreTarget.value = null;
       setError(err instanceof ApiError ? err.message : t('requestFailed'));
       try {
         const jobRes = await api.jobs();
@@ -279,7 +280,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
                     type="button"
                     class="btn sm"
                     disabled={actionBusy}
-                    onClick={() => setRestoreTarget(item)}
+                    onClick={() => { restoreTarget.value = item; }}
                   >
                     {t('restoreOriginal')}
                   </button>
@@ -291,15 +292,15 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       </div>}
     </section>
 
-    <ModalFrame open={Boolean(restoreTarget)} label={t('restoreModalTitle')}>
-      {restoreTarget && <>
+    <ModalFrame open={Boolean(restoreTarget.value)} label={t('restoreModalTitle')}>
+      {restoreTarget.value && <>
         <h2>{t('restoreModalTitle')}</h2>
         <p>{t('restoreModalBody', {
-          managedUnit: restoreTarget.instance.UnitName,
-          originalUnit: restoreTarget.instance.Config.OriginalUnitName,
+          managedUnit: restoreTarget.value.instance.UnitName,
+          originalUnit: restoreTarget.value.instance.Config.OriginalUnitName,
         })}</p>
         <div class="modal-actions">
-          <button type="button" class="btn" onClick={() => setRestoreTarget(null)} disabled={actionBusy}>
+          <button type="button" class="btn" onClick={() => { restoreTarget.value = null; }} disabled={actionBusy}>
             {t('cancel')}
           </button>
           <button type="button" class="btn primary" onClick={() => void handleConfirmRestore()} disabled={actionBusy}>

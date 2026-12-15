@@ -1,0 +1,1079 @@
+package framework
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/hostprobe"
+)
+
+type ReleaseList struct {
+	Cached    bool          `json:"cached"`
+	FetchedAt int64         `json:"fetched_at"`
+	Releases  []ReleaseInfo `json:"releases"`
+}
+
+type ReleaseInfo struct {
+	Tag         string         `json:"tag"`
+	Name        string         `json:"name"`
+	Prerelease  bool           `json:"prerelease"`
+	PublishedAt string         `json:"published_at"`
+	HTMLURL     string         `json:"html_url"`
+	Assets      []ReleaseAsset `json:"assets"`
+}
+
+type AssetFile struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	Digest    string `json:"digest"`
+	HasDigest bool   `json:"has_digest"`
+	url       string
+}
+
+type CompanionAsset = AssetFile
+
+type ReleaseAsset struct {
+	AssetFile
+	Backend           string          `json:"backend"`
+	Recommended       bool            `json:"recommended"`
+	RecommendReason   string          `json:"recommend_reason"`
+	CompanionAsset    *CompanionAsset `json:"companion_asset"`
+	TotalSize         int64           `json:"total_size"`
+	Installable       bool            `json:"installable"`
+	UnavailableReason string          `json:"unavailable_reason"`
+}
+
+type githubRelease struct {
+	Tag         string `json:"tag_name"`
+	Name        string `json:"name"`
+	Draft       bool   `json:"draft"`
+	Prerelease  bool   `json:"prerelease"`
+	PublishedAt string `json:"published_at"`
+	HTMLURL     string `json:"html_url"`
+	Assets      []struct {
+		CompanionAsset
+		URL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+type Downloader struct {
+	Dirs                         *FrameworkDirManager
+	Registry                     *Registry
+	Host                         *hostprobe.Prober
+	APIBaseURL, HostOS, HostArch string
+	HTTPClient                   *http.Client
+	AllowTestHosts               bool
+	maxBytes                     int64
+	maxEntries                   int
+
+	cacheMu sync.Mutex
+	fetched time.Time
+	cache   []githubRelease
+	mu      sync.Mutex
+	tasks   []*downloadTask
+	closed  bool
+}
+
+var sharedNetwork = netip.MustParsePrefix("100.64.0.0/10")
+
+// 在实际拨号时检查解析结果，不对同一域名做两次独立解析。
+func publicAddress(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	ip := ap.Addr().Unmap()
+	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedNetwork.Contains(ip) {
+		return errors.New("拒绝连接非公网地址")
+	}
+	return nil
+}
+
+var githubTransport = &http.Transport{
+	DialContext:         (&net.Dialer{Timeout: 15 * time.Second, Control: publicAddress}).DialContext,
+	TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: time.Minute,
+}
+
+func (d *Downloader) allowed(u *url.URL) bool {
+	if u.User != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if d.AllowTestHosts && (u.Scheme == "http" || u.Scheme == "https") && net.ParseIP(host).IsLoopback() {
+		return true
+	}
+	if u.Scheme != "https" || u.Port() != "" && u.Port() != "443" {
+		return false
+	}
+	return host == "api.github.com" || host == "github.com" || host == "codeload.github.com" || strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+func (d *Downloader) allowedAsset(f AssetFile) bool {
+	u, err := url.Parse(f.url)
+	return err == nil && d.allowed(u)
+}
+
+func (d *Downloader) get(ctx context.Context, raw string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil || !d.allowed(req.URL) {
+		return nil, errors.New("仅允许从 GitHub 官方 HTTPS 地址下载")
+	}
+	client := http.Client{Transport: githubTransport, Timeout: time.Hour}
+	if d.HTTPClient != nil {
+		client = *d.HTTPClient
+	} else if d.AllowTestHosts {
+		client.Transport = nil
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || !d.allowed(req.URL) {
+			return errors.New("拒绝非 GitHub 地址或过多重定向")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// 重定向地址的查询串可能包含 GitHub 临时签名。
+		var e *url.Error
+		if errors.As(err, &e) {
+			err = e.Err
+		}
+		return nil, fmt.Errorf("访问 GitHub 失败：%w", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	resp.Body.Close()
+	if resp.StatusCode == 403 || resp.StatusCode == 429 {
+		msg := "GitHub 请求已限流，请稍后重试"
+		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			msg += "，重置时间为 " + time.Unix(reset, 0).Format(time.RFC3339)
+		}
+		return nil, errors.New(msg)
+	}
+	return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
+}
+
+func (d *Downloader) Releases(ctx context.Context, refresh bool) (ReleaseList, error) {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	cached := !refresh && time.Since(d.fetched) < 5*time.Minute
+	if !cached {
+		base := d.APIBaseURL
+		if base == "" {
+			base = "https://api.github.com"
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		resp, err := d.get(ctx, strings.TrimSuffix(base, "/")+"/repos/ggml-org/llama.cpp/releases?per_page=20")
+		if err != nil {
+			return ReleaseList{}, err
+		}
+		defer resp.Body.Close()
+		var releases []githubRelease
+		if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&releases); err != nil {
+			return ReleaseList{}, fmt.Errorf("无法读取 GitHub 发布列表：%w", err)
+		}
+		d.cache, d.fetched = releases, time.Now()
+	}
+	result := ReleaseList{Cached: cached, FetchedAt: d.fetched.UnixMilli(), Releases: []ReleaseInfo{}}
+	nvidia := d.Host != nil && d.Host.Snapshot().HasAvailableNVIDIA
+	for _, r := range d.cache {
+		if r.Draft {
+			continue
+		}
+		result.Releases = append(result.Releases, ReleaseInfo{Tag: r.Tag, Name: r.Name, Prerelease: r.Prerelease, PublishedAt: r.PublishedAt, HTMLURL: r.HTMLURL, Assets: d.assets(r, nvidia)})
+	}
+	return result, nil
+}
+
+var (
+	officialSHA = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	cudaVersion = regexp.MustCompile(`(?:^|[-_])cuda-([0-9]+\.[0-9]+)(?:[-_]|$)`)
+	assetTag    = regexp.MustCompile(`(?:^|-)b[0-9]+(?:-|$)`)
+	unsafeStem  = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+)
+
+func archiveStem(name string) string {
+	for _, ext := range []string{".tar.gz", ".tgz", ".zip"} {
+		if stem, ok := strings.CutSuffix(name, ext); ok {
+			return stem
+		}
+	}
+	return ""
+}
+
+func (d *Downloader) matches(stem, tag string) bool {
+	osName, arch := d.HostOS, d.HostArch
+	if osName == "" {
+		osName = runtime.GOOS
+	}
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	if stem == "" || strings.ContainsAny(stem, `/\`) {
+		return false
+	}
+	if label := strings.Trim(assetTag.FindString(stem), "-"); label != "" && label != tag {
+		return false
+	}
+	words := strings.Split(strings.ReplaceAll(strings.ReplaceAll(stem, "x86_64", "x64"), "_", "-"), "-")
+	has := func(s string) bool { return slices.Contains(words, s) }
+	if has("source") || has("sources") || has("src") || !(has(osName) || osName == "linux" && has("ubuntu") || osName == "darwin" && has("macos") || osName == "windows" && has("win")) {
+		return false
+	}
+	return has(arch) || arch == "amd64" && has("x64") || arch == "arm64" && has("aarch64")
+}
+
+func (d *Downloader) assets(r githubRelease, nvidia bool) []ReleaseAsset {
+	companions := map[string][]CompanionAsset{}
+	assets := []ReleaseAsset{}
+	for _, raw := range r.Assets {
+		f := raw.CompanionAsset
+		stem := archiveStem(strings.ToLower(f.Name))
+		if !d.matches(stem, r.Tag) {
+			continue
+		}
+		f.HasDigest = officialSHA.MatchString(f.Digest)
+		f.url = raw.URL
+		if strings.HasPrefix(stem, "cudart-") {
+			if match := cudaVersion.FindStringSubmatch(stem); match != nil {
+				companions[match[1]] = append(companions[match[1]], f)
+			}
+			continue
+		}
+		if !strings.HasPrefix(stem, "llama-") {
+			continue
+		}
+		a := ReleaseAsset{AssetFile: f, TotalSize: f.Size, Backend: "cpu"}
+		for _, backend := range []string{"cuda", "vulkan", "rocm", "hip", "openvino", "sycl", "metal", "snapdragon"} {
+			if strings.Contains(stem, "-"+backend) {
+				a.Backend = backend
+				break
+			}
+		}
+		assets = append(assets, a)
+	}
+	rank := func(a ReleaseAsset) int {
+		switch a.Backend {
+		case "cuda":
+			if nvidia {
+				return 0
+			}
+		case "vulkan":
+			return 1
+		case "cpu":
+			return 2
+		}
+		return 3
+	}
+	best := 3
+	for i := range assets {
+		a := &assets[i]
+		if a.Backend == "cuda" {
+			match := cudaVersion.FindStringSubmatch(archiveStem(strings.ToLower(a.Name)))
+			if match == nil || len(companions[match[1]]) != 1 {
+				a.UnavailableReason = "未找到唯一匹配 CUDA 小版本的 cudart 配套包"
+			} else {
+				c := companions[match[1]][0]
+				a.CompanionAsset = &c
+				a.TotalSize += c.Size
+				if !c.HasDigest {
+					a.UnavailableReason = "cudart 配套包缺少有效的官方 SHA-256 摘要"
+				}
+			}
+		}
+		if !a.HasDigest {
+			a.UnavailableReason = "主包缺少有效的官方 SHA-256 摘要"
+		}
+		if a.UnavailableReason == "" && (!d.allowedAsset(a.AssetFile) || a.CompanionAsset != nil && !d.allowedAsset(*a.CompanionAsset)) {
+			a.UnavailableReason = "安装包或配套包的下载地址不在 GitHub 官方域名白名单中"
+		}
+		a.Installable = a.UnavailableReason == ""
+		if a.Installable {
+			best = min(best, rank(*a))
+		}
+	}
+	for i := range assets {
+		a := &assets[i]
+		if a.Installable && best < 3 && rank(*a) == best {
+			a.Recommended = true
+			a.RecommendReason = []string{"本机有可用的 NVIDIA 显卡，推荐 CUDA 版", "推荐使用 Vulkan 版进行显卡加速", "CPU 版不依赖显卡"}[best]
+		}
+	}
+	slices.SortStableFunc(assets, func(a, b ReleaseAsset) int {
+		if a.Recommended != b.Recommended {
+			if a.Recommended {
+				return -1
+			}
+			return 1
+		}
+		return rank(a) - rank(b)
+	})
+	return assets
+}
+
+type DownloadJob struct {
+	ID                 string `json:"id"`
+	Tag                string `json:"tag"`
+	AssetID            int64  `json:"asset_id"`
+	AssetName          string `json:"asset_name"`
+	CompanionAssetName string `json:"companion_asset_name"`
+	TargetDir          string `json:"target_dir"`
+	State              string `json:"state"`
+	StageDetail        string `json:"stage_detail"`
+	DownloadedBytes    int64  `json:"downloaded_bytes"`
+	TotalBytes         int64  `json:"total_bytes"`
+	MainSHA256OK       bool   `json:"main_sha256_ok"`
+	CompanionSHA256OK  bool   `json:"companion_sha256_ok"`
+	FrameworkVersionID string `json:"framework_version_id"`
+	Error              string `json:"error"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
+	FinishedAt         int64  `json:"finished_at"`
+}
+
+type downloadTask struct {
+	DownloadJob
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+const jobsKey = "framework_download_jobs"
+
+func (d *Downloader) persist(ctx context.Context) error {
+	data, err := json.Marshal(d.tasks)
+	if err != nil {
+		return err
+	}
+	return d.Dirs.Store.SetSetting(ctx, jobsKey, string(data))
+}
+
+func (d *Downloader) Jobs() []DownloadJob {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	jobs := make([]DownloadJob, 0, len(d.tasks))
+	for _, task := range d.tasks {
+		jobs = append(jobs, task.DownloadJob)
+	}
+	return jobs
+}
+
+func (d *Downloader) Start(ctx context.Context, tag string, id int64) (DownloadJob, error) {
+	list, err := d.Releases(ctx, false)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	var asset ReleaseAsset
+	for _, r := range list.Releases {
+		if r.Tag != tag {
+			continue
+		}
+		for _, a := range r.Assets {
+			if a.ID == id {
+				asset = a
+				break
+			}
+		}
+	}
+	if asset.Name == "" {
+		return DownloadJob{}, errors.New("未找到该发布版的安装包")
+	}
+	if !asset.Installable {
+		return DownloadJob{}, errors.New(asset.UnavailableReason)
+	}
+	info, err := d.Dirs.Get(ctx)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	dir, err := d.Dirs.prepare(info.Dir)
+	if err != nil {
+		return DownloadJob{}, err
+	}
+	target := filepath.Join(dir, installName(asset.Name))
+	if _, err := d.targetVersion(ctx, target); err != nil {
+		return DownloadJob{}, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return DownloadJob{}, errors.New("服务正在退出")
+	}
+	for _, t := range d.tasks {
+		if t.cancel != nil && (t.Tag == tag && t.AssetID == id || t.TargetDir == target) {
+			return DownloadJob{}, errors.New("该安装包正在下载")
+		}
+	}
+	if _, err = os.Lstat(target); !os.IsNotExist(err) {
+		return DownloadJob{}, errors.New("框架版本目录已存在或无法访问，不能覆盖")
+	}
+	now := time.Now().UnixMilli()
+	j := DownloadJob{
+		ID: rand.Text(), Tag: tag, AssetID: id, AssetName: asset.Name,
+		TargetDir: target, TotalBytes: asset.TotalSize, State: "queued", StageDetail: "等待下载",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if asset.CompanionAsset != nil {
+		j.CompanionAssetName = asset.CompanionAsset.Name
+	}
+	previous := d.tasks
+	next := previous
+	if len(previous) >= 20 {
+		i := len(previous) - 1
+		for i >= 0 && previous[i].cancel != nil {
+			i--
+		}
+		if i < 0 {
+			return DownloadJob{}, errors.New("已有 20 个下载任务在进行")
+		}
+		next = slices.Delete(slices.Clone(previous), i, i+1)
+	}
+	worker, cancel := context.WithCancel(context.Background())
+	task := &downloadTask{DownloadJob: j, cancel: cancel, done: make(chan struct{})}
+	d.tasks = append([]*downloadTask{task}, next...)
+	if err = d.persist(ctx); err != nil {
+		d.tasks = previous
+		cancel()
+		return DownloadJob{}, err
+	}
+	go d.run(worker, task, j, asset)
+	return j, nil
+}
+
+func (d *Downloader) Cancel(ctx context.Context, id string) (DownloadJob, error) {
+	d.mu.Lock()
+	for _, task := range d.tasks {
+		if task.ID != id {
+			continue
+		}
+		if task.cancel != nil {
+			task.cancel()
+			d.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return DownloadJob{}, ctx.Err()
+			case <-task.done:
+			}
+			d.mu.Lock()
+		}
+		job := task.DownloadJob
+		d.mu.Unlock()
+		return job, nil
+	}
+	d.mu.Unlock()
+	return DownloadJob{}, sql.ErrNoRows
+}
+
+func (d *Downloader) Close() {
+	d.mu.Lock()
+	d.closed = true
+	var wait []chan struct{}
+	for _, task := range d.tasks {
+		if task.cancel != nil {
+			task.cancel()
+			wait = append(wait, task.done)
+		}
+	}
+	d.mu.Unlock()
+	for _, done := range wait {
+		<-done
+	}
+}
+
+func (d *Downloader) run(ctx context.Context, t *downloadTask, j DownloadJob, a ReleaseAsset) {
+	update := func(state, detail string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		persist := j.State != state || j.StageDetail != detail
+		j.State, j.StageDetail, j.UpdatedAt = state, detail, time.Now().UnixMilli()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		t.DownloadJob = j
+		if persist {
+			return d.persist(ctx)
+		}
+		return nil
+	}
+	err := d.install(ctx, &j, a, update)
+	switch {
+	case err == nil:
+		j.State, j.StageDetail = "done", "已登记框架版本"
+	case ctx.Err() != nil:
+		j.State, j.StageDetail = "cancelled", "下载已取消"
+	default:
+		j.State, j.StageDetail, j.Error = "failed", "安装失败", auth.ScrubText(err.Error())
+	}
+	j.FinishedAt = time.Now().UnixMilli()
+	j.UpdatedAt = j.FinishedAt
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t.cancel()
+	t.cancel = nil
+	t.DownloadJob = j
+	if err := d.persist(context.Background()); err != nil {
+		t.Error += " 下载任务状态未能保存"
+	}
+	close(t.done)
+}
+
+func installName(name string) string {
+	return unsafeStem.ReplaceAllString(archiveStem(strings.ToLower(name)), "-")
+}
+
+func (j DownloadJob) staging() string { return ".staging-" + j.ID }
+func (j DownloadJob) marker() string  { return ".install-" + j.ID }
+
+func (d *Downloader) RecoverOnStart(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	data, err := d.Dirs.Store.GetSetting(ctx, jobsKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = json.Unmarshal([]byte(data), &d.tasks); err != nil {
+		return err
+	}
+	changed := false
+	for _, t := range d.tasks {
+		switch t.State {
+		case "failed", "done", "cancelled":
+			continue
+		}
+		t.State, t.StageDetail, t.Error = "failed", "下载已中断", "服务重启，下载已中断"
+		if err := d.cleanup(ctx, t.DownloadJob); err != nil {
+			var dbErr cleanupStoreError
+			if errors.As(err, &dbErr) {
+				return dbErr.error
+			}
+			t.Error += auth.ScrubText(fmt.Sprintf("，请人工检查并清理 %s 和 %s：%v", t.TargetDir, filepath.Join(filepath.Dir(t.TargetDir), t.staging()), err))
+			slog.Warn("下载任务恢复时未能清理目录", "job", t.ID, "message", t.Error)
+		}
+		t.FinishedAt = time.Now().UnixMilli()
+		t.UpdatedAt = t.FinishedAt
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return d.persist(ctx)
+}
+
+type cleanupStoreError struct{ error }
+
+// 先取完登记路径并关闭查询，再解析符号链接或递归删除，避免占用数据库写锁。
+func (d *Downloader) registeredPaths(ctx context.Context) ([]FrameworkVersion, error) {
+	rows, err := d.Dirs.Store.DB().QueryContext(ctx, `SELECT id,binary_path,lib_paths_json,probe_status FROM framework_versions WHERE probe_status!='removed'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var versions []FrameworkVersion
+	for rows.Next() {
+		var v FrameworkVersion
+		var raw string
+		if err := rows.Scan(&v.ID, &v.BinaryPath, &raw, &v.ProbeStatus); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &v.LibPaths); err != nil {
+			return nil, err
+		}
+		versions = append(versions, v)
+	}
+	return versions, rows.Err()
+}
+
+func registeredUnder(dir string, paths ...string) (bool, error) {
+	for _, path := range paths {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return false, err
+		}
+		if containsPath(dir, abs) {
+			return true, nil
+		}
+		real, err := resolvedRegistration(abs)
+		if err != nil {
+			return false, err
+		}
+		if containsPath(dir, real) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// 只允许修复单个已失效的登记，不能覆盖其他框架版本正在使用的程序或运行库。
+func (d *Downloader) targetVersion(ctx context.Context, target string) (FrameworkVersion, error) {
+	versions, err := d.registeredPaths(ctx)
+	if err != nil {
+		return FrameworkVersion{}, err
+	}
+	var failed FrameworkVersion
+	for _, v := range versions {
+		match, err := registeredUnder(target, v.BinaryPath)
+		if err != nil {
+			return FrameworkVersion{}, err
+		}
+		if match && v.ProbeStatus == "failed" && failed.ID == "" {
+			failed = v
+			continue
+		}
+		if !match {
+			if match, err = registeredUnder(target, v.LibPaths...); err != nil {
+				return FrameworkVersion{}, err
+			}
+		}
+		if match {
+			return FrameworkVersion{}, fmt.Errorf("框架版本目录 %s 已登记，请先删除旧登记或刷新探测", target)
+		}
+	}
+	if failed.ID != "" {
+		return d.Registry.Get(ctx, failed.ID)
+	}
+	return FrameworkVersion{}, nil
+}
+
+func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
+	d.Registry.pathsMu.Lock()
+	defer d.Registry.pathsMu.Unlock()
+	base, name := filepath.Dir(j.TargetDir), filepath.Base(j.TargetDir)
+	if j.ID == "" || filepath.Base(j.ID) != j.ID || name != installName(j.AssetName) || !strings.HasPrefix(name, "llama-") {
+		return errors.New("下载任务目录无效")
+	}
+	real, err := d.Dirs.validate(base)
+	if err != nil {
+		return err
+	}
+	if real != base {
+		return errors.New("原框架目录已改变，无法清理")
+	}
+	root, err := os.OpenRoot(base)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	versions, err := d.registeredPaths(ctx)
+	if err != nil {
+		return cleanupStoreError{err}
+	}
+directories:
+	for _, n := range []string{j.staging(), name} {
+		info, err := root.Lstat(n)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s 已被替换，不是原目录", n)
+		}
+		for _, v := range versions {
+			match, err := registeredUnder(filepath.Join(base, n), append(v.LibPaths, v.BinaryPath)...)
+			if err != nil {
+				return err
+			}
+			if match {
+				continue directories
+			}
+		}
+		// 解析登记路径可能很慢。删除前重新确认目录身份和移入目标的任务标记。
+		current, err := root.Lstat(n)
+		if err != nil || !os.SameFile(info, current) {
+			return fmt.Errorf("清理期间 %s 已改变，无法确认目录归属", n)
+		}
+		if n == name {
+			marker, err := root.Lstat(filepath.Join(n, j.marker()))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !marker.Mode().IsRegular() || marker.Size() != 0 {
+				return errors.New("下载任务的目录标记无效")
+			}
+		}
+		if err := root.RemoveAll(n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type jobUpdate func(state, detail string) error
+
+func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset, update jobUpdate) (err error) {
+	base := filepath.Dir(j.TargetDir)
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err = root.Mkdir(j.staging(), 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, d.cleanup(context.Background(), *j))
+		}
+	}()
+	stage, err := root.OpenRoot(j.staging())
+	if err != nil {
+		return err
+	}
+	defer stage.Close()
+	files := []CompanionAsset{a.AssetFile}
+	if a.CompanionAsset != nil {
+		files = append(files, *a.CompanionAsset)
+	}
+	dirs := []string{"bin", "cudart"}
+	for index, file := range files {
+		if err = d.download(ctx, j, file, stage, dirs[index]+".archive", update); err != nil {
+			return err
+		}
+		if index == 0 {
+			j.MainSHA256OK = true
+		} else {
+			j.CompanionSHA256OK = true
+		}
+	}
+	budget := extractBudget{bytes: 8 << 30, entries: 10000}
+	if d.maxBytes > 0 {
+		budget.bytes = min(budget.bytes, d.maxBytes)
+	}
+	if d.maxEntries > 0 {
+		budget.entries = min(budget.entries, d.maxEntries)
+	}
+	for index, file := range files {
+		if err = update("extracting", "正在解压 "+file.Name); err != nil {
+			return err
+		}
+		if err = budget.extract(ctx, stage, dirs[index], file.Name); err != nil {
+			return err
+		}
+	}
+	binary, libs, err := installationPaths(stage, j.TargetDir)
+	if err != nil {
+		return err
+	}
+	if err = stage.WriteFile(j.marker(), nil, 0600); err != nil {
+		return err
+	}
+	if err = update("registering", "正在探测并登记框架版本"); err != nil {
+		return err
+	}
+	d.Registry.pathsMu.Lock()
+	defer d.Registry.pathsMu.Unlock()
+	v, err := d.targetVersion(ctx, j.TargetDir)
+	if err != nil {
+		return err
+	}
+	if v.ID != "" && (v.ProbeStatus != "failed" || v.BinaryPath != binary) {
+		return errors.New("安装包与原框架版本的登记路径或状态不符，请先删除旧登记")
+	}
+	name := filepath.Base(j.TargetDir)
+	if _, err = root.Lstat(name); !os.IsNotExist(err) {
+		return errors.New("框架版本目录已存在，不能覆盖")
+	}
+	if err = root.Rename(j.staging(), name); err != nil {
+		return err
+	}
+	if v.ID == "" {
+		v, err = d.Registry.register(ctx, binary, libs)
+	} else {
+		// 修复失败时只把刚移入的目录退回暂存区，旧登记仍受清理保护。
+		defer func() {
+			if err == nil {
+				return
+			}
+			original, e1 := stage.Stat(".")
+			current, e2 := root.Lstat(name)
+			marker, e3 := stage.Lstat(j.marker())
+			if e1 == nil && e2 == nil && e3 == nil && os.SameFile(original, current) && marker.Mode().IsRegular() && marker.Size() == 0 {
+				err = errors.Join(err, root.Rename(name, j.staging()))
+			}
+		}()
+		digest, e := ComputeBinaryDigest(binary)
+		if e != nil {
+			return e
+		}
+		diff, e := d.Registry.refresh(ctx, v, digest, libs, true)
+		v, err = diff.Version, e
+	}
+	if err != nil {
+		return err
+	}
+	if v.ProbeStatus != "ready" {
+		return errors.New("框架版本探测未就绪，不能完成安装")
+	}
+	j.FrameworkVersionID = v.ID
+	stage.Remove(j.marker())
+	return nil
+}
+
+func (d *Downloader) download(ctx context.Context, j *DownloadJob, file CompanionAsset, stage *os.Root, name string, update jobUpdate) error {
+	detail := "正在下载 " + file.Name
+	if err := update("downloading", detail); err != nil {
+		return err
+	}
+	resp, err := d.get(ctx, file.url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	f, err := stage.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	out := io.MultiWriter(f, hash)
+	buf := make([]byte, 128<<10)
+	var size int64
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			size += int64(n)
+			if size > file.Size {
+				err = errors.New("下载内容超过 GitHub 标注的大小")
+				break
+			}
+			if _, err = out.Write(buf[:n]); err != nil {
+				break
+			}
+			j.DownloadedBytes += int64(n)
+			if err = update("downloading", detail); err != nil {
+				break
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF {
+				err = readErr
+			}
+			break
+		}
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err = update("verifying", "正在校验 "+file.Name); err != nil {
+		return err
+	}
+	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != file.Digest {
+		return fmt.Errorf("%s 的 SHA-256 与官方摘要不符", file.Name)
+	}
+	if size != file.Size {
+		return errors.New("下载内容大小与 GitHub 标注不符")
+	}
+	return nil
+}
+
+type extractBudget struct {
+	bytes   int64
+	entries int
+}
+
+type archiveLink struct{ name, target string }
+
+type archiveReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r archiveReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func (b *extractBudget) extract(ctx context.Context, stage *os.Root, dir, filename string) error {
+	if err := stage.Mkdir(dir, 0755); err != nil {
+		return err
+	}
+	root, err := stage.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	archive := dir + ".archive"
+	file, err := stage.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	var links []archiveLink
+	entry := func(name string, mode fs.FileMode, size int64, src io.Reader) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		b.entries--
+		if b.entries < 0 || size < 0 || size > b.bytes {
+			return errors.New("解压内容超过文件数或大小上限")
+		}
+		b.bytes -= size
+		if !filepath.IsLocal(name) || strings.ContainsAny(name, `\:`) || slices.Contains(strings.Split(name, "/"), "..") {
+			return errors.New("压缩包包含不安全的路径")
+		}
+		name = filepath.Clean(name)
+		if mode.IsDir() {
+			return root.MkdirAll(name, 0755)
+		}
+		if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+			return err
+		}
+		if mode.Type() == os.ModeSymlink {
+			if size > 4096 {
+				return errors.New("符号链接目标过长")
+			}
+			data, err := io.ReadAll(io.LimitReader(src, size+1))
+			if err != nil {
+				return err
+			}
+			target := string(data)
+			if target == "" || filepath.IsAbs(target) || strings.ContainsAny(target, `\:`) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), target)) {
+				return errors.New("符号链接超出解压目录")
+			}
+			links = append(links, archiveLink{name, target})
+			return nil
+		}
+		if !mode.IsRegular() {
+			return errors.New("压缩包包含特殊文件")
+		}
+		out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644|mode.Perm()&0111)
+		if err != nil {
+			return err
+		}
+		n, copyErr := io.Copy(out, archiveReader{ctx, io.LimitReader(src, size+1)})
+		if err = errors.Join(copyErr, out.Close()); err != nil {
+			return err
+		}
+		if n != size {
+			return errors.New("解压内容大小与归档记录不符")
+		}
+		return nil
+	}
+	if strings.HasSuffix(strings.ToLower(filename), ".zip") {
+		st, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		z, err := zip.NewReader(file, st.Size())
+		if err != nil {
+			return err
+		}
+		for _, f := range z.File {
+			src, err := f.Open()
+			if err != nil {
+				return err
+			}
+			err = entry(f.Name, f.Mode(), int64(f.UncompressedSize64), src)
+			if err = errors.Join(err, src.Close()); err != nil {
+				return err
+			}
+		}
+	} else {
+		gz, err := gzip.NewReader(file)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			switch h.Typeflag {
+			case tar.TypeReg, tar.TypeDir:
+				err = entry(h.Name, h.FileInfo().Mode(), h.Size, tr)
+			case tar.TypeSymlink:
+				err = entry(h.Name, os.ModeSymlink, int64(len(h.Linkname)), strings.NewReader(h.Linkname))
+			default:
+				return errors.New("压缩包包含硬链接或特殊文件")
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	// 先写完普通文件，再建立链接并沿完整链接链验证，避免后续条目改变已检查的目标。
+	for _, link := range links {
+		if err := root.Symlink(link.target, link.name); err != nil {
+			return err
+		}
+	}
+	for _, link := range links {
+		if _, err := root.Stat(link.name); err != nil {
+			return fmt.Errorf("符号链接目标无效：%w", err)
+		}
+	}
+	return stage.Remove(archive)
+}
+
+func installationPaths(stage *os.Root, target string) (string, []string, error) {
+	var binary string
+	var libs []string
+	err := fs.WalkDir(stage.FS(), ".", func(path string, f fs.DirEntry, err error) error {
+		if err != nil || f.IsDir() {
+			return err
+		}
+		if f.Name() != "llama-server" && !strings.Contains(f.Name(), ".so") {
+			return nil
+		}
+		st, err := stage.Stat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			return err
+		}
+		final := filepath.Join(target, path)
+		if f.Name() == "llama-server" && strings.HasPrefix(path, "bin/") && st.Mode().Perm()&0111 != 0 && binary == "" {
+			binary = final
+		}
+		if strings.Contains(f.Name(), ".so") && !slices.Contains(libs, filepath.Dir(final)) {
+			libs = append(libs, filepath.Dir(final))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	if binary == "" {
+		return "", nil, errors.New("主包中未找到可执行的 llama-server")
+	}
+	dir := filepath.Dir(binary)
+	libs = slices.DeleteFunc(libs, func(p string) bool { return p == dir })
+	return binary, append([]string{dir}, libs...), nil
+}

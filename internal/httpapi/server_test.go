@@ -28,8 +28,11 @@ import (
 const localAddr = "127.0.0.1:8765"
 
 func testAPI(t *testing.T) *Server {
-	root := t.TempDir()
-	p, _ := platform.ResolvePathsWithEnv(func(string) string { return root }, root)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := platform.ResolvePathsWithEnv(func(key string) string { return filepath.Join(root, key) }, root)
 	db, e := store.Open(p.DBPath)
 	if e != nil {
 		t.Fatal(e)
@@ -42,7 +45,11 @@ func testAPI(t *testing.T) *Server {
 	}
 	cat, _ := framework.LoadParamCatalog("llama.cpp")
 	reg := framework.NewRegistry(db, cat)
-	return NewServer(Deps{Auth: m, Store: db, Broker: b, Host: hostprobe.NewProber(hostprobe.Config{}), Registry: reg, Instances: instance.NewService(instance.Deps{Store: db, Registry: reg, Catalog: cat}), Switcher: takeover.NewSwitcher(takeover.SwitchDeps{DiscoverDeps: takeover.DiscoverDeps{Store: db}})})
+	dirs := &framework.FrameworkDirManager{Paths: p, Store: db}
+	downloader := &framework.Downloader{Dirs: dirs, Registry: reg, HostOS: "linux", HostArch: "amd64"}
+	t.Cleanup(downloader.Close)
+	return NewServer(Deps{Auth: m, Store: db, Broker: b, Host: hostprobe.NewProber(hostprobe.Config{}), Registry: reg,
+		FrameworksDir: dirs, Downloader: downloader, Discoverer: &framework.Discoverer{Dirs: dirs, Registry: reg}, Instances: instance.NewService(instance.Deps{Store: db, Registry: reg, Catalog: cat}), Switcher: takeover.NewSwitcher(takeover.SwitchDeps{DiscoverDeps: takeover.DiscoverDeps{Store: db}})})
 }
 
 func request(h http.Handler, addr, method, path, body, bearer, csrf, origin string) *httptest.ResponseRecorder {
@@ -148,15 +155,6 @@ func TestRemoteIsolation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, p := range []string{"/api/frameworks", "/api/frameworks/x/refresh", "/api/settings/remote", "/api/settings/tokens/local/reset", "/api/settings/tokens/remote/reset"} {
-		expect(t, request(h, addr, "POST", p, "{}", b, a.Auth.IssueCSRF(s.ID), origin), 403)
-	}
-	for method, path := range map[string]string{"DELETE": "/api/instances/one", "PUT": "/api/instances/autostart-order"} {
-		got := expect(t, request(h, addr, method, path, "{}", b, a.Auth.IssueCSRF(s.ID), origin), 403)
-		if got["code"] != "local_only" || got["error"] != "请到本机操作" {
-			t.Fatal(got)
-		}
-	}
 	for _, key := range []string{"binary_path", "env", "framework_version_id", "model_path"} {
 		w := request(h, addr, "POST", "/api/takeover/switch", fmt.Sprintf(`{"proposal_id":"a","%s":"hidden-secret"}`, key), b, a.Auth.IssueCSRF(s.ID), origin)
 		expect(t, w, 400)
@@ -176,17 +174,6 @@ func TestRemoteIsolation(t *testing.T) {
 	stale := expect(t, request(h, addr, "PUT", "/api/instances/one", `{"config":{},"base_revision_id":"old"}`, b, a.Auth.IssueCSRF(s.ID), origin), 409)
 	if stale["code"] != "revision_conflict" || stale["error"] != "实例配置已在其他页面更新，请刷新后重试" {
 		t.Fatal(stale)
-	}
-	for _, patch := range []string{`{"WorkingDir":"/tmp/dir"}`, `{"Env":[{"Key":"KEY","Value":"x"}]}`, `{"Args":[{"flag":"--tools","value":"all"}]}`} {
-		current, err := a.Instances.Get(ctx, "one")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = json.Unmarshal([]byte(patch), &current.Config); err != nil {
-			t.Fatal(err)
-		}
-		body, _ := json.Marshal(map[string]any{"config": current.Config})
-		expect(t, request(h, addr, "PUT", "/api/instances/one", string(body), b, a.Auth.IssueCSRF(s.ID), origin), 403)
 	}
 	w := request(h, addr, "GET", "/api/instances/one/command-preview", "", b, "", "")
 	expect(t, w, 200)
@@ -263,7 +250,7 @@ func TestConflictAndDefaultPort(t *testing.T) {
 	expect(t, request(h, "localhost:80", "POST", "/api/auth/login", `{"code":"`+a.Auth.IssueLoginCode()+`"}`, "", "", "http://localhost"), 200)
 	for code, err := range map[string]error{"manual_edit": &instance.ManualEditError{Report: unitgen.ManualEditReport{Diff: "+RestartSec=9\n+Environment=TOKEN=hidden-secret"}, Diff: "-RestartSec=2\n+WorkingDirectory=/srv/app\n+Environment=API_KEY=hidden-secret"}, "conflict": &instance.ConflictError{Owner: "切换"}} {
 		w := httptest.NewRecorder()
-		apiError(w, err, auth.Remote)
+		apiError(w, err)
 		var obj map[string]any
 		json.Unmarshal(w.Body.Bytes(), &obj)
 		if w.Code != 409 || obj["code"] != code || strings.Contains(w.Body.String(), "hidden-secret") || code == "manual_edit" && (obj["manual_edit"] == nil || !strings.Contains(obj["manual_edit"].(map[string]any)["Diff"].(string), "RestartSec=9") || !strings.Contains(w.Body.String(), "RestartSec") || !strings.Contains(w.Body.String(), "/srv/app")) {

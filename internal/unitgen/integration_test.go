@@ -46,7 +46,9 @@ func TestRealUnitRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := systemd.NewManager(ctx)
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+	m, err := systemd.NewManager(mgrCtx)
 	if err != nil {
 		t.Fatal(err)
 	}

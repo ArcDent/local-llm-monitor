@@ -66,13 +66,13 @@ func TestJournalPairingAcrossRestart(t *testing.T) {
 		t.Fatal(ev)
 	}
 	bad := entries[2]
-	bad.Message = "slot print_timing | changed format"
+	bad.Message = "slot print_timing | eval time = changed format"
 	bad.Cursor = "bad"
 	check(t, f.FeedEntry(ctx, bad))
 	if sample != bad.Message || !f.LatencyUnavailable(ctx, "i") {
 		t.Fatal("missing failure status or sample", sample)
 	}
-	bad.Message = "slot print_timing: task 5 | Authorization: Bearer synthetic"
+	bad.Message = "slot print_timing: task 5 | eval time = bad | Authorization: Bearer synthetic"
 	check(t, f.FeedEntry(ctx, bad))
 	if strings.Contains(sample, "synthetic") {
 		t.Fatal("解析失败样本包含鉴权内容")
@@ -128,7 +128,7 @@ func TestJournalCancellationThrottlingAndAvailability(t *testing.T) {
 	if cur, err := db.GetSetting(ctx, "journal_cursor"); err != nil || cur != "last unrelated" {
 		t.Fatal(cur, err)
 	}
-	feed("slot print_timing: incompatible password=private")
+	feed("slot print_timing: eval time = incompatible password=private")
 	if !strings.Contains(sample, "llm-chatbot.service:slot print_timing") || strings.Contains(sample, "private") {
 		t.Fatal(sample)
 	}
@@ -152,4 +152,85 @@ func TestJournalCancellationThrottlingAndAvailability(t *testing.T) {
 			t.Fatal(r.LatencyUnavailable, ev.LatencyUnavailable)
 		}
 	}
+}
+
+func TestJournalIgnoresNonEvalTimingLines(t *testing.T) {
+	ctx := t.Context()
+	db := openStore(t)
+	f := NewLogFollower(LogFollowerDeps{Store: db, OnParseFailure: func(_, sample string) {
+		t.Errorf("非延迟计时行触发告警: %s", sample)
+	}})
+	for _, text := range []string{
+		"graphs reused = 4", "graph reallocs = 2", "prompt processing, n_tokens = 128",
+		"total time = 80 ms", "load time = 20 ms", "sample time = 2 ms",
+	} {
+		message := "slot print_timing: " + text
+		ts := time.Unix(2, 0)
+		event, ok := ParseLogLine("llm-chatbot.service", "run", ts, message)
+		if ok || event != (LogEvent{Unit: "llm-chatbot.service", InvocationID: "run", TS: ts}) {
+			t.Fatalf("非延迟计时行未静默跳过: %+v, %v", event, ok)
+		}
+		check(t, f.FeedEntry(ctx, JournalEntry{Unit: event.Unit, InvocationID: "run", RealtimeTimestamp: "2000000", Message: message}))
+		if f.LatencyUnavailable(ctx, "i") {
+			t.Fatal("非延迟计时行标记了延迟不可用")
+		}
+	}
+	for _, message := range []string{
+		"print_timing eval time = 1 ms / 1 tokens Authorization: Bearer synthetic",
+		"print_timing task 1 eval time = bad ms / 1 tokens api_key=synthetic",
+		"print_timing task 1 prompt eval time = 1.2.3 ms / 1 tokens password=synthetic",
+	} {
+		event, ok := ParseLogLine("unit", "run", time.Now(), message)
+		if ok || event.Kind != "invalid" || strings.Contains(event.Sample, "synthetic") {
+			t.Fatalf("异常延迟计时行未保留脱敏失败事件: %+v, %v", event, ok)
+		}
+	}
+}
+
+func TestJournalParseFailureThrottleIsPerInstanceAndKeepsStatusWrites(t *testing.T) {
+	ctx := t.Context()
+	db := openStore(t)
+	check(t, db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO instances(id,unit_name) VALUES('other','llm-other.service')")
+		return err
+	}))
+	now := time.Unix(100, 0)
+	calls := map[string]int{}
+	f := NewLogFollower(LogFollowerDeps{Store: db, Now: func() time.Time { return now }, OnParseFailure: func(unit, sample string) {
+		calls[unit]++
+		if strings.Contains(sample, "synthetic") {
+			t.Errorf("告警泄漏鉴权内容: %s", sample)
+		}
+	}})
+	fail := func(unit, id string, want int) {
+		t.Helper()
+		check(t, db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.Exec("DELETE FROM settings WHERE key=?", "latency_unavailable:"+id)
+			return err
+		}))
+		check(t, f.FeedEntry(ctx, JournalEntry{Unit: unit, RealtimeTimestamp: "2000000", Message: "print_timing task 1 eval time = broken Authorization: Bearer synthetic"}))
+		if calls[unit] != want || !f.LatencyUnavailable(ctx, id) {
+			t.Fatalf("%s 告警次数 %d，期望 %d；节流不能跳过不可用状态写入", unit, calls[unit], want)
+		}
+	}
+	fail("llm-chatbot.service", "i", 1)
+	fail("llm-chatbot.service", "i", 1)
+	now = now.Add(time.Minute - time.Nanosecond)
+	fail("llm-chatbot.service", "i", 1)
+	fail("llm-other.service", "other", 1)
+	now = now.Add(time.Nanosecond)
+	fail("llm-chatbot.service", "i", 2)
+	fail("llm-other.service", "other", 1)
+	now = now.Add(time.Minute + time.Second)
+	fail("llm-chatbot.service", "i", 3)
+	fail("llm-other.service", "other", 2)
+	check(t, db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE instances SET deleted_at=1 WHERE id='i'"); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO instances(id,unit_name) VALUES('retaken','llm-chatbot.service')")
+		return err
+	}))
+	fail("llm-chatbot.service", "retaken", 4)
+	fail("llm-chatbot.service", "retaken", 4)
 }

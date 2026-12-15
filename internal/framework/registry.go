@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"local-llm-monitor/internal/store"
@@ -18,6 +19,7 @@ type FrameworkVersion struct {
 	ID           string   `json:"id"`
 	Framework    string   `json:"framework"`
 	BinaryPath   string   `json:"binary_path"`
+	RealPath     string   `json:"real_path,omitempty"`
 	LibPaths     []string `json:"lib_paths"`
 	BinaryDigest string   `json:"binary_digest"`
 	ProbeResult
@@ -28,8 +30,10 @@ type FrameworkVersion struct {
 }
 
 type Registry struct {
-	st      *store.Store
-	catalog *ParamCatalog
+	st         *store.Store
+	catalog    *ParamCatalog
+	pathsMu    sync.RWMutex // 安装和清理期间，手工登记与刷新不能读取半成品。
+	refreshing sync.Map
 }
 
 func NewRegistry(st *store.Store, catalog *ParamCatalog) *Registry {
@@ -39,7 +43,14 @@ func NewRegistry(st *store.Store, catalog *ParamCatalog) *Registry {
 const versionColumns = `id, framework, version, binary_path, lib_paths_json, binary_digest,
  capabilities_json, unknown_flags_json, probe_status, probe_error, created_at, updated_at`
 
-func scanVersion(row interface{ Scan(...any) error }) (FrameworkVersion, error) {
+func realBinaryPath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
+}
+
+func (r *Registry) scanVersion(row interface{ Scan(...any) error }) (FrameworkVersion, error) {
 	var v FrameworkVersion
 	var libs, capabilities, unknown string
 	err := row.Scan(&v.ID, &v.Framework, &v.Version, &v.BinaryPath, &libs, &v.BinaryDigest,
@@ -47,6 +58,7 @@ func scanVersion(row interface{ Scan(...any) error }) (FrameworkVersion, error) 
 	if err != nil {
 		return v, err
 	}
+	v.RealPath = realBinaryPath(v.BinaryPath)
 	for _, field := range []struct {
 		data   string
 		target any
@@ -55,15 +67,35 @@ func scanVersion(row interface{ Scan(...any) error }) (FrameworkVersion, error) 
 			return v, err
 		}
 	}
+	for flag, def := range v.Capabilities {
+		if current, ok := r.catalog.Lookup(flag); ok {
+			def.Common = def.Common || current.Common
+			if def.Description == "" {
+				def.Description = current.Description
+			}
+			v.Capabilities[flag] = def
+		}
+	}
+	for i, f := range v.UnknownFlags {
+		if f.Description == "工具不了解此参数的含义，禁止远程修改" {
+			v.UnknownFlags[i].Description = ""
+		}
+	}
 	return v, nil
 }
 
 func (r *Registry) Register(ctx context.Context, binaryPath string, libPaths []string) (FrameworkVersion, error) {
+	r.pathsMu.RLock()
+	defer r.pathsMu.RUnlock()
+	return r.register(ctx, binaryPath, libPaths)
+}
+
+func (r *Registry) register(ctx context.Context, binaryPath string, libPaths []string) (FrameworkVersion, error) {
 	path, err := filepath.Abs(binaryPath)
 	if err != nil {
 		return FrameworkVersion{}, err
 	}
-	existing, err := scanVersion(r.st.DB().QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE framework='llama.cpp' AND binary_path=? AND probe_status!='removed'", path))
+	existing, err := r.scanVersion(r.st.DB().QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE framework='llama.cpp' AND binary_path=? AND probe_status!='removed'", path))
 	if err == nil {
 		return existing, nil
 	}
@@ -79,7 +111,7 @@ func (r *Registry) Register(ctx context.Context, binaryPath string, libPaths []s
 		return FrameworkVersion{}, err
 	}
 	now := time.Now().UnixMilli()
-	v := FrameworkVersion{ID: rand.Text(), Framework: "llama.cpp", BinaryPath: path, LibPaths: libPaths, BinaryDigest: digest,
+	v := FrameworkVersion{ID: rand.Text(), Framework: "llama.cpp", BinaryPath: path, RealPath: realBinaryPath(path), LibPaths: libPaths, BinaryDigest: digest,
 		ProbeResult: result, ProbeStatus: "ready", CreatedAt: now, UpdatedAt: now}
 	libs, err := json.Marshal(v.LibPaths)
 	if err != nil {
@@ -95,7 +127,7 @@ func (r *Registry) Register(ctx context.Context, binaryPath string, libPaths []s
 	}
 	err = r.st.Write(ctx, func(tx *sql.Tx) error {
 		// Recheck inside the writer transaction so concurrent registrations reuse the same row.
-		existing, err := scanVersion(tx.QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE framework='llama.cpp' AND binary_path=? AND probe_status!='removed'", path))
+		existing, err := r.scanVersion(tx.QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE framework='llama.cpp' AND binary_path=? AND probe_status!='removed'", path))
 		if err == nil {
 			v = existing
 			return nil
@@ -106,9 +138,17 @@ func (r *Registry) Register(ctx context.Context, binaryPath string, libPaths []s
 		_, err = tx.ExecContext(ctx, "INSERT INTO framework_versions("+versionColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
 			v.ID, v.Framework, v.Version, v.BinaryPath, string(libs), v.BinaryDigest,
 			string(capabilities), string(unknown), v.ProbeStatus, v.ProbeError, v.CreatedAt, v.UpdatedAt)
-		return err
+		if err != nil {
+			return err
+		}
+		return saveCatalogDigest(ctx, tx, v)
 	})
 	return v, err
+}
+
+func saveCatalogDigest(ctx context.Context, tx *sql.Tx, v FrameworkVersion) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, "framework_catalog_digest:"+v.ID, CatalogDigest(), v.UpdatedAt)
+	return err
 }
 
 func (r *Registry) List(ctx context.Context) ([]FrameworkVersion, error) {
@@ -119,7 +159,7 @@ func (r *Registry) List(ctx context.Context) ([]FrameworkVersion, error) {
 	defer rows.Close()
 	versions := []FrameworkVersion{}
 	for rows.Next() {
-		v, err := scanVersion(rows)
+		v, err := r.scanVersion(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -129,7 +169,7 @@ func (r *Registry) List(ctx context.Context) ([]FrameworkVersion, error) {
 }
 
 func (r *Registry) Get(ctx context.Context, id string) (FrameworkVersion, error) {
-	return scanVersion(r.st.DB().QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE id=? AND probe_status!='removed'", id))
+	return r.scanVersion(r.st.DB().QueryRowContext(ctx, "SELECT "+versionColumns+" FROM framework_versions WHERE id=? AND probe_status!='removed'", id))
 }
 
 func (r *Registry) Remove(ctx context.Context, id string) error {

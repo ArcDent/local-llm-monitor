@@ -2,7 +2,7 @@ import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { InstanceInfo } from '../../api/types';
-import { type ChartFrame, formatSample, instanceColor } from '../../charts';
+import { type ChartFrame, formatSample, isLive, timeLabel } from '../../charts';
 import { t, type MessageKey } from '../../i18n';
 import type { DashboardPageProps } from './DashboardPage';
 import { latest, numberText, type DashboardData, type Model } from './model';
@@ -79,15 +79,21 @@ export function Instances({ data, model, frame, onFocus, onNavigate, refresh }: 
         const fw = data.frameworks.find(f => f.id === c.FrameworkVersionID);
         const active = status.State === 'running';
         const current = (metric: string) => numberText(active ? latest(model.find(id, metric)) : null);
+        const speed = model.speed(id);
+        const speedTitle = speed ? t(speed.source, {
+          time: timeLabel(speed.ts, data.range),
+          end: speed.source === 'speedInterval' ? timeLabel(speed.end, data.range) : '',
+        }) : undefined;
+        const waiting = !speed && active && isLive(data.range) && (latest(model.find(id, 'requests_processing')) ?? 0) > 0;
         const latencyUnavailable = Boolean(data.history.LatencyUnavailable?.[id]);
         const latency = model.ttft.find(s => s.id === id);
         const selected = focus === id;
         const toggle = () => onFocus(selected ? null : id);
         return <Fragment key={id}>
           <tr class={active ? '' : 'off'} tabIndex={0} aria-expanded={selected} onClick={toggle}
-            style={selected ? { boxShadow: `inset 3px 0 0 ${instanceColor(id)}` } : undefined}
+            style={selected ? { boxShadow: `inset 3px 0 0 ${model.colorOf(id)}` } : undefined}
             onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } }}>
-            <td><span class="iname"><i class="key" style={{ color: instanceColor(id) }} /><b>{c.Name}</b></span>
+            <td><span class="iname"><i class="key" style={{ color: model.colorOf(id) }} /><b>{c.Name}</b></span>
               <div class="isub"><span title={t('framework')}>{fw ? `${fw.framework} ${fw.version}` : c.FrameworkVersionID}</span>
                 {' · '}<span title={`${t('model')} ${c.ModelPath.split('/').at(-1)}`}>{c.ModelPath.split('/').at(-1)}</span></div></td>
             <td><span class={`st ${status.State}`}>{t(status.State)}</span></td>
@@ -95,7 +101,9 @@ export function Instances({ data, model, frame, onFocus, onNavigate, refresh }: 
             {['generation_throughput', 'prompt_throughput'].map(metric => (
               <td key={metric} class="num" data-metric={metric}>{current(metric)}</td>
             ))}
-            <td data-metric="generation_speed">{current('generation_speed')}</td>
+            <td data-metric="generation_speed" title={speedTitle}>
+              {speed ? numberText(speed.value) : t(waiting ? 'waitingForRequest' : 'unavailable')}
+            </td>
             <td data-metric="ttft">{latencyUnavailable ? t('unavailable') : formatSample(active ? latency?.points.at(-1) : undefined)}</td>
             <td>{current('requests_processing')} / {current('requests_queued')}</td>
             <td>{current('vram_bytes')}</td>

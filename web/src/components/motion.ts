@@ -10,6 +10,13 @@ export interface BoxRect {
   height: number;
 }
 
+export function viewTransition(previous: number | null, next: number | null) {
+  if (previous === next) return 'fade';
+  if (next === null) return 'drill-in';
+  if (previous === null) return 'drill-out';
+  return next > previous ? 'slide-left' : 'slide-right';
+}
+
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
@@ -31,23 +38,6 @@ export function canAnimateInBrowser(el?: Element | null): boolean {
     if (!(r.width > 0) || !(r.height > 0)) {
       return false;
     }
-  }
-  return true;
-}
-
-export function canAnimateLayout(): boolean {
-  if (
-    typeof window === 'undefined' ||
-    typeof window.requestAnimationFrame !== 'function' ||
-    typeof window.getComputedStyle !== 'function' ||
-    prefersReducedMotion()
-  ) {
-    return false;
-  }
-  // jsdom reports zero layout boxes on body/root; skip async transition delays in headless DOM tests.
-  const bodyRect = typeof document !== 'undefined' ? document.body?.getBoundingClientRect?.() : null;
-  if (!bodyRect || !(bodyRect.width > 0)) {
-    return false;
   }
   return true;
 }

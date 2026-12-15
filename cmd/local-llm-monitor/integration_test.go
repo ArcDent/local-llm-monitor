@@ -57,7 +57,9 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	if !filepath.IsAbs(runtime) {
 		t.Fatal("需要 systemd 用户运行目录")
 	}
-	m, err := systemd.NewManager(ctx)
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+	m, err := systemd.NewManager(mgrCtx)
 	check(err)
 	t.Cleanup(func() { m.Close() })
 	exe, err := os.Executable()
@@ -146,19 +148,22 @@ func TestLinuxToolLifecycle(t *testing.T) {
 		return info.MainPID
 	}
 	modelPID := pid(unit)
-	wait := func(ok func() bool) {
+	wait := func(ok func(context.Context) bool) {
 		t.Helper()
 		waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer waitCancel()
-		for !ok() {
+		for waitCtx.Err() == nil {
+			if ok(waitCtx) {
+				return
+			}
 			select {
 			case <-waitCtx.Done():
-				t.Fatalf("等待工具就绪超时: %v", waitCtx.Err())
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
+		t.Fatalf("等待工具就绪超时: %v", waitCtx.Err())
 	}
-	ready := func() bool { return exec.CommandContext(ctx, exe, "status").Run() == nil }
+	ready := func(waitCtx context.Context) bool { return exec.CommandContext(waitCtx, exe, "status").Run() == nil }
 	check(tool.install(ctx, "", true))
 	wait(ready)
 	first := pid(name)
@@ -178,7 +183,7 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	}
 	after, err := os.Stat(p.ControlSocketPath)
 	check(err)
-	if !os.SameFile(stat, after) || !ready() || pid(name) != first {
+	if !os.SameFile(stat, after) || !ready(ctx) || pid(name) != first {
 		t.Fatal("首份服务受影响")
 	}
 	if _, err = os.Stat(root + "/second"); !os.IsNotExist(err) {
@@ -220,12 +225,12 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	if res.StatusCode != 200 || login.Token == "" || get(login.Token) != 200 {
 		t.Fatal("登录失败")
 	}
-	latest := func() int64 {
+	latest := func(waitCtx context.Context) int64 {
 		var ts int64
-		check(db.DB().QueryRowContext(ctx, "SELECT coalesce(max(ts),0) FROM samples_2s").Scan(&ts))
+		check(db.DB().QueryRowContext(waitCtx, "SELECT coalesce(max(ts),0) FROM samples_2s").Scan(&ts))
 		return ts
 	}
-	wait(func() bool { return latest() != 0 })
+	wait(func(waitCtx context.Context) bool { return latest(waitCtx) != 0 })
 	check(m.RestartUnit(ctx, name, 20*time.Second))
 	wait(ready)
 	if pid(name) == first || pid(unit) != modelPID || get(login.Token) != 200 {
@@ -240,7 +245,7 @@ func TestLinuxToolLifecycle(t *testing.T) {
 	}
 	check(m.StartUnit(ctx, name, 20*time.Second))
 	wait(ready)
-	wait(func() bool { return latest() > gap })
+	wait(func(waitCtx context.Context) bool { return latest(waitCtx) > gap })
 	q := telemetry.QueryService{Store: db}
 	history, err := q.QueryRange(ctx, telemetry.RangeQuery{Range: "15m", MaxPoints: 450, EndTS: gap + 6000})
 	check(err)

@@ -23,7 +23,8 @@
 .dtbl td { padding: 8px 9px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dtbl code { font: 12px var(--mono); }
 .dtbl .st, .dtbl .iname, .dtbl .mcell { display: inline-flex; align-items: center; gap: 7px; }
-.dtbl .isub { color: var(--ink-2); font-size: 12px; max-width: 208px; overflow: hidden; text-overflow: ellipsis; padding-left: 19px; }
+.dashboard :is(.iname, .chip, .pop li) > .key { width: 8px; height: 8px; border-radius: 50%; }
+.dtbl .isub { color: var(--ink-2); font-size: 12px; max-width: 208px; overflow: hidden; text-overflow: ellipsis; padding-left: 15px; }
 .dtbl .st { font-size: 12px; }
 .dtbl .mcell span { min-width: 38px; text-align: right; font-weight: 600; }
 @media (max-width: 1000px) { .hero { grid-template-columns: repeat(2, minmax(0, 1fr)); } .hero .tile:first-child { grid-column: 1/-1; } }

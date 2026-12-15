@@ -19,7 +19,9 @@ func TestPrivateUserManager(t *testing.T) {
 	testutil.AcquireSystemdLock(t, ctx)
 	// 即使测试机装有会话总线，也只允许这次测试走用户管理器私有连接。
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "no-bus"))
-	m, err := NewManager(ctx)
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+	m, err := NewManager(mgrCtx)
 	if err != nil {
 		t.Fatal(err)
 	}

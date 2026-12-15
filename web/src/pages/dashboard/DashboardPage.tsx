@@ -1,9 +1,10 @@
+import { Fragment } from 'preact';
 import { useComputed, useSignal } from '@preact/signals';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { TimeRange } from '../../api/types';
-import { ChartCard, type ChartFrame, isLive, instanceColor } from '../../charts';
+import { ChartCard, type ChartFrame, type ChartProps, isLive } from '../../charts';
+import { chartGroups, type ChartID } from '../../charts/catalog';
 import { OdometerText } from '../../components/OdometerText';
-import { canAnimateLayout } from '../../components/motion';
 import { useSlidingGlider } from '../../components/useSlidingGlider';
 import { t } from '../../i18n';
 import { setTheme, theme, type Theme } from '../../styles/theme';
@@ -39,10 +40,7 @@ function Summary({ model, open, show, focus }: {
 
   const handleLeave = useCallback(() => {
     cancelLeave();
-    if (!canAnimateLayout()) {
-      show(null);
-      return;
-    }
+    // Crossing the gap to the popover takes time even with reduced motion.
     leaveTimerRef.current = window.setTimeout(() => {
       leaveTimerRef.current = 0;
       show(null);
@@ -84,40 +82,45 @@ function Summary({ model, open, show, focus }: {
   </div>;
 }
 
-function Charts({ model: m, frame }: { model: Model; frame: ChartFrame }) {
-  const cpu = m.machine('cpu_pct');
-  const hostCPU = !m.names.size && cpu;
-  return <>
-    <h2>{t('throughput')}</h2>
-    <div class="grid c2">
-      <ChartCard frame={frame} title={t('generation')} unit="tok/s" series={m.lines('generation_throughput')} />
-      <ChartCard frame={frame} title={t('prompt')} unit="tok/s" series={m.lines('prompt_throughput')} />
-    </div>
-    <h2>{t('load')}</h2>
-    <div class="grid c3">
-      <ChartCard frame={frame} title={t('processing')} unit={t('count')} series={m.lines('requests_processing')} />
-      <ChartCard frame={frame} title={t('queued')} unit={t('count')} series={m.lines('requests_queued')} />
-      <ChartCard frame={frame} title={t('kv')} unit="%" limit={100} series={m.lines('kv_ratio')} />
-    </div>
-    <h2>{t('latency')}</h2>
-    {m.latencyUnavailable.length > 0 && <div class="banner warning latency-notice" role="status">
-      {t('latencyUnavailableNotice', { names: m.latencyUnavailable.join(t('listSeparator')) })}
+function chartProps(id: ChartID, m: Model): Omit<ChartProps, 'frame' | 'title'> {
+  switch (id) {
+    case 'generation_throughput':
+    case 'prompt_throughput': return { unit: 'tok/s', series: m.lines(id) };
+    case 'requests_processing':
+    case 'requests_queued': return { unit: t('count'), series: m.lines(id) };
+    case 'kv_ratio': return { unit: '%', limit: 100, series: m.lines(id) };
+    case 'ttft': return { unit: 'ms', log: true, series: m.ttft };
+    case 'itl': return { unit: 'ms', series: m.itl };
+    case 'vram': return { unit: 'GB', stacked: true, limit: m.vram, series: m.vramLayers };
+    case 'memory': return { unit: 'GB', stacked: true, limit: m.memory, series: m.ramLayers };
+    case 'cpu': {
+      const host = !m.names.size && m.machine('cpu_pct');
+      return host ? { unit: '%', series: [host] } : { unit: t('cores'), series: m.lines('cpu_pct') };
+    }
+    case 'gpu': return { unit: '%', area: true, limit: 100, series: m.gpu('utilization_pct') };
+    case 'power': return { unit: 'W', area: true, series: m.gpu('power_watts') };
+    case 'temp': return { unit: '°C', area: true, series: m.gpu('temperature_c') };
+  }
+}
+
+function Charts({ model, frame, hidden, onNavigate }: DashboardPageProps & {
+  model: Model; frame: ChartFrame; hidden: string[];
+}) {
+  const groups = chartGroups.map(({ title, charts }) => ({
+    title, charts: charts.filter(chart => !hidden.includes(chart.id)),
+  })).filter(group => group.charts.length);
+  if (!groups.length) return <p class="muted">{t('allChartsHidden')} <a href="/settings" onClick={e => {
+    if (onNavigate) { e.preventDefault(); onNavigate('/settings'); }
+  }}>{t('goToSettings')}</a></p>;
+  return <>{groups.map(({ title, charts }) => <Fragment key={title}>
+    <h2>{t(title)}</h2>
+    {title === 'latency' && model.latencyUnavailable.length > 0 && <div class="banner warning latency-notice" role="status">
+      {t('latencyUnavailableNotice', { names: model.latencyUnavailable.join(t('listSeparator')) })}
     </div>}
-    <div class="grid c2">
-      <ChartCard frame={frame} title={t('ttft')} unit="ms" log series={m.ttft} />
-      <ChartCard frame={frame} title={t('itl')} unit="ms" series={m.itl} />
+    <div class={`grid c${Math.min(3, charts.length)}`}>
+      {charts.map(({ id, label }) => <ChartCard key={id} frame={frame} title={t(label)} {...chartProps(id, model)} />)}
     </div>
-    <h2>{t('resources')}</h2>
-    <div class="grid c3">
-      <ChartCard frame={frame} title={t('vram')} unit="GB" stacked limit={m.vram} series={m.vramLayers} />
-      <ChartCard frame={frame} title={t('memory')} unit="GB" stacked limit={m.memory} series={m.ramLayers} />
-      <ChartCard frame={frame} title={t('cpu')} unit={hostCPU ? '%' : t('cores')}
-        series={hostCPU ? [hostCPU] : m.lines('cpu_pct')} />
-      <ChartCard frame={frame} title={t('gpu')} unit="%" area limit={100} series={m.gpu('utilization_pct')} />
-      <ChartCard frame={frame} title={t('power')} unit="W" area series={m.gpu('power_watts')} />
-      <ChartCard frame={frame} title={t('temp')} unit="°C" area series={m.gpu('temperature_c')} />
-    </div>
-  </>;
+  </Fragment>)}</>;
 }
 
 export interface DashboardPageProps { onNavigate?: (path: string) => void }
@@ -136,7 +139,9 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
   const [hidden, setHidden] = useState(new Set<string>());
   const [table, setTable] = useState(false);
   const cursor = useSignal<number | null>(null);
-  const { data, status, failed, retry, refreshInstances } = useDashboard(range);
+  const { data, status, failed, retry, refreshInstances, hiddenCharts } = useDashboard(range);
+  // Removing a hovered chart does not fire mouseleave.
+  useEffect(() => { if (hiddenCharts.length) cursor.value = null; }, [hiddenCharts]);
   const popup = useSignal<ResourceKind | null>(null);
   const paused = useComputed(() => cursor.value !== null || popup.value !== null);
   function resetHover() {
@@ -145,10 +150,19 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
   }
   const displayed = useRef<DashboardData | null>(null);
   if (!paused.value || displayed.current?.range !== range) displayed.current = data.value;
-  const snapshot = displayed.current?.range === range ? displayed.current : null;
-  const model = useMemo(() => snapshot && dashboardModel(snapshot, hidden), [snapshot, hidden]);
-  const frame = snapshot && { start: snapshot.history.StartTS, end: snapshot.history.EndTS, range, table, cursor, focus };
-  const displayStatus = !isLive(range) ? 'history' : paused.value ? 'paused' : status.value;
+  const snapshot = displayed.current;
+  useLayoutEffect(resetHover, [snapshot?.range, failed]);
+  const palette = useRef(new Map<string, string>());
+  const colorMemory = useRef(new Map<string, string>());
+  const model = useMemo(() => snapshot && dashboardModel(snapshot, hidden, palette.current, colorMemory.current), [snapshot, hidden]);
+  useLayoutEffect(() => {
+    if (!model) return;
+    palette.current = model.colors;
+    for (const [id, color] of model.colors) colorMemory.current.set(id, color);
+  }, [model]);
+  const frame = snapshot && { start: snapshot.history.StartTS, end: snapshot.history.EndTS, range: snapshot.range, table, cursor, focus };
+  const displayStatus = snapshot && snapshot.range !== range && !failed ? 'loading' :
+    !isLive(range) ? 'history' : paused.value ? 'paused' : status.value;
   return <main class="wrap dashboard" aria-label={t('dashboard')}>
     <header class="top">
       <b>{location.hostname}</b><div class="spacer" />
@@ -169,7 +183,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
           if (next.has(id)) next.delete(id); else next.add(id);
           if (focus === id) setFocus(null);
           setHidden(next);
-        }}><i class="key" style={{ color: instanceColor(id) }} />{name}</button>)}
+        }}><i class="key" style={{ color: model.colorOf(id) }} />{name}</button>)}
       </div>
       <div class="spacer" />
       <button class="btn" aria-pressed={table} onClick={() => { resetHover(); setTable(!table); }}>{t(table ? 'plot' : 'table')}</button>
@@ -179,7 +193,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
         <Summary model={model} focus={focus} open={popup.value} show={kind => { popup.value = kind; }} />
         <Instances data={snapshot} model={model} frame={frame} onFocus={setFocus}
           onNavigate={onNavigate} refresh={refreshInstances} />
-        <Charts model={model} frame={frame} />
+        <Charts model={model} frame={frame} hidden={hiddenCharts} onNavigate={onNavigate} />
       </> : <div>{t('loading')}</div>}
   </main>;
 }

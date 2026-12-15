@@ -139,7 +139,9 @@ func linuxFixture(t *testing.T, ctx context.Context, auth bool) (SwitchDeps, str
 	const prefix = "llmmon-test-"
 	old := prefix + strings.ToLower(rand.Text()) + ".service"
 	managed := prefix + old
-	m, e := systemd.NewManager(ctx)
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+	m, e := systemd.NewManager(mgrCtx)
 	check(t, e)
 	t.Cleanup(func() {
 		defer m.Close()

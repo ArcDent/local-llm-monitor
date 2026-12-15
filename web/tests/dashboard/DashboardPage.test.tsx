@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DashboardPage } from '../../src/pages/dashboard/DashboardPage';
+import { chartGroups } from '../../src/charts/catalog';
+import { instanceColor, timeLabel } from '../../src/charts';
 import { login } from '../../src/auth/session';
 import type { MetricSeries, RangeResponse } from '../../src/api/types';
 
@@ -50,7 +52,7 @@ class Stream {
 let responses: Record<string, unknown>;
 const fetchMock = vi.fn(async (input: string) => {
   const url = new URL(input, location.href);
-  const result = responses[url.pathname];
+  const result = await responses[url.pathname];
   if (!result) throw Error(url.pathname);
   return Response.json(result, { headers: { 'X-Next-CSRF-Token': 'next' } });
 });
@@ -59,6 +61,7 @@ beforeEach(async () => {
     '/api/auth/login': { scope: 'local', session_token: 'test-session', csrf_token: 'once', expires_at: end },
     '/api/auth/sse-ticket': { ticket: 'short' }, '/api/host': host, '/api/instances': { instances },
     '/api/frameworks': { frameworks: [{ id: 'fw', framework: 'llama.cpp', version: 'b123' }] },
+    '/api/settings/dashboard-charts': { hidden: [] },
     '/api/telemetry/range': history, '/api/telemetry/breakdown': breakdown,
   };
   vi.stubGlobal('fetch', fetchMock.mockClear());
@@ -90,7 +93,9 @@ it('renders five unit-bearing cards, real instance data, load ratios and separat
   expect(row('chatbot').querySelectorAll('.spark')).toHaveLength(0);
   expect(row('chatbot').querySelector('[data-metric="generation_throughput"]')?.textContent).toBe('22');
   expect(row('chatbot').querySelector('[data-metric="prompt_throughput"]')?.textContent).toBe('20');
-  expect(row('chatbot').querySelector('[data-metric="generation_speed"]')?.textContent).toBe('不可用');
+  const speed = row('chatbot').querySelector('[data-metric="generation_speed"]')!;
+  expect(speed.textContent).toBe('18');
+  expect(speed.getAttribute('title')).toBe(`最近采样时间：${timeLabel(end - 4000, '15m')}`);
   expect(container.querySelectorAll('.end-label')).toHaveLength(0);
   expect(region('生成吞吐').querySelector('.legend')?.textContent).toContain('chatbot');
   expect(region('GPU 利用率').textContent).toContain('card0');
@@ -107,6 +112,12 @@ it('focuses by click or keyboard, exposes safe details and actions, and keeps co
   await screen.findByText('总生成吞吐 tok/s');
   const curve = (id: string) => region('生成吞吐').querySelector(`[data-series="${id}"]`)!;
   const stroke = curve('0').querySelector('path')!.getAttribute('stroke');
+  expect(row('chatbot').querySelector<HTMLElement>('.key')?.style.color).toBe(stroke);
+  expect(screen.getByRole('button', { name: 'chatbot' }).querySelector<HTMLElement>('.key')?.style.color).toBe(stroke);
+  expect(region('生成吞吐').querySelector<HTMLElement>('.legend .key')?.style.color).toBe(stroke);
+  expect(region('内存').querySelector('.stack-fill')?.getAttribute('fill')).toBe(stroke);
+  expect(region('显存').querySelector('.stack-fill')?.getAttribute('fill')).toBe(stroke);
+  expect(container.querySelector('.hero .memory rect')?.getAttribute('fill')).toBe(stroke);
   fireEvent.click(row('writer'));
   expect(screen.getByText('port unavailable')).toBeTruthy();
   fireEvent.click(row('writer'));
@@ -165,8 +176,7 @@ it('keeps live samples while hovering, catches up on leave, and closes tickets f
   responses['/api/telemetry/range'] = { ...history, Series: [...history.Series!, series('generation_throughput', [50, null], 'removed')] };
   for (const [name, range] of [['24 小时', '24h'], ['7 天', '7d'], ['30 天', '30d']]) {
     fireEvent.click(screen.getByRole('button', { name }));
-    await screen.findByText('总生成吞吐 tok/s');
-    expect(screen.getByRole('status').textContent).toBe('历史');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('历史'));
     expect(fetchMock.mock.calls.some(([path]) => path.startsWith(`/api/telemetry/range?range=${range}&max_points=`))).toBe(true);
     expect(region('生成吞吐').textContent).toContain('assistant');
     expect(region('生成吞吐').textContent).toContain('removed');
@@ -177,6 +187,94 @@ it('keeps live samples while hovering, catches up on leave, and closes tickets f
   expect(total()).toBe('22');
 });
 
+it('keeps the same plot mounted during a range change, morphs its curve and ignores late ranges', async () => {
+  const samples = (value: number) => ({ ...history, Series: [series('generation_throughput', [10, value])] });
+  responses['/api/telemetry/range'] = samples(22);
+  render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const plot = () => within(region('生成吞吐')).getByRole('img');
+  const original = plot();
+  const path = original.querySelector('path.ln')!;
+  const before = path.getAttribute('d');
+  vi.spyOn(original.parentElement!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 560, 164));
+  vi.useFakeTimers();
+  let finish!: (data: RangeResponse) => void;
+  responses['/api/telemetry/range'] = new Promise<RangeResponse>(resolve => { finish = resolve; });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '1 小时' })); });
+  expect(plot()).toBe(original);
+  expect(path.getAttribute('d')).toBe(before);
+  await act(async () => {
+    finish({ ...samples(5), StartTS: end - 3600000 });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(total()).toBe('5');
+  expect(plot().querySelector('path.ln')).toBe(path);
+  expect(path.getAttribute('d')).toContain('C');
+  await act(async () => { await vi.advanceTimersByTimeAsync(260); });
+  expect(path.getAttribute('d')).not.toContain('C');
+  expect(path.getAttribute('d')).not.toBe(before);
+
+  responses['/api/telemetry/range'] = new Promise<RangeResponse>(resolve => { finish = resolve; });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '24 小时' })); });
+  responses['/api/telemetry/range'] = samples(80);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '7 天' })); });
+  await act(async () => { finish(samples(66)); await vi.advanceTimersByTimeAsync(0); });
+  expect(total()).toBe('80');
+  expect(plot()).toBe(original);
+});
+
+it('applies a stop during a range change immediately and ignores the range request’s older instance list', async () => {
+  render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  fireEvent.click(row('chatbot'));
+  let finish!: (data: RangeResponse) => void;
+  responses['/api/telemetry/range'] = new Promise<RangeResponse>(resolve => { finish = resolve; });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '1 小时' })); });
+  responses['/api/instances/0/stop'] = { ok: true };
+  responses['/api/instances'] = { instances: [{ ...instances[0], status: { State: 'stopped' } }] };
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  await waitFor(() => expect(row('chatbot').textContent).toContain('已停止'));
+  finish({ ...history, StartTS: end - 3600000 });
+  await waitFor(() => expect(Stream.all).toHaveLength(2));
+  expect(row('chatbot').textContent).toContain('已停止');
+  expect(screen.getByRole('button', { name: '启动' })).toBeTruthy();
+});
+
+it('resumes live updates after hovering the old plot while loading an empty range', async () => {
+  render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  let finish!: (data: RangeResponse) => void;
+  responses['/api/telemetry/range'] = new Promise<RangeResponse>(resolve => { finish = resolve; });
+  fireEvent.click(screen.getByRole('button', { name: '1 小时' }));
+  fireEvent.mouseMove(within(region('生成吞吐')).getByRole('img'), { clientX: 230 });
+  finish({ ...history, StartTS: end - 3600000, Series: [] });
+  await waitFor(() => expect(Stream.all).toHaveLength(2));
+  expect(within(region('生成吞吐')).queryByRole('img')).toBeNull();
+  act(() => Stream.all[1].onopen());
+  expect(screen.getByRole('status').textContent).toBe('实时');
+  Stream.all[1].emit(update(end + 2000, 44));
+  expect(total()).toBe('44');
+});
+
+it('clears the resource hover pause when a range fails to load', async () => {
+  const { container } = render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  let fail!: () => void;
+  responses['/api/telemetry/range'] = new Promise((_, reject) => { fail = () => reject(new Error('range failed')); });
+  fireEvent.click(screen.getByRole('button', { name: '1 小时' }));
+  fireEvent.mouseEnter(container.querySelector('.hero .memory')!);
+  await screen.findByRole('tooltip');
+  fail();
+  await screen.findByRole('alert');
+  expect(screen.getByRole('status').textContent).not.toBe('已暂停');
+  responses['/api/telemetry/range'] = history;
+  fireEvent.click(screen.getByRole('button', { name: '重试' }));
+  await waitFor(() => expect(Stream.all).toHaveLength(2));
+  expect(screen.queryByRole('tooltip')).toBeNull();
+  Stream.all[1].emit(update(end + 2000, 77));
+  expect(total()).toBe('77');
+});
+
 it('pauses on resource cards and balances even rounded estimates against measured memory and VRAM', async () => {
   render(<DashboardPage />);
   await waitFor(() => expect(Stream.all).toHaveLength(1));
@@ -185,6 +283,9 @@ it('pauses on resource cards and balances even rounded estimates against measure
     fireEvent.mouseEnter(card);
     const pop = await screen.findByRole('tooltip');
     const row = (await within(pop).findByText('chatbot', { selector: 'li span' })).closest('li')!;
+    expect(row.querySelector<HTMLElement>('.key')?.style.color).toBe(pop.querySelector('rect')?.getAttribute('fill'));
+    expect(row.querySelector<HTMLElement>('.key')?.style.color).toBe(
+      screen.getByRole('button', { name: 'chatbot' }).querySelector<HTMLElement>('.key')?.style.color);
     const pieces = [...row.querySelectorAll('em')].map(el => el.textContent!);
     expect(pieces.slice(0, 2).every(s => s.startsWith('≈'))).toBe(true);
     expect(pieces.reduce((sum, n) => sum + parseFloat(n.replace('≈', '')), 0)).toBeCloseTo(10, 8);
@@ -199,9 +300,28 @@ it('pauses on resource cards and balances even rounded estimates against measure
     }
     expect(screen.getByRole('status').textContent).toBe('已暂停');
     fireEvent.mouseLeave(card);
-    expect(screen.queryByRole('tooltip')).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
     expect(total()).toBe('37');
   }
+});
+
+it('keeps the hover bridge to the resource breakdown with reduced motion', async () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(prefers-reduced-motion: reduce)' }));
+  const { container } = render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const card = container.querySelector('.hero .memory')!;
+  fireEvent.mouseEnter(card);
+  const pop = await screen.findByRole('tooltip');
+  vi.useFakeTimers();
+  fireEvent.mouseLeave(card);
+  act(() => { vi.advanceTimersByTime(50); });
+  expect(screen.getByRole('tooltip')).toBe(pop);
+  fireEvent.mouseEnter(pop);
+  act(() => { vi.advanceTimersByTime(100); });
+  expect(screen.getByRole('tooltip')).toBe(pop);
+  fireEvent.mouseLeave(pop);
+  act(() => { vi.advanceTimersByTime(85); });
+  expect(screen.queryByRole('tooltip')).toBeNull();
 });
 
 it('keeps whole-machine readings without instances, offers takeover and never plots GPU zeros without NVIDIA', async () => {
@@ -290,13 +410,37 @@ it('marks current TTFT unavailable when LatencyUnavailable is set while keeping 
 
   expect(row('chatbot').querySelector('[data-metric="ttft"]')?.textContent).toBe('不可用');
   expect(region('首 token 延迟').querySelectorAll('circle.request')).toHaveLength(1);
+  for (const title of ['首 token 延迟', 'token 间隔']) {
+    expect(region(title).querySelector('circle.request')?.getAttribute('stroke')).toBe(
+      row('chatbot').querySelector<HTMLElement>('.key')?.style.color);
+  }
+  expect(row('chatbot').querySelector('[data-metric="generation_speed"]')?.textContent).toBe('18');
   expect(screen.getByText(/当前延迟日志暂不可解析（chatbot）/)).toBeTruthy();
 
-  // Live SSE event clearing LatencyUnavailable restores latest TTFT display, and re-enabling marks unavailable again.
-  Stream.all[0].emit({ TS: end + 2000, Metrics: null, Requests: null, Unavailable: null, LatencyUnavailable: { '0': false } });
-  await waitFor(() => expect(row('chatbot').querySelector('[data-metric="ttft"]')?.textContent).toBe('128'));
-  Stream.all[0].emit({ TS: end + 4000, Metrics: null, Requests: null, Unavailable: null, LatencyUnavailable: { '0': true } });
-  await waitFor(() => expect(row('chatbot').querySelector('[data-metric="ttft"]')?.textContent).toBe('不可用'));
+  Stream.all[0].emit({ ...update(end + 2000, 11), LatencyUnavailable: { '0': true } });
+  Stream.all[0].emit(update(end + 4000, 12));
+  Stream.all[0].emit({ ...update(end + 6000, 13), LatencyUnavailable: null });
+  expect(row('chatbot').querySelector('[data-metric="ttft"]')?.textContent).toBe('不可用');
+  Stream.all[0].emit({ ...update(end + 8000, 14), LatencyUnavailable: {} });
+  expect(row('chatbot').querySelector('[data-metric="ttft"]')?.textContent).toBe('128');
+  expect(screen.queryByText(/当前延迟日志暂不可解析/)).toBeNull();
+});
+
+it('restores only the instances missing from the next latency snapshot', async () => {
+  responses['/api/instances'] = { instances: instances.slice(0, 2).map(item => ({ ...item, status: { State: 'running' } })) };
+  responses['/api/telemetry/range'] = { ...history, Requests: ['0', '1'].map(InstanceID => ({
+    InstanceID, FinishedTS: end - 1000, TTFTMs: 123, ITLMs: 14,
+  })) };
+  render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  const latency = (name: string) => row(name).querySelector('[data-metric="ttft"]')?.textContent;
+  Stream.all[0].emit({ ...update(end + 2000, 10), LatencyUnavailable: { '0': true, '1': true } });
+  expect(latency('chatbot')).toBe('不可用');
+  expect(latency('demo')).toBe('不可用');
+  Stream.all[0].emit({ ...update(end + 4000, 12), LatencyUnavailable: { '1': true } });
+  expect(latency('chatbot')).toBe('123');
+  expect(latency('demo')).toBe('不可用');
+  expect(screen.getByText(/当前延迟日志暂不可解析（demo）/)).toBeTruthy();
 });
 
 it('automatically retries api.host when initial HostSnapshot is unready and updates dashboard hardware capacity', async () => {
@@ -374,4 +518,157 @@ it('keeps measured resource segments when filtering instance lines and dims othe
   expect(bar.querySelectorAll('rect')).toHaveLength(2);
   expect(bar.querySelector('rect')?.getAttribute('width')).toBe('31.25%');
   expect(region('内存').textContent).not.toContain('chatbot');
+});
+
+
+it('uses only the latest completed request in the window, then waits for the first valid result', async () => {
+  const request = { InstanceID: '0', FinishedTS: end - 6000, PredictedTokens: 32, EvalMs: 400 };
+  responses['/api/telemetry/range'] = { ...history,
+    Series: [series('generation_speed', [null, null]), series('requests_processing', [1])],
+    Requests: [
+      { ...request, FinishedTS: start - 1 }, { ...request, FinishedTS: end - 8000, EvalMs: 100 }, request,
+      { ...request, FinishedTS: end - 5000, EvalMs: 0 }, { ...request, FinishedTS: end - 4000, PredictedTokens: 0 },
+      { ...request, FinishedTS: end - 3000, EvalMs: null }, { ...request, FinishedTS: end - 2000, InstanceID: '1' },
+    ],
+  };
+  render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  const speed = () => row('chatbot').querySelector<HTMLElement>('[data-metric="generation_speed"]')!;
+  expect(speed().textContent).toBe('80');
+  expect(speed().getAttribute('title')).toContain('来自最近完成请求');
+  const processing = (ts: number, Value: number) => ({ TS: ts, Metrics: [
+    { ObjectID: '0', ObjectType: 'instance', Metric: 'requests_processing', Missing: false, Value },
+  ] });
+  Stream.all[0].emit(processing(end + 900000, 1));
+  expect(speed().textContent).toBe('等待请求完成');
+  expect(speed().title).toBe('');
+  Stream.all[0].emit(processing(end + 902000, 0));
+  expect(speed().textContent).toBe('不可用');
+});
+
+it('distinguishes the initial 1h speed interval from subsequent raw samples', async () => {
+  render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  const bucket = series('generation_speed', [42]);
+  bucket.Points[0].TS = end - 6000;
+  responses['/api/telemetry/range'] = { ...history, StartTS: end - 3600000, StepMs: 6000, Series: [bucket] };
+  fireEvent.click(screen.getByRole('button', { name: '1 小时' }));
+  await waitFor(() => expect(Stream.all).toHaveLength(2));
+  const speed = () => row('chatbot').querySelector<HTMLElement>('[data-metric="generation_speed"]')!;
+  const interval = `区间统计（平均生成速度）：${timeLabel(end - 6000, '1h')} 至 ${timeLabel(end, '1h')}`;
+  expect(speed().title).toBe(interval);
+  Stream.all[1].emit(update(end + 2000, 5));
+  expect(speed().title).toBe(interval);
+  Stream.all[1].emit({ TS: end + 4000, Metrics: [
+    { ObjectID: '0', ObjectType: 'instance', Metric: 'generation_speed', Missing: false, Value: 47 },
+  ] });
+  expect(speed().textContent).toBe('47');
+  expect(speed().title).toBe(`最近采样时间：${timeLabel(end + 4000, '1h')}`);
+});
+
+it('labels historical speed averages by interval and never treats processing averages as live requests', async () => {
+  render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const speed = () => row('chatbot').querySelector<HTMLElement>('[data-metric="generation_speed"]')!;
+  responses['/api/telemetry/range'] = { ...history, StepMs: 60000, Series: [series('requests_processing', [.5])] };
+  fireEvent.click(screen.getByRole('button', { name: '24 小时' }));
+  await waitFor(() => expect(speed().textContent).toBe('不可用'));
+  const bucket = series('generation_speed', [42]);
+  bucket.Points[0].TS = end - 120000;
+  responses['/api/telemetry/range'] = { ...history, StepMs: 60000, Series: [bucket] };
+  fireEvent.click(screen.getByRole('button', { name: '7 天' }));
+  await waitFor(() => expect(speed().textContent).toBe('42'));
+  expect(speed().title).toContain('区间统计');
+  expect(speed().title).toContain('平均生成速度');
+  expect(speed().title).toContain(timeLabel(end - 120000, '7d'));
+  expect(speed().title).toContain(timeLabel(end - 60000, '7d'));
+  expect(speed().title).not.toContain('采样时间');
+});
+
+it('omits empty chart groups and latency alerts, and offers settings when all charts are hidden', async () => {
+  responses['/api/settings/dashboard-charts'] = { hidden: ['ttft', 'itl', 'generation_throughput'] };
+  responses['/api/telemetry/range'] = { ...history, LatencyUnavailable: { '0': true } };
+  const first = render(<DashboardPage />);
+  await screen.findByRole('region', { name: '提示处理吞吐' });
+  expect(first.container.querySelectorAll('.grid')).toHaveLength(3);
+  expect(screen.queryByRole('heading', { name: '延迟' })).toBeNull();
+  expect(screen.queryByText(/当前延迟日志暂不可解析/)).toBeNull();
+  expect(screen.queryByRole('region', { name: '生成吞吐' })).toBeNull();
+  first.unmount();
+  const hidden = chartGroups.flatMap(group => group.charts.map(chart => chart.id));
+  responses['/api/settings/dashboard-charts'] = { hidden };
+  const onNavigate = vi.fn();
+  const second = render(<DashboardPage onNavigate={onNavigate} />);
+  const link = await screen.findByRole('link', { name: '前往设置页' });
+  expect(second.container.querySelectorAll('.grid, h2')).toHaveLength(0);
+  expect(table().textContent).toContain('chatbot');
+  fireEvent.click(link);
+  expect(onNavigate).toHaveBeenCalledWith('/settings');
+});
+
+it('still renders all charts when the chart preference service fails', async () => {
+  delete responses['/api/settings/dashboard-charts'];
+  const { container } = render(<DashboardPage />);
+  await screen.findByRole('region', { name: '温度' });
+  expect(container.querySelectorAll('.grid .chart-card')).toHaveLength(13);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+
+it('keeps the same instance color when a longer range adds an earlier archived ID with the same preferred slot', async () => {
+  render(<DashboardPage />);
+  await screen.findByRole('table', { name: '生产实例' });
+  const dot = () => row('chatbot').querySelector<HTMLElement>('.key')!.style.color;
+  const before = dot();
+  const earlier = Array.from({ length: 100 }, (_, i) => `!archive-${i}`).find(id => instanceColor(id) === before)!;
+  responses['/api/telemetry/range'] = { ...history, Series: [...history.Series!, series('generation_throughput', [40], earlier)] };
+  fireEvent.click(screen.getByRole('button', { name: '7 天' }));
+  const chip = await screen.findByRole('button', { name: earlier });
+  expect(dot()).toBe(before);
+  expect(chip.querySelector<HTMLElement>('.key')!.style.color).not.toBe(before);
+  fireEvent.click(chip);
+  expect(dot()).toBe(before);
+});
+
+it('assigns distinct colors to six GPUs and to a resource instance outside the snapshot', async () => {
+  const cards = Array.from({ length: 6 }, (_, Index) => ({ ...host.GPUs[0], Index }));
+  responses['/api/host'] = { ...host, GPUs: cards };
+  responses['/api/telemetry/range'] = { ...history, Series: cards.map(g => series('utilization_pct', [30, 32], String(g.Index), 'gpu')) };
+  const extra = Array.from({ length: 100 }, (_, i) => `extra-${i}`).find(id => instanceColor(id) === instanceColor('0'))!;
+  responses['/api/telemetry/breakdown'] = { ...breakdown, Instances: [
+    ...breakdown.Instances, { ...breakdown.Instances[0], InstanceID: extra },
+  ] };
+  const { container } = render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const strokes = [...region('GPU 利用率').querySelectorAll('path.ln')].map(path => path.getAttribute('stroke'));
+  expect(new Set(strokes).size).toBe(6);
+  fireEvent.mouseEnter(container.querySelector('.hero .memory')!);
+  const pop = await screen.findByRole('tooltip');
+  const item = (await within(pop).findByText(extra, { selector: 'li span' })).closest('li')!;
+  const extraColor = item.querySelector<HTMLElement>('.key')!.style.color;
+  const colors = [...container.querySelectorAll<HTMLElement>('.chip .key')].map(key => key.style.color);
+  expect(extraColor).toBeTruthy();
+  expect(colors).not.toContain(extraColor);
+});
+
+it('remembers a displaced historical color after a shorter range drops that instance', async () => {
+  render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const switchRange = async (name: string, ids: string[]) => {
+    responses['/api/telemetry/range'] = { ...history, Series: ids.map(id => series('generation_throughput', [10], id)) };
+    fireEvent.click(screen.getByRole('button', { name }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe('正在读取看板'));
+  };
+  const color = (name: string) => screen.getByRole('button', { name }).querySelector<HTMLElement>('.key')!.style.color;
+  const first = 'archived-2', second = 'archived-5';
+  expect(instanceColor(first)).toBe(instanceColor(second));
+  await switchRange('30 天', [first, second]);
+  const remembered = color(second);
+  expect(remembered).not.toBe(color(first));
+  await switchRange('7 天', [second]);
+  expect(color(second)).toBe(remembered);
+  await switchRange('15 分钟', []);
+  expect(screen.queryByRole('button', { name: second })).toBeNull();
+  await switchRange('7 天', [second]);
+  expect(color(second)).toBe(remembered);
 });

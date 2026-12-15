@@ -153,8 +153,10 @@ func TestSaveRevision(t *testing.T) {
 		t.Error("没有成功记录却可以回退")
 	}
 	next.ModelPath = "other"
-	if _, err := s.SaveConfig(ctx, a.ID, next, SaveOptions{Remote: true}); err == nil {
-		t.Error("远程绕过专用字段限制")
+	changed, err := s.SaveConfig(ctx, a.ID, next, SaveOptions{Remote: true})
+	check(t, err)
+	if changed.Config.ModelPath != "other" {
+		t.Fatal("远程会话未能通过专用字段修改模型路径")
 	}
 }
 
@@ -184,7 +186,7 @@ func TestManualEditsAndFailedSave(t *testing.T) {
 	override := filepath.Join(path+".d", "override.conf")
 	check(t, os.WriteFile(override, []byte("[Service]\nRestart=no\n"), 0600))
 	m.props[a.UnitName] = systemd.UnitProperties{DropInPaths: []string{"/other.conf"}}
-	_, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{Remote: true, ForceOverwrite: true})
+	_, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{Remote: true})
 	var e *ManualEditError
 	if !errors.As(err, &e) || len(e.Report.DropInPaths) != 2 || !strings.Contains(e.Report.Diff, "Restart=no") {
 		t.Fatalf("未返回覆盖文件: %v", err)
@@ -208,7 +210,7 @@ func TestManualEditsAndFailedSave(t *testing.T) {
 	}
 	check(t, os.WriteFile(path, []byte(first), 0600))
 	check(t, os.WriteFile(override, []byte("[Service]\nRestart=no\n"), 0600))
-	got, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{ForceOverwrite: true})
+	got, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{Remote: true, ForceOverwrite: true})
 	check(t, err)
 	if _, err := os.Stat(override); !os.IsNotExist(err) || got.LastUnitRev != 3 {
 		t.Fatal("确认覆盖后仍有生效的覆盖文件，或修订号错误")
@@ -250,5 +252,84 @@ func TestSaveConflictAndFrameworkRemovedDuringPublish(t *testing.T) {
 	}
 	if _, e = os.Stat(filepath.Join(d.UnitDir, i.UnitName)); !os.IsNotExist(e) {
 		t.Fatal("残留服务文件", e)
+	}
+}
+
+func TestRemoteSaveAndRollbackUseUnifiedValidation(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	initial, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	help, err := testutil.LoadFixture("llama-b12977-help.txt")
+	check(t, err)
+	path := filepath.Join(t.TempDir(), "llama-server")
+	check(t, os.WriteFile(path, []byte("#!/bin/sh\ncat <<'EOF'\n"+string(help)+"\n--future VALUE    future option\nEOF\n"), 0700))
+	version, err := d.Registry.Register(ctx, path, nil)
+	check(t, err)
+	next := cfg
+	next.FrameworkVersionID = version.ID
+	next.ModelPath = "/models/other.gguf"
+	next.CompanionPaths = []string{"/models/projector.gguf"}
+	next.ListenHost, next.ListenPort = "0.0.0.0", 8300
+	next.APIKeyFile, next.WorkingDir = "/keys/api-key", "/models"
+	next.Env = []unitgen.EnvPair{{Key: "EXAMPLE", Value: "enabled"}}
+	next.RestartPolicy.RestartSec = 3
+	next.Description, next.Documentation = "远程保存", []string{"https://example.org/docs"}
+	next.Autostart, next.StartOrder = true, 3
+	next.Args = []ArgEntry{{"--log-file", "/logs/llama.log"}, {"-ot", "tensor=CPU"}, {"--future", "value"}}
+	saved, err := s.SaveConfig(ctx, initial.ID, next, SaveOptions{Remote: true})
+	check(t, err)
+	if !reflect.DeepEqual(saved.Config, next) || m.props[saved.UnitName].UnitFileState != "enabled" {
+		t.Fatalf("远程专用字段、路径参数或未知参数未保存: %+v", saved.Config)
+	}
+	for _, remote := range []bool{false, true} {
+		for _, edit := range []func(*InstanceConfig){
+			func(c *InstanceConfig) { c.Args = []ArgEntry{{"--api-key", "synthetic"}} },
+			func(c *InstanceConfig) { c.Env = []unitgen.EnvPair{{Key: "LLAMA_API_KEY", Value: "synthetic"}} },
+			func(c *InstanceConfig) { c.Env = []unitgen.EnvPair{{Key: "LLAMA_ARG_API_KEY", Value: "synthetic"}} },
+		} {
+			bad := next
+			edit(&bad)
+			before := read(t, filepath.Join(m.dir, saved.UnitName))
+			if _, err := s.SaveConfig(ctx, saved.ID, bad, SaveOptions{Remote: remote}); err == nil {
+				t.Fatalf("Remote=%v 绕过了受保护字段或密钥环境变量校验", remote)
+			}
+			if read(t, filepath.Join(m.dir, saved.UnitName)) != before {
+				t.Fatal("被拒绝的配置修改了服务定义")
+			}
+		}
+	}
+	restored, err := s.RollbackToRevision(ctx, initial.ID, initial.CurrentRevisionID, SaveOptions{Remote: true})
+	check(t, err)
+	if !reflect.DeepEqual(restored.Config, initial.Config) || m.props[saved.UnitName].UnitFileState != "disabled" {
+		t.Fatalf("远程回滚未恢复基础字段和开机自启: %+v", restored.Config)
+	}
+}
+
+func TestSaveRejectsFrameworkRefreshDuringValidation(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	cfg.Args = []ArgEntry{{"-c", "42"}}
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	path := filepath.Join(m.dir, i.UnitName)
+	before := read(t, path)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	m.duringVerify = func(string) {
+		check(t, os.WriteFile(v.BinaryPath, []byte("#!/bin/sh\necho 'llama.cpp b2'\n"), 0700))
+		_, err := d.Registry.Refresh(ctx, v.ID, false)
+		check(t, err)
+	}
+	cfg.ModelPath = "other"
+	if _, err := s.SaveConfig(ctx, i.ID, cfg, SaveOptions{}); !errors.Is(err, ErrFrameworkChanged) {
+		t.Fatal("过期校验未报冲突", err)
+	}
+	got, err := s.Get(ctx, i.ID)
+	check(t, err)
+	if got.CurrentRevisionID != i.CurrentRevisionID || !strings.Contains(got.NextStartBlockedReason, "-c") || read(t, path) != before {
+		t.Fatal("保存冲突未保留原修订和刷新后的阻断原因", got)
 	}
 }

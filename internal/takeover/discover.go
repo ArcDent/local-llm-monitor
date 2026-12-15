@@ -66,22 +66,38 @@ func parseArgs(argv []string) args {
 				value = next
 			}
 		}
-		if def, ok := catalog.Lookup(flag); ok && slices.Contains(def.Aliases, flag) {
-			flag = def.Canonical
+		// 预览会阻断双值参数，但仍要显示两个完整的层号。
+		if flag == "--control-vector-layer-range" && i+1 < len(argv) {
+			if _, err := strconv.Atoi(argv[i+1]); err == nil {
+				i++
+				value += " " + argv[i]
+			}
 		}
 		out = append(out, instance.ArgEntry{Flag: flag, Value: value})
 	}
 	return out
 }
 
-func value(a args, flag string) string {
+func canonicalFlag(flag string) string {
+	if def, ok := catalog.Lookup(flag); ok {
+		if slices.Contains(def.Negated, flag) {
+			return def.Negated[len(def.Negated)-1]
+		}
+		return def.Canonical
+	}
+	return flag
+}
+
+func argument(a args, flag string) instance.ArgEntry {
 	for i := len(a) - 1; i >= 0; i-- {
-		if a[i].Flag == flag {
-			return a[i].Value
+		if canonicalFlag(a[i].Flag) == flag {
+			return a[i]
 		}
 	}
-	return ""
+	return instance.ArgEntry{Flag: flag}
 }
+
+func value(a args, flag string) string { return argument(a, flag).Value }
 
 func absolute(dir, path string) string {
 	if path == "" || filepath.IsAbs(path) {
@@ -150,10 +166,7 @@ func readProcess(root string, pid int) (process, bool) {
 	p.ListenHost = cmp.Or(get("--host", "LLAMA_ARG_HOST"), "127.0.0.1")
 	p.ListenPort, _ = strconv.Atoi(cmp.Or(get("--port", "LLAMA_ARG_PORT"), "8080"))
 	p.APIKeyFile = absolute(p.WorkingDir, get("--api-key-file", "LLAMA_ARG_API_KEY_FILE"))
-	p.LibPaths = filepath.SplitList(p.env["LD_LIBRARY_PATH"])
-	for i, path := range p.LibPaths {
-		p.LibPaths[i] = absolute(p.WorkingDir, cmp.Or(path, "."))
-	}
+	p.LibPaths, _ = framework.ParseLDLibraryPath(p.env["LD_LIBRARY_PATH"], p.WorkingDir)
 	p.preset = absolute(p.WorkingDir, get("--models-preset", "LLAMA_MODELS_PRESET"))
 	p.modelsDir = get("--models-dir", "LLAMA_MODELS_DIR")
 	model := get("--model", "LLAMA_ARG_MODEL")

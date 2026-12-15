@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { InstanceInfo } from '../../api/types';
-import { session } from '../../auth/session';
 import { t } from '../../i18n';
 
 interface OrderRow {
   id: string;
+  revisionId: string;
   name: string;
   unitName: string;
   autostart: boolean;
@@ -14,7 +14,6 @@ interface OrderRow {
 interface Props {
   currentInstanceId: string;
   instances: InstanceInfo[];
-  isRemote?: boolean;
   onSaved: () => Promise<void>;
 }
 
@@ -27,19 +26,18 @@ function buildRows(instances: InstanceInfo[]): OrderRow[] {
     })
     .map(item => ({
       id: item.instance.ID,
+      revisionId: item.instance.CurrentRevisionID,
       name: item.instance.Config.Name,
       unitName: item.instance.UnitName,
       autostart: item.instance.Config.Autostart,
     }));
 }
 
-export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onSaved }: Props) {
+export function AutostartOrderCard({ currentInstanceId, instances, onSaved }: Props) {
   const [rows, setRows] = useState<OrderRow[]>(() => buildRows(instances));
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const remote = isRemote ?? session.value?.scope === 'remote';
-  const disabled = saving || remote;
 
   const prevInstances = useRef(instances);
 
@@ -50,13 +48,11 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
   }, [instances]);
 
   function toggleAutostart(index: number, checked: boolean) {
-    if (remote) return;
     setRows(prev => prev.map((row, idx) => (idx === index ? { ...row, autostart: checked } : row)));
     setMessage('');
   }
 
   function moveRow(index: number, delta: -1 | 1) {
-    if (remote) return;
     const target = index + delta;
     if (target < 0 || target >= rows.length) return;
     setRows(prev => {
@@ -69,20 +65,22 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
   }
 
   async function saveOrder() {
-    if (!rows.length || remote) return;
+    if (!rows.length) return;
     setSaving(true);
     setError('');
     setMessage('');
     try {
       await api.setAutostartOrder(rows.map((row, idx) => ({
         InstanceID: row.id,
+        BaseRevisionID: row.revisionId,
         Autostart: row.autostart,
         StartOrder: idx + 1,
       })));
       setMessage(t('autostartOrderSaved'));
       await onSaved();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      setError(err instanceof ApiError && err.status === 409 ? t('autostartOrderConflict', { reason: err.message })
+        : err instanceof ApiError ? err.message : t('requestFailed'));
     } finally {
       setSaving(false);
     }
@@ -92,9 +90,8 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
     <div class="section-head">
       <div class="row">
         <h2>{t('autostartOrderTitle')}</h2>
-        {remote && <span class="badge">{t('localOnlyBadge')}</span>}
       </div>
-      <button type="button" class="btn primary sm" disabled={disabled || !rows.length} onClick={() => void saveOrder()}>
+      <button type="button" class="btn primary sm" disabled={saving || !rows.length} onClick={() => void saveOrder()}>
         {saving ? t('saving') : t('saveAutostartOrder')}
       </button>
     </div>
@@ -124,7 +121,7 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
                 type="checkbox"
                 aria-label={`${row.name} ${t('autostart')}`}
                 checked={row.autostart}
-                disabled={disabled}
+                disabled={saving}
                 onChange={e => toggleAutostart(idx, e.currentTarget.checked)}
               />
             </td>
@@ -135,7 +132,7 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
                 <button
                   type="button"
                   class="btn sm"
-                  disabled={disabled || idx === 0}
+                  disabled={saving || idx === 0}
                   onClick={() => moveRow(idx, -1)}
                 >
                   {t('moveUp')}
@@ -143,7 +140,7 @@ export function AutostartOrderCard({ currentInstanceId, instances, isRemote, onS
                 <button
                   type="button"
                   class="btn sm"
-                  disabled={disabled || idx === rows.length - 1}
+                  disabled={saving || idx === rows.length - 1}
                   onClick={() => moveRow(idx, 1)}
                 >
                   {t('moveDown')}

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
 import type { ResourceBreakdown, ResourceUsage } from '../../api/types';
-import { SegmentBar, formatSample, instanceColor } from '../../charts';
+import { SegmentBar, formatSample } from '../../charts';
 import { OdometerText } from '../../components/OdometerText';
 import {
   canAnimateInBrowser,
@@ -49,11 +49,13 @@ function Breakdown({ kind, model, info, error }: Props & { info?: ResourceBreakd
   const free = ram ? info.FreeMemoryBytes : info.FreeVRAMBytes;
   const available = ram ? mem.AvailableBytes : free;
   const other = ram ? info.OtherMemoryBytes : info.OtherVRAMBytes;
-  const parts = (info.Instances ?? []).map(i => {
+  const instances = info.Instances ?? [];
+  const colors = model.breakdownColors(instances.map(i => i.InstanceID));
+  const parts = instances.map(i => {
     const usage = ram ? i.Memory : i.VRAM;
     return {
       name: model.names.get(i.InstanceID) ?? i.InstanceID,
-      color: instanceColor(i.InstanceID),
+      color: colors.get(i.InstanceID)!,
       value: usage.MeasuredBytes,
       usage,
     };
@@ -292,7 +294,7 @@ export function ResourceCard({ kind, model, open, focus, cardRef, onHoverEnter, 
 }) {
   const used = kind === 'vram' ? model.vramUsed : model.memoryUsed;
   const parts = model.parts[kind].map(s => ({
-    name: s.name, value: latest(s), color: s.color ?? instanceColor(s.id),
+    name: s.name, value: latest(s), color: s.id === 'other' ? 'var(--other)' : model.colorOf(s.id),
     dim: focus !== null && focus !== s.id,
   }));
   const enter = () => { if (model[kind]) onHoverEnter(kind); };

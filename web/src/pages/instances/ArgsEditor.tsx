@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { ArgEntry, FrameworkVersion, InstanceConfig, ParamDef, UnknownFlag } from '../../api/types';
-import { paramDescription, t, type MessageKey } from '../../i18n';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ArgEntry, FrameworkVersion, InstanceConfig } from '../../api/types';
+import { describeParam, isNegatedFlag, useParamFilter } from '../../components/useParamFilter';
+import { t, type MessageKey } from '../../i18n';
 
 interface Props {
   config: InstanceConfig;
   framework: FrameworkVersion | undefined;
-  isRemote: boolean;
   busy: boolean;
   onSave: (config: InstanceConfig, summary: string) => Promise<boolean>;
 }
@@ -61,8 +61,6 @@ const PRESETS: PresetSpec[] = [
   },
 ];
 
-const CJK_RE = /[\u4e00-\u9fff]/;
-
 function cloneConfig(cfg: InstanceConfig): InstanceConfig {
   return {
     ...cfg,
@@ -73,7 +71,7 @@ function cloneConfig(cfg: InstanceConfig): InstanceConfig {
   };
 }
 
-export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props) {
+export function ArgsEditor({ config, framework, busy, onSave }: Props) {
   const [draft, setDraft] = useState<InstanceConfig>(() => cloneConfig(config));
   const [companionsText, setCompanionsText] = useState(() => (config.CompanionPaths ?? []).join('\n'));
   const [newFlag, setNewFlag] = useState('');
@@ -82,6 +80,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
   const [summary, setSummary] = useState('');
   const [activePreset, setActivePreset] = useState<PresetId | null>(null);
   const [presetNotice, setPresetNotice] = useState('');
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const prevConfig = useRef(config);
@@ -96,53 +95,40 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
     setPresetNotice('');
   }, [config]);
 
-  const caps = framework?.capabilities ?? {};
-  const unknownMap = useMemo(() => {
-    const map = new Map<string, UnknownFlag>();
-    for (const item of framework?.unknown_flags ?? []) {
-      map.set(item.flag, item);
-    }
-    return map;
-  }, [framework]);
-
-  function findDef(flag: string): ParamDef | undefined {
-    if (caps[flag]) return caps[flag];
-    for (const def of Object.values(caps)) {
-      if (def.canonical === flag || def.aliases?.includes(flag)) return def;
-    }
-    return undefined;
-  }
-
-  function isUnknown(flag: string): boolean {
-    return unknownMap.has(flag);
-  }
+  const { entries, definitions, unknownMap, searchBox, toggles, legacy, searching } = useParamFilter(framework, true);
+  const findDef = (flag: string) => definitions.get(flag);
+  const isUnknown = (flag: string) => !definitions.has(flag);
+  const freeInput = !definitions.size && !unknownMap.size;
+  const chosenFlag = freeInput || entries.some(entry => entry.flag === newFlag) ? newFlag : '';
 
   function isRepeatable(flag: string): boolean {
     return Boolean(findDef(flag)?.repeatable);
-  }
-
-  function isRemoteEditable(flag: string): boolean {
-    if (isUnknown(flag)) return false;
-    return Boolean(findDef(flag)?.remote_editable);
   }
 
   function canonicalKey(flag: string): string {
     return findDef(flag)?.canonical || flag;
   }
 
+  function unsupportedReason(flag: string) {
+    switch (canonicalKey(flag)) {
+      case '--api-prefix': return t('unsupportedApiPrefix');
+      case '--ssl-key-file':
+      case '--ssl-cert-file': return t('unsupportedInferenceHttps');
+      case '--control-vector-layer-range': return t('unsupportedArgPair');
+    }
+  }
+
   function describeArg(flag: string): string {
-    if (isUnknown(flag)) return t('unknownParamDesc');
-    const def = findDef(flag);
-    const capDesc = def?.description?.trim();
-    if (capDesc && CJK_RE.test(capDesc)) return capDesc;
-    return paramDescription(canonicalKey(flag)) ?? paramDescription(flag) ?? capDesc ?? t('unknownParamDesc');
+    return describeParam(flag, findDef(flag)) || unknownMap.get(flag)?.description || t('unknownParamDesc');
   }
 
   function resolvePresetParam(param: PresetParam): ArgEntry | null {
-    const def = findDef(param.flag);
+    const spec = findDef(param.flag);
+    if (!spec) return null;
+    const supported = [spec.canonical, ...(spec.aliases ?? [])].filter(name => framework?.capabilities?.[name]);
+    const flag = args.find(entry => supported.includes(entry.flag))?.flag ?? supported[0];
+    const def = framework?.capabilities?.[flag];
     if (!def || def.protected) return null;
-    if (isRemote && !def.remote_editable) return null;
-    const flag = def.canonical || param.flag;
     if (def.value_type === 'bool') {
       return { flag, value: '' };
     }
@@ -180,27 +166,10 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
     setArgError('');
   }
 
-  const addableFlags = useMemo(() => {
-    const entries: { flag: string; label: string }[] = [];
-    const seen = new Set<string>();
-    for (const [flag, def] of Object.entries(caps)) {
-      if (def.protected) continue;
-      if (isRemote && !def.remote_editable) continue;
-      seen.add(flag);
-      entries.push({ flag, label: def.repeatable ? `${flag} (${t('repeatableBadge')})` : flag });
-    }
-    if (!isRemote) {
-      for (const item of framework?.unknown_flags ?? []) {
-        if (seen.has(item.flag)) continue;
-        entries.push({ flag: item.flag, label: `${item.flag} (${t('unknownFlagBadge')})` });
-      }
-    }
-    entries.sort((a, b) => a.flag.localeCompare(b.flag));
-    return entries;
-  }, [caps, framework, isRemote]);
-
-  const selectedDef = newFlag ? findDef(newFlag) : undefined;
+  const selectedDef = findDef(chosenFlag);
+  const disabledReason = unsupportedReason(chosenFlag.trim());
   const args = draft.Args ?? [];
+  const unknownCount = args.filter(entry => isUnknown(entry.flag)).length;
   const envList = draft.Env ?? [];
 
   function updateArg(index: number, value: string) {
@@ -234,13 +203,10 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
   }
 
   function addArg() {
-    const flag = newFlag.trim();
+    if (disabledReason) return;
+    const flag = chosenFlag.trim();
     if (!flag) {
       setArgError(t('argFlagRequired'));
-      return;
-    }
-    if (isRemote && !isRemoteEditable(flag)) {
-      setArgError(t('argRemoteForbiddenError', { flag }));
       return;
     }
     const key = canonicalKey(flag);
@@ -291,15 +257,8 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
     }
   }
 
-  const baseDisabled = isRemote || busy;
-
   return <form class="card stack" onSubmit={e => void handleSubmit(e)} aria-label={t('configSectionTitle')}>
-    <div class="section-head">
-      <h2>{t('configSectionTitle')}</h2>
-      {isRemote && <span class="badge warning">{t('scopeRemote')}</span>}
-    </div>
-
-    {isRemote && <div class="banner info" role="note">{t('remoteEditNotice')}</div>}
+    <h2 class="section-title">{t('configSectionTitle')}</h2>
 
     <div class="stack-sm">
       <div>
@@ -344,23 +303,25 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
     </div>
 
     <div class="stack-sm" aria-label={t('currentParamsTitle')}>
-      <h3>{t('currentParamsTitle')}</h3>
-      {args.length === 0 ? <p class="muted">{t('noConfiguredArgs')}</p> : <div class="param-summary-list">
+      <button type="button" class="row param-summary-toggle" aria-expanded={summaryOpen}
+        aria-controls="current-params" onClick={() => setSummaryOpen(open => !open)}>
+        <strong>{t('currentParamsTitle')}</strong>
+        <span class="badge">{t('supportedParamCount', { count: args.length })}</span>
+        {unknownCount > 0 && <span class="badge warning">{t('unknownFlagCount', { count: unknownCount })}</span>}
+        <span class="spacer" /><span aria-hidden="true" class="chevron" />
+      </button>
+      {summaryOpen && <div id="current-params" class="param-summary-list">
+        {!args.length && <p class="muted">{t('noConfiguredArgs')}</p>}
         {args.map((entry, idx) => {
           const def = findDef(entry.flag);
-          const unknownFlag = isUnknown(entry.flag);
-          const repeatable = isRepeatable(entry.flag);
-          const remoteAllowed = isRemoteEditable(entry.flag);
-          const displayVal = def?.value_type === 'bool' ? t('enabled') : (entry.value || t('none'));
-
           return <div key={`${entry.flag}-${idx}`} class="param-summary-item" data-summary-flag={entry.flag}>
             <div class="row">
-              <code class="mono">{entry.flag}</code>
-              {repeatable && <span class="badge info">{t('repeatableBadge')}</span>}
-              {unknownFlag && <span class="badge warning">{t('unknownFlagBadge')}</span>}
-              {!unknownFlag && !remoteAllowed && <span class="badge">{t('localOnlyBadge')}</span>}
+              <strong class="mono">{entry.flag}</strong>
+              {def?.protected && <span class="badge">{t('paramProtected')}</span>}
+              {def?.repeatable && <span class="badge info">{t('repeatableBadge')}</span>}
+              {!def && <span class="badge warning">{t('unknownFlagBadge')}</span>}
             </div>
-            <code class="mono param-summary-val">{displayVal}</code>
+            <code class="mono param-summary-val">{def?.value_type === 'bool' ? t(isNegatedFlag(entry.flag, def) ? 'negatedFlagValue' : 'enabled') : entry.value || t('none')}</code>
             <span class="muted param-summary-desc">{describeArg(entry.flag)}</span>
           </div>;
         })}
@@ -384,21 +345,19 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
       <div class="stack-sm">
         <div class="row">
           <h3>{t('baseFieldsTitle')}</h3>
-          {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
         </div>
 
         <div class="grid c2">
           <div class="field">
             <label for="cfg-model-path">
               {t('modelPath')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <input
               id="cfg-model-path"
               class="input mono"
               type="text"
               value={draft.ModelPath}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({ ...prev, ModelPath: e.currentTarget.value }))}
             />
           </div>
@@ -406,14 +365,13 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           <div class="field">
             <label for="cfg-key-file">
               {t('keyFilePath')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <input
               id="cfg-key-file"
               class="input mono"
               type="text"
               value={draft.APIKeyFile}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({ ...prev, APIKeyFile: e.currentTarget.value }))}
             />
           </div>
@@ -421,14 +379,13 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           <div class="field">
             <label for="cfg-listen-host">
               {t('listenHost')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <input
               id="cfg-listen-host"
               class="input mono"
               type="text"
               value={draft.ListenHost}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({ ...prev, ListenHost: e.currentTarget.value }))}
             />
           </div>
@@ -436,7 +393,6 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           <div class="field">
             <label for="cfg-listen-port">
               {t('listenPort')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <input
               id="cfg-listen-port"
@@ -445,7 +401,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               min="1"
               max="65535"
               value={draft.ListenPort}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({ ...prev, ListenPort: Number.parseInt(e.currentTarget.value, 10) || 0 }))}
             />
           </div>
@@ -453,14 +409,13 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           <div class="field">
             <label for="cfg-working-dir">
               {t('workingDir')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <input
               id="cfg-working-dir"
               class="input mono"
               type="text"
               value={draft.WorkingDir}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({ ...prev, WorkingDir: e.currentTarget.value }))}
             />
           </div>
@@ -468,14 +423,13 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           <div class="field">
             <label for="cfg-companions">
               {t('companionPaths')}
-              {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             </label>
             <textarea
               id="cfg-companions"
               class="textarea"
               value={companionsText}
               placeholder={t('companionPathsHint')}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => updateCompanions(e.currentTarget.value)}
             />
           </div>
@@ -490,7 +444,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               type="number"
               min="0"
               value={draft.RestartPolicy.RestartSec}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, RestartSec: Number.parseInt(e.currentTarget.value, 10) || 0 },
@@ -505,7 +459,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               type="number"
               min="0"
               value={draft.RestartPolicy.StartLimitIntervalSec}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, StartLimitIntervalSec: Number.parseInt(e.currentTarget.value, 10) || 0 },
@@ -520,7 +474,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               type="number"
               min="0"
               value={draft.RestartPolicy.StartLimitBurst}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, StartLimitBurst: Number.parseInt(e.currentTarget.value, 10) || 0 },
@@ -535,7 +489,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               type="number"
               min="0"
               value={draft.RestartPolicy.TimeoutStopSec}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, TimeoutStopSec: Number.parseInt(e.currentTarget.value, 10) || 0 },
@@ -550,7 +504,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               type="number"
               min="0"
               value={draft.RestartPolicy.HealthTimeoutSec}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, HealthTimeoutSec: Number.parseInt(e.currentTarget.value, 10) || 0 },
@@ -564,7 +518,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               class="input mono"
               type="text"
               value={draft.RestartPolicy.UMask}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => setDraft(prev => ({
                 ...prev,
                 RestartPolicy: { ...prev.RestartPolicy, UMask: e.currentTarget.value },
@@ -576,9 +530,8 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
         <div class="stack-sm">
           <div class="row">
             <h3>{t('envSectionTitle')}</h3>
-            {isRemote && <span class="badge">{t('localOnlyBadge')}</span>}
             <div class="spacer" />
-            <button type="button" class="btn sm" disabled={baseDisabled} onClick={addEnvRow}>
+            <button type="button" class="btn sm" disabled={busy} onClick={addEnvRow}>
               {t('addEnv')}
             </button>
           </div>
@@ -587,17 +540,17 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
               class="input mono"
               aria-label={`${t('envKey')} ${idx + 1}`}
               value={pair.Key}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => updateEnv(idx, 'Key', e.currentTarget.value)}
             />
             <input
               class="input mono"
               aria-label={`${t('envValue')} ${idx + 1}`}
               value={pair.Value}
-              disabled={baseDisabled}
+              disabled={busy}
               onInput={e => updateEnv(idx, 'Value', e.currentTarget.value)}
             />
-            <button type="button" class="btn sm" disabled={baseDisabled} onClick={() => removeEnvRow(idx)}>
+            <button type="button" class="btn sm" disabled={busy} onClick={() => removeEnvRow(idx)}>
               {t('removeItem')}
             </button>
           </div>)}
@@ -612,8 +565,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
             const def = findDef(entry.flag);
             const unknownFlag = isUnknown(entry.flag);
             const repeatable = isRepeatable(entry.flag);
-            const remoteAllowed = isRemoteEditable(entry.flag);
-            const rowDisabled = busy || (isRemote && !remoteAllowed);
+            if (def?.protected) return null;
 
             return <div key={`${entry.flag}-${idx}`} class="arg-row" data-arg-flag={entry.flag}>
               <div class="stack-sm">
@@ -621,9 +573,8 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                   <code class="mono">{entry.flag}</code>
                   {repeatable && <span class="badge info">{t('repeatableBadge')}</span>}
                   {unknownFlag && <span class="badge warning">{t('unknownFlagBadge')}</span>}
-                  {!unknownFlag && !remoteAllowed && <span class="badge">{t('localOnlyBadge')}</span>}
                 </div>
-                <small class="muted">{describeArg(entry.flag)}</small>
+                <small class="muted param-help">{describeArg(entry.flag)}</small>
               </div>
 
               <div>
@@ -632,7 +583,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                     class="input mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
                     value=""
-                    placeholder={t('enabled')}
+                    placeholder={t(isNegatedFlag(entry.flag, def) ? 'negatedFlagValue' : 'enabled')}
                     disabled
                   />
                 ) : def?.value_type === 'enum' && def.enum_values?.length ? (
@@ -640,7 +591,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                     class="select mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
                     value={entry.value}
-                    disabled={rowDisabled}
+                    disabled={busy}
                     onChange={e => updateArg(idx, e.currentTarget.value)}
                   >
                     {!def.enum_values.includes(entry.value) && <option value={entry.value}>{entry.value}</option>}
@@ -651,7 +602,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                     class="input mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
                     value={entry.value}
-                    disabled={rowDisabled}
+                    disabled={busy}
                     onInput={e => updateArg(idx, e.currentTarget.value)}
                   />
                 )}
@@ -662,7 +613,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                   <button
                     type="button"
                     class="btn sm"
-                    disabled={rowDisabled || idx === 0}
+                    disabled={busy || idx === 0}
                     onClick={() => moveArg(idx, -1)}
                   >
                     {t('moveUp')}
@@ -670,7 +621,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                   <button
                     type="button"
                     class="btn sm"
-                    disabled={rowDisabled || idx === args.length - 1}
+                    disabled={busy || idx === args.length - 1}
                     onClick={() => moveArg(idx, 1)}
                   >
                     {t('moveDown')}
@@ -679,7 +630,7 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                 <button
                   type="button"
                   class="btn sm"
-                  disabled={rowDisabled}
+                  disabled={busy}
                   onClick={() => removeArg(idx)}
                 >
                   {t('removeItem')}
@@ -689,14 +640,16 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
           })}
         </div>}
 
+        {legacy && <span class="muted">{t('legacyParams')}</span>}
+        {!freeInput && <div class="row">{searchBox}{toggles}</div>}
         <div class="row" style={{ alignItems: 'flex-end' }}>
           <div class="field" style={{ flex: '1 1 200px' }}>
             <label for="add-arg-flag">{t('argFlag')}</label>
-            {addableFlags.length > 0 ? (
+            {!freeInput ? (
               <select
                 id="add-arg-flag"
                 class="select mono"
-                value={newFlag}
+                value={chosenFlag}
                 disabled={busy}
                 onChange={e => {
                   const chosen = e.currentTarget.value;
@@ -706,17 +659,23 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
                   setArgError('');
                 }}
               >
-                <option value="">{t('argSelectPlaceholder')}</option>
-                {addableFlags.map(opt => <option key={opt.flag} value={opt.flag}>{opt.label}</option>)}
+                <option value="">{t(searching && !entries.length ? 'noParamMatches' : 'argSelectPlaceholder')}</option>
+                {entries.map(({ flag, def }) => {
+                  const reason = unsupportedReason(flag);
+                  const hint = reason ?? (!def ? t('unknownFlagBadge') : def.repeatable ? t('repeatableBadge') : '');
+                  return <option key={flag} value={flag} disabled={!!reason} title={reason}>
+                    {flag}{hint && ` (${hint})`}
+                  </option>;
+                })}
               </select>
             ) : (
               <input
                 id="add-arg-flag"
                 class="input mono"
                 type="text"
-                value={newFlag}
+                value={chosenFlag}
                 placeholder={t('argCustomPlaceholder')}
-                disabled={busy || isRemote}
+                disabled={busy}
                 onInput={e => { setNewFlag(e.currentTarget.value); setArgError(''); }}
               />
             )}
@@ -747,11 +706,12 @@ export function ArgsEditor({ config, framework, isRemote, busy, onSave }: Props)
             )}
           </div>
 
-          <button type="button" class="btn" disabled={busy || !newFlag.trim()} onClick={addArg}>
+          <button type="button" class="btn" disabled={busy || !chosenFlag.trim() || !!disabledReason} onClick={addArg}>
             {t('addArg')}
           </button>
         </div>
 
+        {chosenFlag && <span class="muted param-help">{disabledReason ?? describeArg(chosenFlag)}</span>}
         {argError && <div class="banner critical" role="alert">{argError}</div>}
       </div>
     </div>}

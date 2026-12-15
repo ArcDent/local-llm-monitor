@@ -27,13 +27,16 @@ import (
 )
 
 type Deps struct {
-	Auth      *auth.Manager
-	Store     *store.Store
-	Broker    *telemetry.EventBroker
-	Host      *hostprobe.Prober
-	Registry  *framework.Registry
-	Instances *instance.Service
-	Switcher  *takeover.Switcher
+	Auth          *auth.Manager
+	Store         *store.Store
+	Broker        *telemetry.EventBroker
+	Host          *hostprobe.Prober
+	Registry      *framework.Registry
+	FrameworksDir *framework.FrameworkDirManager
+	Downloader    *framework.Downloader
+	Discoverer    *framework.Discoverer
+	Instances     *instance.Service
+	Switcher      *takeover.Switcher
 }
 type Server struct {
 	Deps
@@ -93,10 +96,10 @@ func (a *Server) ConfigureRemote(ctx context.Context, cfg RemoteConfig) (string,
 	}
 	apply := func(c RemoteConfig) error { return a.listeners.SetRemote(c, a.Handler(auth.Remote, c)) }
 	data, _ := json.Marshal(cfg)
-	if err = apply(cfg); err == nil {
-		err = a.Store.SetSetting(ctx, "remote", string(data))
+	if err = apply(cfg); err != nil {
+		return "", err
 	}
-	if err != nil {
+	if err = a.Store.SetSetting(ctx, "remote", string(data)); err != nil {
 		_ = apply(a.remote)
 		return "", err
 	}
@@ -161,7 +164,7 @@ func hosts(scope string, cfg RemoteConfig) (map[string]bool, string) {
 
 func (a *Server) Handler(scope string, cfg RemoteConfig) http.Handler {
 	allowed, scheme := hosts(scope, cfg)
-	mux := a.routes(scope)
+	mux := a.routes()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
