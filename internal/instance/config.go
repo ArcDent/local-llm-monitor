@@ -41,6 +41,8 @@ type InstanceConfig struct {
 
 var instanceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
+const maxPolicySeconds = 86400
+
 func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *framework.ParamCatalog) error {
 	if !instanceName.MatchString(cfg.Name) {
 		return fmt.Errorf("实例名只能用小写字母、数字和连字符，不能以连字符开头")
@@ -54,6 +56,9 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 	p := cfg.RestartPolicy
 	if p.RestartSec < 0 || p.StartLimitBurst < 0 || p.StartLimitIntervalSec < 0 || p.TimeoutStopSec < 0 || p.HealthTimeoutSec < 0 {
 		return fmt.Errorf("重启和超时设置不能为负数")
+	}
+	if max(p.RestartSec, p.StartLimitIntervalSec, p.TimeoutStopSec, p.HealthTimeoutSec) > maxPolicySeconds {
+		return fmt.Errorf("重启间隔、启动限制周期、停止和健康检查超时不能超过 %d 秒", maxPolicySeconds)
 	}
 	paths := []string{cfg.ModelPath, cfg.WorkingDir, cfg.APIKeyFile, cfg.ListenHost, cfg.OriginalUnitName, p.UMask, cfg.Description}
 	paths = append(paths, cfg.CompanionPaths...)
@@ -70,8 +75,17 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		}
 	}
 	for _, e := range cfg.Env {
-		if e.Key == "LLAMA_API_KEY" || e.Key == "LLAMA_ARG_API_KEY" {
+		switch e.Key {
+		case "LLAMA_API_KEY", "LLAMA_ARG_API_KEY":
 			return fmt.Errorf("禁止通过环境变量传入 API key，请使用专用文件字段")
+		case "LLAMA_ARG_API_PREFIX":
+			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀，不能设置环境变量 %s", e.Key)
+		case "LLAMA_ARG_SSL_KEY_FILE", "LLAMA_ARG_SSL_CERT_FILE":
+			return fmt.Errorf("当前健康检查和指标采集暂不支持推理接口 HTTPS，不能设置环境变量 %s", e.Key)
+		case "LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE":
+			if e.Value != "" {
+				return fmt.Errorf("暂不支持需要两个独立参数值的环境变量 %s", e.Key)
+			}
 		}
 		if _, err := unitgen.FormatEnvironment(e.Key, e.Value); err != nil {
 			return err
@@ -88,11 +102,19 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		if catalog.IsProtected(a.Flag) {
 			return fmt.Errorf("%s 只能通过专用字段设置", a.Flag)
 		}
+		switch a.Flag {
+		case "--control-vector-layer-range":
+			return fmt.Errorf("暂不支持需要两个独立参数值的 --control-vector-layer-range")
+		case "--api-prefix":
+			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀 %s", a.Flag)
+		case "--ssl-key-file", "--ssl-cert-file":
+			return fmt.Errorf("当前健康检查和指标采集暂不支持推理接口 HTTPS，不能设置 %s", a.Flag)
+		}
 		if _, ok := v.Capabilities[a.Flag]; !ok && !unknown(v, a.Flag) {
 			return fmt.Errorf("当前框架版本不支持参数 %s", a.Flag)
 		}
 		name := a.Flag
-		if def, ok := catalog.Lookup(a.Flag); ok {
+		if def, ok := paramDefinition(v, catalog, a.Flag); ok {
 			name = def.Canonical
 			if !validValue(def, a.Value) {
 				return fmt.Errorf("%s 的值不符合类型、范围或枚举限制", a.Flag)
@@ -122,7 +144,24 @@ func unknown(v framework.FrameworkVersion, flag string) bool {
 	return slices.ContainsFunc(v.UnknownFlags, func(f framework.UnknownFlag) bool { return f.Flag == flag })
 }
 
+func paramDefinition(v framework.FrameworkVersion, catalog *framework.ParamCatalog, flag string) (*framework.ParamDef, bool) {
+	def, known := catalog.Lookup(flag)
+	// 同一拼写在不同版本中可能是无值开关或带值参数。类型相同时用最新目录的取值范围。
+	if probed, ok := v.Capabilities[flag]; ok && probed.ValueType != "" && (!known || def.ValueType != probed.ValueType) {
+		return &probed, true
+	}
+	return def, known
+}
+
 func validValue(d *framework.ParamDef, value string) bool {
+	if d.ValueType == "string" && d.Canonical == "--fit-target" {
+		for item := range strings.SplitSeq(strings.ReplaceAll(value, "/", ","), ",") {
+			if _, err := strconv.ParseUint(item, 10, 63); err != nil {
+				return false
+			}
+		}
+		return true
+	}
 	switch d.ValueType {
 	case "bool":
 		return value == ""
@@ -147,39 +186,4 @@ func validValue(d *framework.ParamDef, value string) bool {
 		}
 	}
 	return true
-}
-
-func ValidateRemotePatch(current, proposed InstanceConfig, v framework.FrameworkVersion, c *framework.ParamCatalog) error {
-	if current.Name != proposed.Name ||
-		current.FrameworkVersionID != proposed.FrameworkVersionID ||
-		current.ModelPath != proposed.ModelPath ||
-		!slices.Equal(current.CompanionPaths, proposed.CompanionPaths) ||
-		current.ListenHost != proposed.ListenHost ||
-		current.ListenPort != proposed.ListenPort ||
-		current.APIKeyFile != proposed.APIKeyFile ||
-		current.WorkingDir != proposed.WorkingDir ||
-		!slices.Equal(current.Env, proposed.Env) ||
-		current.RestartPolicy != proposed.RestartPolicy ||
-		current.Source != proposed.Source ||
-		current.OriginalUnitName != proposed.OriginalUnitName ||
-		current.Description != proposed.Description ||
-		!slices.Equal(current.Documentation, proposed.Documentation) ||
-		current.Autostart != proposed.Autostart ||
-		current.StartOrder != proposed.StartOrder {
-		return fmt.Errorf("仅本机可修改推理参数以外的实例设置")
-	}
-	// 比较受限条目的有序子序列，保留重复参数的次数和顺序。
-	local := func(args []ArgEntry) []ArgEntry {
-		var result []ArgEntry
-		for _, a := range args {
-			if !c.IsRemoteEditable(a.Flag) || unknown(v, a.Flag) {
-				result = append(result, a)
-			}
-		}
-		return result
-	}
-	if !slices.Equal(local(current.Args), local(proposed.Args)) {
-		return fmt.Errorf("仅本机可修改未列入远程白名单的参数")
-	}
-	return ValidateConfig(proposed, v, c)
 }

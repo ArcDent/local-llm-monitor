@@ -49,7 +49,7 @@ func TestValidateConfig(t *testing.T) {
 	for _, bad := range [][]ArgEntry{
 		{{"-t", "2"}}, {{"--absent", ""}}, {{"--ctx-size", "1"}, {"-c", "2"}}, {{"--future", ""}, {"--future", ""}}, {{"--jinja", ""}, {"--no-jinja", ""}},
 		{{"--ctx-size", "-1"}}, {{"-c", "1.2"}}, {{"--top-p", "1.1"}}, {{"--top-p", "NaN"}}, {{"--fit", "yes"}},
-		{{"--fit-target", "1,-1"}}, {{"--metrics", "--port"}}, {{"-ot", "line\nbreak"}},
+		{{"--metrics", "--port"}}, {{"-ot", "line\nbreak"}},
 	} {
 		cfg.Args = bad
 		if err := ValidateConfig(cfg, v, c); err == nil || !strings.Contains(err.Error(), bad[0].Flag) {
@@ -67,6 +67,7 @@ func TestValidateConfig(t *testing.T) {
 		func(x *InstanceConfig) { x.WorkingDir = "x\n" },
 		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "X", Value: "x\x7f"}} },
 		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "LLAMA_API_KEY", Value: "x"}} },
+		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "LLAMA_ARG_API_KEY", Value: "x"}} },
 		func(x *InstanceConfig) { x.Description = "bad\nline" },
 		func(x *InstanceConfig) { x.Description = `bad\` },
 		func(x *InstanceConfig) { x.Documentation = []string{"https://ok", "bad\nline"} },
@@ -90,49 +91,6 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
-func TestValidateRemotePatch(t *testing.T) {
-	v, c := capabilities(t)
-	cfg := config()
-	cfg.Args = []ArgEntry{{"--lora", "a"}, {"--future", ""}, {"-c", "80"}, {"--lora", "b"}}
-	next := cfg
-	next.Args = slices.Clone(cfg.Args)
-	next.Args[2].Value = "90"
-	if err := ValidateRemotePatch(cfg, next, v, c); err != nil {
-		t.Fatal(err)
-	}
-	for _, edit := range []func(*InstanceConfig){
-		func(x *InstanceConfig) { x.FrameworkVersionID = "other" },
-		func(x *InstanceConfig) { x.ModelPath = "other" },
-		func(x *InstanceConfig) { x.CompanionPaths = []string{"a"} },
-		func(x *InstanceConfig) { x.ListenHost = "localhost" },
-		func(x *InstanceConfig) { x.ListenPort++ },
-		func(x *InstanceConfig) { x.APIKeyFile = "other" },
-		func(x *InstanceConfig) { x.WorkingDir = "other" },
-		func(x *InstanceConfig) { x.Env = []unitgen.EnvPair{{Key: "X"}} },
-		func(x *InstanceConfig) { x.RestartPolicy.RestartSec++ },
-		func(x *InstanceConfig) { x.Source = "other" },
-		func(x *InstanceConfig) { x.OriginalUnitName = "other" },
-		func(x *InstanceConfig) { x.Description = "remote-desc" },
-		func(x *InstanceConfig) { x.Documentation = []string{"https://example.org"} },
-		func(x *InstanceConfig) { x.Args = x.Args[1:] },
-		func(x *InstanceConfig) { x.Args[1].Value = "new" },
-		func(x *InstanceConfig) { x.Args = append(x.Args, ArgEntry{"--log-file", "new"}) },
-		func(x *InstanceConfig) { x.Args[0], x.Args[3] = x.Args[3], x.Args[0] },
-	} {
-		x := cfg
-		x.Args = slices.Clone(cfg.Args)
-		edit(&x)
-		if err := ValidateRemotePatch(cfg, x, v, c); err == nil || !strings.Contains(err.Error(), "仅本机") {
-			t.Errorf("远程修改 %+v: %v", x, err)
-		}
-	}
-	delete(v.Capabilities, "-c")
-	v.UnknownFlags = append(v.UnknownFlags, framework.UnknownFlag{Flag: "-c"})
-	if err := ValidateRemotePatch(cfg, next, v, c); err == nil {
-		t.Error("未知参数不能由内置白名单放行")
-	}
-}
-
 func TestValidateCompanionFlag(t *testing.T) {
 	v, c := capabilities(t)
 	cfg := config()
@@ -142,4 +100,122 @@ func TestValidateCompanionFlag(t *testing.T) {
 	}
 	v.UnknownFlags = append(v.UnknownFlags, framework.UnknownFlag{Flag: "--mmproj"})
 	check(t, ValidateConfig(cfg, v, c))
+}
+
+func TestValidateConfigKeepsExistingLlamaOptions(t *testing.T) {
+	catalog, err := framework.LoadParamCatalog("llama.cpp")
+	check(t, err)
+	v := framework.FrameworkVersion{ID: "fw", ProbeStatus: "ready"}
+	v.Capabilities = map[string]framework.ParamDef{}
+	for _, def := range catalog.All() {
+		for _, flag := range append(append([]string{def.Canonical}, def.Aliases...), def.Negated...) {
+			v.Capabilities[flag] = def
+		}
+	}
+	cfg := config()
+	cfg.Args = []ArgEntry{
+		{"--ctx-size", "32768"}, {"--parallel", "-1"}, {"--fit", "on"},
+		{"--fit-target", "1024"}, {"--cache-type-k", "q8_0"},
+		{"-ot", "blk.*.ffn_.*=CPU"}, {"--jinja", ""},
+		{"--device", "none"}, {"--tensor-split", "3,1"},
+		{"--mcp-servers-json", `{"mcpServers":{}}`},
+	}
+	for _, gpu := range []string{"auto", "all", "99"} {
+		for _, format := range []string{"auto", "deepseek"} {
+			args := slices.Clone(cfg.Args)
+			cfg.Args = append(args, ArgEntry{"--n-gpu-layers", gpu}, ArgEntry{"--reasoning-format", format})
+			check(t, ValidateConfig(cfg, v, catalog))
+			cfg.Args = args
+		}
+	}
+	for _, value := range []string{"on", "off", "enabled", "disabled", "true", "false", "1", "0"} {
+		cfg.Args = []ArgEntry{{"--fit", value}}
+		check(t, ValidateConfig(cfg, v, catalog))
+	}
+	for _, flag := range []string{"--log-colors", "--flash-attn", "-fa"} {
+		for _, value := range []string{"on", "off", "auto", "1", "0", "true", "false", "enabled", "disabled", "-1"} {
+			cfg.Args = []ArgEntry{{flag, value}}
+			check(t, ValidateConfig(cfg, v, catalog))
+		}
+	}
+	cfg.Args = []ArgEntry{{"--log-colors", "auto"}, {"--spec-type", "draft-simple"}, {"--spec-type", "draft-mtp"}}
+	check(t, ValidateConfig(cfg, v, catalog))
+	for _, arg := range []ArgEntry{
+		{"--flash-attn", "ON"}, {"-fa", "Auto"}, {"--flash-attn", ""}, {"--log-colors", "other"}, {"--log-colors", "Auto"}, {"--log-colors", ""},
+		{"--fit-target", "abc"}, {"-fitt", ""}, {"--fit-target", "1,-2"}, {"--fit-target", "1.5"}, {"--fit-target", "1//2"}, {"--fit-target", "1,"},
+	} {
+		cfg.Args = []ArgEntry{arg}
+		if err := ValidateConfig(cfg, v, catalog); err == nil || !strings.Contains(err.Error(), arg.Flag) {
+			t.Errorf("未拒绝非法取值 %v: %v", arg, err)
+		}
+	}
+	for flag, reason := range map[string]string{
+		"--control-vector-layer-range": "暂不支持需要两个独立参数值的 --control-vector-layer-range",
+		"--api-prefix":                 "自定义接口前缀", "--ssl-key-file": "推理接口 HTTPS", "--ssl-cert-file": "推理接口 HTTPS",
+	} {
+		cfg.Args = []ArgEntry{{flag, "1 2"}}
+		if err := ValidateConfig(cfg, v, catalog); err == nil || !strings.Contains(err.Error(), reason) || !strings.Contains(err.Error(), flag) {
+			t.Errorf("未说明 %s 的限制: %v", flag, err)
+		}
+	}
+	for _, value := range []string{"0", "1024,2048", "1024/2048"} {
+		cfg.Args = []ArgEntry{{"--fit-target", value}}
+		check(t, ValidateConfig(cfg, v, catalog))
+	}
+	for _, flag := range []string{"--cache-type-k", "--cache-type-v"} {
+		for _, value := range []string{"f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"} {
+			cfg.Args = []ArgEntry{{flag, value}}
+			check(t, ValidateConfig(cfg, v, catalog))
+		}
+	}
+}
+
+func TestLegacyLogColorsHasNoEmptyArgument(t *testing.T) {
+	v, catalog := capabilities(t)
+	v.Capabilities["--log-colors"] = framework.ParamDef{Canonical: "--log-colors", ValueType: "bool"}
+	cfg := config()
+	cfg.Args = []ArgEntry{{"--log-colors", ""}, {"-c", "4096"}}
+	check(t, ValidateConfig(cfg, v, catalog))
+	s := NewService(Deps{Catalog: catalog})
+	args := s.unitSpec(Instance{Config: cfg}, v, nil).Args
+	if !slices.Equal(args[len(args)-3:], []string{"--log-colors", "-c", "4096"}) {
+		t.Fatal("旧版无值开关多出空参数", args)
+	}
+	cfg.Args[0].Value = "on"
+	if err := ValidateConfig(cfg, v, catalog); err == nil {
+		t.Fatal("旧版无值开关接受了 on")
+	}
+	def, _ := catalog.Lookup("--log-colors")
+	v.Capabilities["--log-colors"] = *def
+	check(t, ValidateConfig(cfg, v, catalog))
+	args = s.unitSpec(Instance{Config: cfg}, v, nil).Args
+	if !slices.Equal(args[len(args)-4:], []string{"--log-colors", "on", "-c", "4096"}) {
+		t.Fatal("新版枚举参数没有正确传值", args)
+	}
+}
+
+func TestValidateConfigEnvironmentAndTimeoutLimits(t *testing.T) {
+	v, c := capabilities(t)
+	for key, reason := range map[string]string{
+		"LLAMA_ARG_API_PREFIX": "接口前缀", "LLAMA_ARG_SSL_KEY_FILE": "HTTPS",
+		"LLAMA_ARG_SSL_CERT_FILE": "HTTPS", "LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE": "两个独立参数值",
+	} {
+		cfg := config()
+		cfg.Env = []unitgen.EnvPair{{Key: key, Value: "value"}}
+		if err := ValidateConfig(cfg, v, c); err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), reason) {
+			t.Errorf("未拦截 %s: %v", key, err)
+		}
+	}
+	cfg := config()
+	cfg.RestartPolicy = RestartPolicy{HealthTimeoutSec: 86400, TimeoutStopSec: 86400, RestartSec: 86400, StartLimitIntervalSec: 86400}
+	check(t, ValidateConfig(cfg, v, c))
+	for _, p := range []RestartPolicy{
+		{HealthTimeoutSec: -1}, {HealthTimeoutSec: 86401}, {HealthTimeoutSec: int(^uint(0) >> 1)},
+		{RestartSec: 86401}, {TimeoutStopSec: 86401}, {StartLimitIntervalSec: 86401},
+	} {
+		cfg.RestartPolicy = p
+		if err := ValidateConfig(cfg, v, c); err == nil {
+			t.Errorf("接受了越界秒数 %+v", p)
+		}
+	}
 }

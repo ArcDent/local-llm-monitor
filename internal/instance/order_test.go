@@ -2,14 +2,17 @@ package instance
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"local-llm-monitor/internal/store"
+	"local-llm-monitor/internal/systemd"
 )
 
 func (m *manager) EnableUnit(_ context.Context, name string) error {
@@ -18,6 +21,144 @@ func (m *manager) EnableUnit(_ context.Context, name string) error {
 	p.UnitFileState = "enabled"
 	m.props[name] = p
 	return nil
+}
+
+func TestDeleteRefusesPendingSwitch(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO switch_jobs(id,instance_id,source_unit,target_unit,listen_host,listen_port) VALUES('job',?,'original',?,'127.0.0.1',8200)`, i.ID, i.UnitName)
+		return err
+	}))
+	m.calls = nil
+	if err := s.Delete(ctx, i.ID); err == nil || !strings.Contains(err.Error(), "未完成的接管或恢复任务") || len(m.calls) != 0 {
+		t.Fatal("删除前未检查切换任务", err, m.calls)
+	}
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE switch_jobs SET finished_at=1 WHERE id='job'`)
+		return err
+	}))
+	check(t, s.Delete(ctx, i.ID))
+}
+
+type restoreManager struct {
+	*manager
+	fail bool
+}
+
+func (m restoreManager) StartUnit(ctx context.Context, name string, _ time.Duration) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m.calls = append(m.calls, "start")
+	if m.fail {
+		return errors.New("启动失败")
+	}
+	p := m.props[name]
+	p.MainPID, p.ActiveState = 44, "active"
+	m.props[name] = p
+	return nil
+}
+
+func TestDeleteRollbackRestartsOriginal(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		d.Manager = restoreManager{m, fail}
+		s := NewService(d)
+		cfg.Autostart = true
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, UnitFileState: "enabled"}
+		i.DeletedAt = new(int64(1))
+		ch, err := s.planDelete(ctx, i)
+		check(t, err)
+		m.calls = nil
+		commitErr := errors.New("数据库提交失败")
+		err = s.publish(ctx, []*unitChange{ch}, func() error {
+			return d.Store.Write(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`UPDATE instances SET deleted_at=1 WHERE id=?`, i.ID); err != nil {
+					return err
+				}
+				return commitErr
+			})
+		})
+		if !errors.Is(err, commitErr) || strings.Contains(err.Error(), "自动恢复失败，请手动检查运行状态") != fail {
+			t.Fatal(err)
+		}
+		got, err := s.Get(ctx, i.ID)
+		check(t, err)
+		p := m.props[i.UnitName]
+		if got.DeletedAt != nil || read(t, ch.path) != string(ch.before) || p.UnitFileState != "enabled" || (p.ActiveState == "active") == fail || !slices.Equal(m.calls[len(m.calls)-5:], []string{"reload", "enable " + i.UnitName, "reload", "read", "start"}) {
+			t.Fatal("未按顺序恢复定义、自启与运行状态", m.calls, p)
+		}
+	}
+}
+
+type canceledStopManager struct {
+	restoreManager
+	cancel  context.CancelFunc
+	stopped bool
+}
+
+func (m canceledStopManager) StopUnit(ctx context.Context, name string, _ time.Duration) error {
+	m.calls = append(m.calls, "stop")
+	if m.stopped {
+		m.props[name] = systemd.UnitProperties{ActiveState: "inactive"}
+	}
+	m.cancel()
+	return ctx.Err()
+}
+
+func TestDeleteCanceledStopChecksOriginalProcess(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		d, m, cfg := setup(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		d.Manager = canceledStopManager{restoreManager{m, false}, cancel, stopped}
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42}
+		m.calls = nil
+		if err = s.Delete(ctx, i.ID); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		got, err := s.Get(t.Context(), i.ID)
+		check(t, err)
+		p := m.props[i.UnitName]
+		if got.DeletedAt != nil || p.ActiveState != "active" || (p.MainPID == 44) != stopped || slices.Contains(m.calls, "start") != stopped || !slices.Contains(m.calls[slices.Index(m.calls, "stop")+1:], "read") {
+			t.Fatal("取消删除后没有按原进程实际状态恢复", p, m.calls)
+		}
+	}
+}
+
+func TestAutostartOrderPreservesConcurrentProbeReason(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	cfg.Args = []ArgEntry{{"-c", "42"}}
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	original := read(t, v.BinaryPath)
+	for n, script := range []string{"#!/bin/sh\necho 'llama.cpp b2'\n", original} {
+		m.duringVerify = func(string) {
+			check(t, os.WriteFile(v.BinaryPath, []byte(script), 0700))
+			_, err := d.Registry.Refresh(ctx, v.ID, false)
+			check(t, err)
+		}
+		check(t, s.SetAutostartOrder(ctx, []AutostartOrderItem{{InstanceID: i.ID, Autostart: true, StartOrder: n + 1}}))
+		got, err := s.Get(ctx, i.ID)
+		check(t, err)
+		if got.Config.StartOrder != n+1 || strings.Contains(got.NextStartBlockedReason, "-c") != (n == 0) {
+			t.Fatalf("调整自启顺序覆盖了刷新结果: %d, %q", n, got.NextStartBlockedReason)
+		}
+	}
 }
 
 func (m *manager) DisableUnit(_ context.Context, name string) error {
@@ -125,7 +266,7 @@ func TestSaveSharedPortOrder(t *testing.T) {
 	b, e := s.Create(ctx, cfg, "second")
 	check(t, e)
 	a.Config.Autostart = true
-	_, e = s.SaveConfig(ctx, a.ID, a.Config, SaveOptions{})
+	_, e = s.SaveConfig(ctx, a.ID, a.Config, SaveOptions{Remote: true})
 	check(t, e)
 	if !strings.Contains(read(t, filepath.Join(m.dir, b.UnitName)), a.UnitName) {
 		t.Fatal("共享端口的后继未更新")
@@ -155,5 +296,38 @@ func TestDeleteUndoReloadOrder(t *testing.T) {
 		if err == nil || read(t, path) != want || !slices.Equal(m.calls[len(m.calls)-3:], []string{"reload", "enable " + a.UnitName, "reload"}) || edited && strings.Count(err.Error(), "已被手工修改") != 1 {
 			t.Fatal(m.calls, err)
 		}
+	}
+}
+
+func TestAutostartOrderRejectsStaleBatch(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	a, err := s.Create(ctx, cfg, "first")
+	check(t, err)
+	cfg.Name, cfg.ListenPort, cfg.Autostart = "later", 8201, true
+	b, err := s.Create(ctx, cfg, "second")
+	check(t, err)
+	items := []AutostartOrderItem{
+		{InstanceID: a.ID, BaseRevisionID: a.CurrentRevisionID, StartOrder: 1, Autostart: true},
+		{InstanceID: b.ID, BaseRevisionID: b.CurrentRevisionID, StartOrder: 2, Autostart: true},
+	}
+	cfg.Autostart = false
+	current, err := s.SaveConfig(ctx, b.ID, cfg, SaveOptions{})
+	check(t, err)
+	first, second := filepath.Join(m.dir, a.UnitName), filepath.Join(m.dir, b.UnitName)
+	beforeA, beforeB := read(t, first), read(t, second)
+	m.calls = nil
+	if err := s.SetAutostartOrder(ctx, items); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, b.ID)
+	check(t, err)
+	if got.Config.Autostart || got.CurrentRevisionID != current.CurrentRevisionID || len(m.calls) != 0 || read(t, first) != beforeA || read(t, second) != beforeB {
+		t.Fatal("旧页面提交改变了实例或服务定义", got, m.calls)
+	}
+	check(t, s.Delete(ctx, b.ID))
+	if err := s.SetAutostartOrder(ctx, items); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatal("旧页面仍能提交已删除的实例", err)
 	}
 }

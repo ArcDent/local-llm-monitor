@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/testutil"
 	"local-llm-monitor/internal/testutil/fakellama"
 )
@@ -138,6 +139,10 @@ func TestPreviewTimeoutStopFailureModeAndPresetOnlyKeys(t *testing.T) {
 	if v.Config.Description != "Orig Service" || !slices.Equal(v.Config.Documentation, []string{"https://example.org/a", "https://example.org/b"}) {
 		t.Fatalf("未保留 Description/Documentation: %+v", v.Config)
 	}
+	write(t, d.ProcRoot+"/override", "[Unit]\nDescription=%u\nDocumentation=file:%h/manual\n")
+	if blocked := strings.Join(preview().Blockers, " "); !strings.Contains(blocked, "Description") || !strings.Contains(blocked, "Documentation") {
+		t.Fatal("未识别需要 systemd 展开的说明符", blocked)
+	}
 
 	for _, mode := range []string{"abort", "kill"} {
 		write(t, d.ProcRoot+"/override", "[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\nTimeoutStopFailureMode="+mode+"\n")
@@ -156,7 +161,7 @@ func TestPreviewTimeoutStopFailureModeAndPresetOnlyKeys(t *testing.T) {
 
 	// 验证接管切换写出的托管单元保留原文并给 Description 加上托管标注。
 	mach, _ := setup(t, false)
-	write(t, mach.d.ProcRoot+"/override", "[Unit]\nDescription=Orig Service\nDocumentation=https://example.org/a\nDocumentation=https://example.org/b\n[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\n")
+	write(t, mach.d.ProcRoot+"/override", "[Unit]\nDescription=GPU 100%%\nDocumentation=https://example.com/a%%20b\nDocumentation=https://example.org/b\n[Service]\nRestart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\n")
 	sw := NewSwitcher(mach.d)
 	p, err := sw.CreateProposal(ctx, oldUnit)
 	check(t, err)
@@ -169,8 +174,8 @@ func TestPreviewTimeoutStopFailureModeAndPresetOnlyKeys(t *testing.T) {
 	check(t, err)
 	unitText := string(unitBytes)
 	for _, want := range []string{
-		"Description=Orig Service (managed by local-llm-monitor)\n",
-		"Documentation=https://example.org/a\n",
+		"Description=GPU 100%% (managed by local-llm-monitor)\n",
+		"Documentation=https://example.com/a%%20b\n",
 		"Documentation=https://example.org/b\n",
 	} {
 		if !strings.Contains(unitText, want) {
@@ -179,7 +184,7 @@ func TestPreviewTimeoutStopFailureModeAndPresetOnlyKeys(t *testing.T) {
 	}
 	saved, err := mach.d.Instances.Get(ctx, j.InstanceID)
 	check(t, err)
-	if saved.Config.Description != "Orig Service" || !slices.Equal(saved.Config.Documentation, []string{"https://example.org/a", "https://example.org/b"}) {
+	if saved.Config.Description != "GPU 100%" || !slices.Equal(saved.Config.Documentation, []string{"https://example.com/a%20b", "https://example.org/b"}) {
 		t.Fatalf("入库实例未保留 Description/Documentation: %+v", saved.Config)
 	}
 
@@ -204,4 +209,123 @@ func flagNames(a args) []string {
 		out = append(out, item.Flag)
 	}
 	return out
+}
+
+func TestModelsINIBooleanFlags(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"warmup=true", "--warmup"}, {"warmup=false", "--no-warmup"},
+		{"warmup=off", "--no-warmup"}, {"warmup=enabled", "--warmup"},
+		{"no-warmup=true", "--no-warmup"}, {"no-warmup=false", "--warmup"},
+		{"warmup=on", "--warmup"}, {"warmup=disabled", "--no-warmup"},
+		{"warmup=yes", "--warmup"}, {"warmup=no", "--no-warmup"},
+		{"warmup=1", "--warmup"}, {"warmup=0", "--no-warmup"},
+		{"nkvo=false", "--kv-offload"}, {"no-ui=true", "--no-ui"},
+	} {
+		ini, err := ParseModelsINI([]byte("[demo]\n" + tc.line))
+		if err != nil || !slices.Equal(ini.Models["demo"], args{{Flag: tc.want}}) {
+			t.Errorf("%s 解析为 %v，期望 %s，错误 %v", tc.line, ini.Models["demo"], tc.want, err)
+		}
+	}
+	var ver framework.FrameworkVersion
+	ver.Capabilities = map[string]framework.ParamDef{"--ui": {}, "--no-ui": {}}
+	if supportedFlag(ver, "--webui") != "--ui" || supportedFlag(ver, "--no-webui") != "--no-ui" {
+		t.Fatal("未按框架版本选择相同含义的布尔开关")
+	}
+}
+
+func TestUnitLiteralPercent(t *testing.T) {
+	path := t.TempDir() + "/example.service"
+	for _, tc := range []struct{ raw, want string }{
+		{"GPU 100%%", "GPU 100%"}, {"GPU 100%", "GPU 100%"},
+		{"GPU 100% ready", "GPU 100% ready"}, {"GPU %%%", "GPU %%"},
+		{"GPU %%h", "GPU %h"}, {"GPU %h", ""}, {"GPU %%%h", ""},
+	} {
+		write(t, path, "[Unit]\nDescription="+tc.raw+"\nDocumentation="+tc.raw+"\n")
+		var v TakeoverPreview
+		v.auditUnit(process{}, []string{path})
+		if tc.want == "" {
+			if len(v.Blockers) != 2 {
+				t.Errorf("%q 未阻断两个字段的说明符: %v", tc.raw, v.Blockers)
+			}
+		} else if len(v.Blockers) != 0 || v.Config.Description != tc.want || !slices.Equal(v.Config.Documentation, []string{tc.want}) {
+			t.Errorf("%q 未按字面还原: %+v", tc.raw, v)
+		}
+	}
+}
+
+func TestPreviewKeepsLegacyFlags(t *testing.T) {
+	d := direct(t, "--model-draft", "draft", "--threads-draft=4", "--draft-p-min", "0.1")
+	write(t, d.ProcRoot+"/draft", "")
+	write(t, d.ProcRoot+"/llama-server", `#!/bin/sh
+cat <<'END'
+version: 1234
+--model FILE
+--host HOST
+--port PORT
+--alias NAME
+--api-key-file FILE
+--model-draft FILE
+--threads-draft N
+--draft-p-min P
+END
+`)
+	s := NewSwitcher(d)
+	p, err := s.CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	if len(p.Preview.Blockers) != 0 {
+		t.Fatal(p.Preview.Blockers)
+	}
+	v, err := s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID})
+	check(t, err)
+	want := args{{Flag: "--model-draft", Value: "draft"}, {Flag: "--threads-draft", Value: "4"}, {Flag: "--draft-p-min", Value: "0.1"}, {Flag: "--alias", Value: "demo"}}
+	if !slices.Equal(v.Config.Args, want) || v.Config.ModelPath != d.ProcRoot+"/m" {
+		t.Fatal(v.Config)
+	}
+}
+
+func TestPreviewBlocksUnsupportedArguments(t *testing.T) {
+	d := direct(t, "--api-prefix=/demo", "--ssl-key-file", "key", "--ssl-cert-file", "cert", "--control-vector-layer-range", "2", "15", "--metrics")
+	write(t, d.ProcRoot+"/cert", "")
+	s := NewSwitcher(d)
+	p, err := s.CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	blocked := strings.Join(p.Preview.Blockers, " ")
+	for _, flag := range []string{"--api-prefix", "--ssl-key-file", "--ssl-cert-file", "--control-vector-layer-range"} {
+		if !strings.Contains(blocked, "接管暂不支持 "+flag) {
+			t.Errorf("未明确阻断 %s: %s", flag, blocked)
+		}
+	}
+	if a := p.Preview.Config.Args; value(a, "--control-vector-layer-range") != "2 15" || !slices.Contains(flagNames(a), "--metrics") {
+		t.Fatal(a)
+	}
+	if _, err := s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID, ConfirmDiffs: true}); err == nil {
+		t.Fatal("确认差异不应放行不支持的参数")
+	}
+}
+
+func TestPreviewBlocksUnsupportedEnvironment(t *testing.T) {
+	d := direct(t)
+	write(t, d.ProcRoot+"/override", `[Service]
+Environment=LLAMA_ARG_API_PREFIX=/llm "LLAMA_ARG_SSL_CERT_FILE=/etc/cert.pem"
+Environment=LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE="1 2"
+`)
+	write(t, d.ProcRoot+"/10/environ", "LLAMA_ARG_API_PREFIX=/llm\x00LLAMA_ARG_SSL_CERT_FILE=/etc/cert.pem\x00LLAMA_ARG_SSL_KEY_FILE=/etc/key.pem\x00LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE=\x00")
+	s := NewSwitcher(d)
+	p, err := s.CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	blocked := strings.Join(p.Preview.Blockers, " ")
+	for _, key := range []string{"LLAMA_ARG_API_PREFIX", "LLAMA_ARG_SSL_CERT_FILE", "LLAMA_ARG_SSL_KEY_FILE", "LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE"} {
+		if strings.Count(blocked, "接管暂不支持 "+key) != 1 {
+			t.Errorf("%s 应有一条明确的阻断提示: %s", key, blocked)
+		}
+	}
+	write(t, d.ProcRoot+"/override", "[Service]\nEnvironment=LLAMA_ARG_API_PREFIX=/llm\nEnvironment=LLAMA_ARG_API_PREFIX=\n")
+	write(t, d.ProcRoot+"/10/environ", "LLAMA_ARG_API_PREFIX=\x00")
+	p, err = s.CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	if len(p.Preview.Blockers) != 0 {
+		t.Fatal("已清空的环境变量不应阻断接管", p.Preview.Blockers)
+	}
+	_, err = s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID})
+	check(t, err)
 }

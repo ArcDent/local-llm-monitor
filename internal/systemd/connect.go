@@ -26,115 +26,117 @@ func withDefaultTimeout(ctx context.Context, fallback time.Duration) (context.Co
 	return context.WithTimeout(ctx, fallback)
 }
 
-// dialDirect 建立直连 systemd 私有端点的 D-Bus 连接：只做 EXTERNAL 认证并跳过总线代理专用的 Hello。
-func dialDirect(connCtx, handshakeCtx context.Context, dial func(context.Context) (net.Conn, error)) (*dbus.Conn, error) {
+type handshakeConn struct {
+	conn *dbus.Conn
+	raw  net.Conn // 只有直连 systemd 私有端点时能取得底层连接。
+}
+
+func dialDirect(connCtx, handshakeCtx context.Context, dial func(context.Context) (net.Conn, error)) (handshakeConn, error) {
 	raw, err := dial(handshakeCtx)
 	if err != nil {
-		return nil, err
+		return handshakeConn{}, err
 	}
 	if deadline, ok := handshakeCtx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
+		if err := raw.SetDeadline(deadline); err != nil {
+			raw.Close()
+			return handshakeConn{}, err
+		}
 	}
 	conn, err := dbus.NewConn(raw, dbus.WithContext(connCtx))
 	if err != nil {
 		raw.Close()
-		return nil, err
+		return handshakeConn{}, err
 	}
-	done := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-done:
-		case <-handshakeCtx.Done():
-			_ = raw.SetDeadline(time.Now())
-			conn.Close()
-		}
-	}()
-	authErr := conn.Auth([]dbus.Auth{dbus.AuthExternal(strconv.Itoa(os.Getuid()))})
-	close(done)
-	<-watchDone
-	if authErr != nil {
-		conn.Close()
-		if handshakeCtx.Err() != nil {
-			return nil, fmt.Errorf("systemd 私有连接认证超时: %w", handshakeCtx.Err())
-		}
-		return nil, authErr
-	}
-	_ = raw.SetDeadline(time.Time{})
-	return conn, nil
+	return handshakeConn{conn: conn, raw: raw}, nil
 }
 
-// connectWithTimeout 给整段建连、AddMatch 和 Subscribe 握手套上超时保护，超时时关闭底层连接解除阻塞。
-func connectWithTimeout(connCtx context.Context, timeout time.Duration, dialRaw func(handshakeCtx context.Context) (*dbus.Conn, error)) (Manager, error) {
+func connectWithTimeout(connCtx context.Context, timeout time.Duration, dial func(context.Context) (handshakeConn, error)) (Manager, error) {
 	handshakeCtx, cancel := context.WithTimeout(connCtx, timeout)
 	defer cancel()
-
 	var (
-		mu       sync.Mutex
-		opened   []*dbus.Conn
-		canceled bool
+		mu                 sync.Mutex
+		opened             []handshakeConn
+		finished, timedOut bool
 	)
 	closeAll := func() {
-		mu.Lock()
-		conns := append([]*dbus.Conn(nil), opened...)
-		opened = nil
-		mu.Unlock()
-		for _, c := range conns {
-			c.Close()
-		}
-	}
-
-	done := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-done:
-		case <-handshakeCtx.Done():
-			mu.Lock()
-			canceled = true
-			conns := append([]*dbus.Conn(nil), opened...)
-			mu.Unlock()
-			for _, c := range conns {
-				c.Close()
+		// godbus 写消息时持有读锁，必须先唤醒阻塞的写入，Close 才能拿到写锁。
+		for _, c := range opened {
+			if c.raw != nil {
+				_ = c.raw.SetDeadline(time.Now())
 			}
 		}
-	}()
+		for _, c := range opened {
+			c.conn.Close()
+		}
+	}
+	stop := context.AfterFunc(handshakeCtx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !finished {
+			timedOut = true
+			closeAll()
+		}
+	})
+	defer stop()
 
 	conn, err := sd.NewConnection(func() (*dbus.Conn, error) {
 		if err := handshakeCtx.Err(); err != nil {
 			return nil, err
 		}
-		c, err := dialRaw(handshakeCtx)
+		c, err := dial(handshakeCtx)
 		if err != nil {
 			return nil, err
 		}
 		mu.Lock()
-		if canceled {
+		if timedOut {
 			mu.Unlock()
-			c.Close()
+			c.conn.Close()
 			return nil, handshakeCtx.Err()
 		}
 		opened = append(opened, c)
 		mu.Unlock()
-		return c, nil
+		if err := c.conn.Auth([]dbus.Auth{dbus.AuthExternal(strconv.Itoa(os.Getuid()))}); err != nil {
+			return nil, err
+		}
+		// Hello 只发给用户会话总线，私有端点不接受这个调用。
+		if c.raw == nil {
+			if err := c.conn.Hello(); err != nil {
+				return nil, err
+			}
+		}
+		return c.conn, nil
 	})
 	var m Manager
 	if err == nil {
 		m, err = newManager(conn)
 	}
-	close(done)
-	<-watchDone
 
+	mu.Lock()
+	defer mu.Unlock()
+	finished = true
+	if timedOut {
+		return nil, fmt.Errorf("systemd D-Bus 握手超时: %w", handshakeCtx.Err())
+	}
+	if err == nil && handshakeCtx.Err() == nil {
+		for _, c := range opened {
+			if c.raw != nil {
+				if err = c.raw.SetDeadline(time.Time{}); err != nil {
+					break
+				}
+			}
+		}
+		if err == nil && !conn.Connected() {
+			err = dbus.ErrClosed
+		}
+	}
+	// 套接字超时可能先于同一截止时间的上下文定时器返回。
+	if cause := handshakeCtx.Err(); cause != nil {
+		err = fmt.Errorf("systemd D-Bus 握手超时: %w", cause)
+	} else if deadline, _ := handshakeCtx.Deadline(); !time.Now().Before(deadline) {
+		err = fmt.Errorf("systemd D-Bus 握手超时: %w", context.DeadlineExceeded)
+	}
 	if err != nil {
-		if conn != nil {
-			conn.Close()
-		}
 		closeAll()
-		if handshakeCtx.Err() != nil {
-			return nil, fmt.Errorf("systemd D-Bus 握手超时: %w", handshakeCtx.Err())
-		}
 		return nil, err
 	}
 	return m, nil

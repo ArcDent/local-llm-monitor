@@ -37,6 +37,8 @@ func (o *operation) config(name string) instance.InstanceConfig {
 }
 
 func (o *operation) owns(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
 	c := o.config(name)
 	p, err := o.Manager.GetUnitProperties(ctx, name)
 	return err == nil && p.ActiveState == "active" && p.MainPID != 0 && p.SubState != "dead" &&
@@ -44,24 +46,29 @@ func (o *operation) owns(ctx context.Context, name string) bool {
 }
 
 func (o *operation) timeout() time.Duration {
-	return time.Duration(cmp.Or(o.i.Config.RestartPolicy.HealthTimeoutSec, 180)) * time.Second
+	seconds := cmp.Or(o.i.Config.RestartPolicy.HealthTimeoutSec, 180)
+	return time.Duration(min(max(seconds, 1), int(maxPhaseTimeout/time.Second))) * time.Second
 }
 
 func (o *operation) probe(ctx context.Context, name string, rollback bool) error {
+	ready, cancel := context.WithTimeout(ctx, o.timeout())
+	defer cancel()
+	return o.probeUntil(ctx, ready, name, rollback)
+}
+
+func (o *operation) probeUntil(ctx, ready context.Context, name string, rollback bool) error {
 	c := o.config(name)
 	prefix := ""
 	if rollback {
 		prefix = "rollback_"
 	}
-	if err := o.step(ctx, prefix+"ownership"); err != nil {
+	if err := o.step(ready, prefix+"ownership"); err != nil {
 		return err
 	}
-	ready, cancel := context.WithTimeout(ctx, o.timeout())
-	defer cancel()
 	if err := poll(ready, func() (bool, error) { return o.owns(ready, name), nil }); err != nil {
 		return err
 	}
-	if err := o.step(ctx, prefix+"health"); err != nil {
+	if err := o.step(ready, prefix+"health"); err != nil {
 		return err
 	}
 	if err := poll(ready, func() (bool, error) {
@@ -75,14 +82,16 @@ func (o *operation) probe(ctx context.Context, name string, rollback bool) error
 		return err
 	}
 	if name == o.i.UnitName {
-		if err := o.step(ctx, prefix+"cmdline"); err != nil {
+		check, cancel := context.WithTimeout(ctx, checkTimeout)
+		defer cancel()
+		if err := o.step(check, prefix+"cmdline"); err != nil {
 			return err
 		}
-		p, err := o.Manager.GetUnitProperties(ctx, name)
+		p, err := o.Manager.GetUnitProperties(check, name)
 		if err != nil {
 			return err
 		}
-		if err = o.Instances.CompareRuntimeCmdline(ctx, o.i, p.MainPID); err != nil {
+		if err = o.Instances.CompareRuntimeCmdline(check, o.i, p.MainPID); err != nil {
 			return err
 		}
 	}
@@ -101,11 +110,11 @@ func (o *operation) probe(ctx context.Context, name string, rollback bool) error
 }
 
 func (o *operation) smoke(ctx context.Context, name, step string) error {
+	ctx, cancel := context.WithTimeout(ctx, smokeTimeout)
+	defer cancel()
 	if err := o.step(ctx, step); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
 	c := o.config(name)
 	var content any = "Hi"
 	if step == "image" {

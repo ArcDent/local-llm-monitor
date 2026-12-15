@@ -5,15 +5,15 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"fmt"
 	"slices"
 	"time"
 )
 
 type AutostartOrderItem struct {
-	InstanceID string
-	Autostart  bool
-	StartOrder int
+	InstanceID     string
+	BaseRevisionID string `json:"BaseRevisionID"`
+	Autostart      bool
+	StartOrder     int
 }
 
 func (s *Service) SetAutostartOrder(ctx context.Context, items []AutostartOrderItem) error {
@@ -30,6 +30,9 @@ func (s *Service) RefreshAutostartChainLocked(ctx context.Context, restored stri
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
+	if err := checkPendingSwitch(ctx, s.d.Store.DB(), id); err != nil {
+		return err
+	}
 	return s.apply(ctx, nil, SaveOptions{Summary: "更新开机顺序"}, nil, id, "")
 }
 
@@ -72,8 +75,8 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	}
 	order := map[string]AutostartOrderItem{}
 	for _, item := range items {
-		if _, ok := old[item.InstanceID]; !ok {
-			return sql.ErrNoRows
+		if current, ok := old[item.InstanceID]; !ok || item.BaseRevisionID != "" && current.CurrentRevisionID != item.BaseRevisionID {
+			return ErrRevisionConflict
 		}
 		order[item.InstanceID] = item
 	}
@@ -137,6 +140,7 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	}
 	defer lease.Release()
 	var changes []*unitChange
+	var deletion *unitChange
 	for _, i := range affected {
 		direct := target != nil && i.ID == target.ID
 		if !direct {
@@ -145,15 +149,18 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 				return err
 			}
 			if current.CurrentRevisionID != i.CurrentRevisionID || current.DeletedAt != nil {
-				return fmt.Errorf("实例 %s 已变更，请重试", i.Config.Name)
+				return ErrRevisionConflict
 			}
-			i.NextStartBlockedReason = current.NextStartBlockedReason
 		}
 		ch, err := s.planUnit(ctx, i, old[i.ID], after[i.ID], direct, opts)
 		if err != nil {
 			return err
 		}
 		if ch == nil {
+			continue
+		}
+		if i.ID == remove {
+			deletion = ch
 			continue
 		}
 		ch.summary = opts.Summary
@@ -163,6 +170,10 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 			ch.summary = "更新开机顺序"
 		}
 		changes = append(changes, ch)
+	}
+	// 先写入并校验后继服务定义，再停止要删除的生产实例。
+	if deletion != nil {
+		changes = append(changes, deletion)
 	}
 	if len(changes) == 0 {
 		return nil
@@ -174,28 +185,23 @@ func (s *Service) planUnit(ctx context.Context, i, old Instance, after []string,
 	if i.DeletedAt != nil {
 		return s.planDelete(ctx, i)
 	}
-	versionID := i.Config.FrameworkVersionID
-	if direct && opts.Remote {
-		versionID = old.Config.FrameworkVersionID
-	}
-	v, err := s.d.Registry.Get(ctx, versionID)
+	v, err := s.d.Registry.Get(ctx, i.Config.FrameworkVersionID)
 	if err != nil {
 		return nil, err
 	}
 	if direct {
-		if opts.Remote {
-			err = ValidateRemotePatch(old.Config, i.Config, v, s.d.Catalog)
-		} else {
-			err = ValidateConfig(i.Config, v, s.d.Catalog)
-		}
+		err = ValidateConfig(i.Config, v, s.d.Catalog)
 		if err != nil {
 			return nil, err
 		}
 		i.NextStartBlockedReason = ""
 	}
-	ch, err := s.prepare(ctx, i, v, after, direct && opts.ForceOverwrite && !opts.Remote)
+	ch, err := s.prepare(ctx, i, v, after, direct && opts.ForceOverwrite)
 	if err != nil {
 		return nil, err
+	}
+	if direct {
+		ch.validatedAt = &v.UpdatedAt
 	}
 	if ch.previousState == "" {
 		ch.wasEnabled = old.Config.Autostart

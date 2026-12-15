@@ -164,7 +164,7 @@ func (s *Switcher) VerifyAndCommitProposal(ctx context.Context, req ConfirmReque
 		return VerifiedProposal{}, err
 	}
 	version, err := s.Registry.Register(ctx, v.BinaryPath, v.LibPaths)
-	if err != nil || version.ProbeStatus != "ready" || !slices.Equal(version.LibPaths, v.LibPaths) {
+	if err != nil || version.ProbeStatus != "ready" || !equalLibPaths(version.LibPaths, v.LibPaths) {
 		return VerifiedProposal{}, errors.New("无法按快照登记框架版本")
 	}
 	current, err := framework.ComputeBinaryDigest(v.BinaryPath)

@@ -144,7 +144,7 @@ func (s *Service) start(ctx context.Context, id string, restart bool) (RuntimeSt
 func (s *Service) startLocked(ctx context.Context, i Instance, restart bool) (st RuntimeStatus, err error) {
 	stopOnFailure := false
 	defer func() {
-		if err != nil {
+		if err != nil && st.State != "running" {
 			st.State, st.Reason, st.TailLogs = "failed", err.Error(), s.tail(ctx, i.UnitName)
 			if stopOnFailure {
 				err = errors.Join(err, s.stopLocked(context.WithoutCancel(ctx), i))
@@ -183,29 +183,75 @@ func (s *Service) startLocked(ctx context.Context, i Instance, restart bool) (st
 	if err := compare(spec, p); err != nil {
 		return st, err
 	}
+	defer func() {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			return
+		}
+		if restart && st.State == "running" && st.MainPID == p.MainPID && st.InvocationID == p.InvocationID {
+			return
+		}
+		check, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer done()
+		actual, e := m.GetUnitProperties(check, i.UnitName)
+		if e != nil {
+			return
+		}
+		// 作业或健康检查超时时，只停止这次启动的新进程，不给仍在运行的旧进程记失败。
+		same := actual.MainPID == p.MainPID && actual.InvocationID == p.InvocationID
+		if restart && same && actual.MainPID != 0 {
+			if actual.ActiveState == "active" || actual.ActiveState == "reloading" {
+				st = RuntimeStatus{UnitProperties: actual, State: "running"}
+			}
+		} else if st.MainPID == 0 {
+			st.UnitProperties = actual
+			stopOnFailure = actual.MainPID != 0 && !same
+		}
+	}()
 	run := m.StartUnit
-	limit := spec.HealthTimeoutSec
+	opCtx := ctx
 	if restart {
-		run = m.RestartUnit
-		limit += spec.TimeoutStopSec
-	}
-	timeout := time.Duration(limit+30) * time.Second
-	jobCtx, cancel := context.WithTimeout(ctx, timeout)
-	err = run(jobCtx, i.UnitName, timeout)
-	cancel()
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			check, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer done()
-			if actual, e := m.GetUnitProperties(check, i.UnitName); e == nil {
-				st.UnitProperties = actual
-				// 超时后仍是旧进程时，不要把未完成的重启变成停服。
-				stopOnFailure = actual.MainPID != 0 && (actual.MainPID != p.MainPID || actual.InvocationID != p.InvocationID)
+		if p.MainPID == 0 && (p.ActiveState == "inactive" || p.ActiveState == "failed") {
+			run = m.RestartUnit
+		} else {
+			if err = ctx.Err(); err != nil {
+				return st, err
+			}
+			// 停止作业一经提交便不可靠地撤销；脱离调用方取消并在 systemd 停止时限外预留通知余量，避免断连把实例留在停机状态。
+			opCtx = context.WithoutCancel(ctx)
+			budget := time.Duration(spec.TimeoutStopSec) * time.Second
+			if p.TimeoutStopUSec != 0 {
+				budget = time.Duration(min(p.TimeoutStopUSec, uint64(maxPolicySeconds)*1_000_000)) * time.Microsecond
+			}
+			stopBudget := budget + 15*time.Second
+			stopCtx, cancel := context.WithTimeout(opCtx, stopBudget)
+			err = m.StopUnit(stopCtx, i.UnitName, stopBudget)
+			cancel()
+			if err != nil {
+				check, done := context.WithTimeout(opCtx, 3*time.Second)
+				actual, e := m.GetUnitProperties(check, i.UnitName)
+				done()
+				stillOld := e == nil && actual.MainPID == p.MainPID && actual.InvocationID == p.InvocationID &&
+					actual.MainPID != 0 && (actual.ActiveState == "active" || actual.ActiveState == "reloading")
+				if stillOld {
+					st = RuntimeStatus{UnitProperties: actual, State: "running"}
+					return st, err
+				}
+				if e != nil {
+					return st, err
+				}
+				// 旧进程已经退出，继续执行启动作业而不是把生产实例留在停止状态。
+				err = nil
 			}
 		}
+	}
+	// systemd 的 wait-ready 和随后直接请求 /health 共用一次就绪等待时间。
+	timeout := time.Duration(spec.HealthTimeoutSec) * time.Second
+	readyCtx, cancel := context.WithTimeout(opCtx, timeout)
+	defer cancel()
+	if err = run(readyCtx, i.UnitName, timeout); err != nil {
 		return st, err
 	}
-	st.UnitProperties, err = m.GetUnitProperties(ctx, i.UnitName)
+	st.UnitProperties, err = m.GetUnitProperties(readyCtx, i.UnitName)
 	if err != nil {
 		return st, err
 	}
@@ -213,21 +259,21 @@ func (s *Service) startLocked(ctx context.Context, i Instance, restart bool) (st
 		return st, fmt.Errorf("%s 没有运行中的主进程", i.UnitName)
 	}
 	stopOnFailure = true
-	if err = s.health(ctx, spec); err != nil {
+	if err = s.health(readyCtx, spec); err != nil {
 		return st, err
 	}
-	current, err := m.GetUnitProperties(ctx, i.UnitName)
+	current, err := m.GetUnitProperties(opCtx, i.UnitName)
 	if err != nil {
 		return st, err
 	}
 	if current.ActiveState != "active" || current.MainPID != st.MainPID || current.InvocationID != st.InvocationID {
 		return st, fmt.Errorf("健康检查期间主进程已退出或重启")
 	}
-	if err = s.CompareRuntimeCmdline(ctx, i, st.MainPID); err != nil {
+	if err = s.CompareRuntimeCmdline(opCtx, i, st.MainPID); err != nil {
 		return st, err
 	}
 	stopOnFailure = false
-	err = s.d.Store.Write(ctx, func(tx *sql.Tx) error {
+	err = s.d.Store.Write(opCtx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "UPDATE revisions SET start_succeeded=1 WHERE id=?", i.CurrentRevisionID); err != nil {
 			return err
 		}
@@ -242,8 +288,6 @@ func (s *Service) startLocked(ctx context.Context, i Instance, restart bool) (st
 }
 
 func (s *Service) health(ctx context.Context, spec unitgen.UnitSpec) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(spec.HealthTimeoutSec)*time.Second)
-	defer cancel()
 	endpoint := url.URL{Scheme: "http", Host: net.JoinHostPort(spec.ProbeHost, strconv.Itoa(spec.ListenPort)), Path: "/health"}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
@@ -252,6 +296,9 @@ func (s *Service) health(ctx context.Context, spec unitgen.UnitSpec) error {
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		if ctx.Err() != nil {
+			return fmt.Errorf("/health 检查未通过: %w", ctx.Err())
+		}
 		resp, err := s.d.HTTPClient.Do(req)
 		if err == nil {
 			resp.Body.Close()

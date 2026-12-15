@@ -142,42 +142,80 @@ func (o *operation) record(ctx context.Context) error {
 	return err
 }
 
-func (o *operation) refreshChain(ctx context.Context) error {
-	if err := o.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "UPDATE instances SET autostart=0,updated_at=? WHERE id=?", time.Now().UnixMilli(), o.InstanceID)
+// 自启变更另存修订，不改磁盘上的服务定义、文件修订号和下次启动阻断原因。
+func (o *operation) recordAutostart(ctx context.Context, tx *sql.Tx, next *instance.Instance, state string, now int64) error {
+	var enabled, healthy bool
+	var summary string
+	switch {
+	case o.Direction == "switch" && state == "completed":
+		enabled, healthy = true, true
+		summary = "接管切换完成并开启开机自启"
+	case o.Direction == "restore" && state == "completed":
+		summary = "恢复原服务后关闭开机自启"
+	case o.Direction == "restore" && state == "rolled_back":
+		enabled = o.SourceWasEnabled
+		summary = "回退后还原生产实例的开机自启设置"
+	default:
+		return nil
+	}
+	var snapshot string
+	var current bool
+	if err := tx.QueryRowContext(ctx, `SELECT i.autostart,r.config_json FROM instances i
+ JOIN revisions r ON r.id=i.current_revision_id WHERE i.id=?`, next.ID).Scan(&current, &snapshot); err != nil {
 		return err
+	}
+	if !healthy && current == enabled {
+		return nil
+	}
+	var config instance.InstanceConfig
+	if err := json.Unmarshal([]byte(snapshot), &config); err != nil {
+		return err
+	}
+	config.Autostart = enabled
+	next.Config = config
+	next.CurrentRevisionID = rand.Text()
+	next.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx, `INSERT INTO revisions(id,instance_id,rev_num,summary,config_json,start_succeeded,created_at)
+ SELECT ?,?,MAX(rev_num)+1,?,?,?,? FROM revisions WHERE instance_id=?`,
+		next.CurrentRevisionID, next.ID, summary, encoded(next.Config), healthy, now, next.ID); err != nil {
+		return err
+	}
+	if healthy {
+		next.LastHealthyRevisionID = next.CurrentRevisionID
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE instances SET autostart=?,current_revision_id=?,
+ last_healthy_revision_id=CASE WHEN ? THEN ? ELSE last_healthy_revision_id END,updated_at=? WHERE id=?`,
+		enabled, next.CurrentRevisionID, healthy, next.CurrentRevisionID, now, next.ID)
+	return err
+}
+
+func (o *operation) saveAutostart(ctx context.Context, state string) error {
+	next := o.i
+	if err := o.Store.Write(ctx, func(tx *sql.Tx) error {
+		return o.recordAutostart(ctx, tx, &next, state, time.Now().UnixMilli())
 	}); err != nil {
 		return err
 	}
-	if !o.SourceWasEnabled && !o.i.Config.Autostart {
-		return nil
-	}
-	return o.Instances.RefreshAutostartChainLocked(ctx, o.InstanceID)
+	o.i = next
+	return nil
 }
 
 func (o *operation) finish(ctx context.Context, state string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	now := time.Now().UnixMilli()
+	next := o.i
 	err := o.Store.Write(ctx, func(tx *sql.Tx) error {
-		if state == "rolled_back" && o.Direction == "restore" {
-			if _, e := tx.ExecContext(ctx, "UPDATE instances SET autostart=?,updated_at=? WHERE id=?", o.SourceWasEnabled, now, o.InstanceID); e != nil {
-				return e
-			}
-		}
-		if state == "completed" && o.Direction == "switch" {
-			c := o.i.Config
-			c.Autostart = true
-			if _, e := tx.ExecContext(ctx, "UPDATE revisions SET start_succeeded=1,config_json=? WHERE id=?", encoded(c), o.i.CurrentRevisionID); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(ctx, "UPDATE instances SET autostart=1,last_healthy_revision_id=current_revision_id,updated_at=? WHERE id=?", now, o.InstanceID); e != nil {
-				return e
-			}
+		// 刷新后继前的写入可能超时，终态和自启修订必须一起提交。
+		if e := o.recordAutostart(ctx, tx, &next, state, now); e != nil {
+			return e
 		}
 		_, e := tx.ExecContext(ctx, `UPDATE switch_jobs SET state=?,step=?,error_message=?,tail_logs=?,updated_at=?,finished_at=? WHERE id=?`,
 			state, o.Step, o.ErrorMessage, o.TailLogs, now, now, o.ID)
 		return e
 	})
 	if err == nil {
+		o.i = next
 		o.State = state
 		o.FinishedAt = &now
 		o.UpdatedAt = now

@@ -181,12 +181,120 @@ type timeoutManager struct {
 
 func (m timeoutManager) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
 	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) < 30*time.Second || timeout != 31*time.Second {
-		m.t.Fatal("启动超时未含缓冲", timeout)
+	if !ok || time.Until(deadline) > time.Second || timeout != time.Second {
+		m.t.Fatal("启动作业没有使用就绪截止时间", timeout)
 	}
 	m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 33, InvocationID: "new"}
 	return context.DeadlineExceeded
 }
+
+func (m timeoutManager) StopUnit(ctx context.Context, name string, timeout time.Duration) error {
+	if m.props[name].InvocationID == "old" {
+		m.calls = append(m.calls, "stop")
+		return context.DeadlineExceeded
+	}
+	return m.manager.StopUnit(ctx, name, timeout)
+}
+
+func TestRestartTimeoutKeepsRunningProcess(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	d.Manager = timeoutManager{m, t}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
+	m.calls = nil
+	if _, err := s.Restart(ctx, i.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	st, err := s.Status(ctx, i.ID)
+	check(t, err)
+	if st.State != "running" || st.MainPID != 42 || st.InvocationID != "old" || st.Reason != "" || !slices.Equal(m.calls, []string{"read", "stop", "read", "read"}) {
+		t.Fatal(st, m.calls)
+	}
+}
+
+type slowRestartManager struct {
+	*slowStartManager
+	t *testing.T
+}
+
+func (m slowRestartManager) StopUnit(ctx context.Context, name string, timeout time.Duration) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || timeout < time.Minute || time.Until(deadline) < 59*time.Second {
+		m.t.Fatal("未使用独立的停止超时", timeout, deadline)
+	}
+	time.Sleep(500 * time.Millisecond)
+	return m.manager.StopUnit(ctx, name, timeout)
+}
+
+func TestRestartSeparatesStopAndReadiness(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	slow := &slowStartManager{manager: m}
+	d.Manager = slowRestartManager{slow, t}
+	cfg.RestartPolicy.TimeoutStopSec = 5 // 实际生效的 systemd 停止时限为 60 秒。
+	cfg.RestartPolicy.HealthTimeoutSec = 1
+	d.ReadCmdline = func(uint32) ([]string, error) {
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200"}, nil
+	}
+	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) || time.Until(deadline) > 400*time.Millisecond {
+			t.Fatal("重启时健康检查另起了一轮等待", deadline, slow.deadline)
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 41, TimeoutStopUSec: 60_000_000}
+	m.calls = nil
+	st, err := s.Restart(ctx, i.ID)
+	check(t, err)
+	if st.State != "running" || st.MainPID != 42 || m.props[i.UnitName].MainPID != 42 || !slices.Equal(m.calls, []string{"read", "stop", "start", "read", "read"}) {
+		t.Fatal(st, m.calls)
+	}
+}
+
+type slowStartManager struct {
+	*manager
+	deadline time.Time
+}
+
+func (m *slowStartManager) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	m.deadline, _ = ctx.Deadline()
+	time.Sleep(650 * time.Millisecond)
+	return m.manager.StartUnit(ctx, name, timeout)
+}
+
+func TestStartAndHealthShareDeadline(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	slow := &slowStartManager{manager: m}
+	d.Manager = slow
+	cfg.RestartPolicy.HealthTimeoutSec = 1
+	d.TailLogs = func(context.Context, string) (string, error) { return "", nil }
+	probed := false
+	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		probed = true
+		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) {
+			t.Fatalf("健康检查另起了等待时间: %v, 作业截止时间 %v", deadline, slow.deadline)
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	_, err = s.Start(ctx, i.ID)
+	if !errors.Is(err, context.DeadlineExceeded) || !probed || time.Since(slow.deadline) > 400*time.Millisecond {
+		t.Fatal("启动和健康检查未共用一秒超时", err, time.Since(slow.deadline))
+	}
+}
+
 func TestStartTimeoutKeepsFailure(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)

@@ -15,6 +15,23 @@ import (
 
 var envWords = regexp.MustCompile(`(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+`)
 
+func staticUnitText(text string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		b.WriteByte(text[i])
+		if text[i] != '%' || i+1 == len(text) {
+			continue
+		}
+		next := text[i+1]
+		if next == '%' {
+			i++
+		} else if 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z' || '0' <= next && next <= '9' {
+			return text, false
+		}
+	}
+	return b.String(), true
+}
+
 func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bool) {
 	fields := map[string][]string{}
 	env := map[string]bool{}
@@ -44,12 +61,12 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 					clear(env)
 				}
 				for _, word := range envWords.FindAllString(val, -1) {
-					name, _, ok := strings.Cut(strings.TrimLeft(word, `"'`), "=")
+					name, value, ok := strings.Cut(strings.TrimLeft(word, `"'`), "=")
 					if !ok {
 						v.Blockers = append(v.Blockers, "Environment")
 						continue
 					}
-					env[name] = true
+					env[name] = strings.Trim(value, `"'`) != ""
 				}
 				continue
 			}
@@ -62,6 +79,12 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 			} else {
 				fields[key] = []string{val}
 			}
+		}
+	}
+	// 已清空的开关不影响原服务，也不应传给禁止这类变量的实例配置校验。
+	for _, rule := range unsupportedArgs {
+		if !env[rule.env] && p.env[rule.env] == "" {
+			delete(env, rule.env)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(env)) {
@@ -79,6 +102,7 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 			v.Blockers = append(v.Blockers, "缺少运行环境变量 "+k)
 		}
 	}
+	v.checkUnsupportedEnv(p, env)
 	policy := &v.Config.RestartPolicy
 	for _, item := range []struct{ key, note string }{
 		{"Restart", "原服务未设置 Restart，默认 Restart=no，托管后使用 Restart=on-failure"},
@@ -98,10 +122,19 @@ func (v *TakeoverPreview) auditUnit(p process, paths []string) (policyChanged bo
 		case "WorkingDirectory", "ExecStart":
 		case "Type":
 			valid = val == "simple" || val == "exec"
-		case "Description":
-			v.Config.Description = val
-		case "Documentation":
-			v.Config.Documentation = append([]string(nil), values...)
+		case "Description", "Documentation":
+			for i, text := range values {
+				literal, ok := staticUnitText(text)
+				if !ok {
+					v.Blockers = append(v.Blockers, key+" 含无法静态还原的 systemd 说明符，字面百分号请写成 %%")
+				}
+				values[i] = literal
+			}
+			if key == "Description" {
+				v.Config.Description = values[0]
+			} else {
+				v.Config.Documentation = values
+			}
 		case "TimeoutStopFailureMode":
 			switch val {
 			case "terminate":

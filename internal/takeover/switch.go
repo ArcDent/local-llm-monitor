@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os/exec"
 	"strconv"
@@ -18,6 +19,9 @@ import (
 )
 
 func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJob, error) {
+	if req.HealthTimeoutSec < 0 || req.HealthTimeoutSec > int(maxPhaseTimeout/time.Second) {
+		return SwitchJob{}, errors.New("健康检查超时应为 1 到 86400 秒，填 0 使用默认值")
+	}
 	p, err := s.proposal(ctx, req.ProposalID)
 	if err != nil {
 		return SwitchJob{}, err
@@ -99,9 +103,7 @@ func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRe
 	if direction == "switch" {
 		if err := o.prepare(ctx, req); err != nil {
 			o.ErrorMessage = "切换准备失败，未停止来源服务"
-			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			err = errors.Join(err, o.finish(finishCtx, "failed"))
+			err = errors.Join(err, o.finish(ctx, "failed"))
 			return o.SwitchJob, err
 		}
 	}
@@ -143,20 +145,52 @@ func (o *operation) prepare(ctx context.Context, req ConfirmRequest) error {
 	})
 }
 
+const (
+	maxPhaseTimeout = 24 * time.Hour
+	portWaitTimeout = 30 * time.Second
+	checkTimeout    = 15 * time.Second
+	smokeTimeout    = 60 * time.Second
+)
+
+func timeoutBudget(stages ...time.Duration) time.Duration {
+	var total time.Duration
+	for _, stage := range stages {
+		if stage > math.MaxInt64-total {
+			return math.MaxInt64
+		}
+		total += stage
+	}
+	return total
+}
+
+func stopBudget(micros uint64) time.Duration {
+	stop := time.Duration(min(micros, uint64(maxPhaseTimeout/time.Microsecond))) * time.Microsecond
+	return min(maxPhaseTimeout, max(75*time.Second, timeoutBudget(stop, 15*time.Second)))
+}
+
 func (o *operation) move(ctx context.Context, rollback bool) error {
 	from, to, prefix := o.SourceUnit, o.TargetUnit, ""
 	if rollback {
 		from, to, prefix = to, from, "rollback_"
 	}
-	if err := o.step(ctx, prefix+"stop"); err != nil {
+	prep, done := context.WithTimeout(ctx, checkTimeout)
+	defer done()
+	if err := o.step(prep, prefix+"stop"); err != nil {
 		return err
 	}
-	p, err := o.Manager.GetUnitProperties(ctx, from)
+	p, err := o.Manager.GetUnitProperties(prep, from)
 	if err != nil {
 		return err
 	}
-	timeout := max(75*time.Second, time.Duration(p.TimeoutStopUSec)*time.Microsecond+15*time.Second)
-	if err = o.Manager.StopUnit(ctx, from, timeout); err != nil {
+	stopTimeout := stopBudget(p.TimeoutStopUSec)
+	if rollback {
+		// 回退还要核对原服务归属和命令行，并分别给鉴权、文本冒烟留足时间。
+		total := timeoutBudget(stopTimeout, portWaitTimeout, o.timeout(), 2*checkTimeout, 2*smokeTimeout)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, total)
+		defer cancel()
+	}
+	if err = o.Manager.StopUnit(ctx, from, stopTimeout); err != nil {
 		return err
 	}
 	if rollback && o.owns(ctx, to) {
@@ -165,7 +199,7 @@ func (o *operation) move(ctx context.Context, rollback bool) error {
 	if err = o.step(ctx, prefix+"wait_port"); err != nil {
 		return err
 	}
-	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	wait, cancel := context.WithTimeout(ctx, portWaitTimeout)
 	defer cancel()
 	c := o.config(to)
 	if err = poll(wait, func() (bool, error) { return CheckPortFree(o.proc(), c.ListenHost, c.ListenPort) }); err != nil {
@@ -174,10 +208,13 @@ func (o *operation) move(ctx context.Context, rollback bool) error {
 	if err = o.step(ctx, prefix+"start"); err != nil {
 		return err
 	}
-	if err = o.Manager.StartUnit(ctx, to, o.timeout()+30*time.Second); err != nil {
+	// StartUnit 会等待 ExecStartPost 的 wait-ready，后续健康检查只用剩余时间。
+	ready, cancel := context.WithTimeout(ctx, o.timeout())
+	defer cancel()
+	if err = o.Manager.StartUnit(ready, to, timeoutBudget(o.timeout(), 30*time.Second)); err != nil {
 		return err
 	}
-	return o.probe(ctx, to, rollback)
+	return o.probeUntil(ctx, ready, to, rollback)
 }
 
 func (o *operation) autostart(ctx context.Context, rollback bool) error {
@@ -252,21 +289,57 @@ func (o *operation) run(ctx context.Context, recovering bool) error {
 		err = o.autostart(ctx, false)
 	}
 	if err != nil {
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(2*time.Minute, o.timeout()+2*time.Minute))
-		defer cancel()
-		return o.rollback(rollbackCtx)
+		return o.rollback(context.WithoutCancel(ctx))
 	}
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
 	if o.Direction == "restore" {
-		if err = o.step(finishCtx, "refresh_chain"); err == nil {
-			err = o.refreshChain(finishCtx)
+		chainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err = o.step(chainCtx, "refresh_chain"); err == nil {
+			err = o.refreshChain(chainCtx)
 		}
 		if err != nil {
-			o.ErrorMessage = "原服务已恢复，请在本机核对并刷新自启顺序: " + auth.ScrubText(err.Error())
+			return o.finishAfterWriteFailure(ctx, "completed", err)
 		}
 	}
-	return o.finish(finishCtx, "completed")
+	return o.finish(ctx, "completed")
+}
+
+func (o *operation) refreshChain(ctx context.Context) error {
+	refresh := o.SourceWasEnabled || o.i.Config.Autostart
+	if err := o.saveAutostart(ctx, "completed"); err != nil {
+		return err
+	}
+	if refresh {
+		o.refreshSuccessors(ctx)
+	}
+	return nil
+}
+
+func (o *operation) refreshSuccessors(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := o.Instances.RefreshAutostartChainLocked(ctx, o.InstanceID); err != nil {
+		if o.ErrorMessage == "" {
+			o.ErrorMessage = "原服务已恢复"
+		}
+		o.ErrorMessage += "；请在本机核对并刷新自启顺序: " + auth.ScrubText(err.Error())
+		return false
+	}
+	return true
+}
+
+// 先让终态事务补写自启，再持锁刷新后继，不能按过期的顺序改服务定义。
+func (o *operation) finishAfterWriteFailure(ctx context.Context, state string, cause error) error {
+	refresh := o.SourceWasEnabled || o.i.Config.Autostart
+	if err := o.finish(ctx, state); err != nil {
+		return errors.Join(cause, err)
+	}
+	if !refresh || o.refreshSuccessors(ctx) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return o.step(ctx, o.Step)
 }
 
 func (o *operation) rollback(ctx context.Context) error {
@@ -274,7 +347,9 @@ func (o *operation) rollback(ctx context.Context) error {
 	o.TailLogs = journal(ctx, o.TargetUnit)
 	err := o.move(ctx, true)
 	if err == nil {
-		err = o.autostart(ctx, true)
+		auto, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		err = o.autostart(auto, true)
 	}
 	state := "rolled_back"
 	if err != nil {
@@ -290,6 +365,14 @@ func (o *operation) rollback(ctx context.Context) error {
 			o.ErrorMessage += "；" + unit + " " + status
 		}
 		o.ErrorMessage += fmt.Sprintf("\nsystemctl --user disable --now '%s'\nsystemctl --user enable --now '%s'", o.TargetUnit, o.SourceUnit)
+	} else if o.Direction == "restore" && o.i.Config.Autostart != o.SourceWasEnabled {
+		chainCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := o.saveAutostart(chainCtx, state); err != nil {
+			finishErr := o.finishAfterWriteFailure(ctx, state, err)
+			return errors.Join(errors.New(o.ErrorMessage), finishErr)
+		}
+		o.refreshSuccessors(chainCtx)
 	}
 	return errors.Join(errors.New(o.ErrorMessage), o.finish(ctx, state))
 }
@@ -332,10 +415,11 @@ func (o *operation) recover(ctx context.Context) error {
 	if o.InstanceID != "" {
 		var err error
 		o.i, err = o.Instances.Get(ctx, o.InstanceID)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			o.i.ID = o.InstanceID
+		} else if err != nil {
 			return err
-		}
-		if o.Direction == "restore" {
+		} else if o.Direction == "restore" && o.i.DeletedAt == nil {
 			if err = o.loadOriginal(ctx); err != nil {
 				return err
 			}
@@ -372,10 +456,14 @@ func (o *operation) recover(ctx context.Context) error {
 		return o.finish(ctx, "failed")
 	}
 	current, err := o.Instances.Get(ctx, o.InstanceID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && current.DeletedAt != nil {
+		o.ErrorMessage = "关联生产实例已删除，无法继续恢复切换任务"
+		return o.finish(ctx, "failed")
+	}
 	if err != nil {
 		return err
 	}
-	if current.CurrentRevisionID != o.i.CurrentRevisionID || current.DeletedAt != nil {
+	if current.CurrentRevisionID != o.i.CurrentRevisionID {
 		return errors.New("实例已变更")
 	}
 	o.i = current

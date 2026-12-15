@@ -114,7 +114,9 @@ func startFakeUnit(t *testing.T, ctx context.Context) (instance.Instance, system
 			t.Fatalf("编译替身: %v: %s", err, out)
 		}
 	}
-	m, err := systemd.NewManager(ctx)
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+	m, err := systemd.NewManager(mgrCtx)
 	check(t, err)
 	t.Cleanup(func() { m.Close() })
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

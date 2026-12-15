@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
 	"local-llm-monitor/internal/testutil/fakellama"
@@ -141,5 +142,35 @@ func TestScanIgnoresDeletedUnits(t *testing.T) {
 	check(t, e)
 	if len(list) != 1 || list[0].UnitName != oldUnit {
 		t.Fatal(list)
+	}
+}
+
+func TestPreviewUsesDiscoveredLibraryPaths(t *testing.T) {
+	for _, suffix := range []string{"/", ":"} {
+		t.Run(suffix, func(t *testing.T) {
+			d := direct(t)
+			ctx := t.Context()
+			lib := d.ProcRoot + "/opt/llama/lib"
+			check(t, os.MkdirAll(lib, 0700))
+			write(t, d.ProcRoot+"/10/environ", "LD_LIBRARY_PATH="+lib+suffix+"\x00")
+			want := []string{lib}
+			if suffix == ":" {
+				want = append(want, d.ProcRoot)
+			}
+			scan := framework.Discoverer{Registry: d.Registry, Dirs: &framework.FrameworkDirManager{Store: d.Store}, ProcRoot: d.ProcRoot}
+			result, err := scan.Scan(ctx)
+			check(t, err)
+			if len(result.Candidates) != 1 || !slices.Equal(result.Candidates[0].LibPaths, want) {
+				t.Fatal("框架扫描未还原运行库路径", result.Candidates)
+			}
+			candidate := result.Candidates[0]
+			ver, err := d.Registry.Register(ctx, candidate.BinaryPath, candidate.LibPaths)
+			check(t, err)
+			p, err := NewSwitcher(d).CreateProposal(ctx, oldUnit)
+			check(t, err)
+			if !slices.Equal(p.Preview.LibPaths, want) || p.Preview.Config.FrameworkVersionID != ver.ID || len(p.Preview.Blockers) != 0 {
+				t.Fatal(p.Preview.LibPaths, p.Preview.Blockers)
+			}
+		})
 	}
 }

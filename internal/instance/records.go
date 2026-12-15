@@ -111,15 +111,33 @@ func (s *Service) ListRevisions(ctx context.Context, id string) ([]Revision, err
 	return list, rows.Err()
 }
 
+var ErrFrameworkChanged = errors.New("所选框架版本已重新探测，请刷新并检查启动参数后再保存")
+
+func checkPendingSwitch(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id string) error {
+	var pending int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(1) FROM switch_jobs WHERE instance_id=? AND finished_at IS NULL`, id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending > 0 {
+		return errors.New("该生产实例存在未完成的接管或恢复任务，请等待完成后再删除")
+	}
+	return nil
+}
+
 func (s *Service) recordChanges(ctx context.Context, changes []*unitChange) error {
 	return s.d.Store.Write(ctx, func(tx *sql.Tx) error {
 		for _, ch := range changes {
 			i := ch.next
 			if i.DeletedAt != nil {
+				if err := checkPendingSwitch(ctx, tx, i.ID); err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, "UPDATE instances SET deleted_at=?,updated_at=?,autostart=0 WHERE id=?", *i.DeletedAt, *i.DeletedAt, i.ID); err != nil {
 					return err
 				}
-			} else if err := RecordRevision(ctx, tx, i, ch.summary); err != nil {
+			} else if err := recordRevision(ctx, tx, i, ch.summary, ch.validatedAt, ch.validatedAt == nil); err != nil {
 				return err
 			}
 		}
@@ -128,10 +146,18 @@ func (s *Service) recordChanges(ctx context.Context, changes []*unitChange) erro
 }
 
 func RecordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string) error {
+	return recordRevision(ctx, tx, i, summary, nil, false)
+}
+
+func recordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string, validatedAt *int64, orderOnly bool) error {
 	c := i.Config
 	var status string
-	if err := tx.QueryRowContext(ctx, "SELECT probe_status FROM framework_versions WHERE id=?", c.FrameworkVersionID).Scan(&status); err != nil {
+	var updatedAt int64
+	if err := tx.QueryRowContext(ctx, "SELECT probe_status,updated_at FROM framework_versions WHERE id=?", c.FrameworkVersionID).Scan(&status, &updatedAt); err != nil {
 		return err
+	}
+	if validatedAt != nil && updatedAt != *validatedAt {
+		return ErrFrameworkChanged
 	}
 	if status != "ready" {
 		return errors.New("所选框架版本未就绪")
@@ -158,16 +184,24 @@ func RecordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string)
 		}
 		*field.output = string(b)
 	}
+	var maxRev int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev_num), 0) FROM revisions WHERE instance_id=?`, i.ID).Scan(&maxRev); err != nil {
+		return err
+	}
+	revNum := maxRev + 1
+	if i.LastUnitRev > revNum {
+		revNum = i.LastUnitRev
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO revisions(id,instance_id,rev_num,summary,config_json,start_succeeded,created_at)
- VALUES(?,?,?,?,?,0,?)`, i.CurrentRevisionID, i.ID, i.LastUnitRev, summary, snapshot, i.UpdatedAt); err != nil {
+ VALUES(?,?,?,?,?,0,?)`, i.CurrentRevisionID, i.ID, revNum, summary, snapshot, i.UpdatedAt); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE instances SET framework_version_id=?,model_path=?,companion_paths_json=?,
  listen_host=?,listen_port=?,api_key_file=?,args_json=?,env_json=?,working_dir=?,restart_policy_json=?,
  autostart=?,start_order=?,source=?,original_unit_name=?,current_revision_id=?,last_unit_rev=?,last_unit_sha256=?,
- next_start_blocked_reason=?,updated_at=?,description=?,documentation_json=? WHERE id=?`,
+ next_start_blocked_reason=CASE WHEN ? THEN next_start_blocked_reason ELSE ? END,updated_at=?,description=?,documentation_json=? WHERE id=?`,
 		c.FrameworkVersionID, c.ModelPath, paths, c.ListenHost, c.ListenPort, c.APIKeyFile, args, env, c.WorkingDir, policy,
 		c.Autostart, c.StartOrder, c.Source, c.OriginalUnitName, i.CurrentRevisionID, i.LastUnitRev, i.LastUnitSHA256,
-		i.NextStartBlockedReason, i.UpdatedAt, c.Description, docs, i.ID)
+		orderOnly, i.NextStartBlockedReason, i.UpdatedAt, c.Description, docs, i.ID)
 	return err
 }
