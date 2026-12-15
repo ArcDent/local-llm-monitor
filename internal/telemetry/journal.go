@@ -37,13 +37,14 @@ var (
 	logKind     = regexp.MustCompile(`\b(launch_slot_|print_timing|release)\b`)
 	sensitive   = regexp.MustCompile(`(?i)(?:authorization|bearer|api[_ -]?key)\b.*`)
 	taskPattern = regexp.MustCompile(`\btask(?:_id)?[\s:=]+(\d+)\b`)
+	evalTiming  = regexp.MustCompile(`\beval time\s*=`)
 	timing      = regexp.MustCompile(`(prompt\s+)?eval time\s*=\s*([0-9.]+)\s*ms\s*/\s*(\d+)\s+tokens?\b`)
 )
 
 func ParseLogLine(unit, invocationID string, ts time.Time, message string) (LogEvent, bool) {
 	e := LogEvent{Unit: unit, InvocationID: invocationID, TS: ts}
 	kind := logKind.FindStringSubmatch(message)
-	if kind == nil || kind[1] == "print_timing" && strings.Contains(message, "total time") {
+	if kind == nil || kind[1] == "print_timing" && !evalTiming.MatchString(message) {
 		return e, false
 	}
 	e.Kind = "invalid"
@@ -83,20 +84,25 @@ func ParseLogLine(unit, invocationID string, ts time.Time, message string) (LogE
 
 type LogFollowerDeps struct {
 	Store          *store.Store
+	Now            func() time.Time
 	OnParseFailure func(unit, line string)
 }
 type LogFollower struct {
-	d         LogFollowerDeps
-	mu        sync.Mutex
-	skipped   int
-	lastSaved time.Time
+	d           LogFollowerDeps
+	mu          sync.Mutex
+	skipped     int
+	lastSaved   time.Time
+	lastFailure map[string]time.Time
 }
 
 func NewLogFollower(d LogFollowerDeps) *LogFollower {
 	if d.OnParseFailure == nil {
 		d.OnParseFailure = func(unit, line string) { slog.Warn("无法解析实例延迟", "unit", unit, "sample", line) }
 	}
-	return &LogFollower{d: d}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	return &LogFollower{d: d, lastFailure: make(map[string]time.Time)}
 }
 func (f *LogFollower) LatencyUnavailable(ctx context.Context, id string) bool {
 	_, err := f.d.Store.GetSetting(ctx, "latency_unavailable:"+id)
@@ -135,7 +141,11 @@ func (f *LogFollower) FeedEntry(ctx context.Context, entry JournalEntry) error {
 		}
 		status := "latency_unavailable:" + id
 		if !ok && e.Kind == "invalid" {
-			f.d.OnParseFailure(e.Unit, e.Sample)
+			now := f.d.Now()
+			if last, ok := f.lastFailure[id]; !ok || now.Sub(last) >= time.Minute {
+				f.lastFailure[id] = now
+				f.d.OnParseFailure(e.Unit, e.Sample)
+			}
 			return set(status, "1")
 		}
 		if e.InvocationID == "" {
