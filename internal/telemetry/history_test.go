@@ -93,9 +93,17 @@ func TestResourceEstimates(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "meminfo", "MemFree: 2 kB\n")
 	q := QueryService{ProcRoot: root}
-	snap := hostprobe.HostSnapshot{Memory: hostprobe.MemoryInfo{TotalBytes: 10000, AvailableBytes: 5000, CachedBytes: 2500}, GPUs: []hostprobe.GPUInfo{{FreeVRAMBytes: 30, Processes: []hostprobe.GPUProcess{{PID: 1, UsedVRAMBytes: 100}, {PID: 2, UsedVRAMBytes: 40, Type: "G"}}}}}
-	r, err := q.ComputeResourceBreakdown(t.Context(), snap, []InstanceResourceSummary{{InstanceID: "i", VRAM: ResourceEstimate{MeasuredBytes: new(uint64(100)), Parameters: 80, BitsPerWeight: 8, ContextTokens: 12, KVBytesPerToken: 4}, Memory: ResourceEstimate{MeasuredBytes: new(uint64(1000)), Parameters: 400, BitsPerWeight: 8, ContextTokens: 100, KVBytesPerToken: 2}}})
+	snap := hostprobe.HostSnapshot{Memory: hostprobe.MemoryInfo{TotalBytes: 10000, AvailableBytes: 5000, CachedBytes: 2500}, GPUs: []hostprobe.GPUInfo{{FreeVRAMBytes: 999}}}
+	live := &LiveGPUSnapshot{UpdatedAt: 123, Cards: []LiveGPUCard{
+		{StableID: "A", TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 170, FreeVRAMBytes: 30, Processes: []LiveGPUProcess{{PID: 1, InstanceID: "i", UsedVRAMBytes: 100}, {PID: 2, UsedVRAMBytes: 40, Type: "G"}}},
+		{StableID: "B", TelemetrySupported: true, FreeVRAMBytes: 80, Processes: []LiveGPUProcess{{PID: 3, UsedVRAMBytes: 50}}},
+	}}
+	prefs := GPUPreferencesState{Items: map[string]GPUPreference{"A": {Monitored: true, ProcessFilter: "hide_graphics"}, "B": {Monitored: false}}}
+	r, err := q.ComputeResourceBreakdownWithLive(t.Context(), snap, live, false, prefs, []InstanceResourceSummary{{InstanceID: "i", VRAM: ResourceEstimate{MeasuredBytes: new(uint64(100)), Parameters: 80, BitsPerWeight: 8, ContextTokens: 12, KVBytesPerToken: 4}, Memory: ResourceEstimate{MeasuredBytes: new(uint64(1000)), Parameters: 400, BitsPerWeight: 8, ContextTokens: 100, KVBytesPerToken: 2}}})
 	check(t, err)
+	if r.GPUScope.State != "ok" || r.GPUScope.MonitoredVRAMBytes != 170 || *r.FreeVRAMBytes != 30 {
+		t.Fatal(r)
+	}
 	v, m := r.Instances[0].VRAM, r.Instances[0].Memory
 	if !v.Weights.Estimated || !v.KV.Estimated || v.Weights.Bytes+v.KV.Bytes+v.OtherOverheadBytes != 100 || m.OtherOverheadBytes != 400 || *r.OtherVRAMBytes != 40 || *r.FreeMemoryBytes != 2048 {
 		t.Fatal(r)
@@ -116,5 +124,64 @@ func TestLateRequestNotDeletedBeforeRollup(t *testing.T) {
 	check(t, db.DB().QueryRow("SELECT count(*) FROM requests").Scan(&n))
 	if n != 2 {
 		t.Fatalf("迟到请求尚未合入，剩余 %d 条", n)
+	}
+}
+
+func TestLastRequestSpeedAfterCleanup(t *testing.T) {
+	ctx, db := t.Context(), openStore(t)
+	a, q := Aggregator{Store: db}, QueryService{Store: db}
+	const day = int64(86400000)
+	insert := func(ts, tokens int64, ms float64) {
+		check(t, db.InsertRequest(ctx, store.Request{InstanceID: "i", InvocationID: "a", TaskID: tokens, FinishedTS: ts, PredictedTokens: tokens, EvalMs: &ms}))
+	}
+	query := func(span string, end int64) RangeResponse {
+		t.Helper()
+		r, err := q.QueryRange(ctx, RangeQuery{Range: span, EndTS: end, MaxPoints: 10})
+		check(t, err)
+		return r
+	}
+	insert(400, 10, 1000)
+	insert(400, 7, 200)
+	insert(300, 20, 1000)
+	insert(500, 0, 10)
+	insert(600, 30, 0)
+	check(t, a.RollupMinute(ctx, 0))
+	check(t, a.CleanupExpired(ctx, time.UnixMilli(3*day), 1))
+	if r := query("1h", 1000); len(r.Requests) != 0 || len(r.LastRequestSpeed) != 0 {
+		t.Fatal(r)
+	}
+	want := SpeedSummary{TokensPerSec: 35, FinishedTS: 400, PredictedTokens: 7, EvalMs: 200}
+	for _, span := range []string{"7d", "30d"} {
+		if got := query(span, 3*day).LastRequestSpeed["i"]; got != want {
+			t.Fatal(span, got)
+		}
+	}
+	if query("24h", day+400).LastRequestSpeed["i"] != want || len(query("24h", day+401).LastRequestSpeed) != 0 || len(query("7d", 400).LastRequestSpeed) != 0 {
+		t.Fatal("摘要未按请求完成时间判断窗口边界")
+	}
+	insert(3*day, 8, 400)
+	insert(3*day+1, 11, 100)
+	if got := query("7d", 3*day+1).LastRequestSpeed["i"]; got.TokensPerSec != 20 || got.FinishedTS != 3*day {
+		t.Fatal(got)
+	}
+	check(t, a.CleanupExpired(ctx, time.UnixMilli(31*day), 1))
+	if got := query("30d", day).LastRequestSpeed; len(got) != 0 {
+		t.Fatal("未清理 30 天外摘要", got)
+	}
+}
+
+func TestCleanupPreservesSpeedForLegacyLatencyMinute(t *testing.T) {
+	ctx, db := t.Context(), openStore(t)
+	check(t, db.InsertRequest(ctx, store.Request{InstanceID: "i", InvocationID: "a", FinishedTS: 1, PredictedTokens: 4, EvalMs: new(500.0)}))
+	// 升级前已汇总延迟，但还没清理原始请求。
+	check(t, db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO latency_1m(instance_id,ts_min,count) VALUES('i',0,1)`)
+		return err
+	}))
+	check(t, (&Aggregator{Store: db}).CleanupExpired(ctx, time.Unix(2*86400, 0), 1))
+	r, err := (&QueryService{Store: db}).QueryRange(ctx, RangeQuery{Range: "7d", EndTS: 7*86400000 + 1, MaxPoints: 1})
+	check(t, err)
+	if r.LastRequestSpeed["i"].TokensPerSec != 8 {
+		t.Fatal(r.LastRequestSpeed)
 	}
 }

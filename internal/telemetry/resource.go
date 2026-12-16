@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
@@ -35,6 +36,7 @@ type InstanceUsage struct {
 	Memory, VRAM ResourceUsage
 }
 type ResourceBreakdown struct {
+	GPUScope                                                         GPUScope
 	Memory                                                           hostprobe.MemoryInfo
 	FreeMemoryBytes, OtherMemoryBytes, FreeVRAMBytes, OtherVRAMBytes *uint64
 	Instances                                                        []InstanceUsage
@@ -127,7 +129,20 @@ func split(e ResourceEstimate) ResourceUsage {
 	return ResourceUsage{e.MeasuredBytes, ResourcePart{weights, weights > 0}, ResourcePart{kv, kv > 0}, measured - weights - kv}
 }
 func (q *QueryService) ComputeResourceBreakdown(ctx context.Context, snap hostprobe.HostSnapshot, instMetrics []InstanceResourceSummary) (ResourceBreakdown, error) {
-	r := ResourceBreakdown{Memory: snap.Memory}
+	var prefs GPUPreferencesState
+	if q.Store != nil {
+		var err error
+		prefs, err = LoadGPUPreferences(ctx, q.Store)
+		if err != nil {
+			return ResourceBreakdown{}, err
+		}
+	}
+	live, stale := q.LiveGPU.read(time.Now())
+	return q.ComputeResourceBreakdownWithLive(ctx, snap, live, stale, prefs, instMetrics)
+}
+
+func (q *QueryService) ComputeResourceBreakdownWithLive(ctx context.Context, snap hostprobe.HostSnapshot, live *LiveGPUSnapshot, liveStale bool, prefs GPUPreferencesState, instMetrics []InstanceResourceSummary) (ResourceBreakdown, error) {
+	r := ResourceBreakdown{Memory: snap.Memory, GPUScope: GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}}
 	root := q.ProcRoot
 	if root == "" {
 		root = "/proc"
@@ -145,17 +160,21 @@ func (q *QueryService) ComputeResourceBreakdown(ctx context.Context, snap hostpr
 	if snap.Memory.TotalBytes > 0 {
 		r.OtherMemoryBytes = new(snap.Memory.TotalBytes - min(snap.Memory.TotalBytes, snap.Memory.AvailableBytes))
 	}
-	var free, used uint64
-	for _, g := range snap.GPUs {
-		if g.Vendor == "AMD" {
-			continue
+	if live != nil && !liveStale && !snap.System.IsWSL2 {
+		r.GPUScope = scopeWithPrefs(live.Cards, prefs)
+		var free, other uint64
+		for _, g := range live.Cards {
+			if !g.TelemetrySupported || !prefs.preference(g.StableID).Monitored {
+				continue
+			}
+			free += g.FreeVRAMBytes
+			for _, p := range g.Processes {
+				if p.InstanceID == "" {
+					other += p.UsedVRAMBytes
+				}
+			}
+			r.FreeVRAMBytes, r.OtherVRAMBytes = &free, &other
 		}
-		free += g.FreeVRAMBytes
-		for _, p := range g.Processes {
-			used += p.UsedVRAMBytes
-		}
-		r.FreeVRAMBytes = &free
-		r.OtherVRAMBytes = &used
 	}
 	subtract := func(total, part *uint64) *uint64 {
 		if total == nil || part == nil {
@@ -164,9 +183,11 @@ func (q *QueryService) ComputeResourceBreakdown(ctx context.Context, snap hostpr
 		return new(*total - min(*total, *part))
 	}
 	for _, s := range instMetrics {
+		if r.GPUScope.State != "ok" {
+			s.VRAM.MeasuredBytes = nil
+		}
 		r.Instances = append(r.Instances, InstanceUsage{s.InstanceID, split(s.Memory), split(s.VRAM)})
 		r.OtherMemoryBytes = subtract(r.OtherMemoryBytes, s.Memory.MeasuredBytes)
-		r.OtherVRAMBytes = subtract(r.OtherVRAMBytes, s.VRAM.MeasuredBytes)
 	}
 	return r, ctx.Err()
 }

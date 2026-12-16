@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
@@ -20,6 +19,8 @@ type Scheduler struct {
 	Host                  *HostCollector
 	Instances             *InstanceCollector
 	Broker                *EventBroker
+	LiveGPU               *LiveGPUStore
+	liveOnce              sync.Once
 	List                  func(context.Context, bool) ([]instance.Instance, error)
 	Properties            func(context.Context, string) (systemd.UnitProperties, error)
 	mu                    sync.Mutex
@@ -28,17 +29,35 @@ type Scheduler struct {
 	lastTS, lastRequestID int64
 }
 
+func (s *Scheduler) gpuStore() *LiveGPUStore {
+	s.liveOnce.Do(func() {
+		if s.LiveGPU == nil {
+			s.LiveGPU = &LiveGPUStore{}
+		}
+	})
+	return s.LiveGPU
+}
+
+func (s *Scheduler) LatestGPUSnapshot(now time.Time) (LiveGPUSnapshot, bool) {
+	return s.gpuStore().Latest(now)
+}
+
 func (s *Scheduler) CollectOnce(ctx context.Context, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tick, cancel := context.WithTimeout(ctx, 1900*time.Millisecond)
 	defer cancel()
+	prefs, err := LoadGPUPreferences(tick, s.Store)
+	if err != nil {
+		return err
+	}
 	var wg sync.WaitGroup
 	var host HostSample
 	var hostErr error
 	wg.Go(func() { host, hostErr = s.Host.CollectOnce(tick, now) })
 	list, err := s.List(tick, false)
 	samples := make([]InstanceSample, len(list))
+	states := make([]string, len(list))
 	for i, inst := range list {
 		wg.Go(func() {
 			p, err := s.Properties(tick, inst.UnitName)
@@ -49,19 +68,35 @@ func (s *Scheduler) CollectOnce(ctx context.Context, now time.Time) error {
 			if p.ActiveState != "active" && p.ActiveState != "activating" {
 				return
 			}
+			states[i] = "running"
+			if p.ActiveState == "activating" {
+				states[i] = "starting"
+			}
 			// 先并发采集控制组和框架指标，等整机探测结束再按 PID 归属显存。
 			samples[i], _ = s.Instances.CollectOnce(tick, inst, p, nil, now)
 		})
 	}
 	wg.Wait()
+	owners := map[int]ManagedGPUInstance{}
 	active := samples[:0]
-	for _, inst := range samples {
+	for i, inst := range samples {
 		if inst.InstanceID != "" {
-			inst.VRAMBytes = processVRAM(host.GPUs, inst.pids, true)
+			for pid := range inst.pids {
+				owners[pid] = ManagedGPUInstance{inst.InstanceID, list[i].Config.Name, states[i]}
+			}
 			active = append(active, inst)
 		}
 	}
-	return errors.Join(hostErr, err, s.record(ctx, host, active))
+	live, monitoredGPUs := liveSnapshot(host, prefs, owners)
+	for i := range active {
+		active[i].VRAMBytes = processVRAM(monitoredGPUs, active[i].pids, true)
+	}
+	host.GPUs = monitoredGPUs
+	if recordErr := s.record(ctx, host, active, live); recordErr != nil {
+		return errors.Join(hostErr, err, recordErr)
+	}
+	s.gpuStore().Update(live)
+	return errors.Join(hostErr, err)
 }
 func asFloat(x *uint64) *float64 {
 	if x == nil {
@@ -69,11 +104,11 @@ func asFloat(x *uint64) *float64 {
 	}
 	return new(float64(*x))
 }
-func (s *Scheduler) record(ctx context.Context, h HostSample, instances []InstanceSample) error {
+func (s *Scheduler) record(ctx context.Context, h HostSample, instances []InstanceSample, live LiveGPUSnapshot) error {
 	if s.series == nil {
 		s.series = map[[3]string]int64{}
 	}
-	ev := Event{TS: h.TS, Unavailable: map[string]string{}}
+	ev := Event{TS: h.TS, Unavailable: map[string]string{}, GPUScope: &live.GPUScope}
 	var batch []store.Sample2s
 	var err error
 	kind, id := "host", "host"
@@ -109,13 +144,14 @@ func (s *Scheduler) record(ctx context.Context, h HostSample, instances []Instan
 	add("memory_used_bytes", used, nil)
 	add("memory_available_bytes", available, nil)
 	add("other_vram_bytes", asFloat(OtherProcessVRAM(h.GPUs, instances)), nil)
-	s.gpuCount = max(s.gpuCount, len(h.GPUs))
+	// 序列沿用探测时的下标，不能在关闭一张卡后给其余卡重新编号。
+	s.gpuCount = max(s.gpuCount, len(live.Cards))
 	for i := range s.gpuCount {
 		kind, id = "gpu", strconv.Itoa(i)
-		var g hostprobe.GPUInfo
+		var g LiveGPUCard
 		var used, free *float64
-		if i < len(h.GPUs) && h.GPUs[i].TelemetrySupported {
-			g = h.GPUs[i]
+		if i < len(live.Cards) && live.Cards[i].TelemetrySupported && live.Cards[i].Monitored {
+			g = live.Cards[i]
 			used = asFloat(&g.UsedVRAMBytes)
 			free = asFloat(&g.FreeVRAMBytes)
 		}

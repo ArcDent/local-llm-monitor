@@ -146,7 +146,7 @@ func TestJournalCancellationThrottlingAndAvailability(t *testing.T) {
 		}
 		r, err := q.QueryRange(ctx, RangeQuery{Range: "15m", MaxPoints: 20})
 		check(t, err)
-		check(t, s.record(ctx, HostSample{TS: int64(2000 + n*2000)}, nil))
+		check(t, s.record(ctx, HostSample{TS: int64(2000 + n*2000)}, nil, LiveGPUSnapshot{}))
 		ev := <-ch
 		if r.LatencyUnavailable["i"] != want || ev.LatencyUnavailable["i"] != want {
 			t.Fatal(r.LatencyUnavailable, ev.LatencyUnavailable)

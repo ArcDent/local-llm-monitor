@@ -2,6 +2,7 @@ package hostprobe_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -54,6 +55,55 @@ func TestProbeGPUsHomeLinux(t *testing.T) {
 	}
 }
 
+func TestProbeGPUsStableUUID(t *testing.T) {
+	const first = `<gpu id="00000000:0A:00.0"><uuid> GPU-ABCD </uuid></gpu>`
+	const second = `<gpu id="00000000:0B:00.0"><uuid>GPU-EFGH</uuid></gpu>`
+	for _, order := range []string{first + second, second + first} {
+		runner := commandFunc(func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("<nvidia_smi_log>" + order + "</nvidia_smi_log>"), nil
+		})
+		gpus, _, _, err := hostprobe.ProbeGPUs(t.Context(), runner, t.TempDir())
+		if err != nil || len(gpus) != 2 {
+			t.Fatal(gpus, err)
+		}
+		want := map[string]string{"00000000:0a:00.0": "GPU-ABCD", "00000000:0b:00.0": "GPU-EFGH"}
+		for _, gpu := range gpus {
+			data, err := json.Marshal(gpu)
+			var fields map[string]any
+			if err != nil || json.Unmarshal(data, &fields) != nil {
+				t.Fatal("无法读取显卡 JSON", err)
+			}
+			bus, _ := fields["PCIBusID"].(string)
+			if want[bus] == "" || fields["StableID"] != want[bus] || fields["StableIDSource"] != "uuid" {
+				t.Fatalf("按 UUID 匹配显卡失败：%s", data)
+			}
+			delete(want, bus)
+		}
+	}
+}
+
+func TestProbeGPUsStableIDFallback(t *testing.T) {
+	const xml = `<nvidia_smi_log>
+		<gpu id="00000000:0A:00.0"/>
+		<gpu id="00000000:0B:00.0"><uuid> N/A </uuid></gpu>
+		<gpu><uuid> </uuid></gpu>
+	</nvidia_smi_log>`
+	runner := commandFunc(func(context.Context, string, ...string) ([]byte, error) { return []byte(xml), nil })
+	gpus, _, _, err := hostprobe.ProbeGPUs(t.Context(), runner, t.TempDir())
+	if err != nil || len(gpus) != 3 {
+		t.Fatal(gpus, err)
+	}
+	for i, want := range []struct{ id, source string }{
+		{"nvidia:00000000:0a:00.0", "pci_slot"},
+		{"nvidia:00000000:0b:00.0", "pci_slot"},
+		{"nvidia:index:2", "index"},
+	} {
+		if gpus[i].StableID != want.id || gpus[i].StableIDSource != want.source {
+			t.Errorf("GPU %d 的回退标识为 %q，来源为 %q", i, gpus[i].StableID, gpus[i].StableIDSource)
+		}
+	}
+}
+
 func TestProbeGPUsUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -78,7 +128,7 @@ func TestProbeGPUsAMD(t *testing.T) {
 	for _, withNVIDIA := range []bool{false, true} {
 		t.Run(fmt.Sprint(withNVIDIA), func(t *testing.T) {
 			pci := t.TempDir()
-			for name, class := range map[string]string{"0000:03:00.0": "0x030000", "0000:04:00.0": "0x038000", "0000:03:00.1": "0x040300"} {
+			for name, class := range map[string]string{"0000:03:00.0": "0x030000", "0000:0A:00.0": "0x038000", "0000:03:00.1": "0x040300"} {
 				writeFile(t, filepath.Join(pci, name, "vendor"), []byte("0x1002\n"))
 				writeFile(t, filepath.Join(pci, name, "class"), []byte(class))
 				writeFile(t, filepath.Join(pci, name, "device"), []byte("0x73bf\n"))
@@ -99,7 +149,11 @@ func TestProbeGPUsAMD(t *testing.T) {
 			if gpus[offset].Name != "AMD Radeon RX 6800" || !strings.Contains(gpus[offset+1].Name, "0x73bf") {
 				t.Fatalf("AMD names = %+v", gpus[offset:])
 			}
-			for _, gpu := range gpus[offset:] {
+			for i, gpu := range gpus[offset:] {
+				bus := []string{"0000:03:00.0", "0000:0a:00.0"}[i]
+				if gpu.StableID != "amd:"+bus || gpu.PCIBusID != bus || gpu.StableIDSource != "pci_slot" {
+					t.Fatalf("AMD 显卡标识不符：%+v", gpu)
+				}
 				if gpu.Vendor != "AMD" || gpu.TelemetrySupported || !strings.Contains(gpu.UnsupportedReason, "后续版本支持") || gpu.TotalVRAMBytes != 0 || gpu.UtilizationPct != nil || len(gpu.Processes) != 0 {
 					t.Fatalf("AMD support = %+v", gpu)
 				}
@@ -177,5 +231,19 @@ func TestProbeGPUsPowerDrawFallbackOrder(t *testing.T) {
 				t.Fatalf("PowerWatts = %v, want %v", gpus[0].PowerWatts, tc.wantWatts)
 			}
 		})
+	}
+}
+
+func TestProbeGPUsRejectsInvalidVRAM(t *testing.T) {
+	for _, tc := range []struct{ total, used, free string }{
+		{"N/A", "0", "0"}, {"0 MiB", "0", "0"}, {"10 MiB", "", "10 MiB"}, {"10 MiB", "2 MiB", "N/A"},
+	} {
+		runner := commandFunc(func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(fmt.Sprintf("<log><gpu><fb_memory_usage><total>%s</total><used>%s</used><free>%s</free></fb_memory_usage></gpu></log>", tc.total, tc.used, tc.free)), nil
+		})
+		cards, ok, _, err := hostprobe.ProbeGPUs(t.Context(), runner, t.TempDir())
+		if err != nil || !ok || len(cards) != 1 || cards[0].TelemetrySupported || cards[0].UnsupportedReason != "无法解析显卡显存读数" {
+			t.Fatal(tc, cards, ok, err)
+		}
 	}
 }

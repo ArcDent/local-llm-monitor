@@ -80,6 +80,14 @@ func (a *Aggregator) RollupMinute(ctx context.Context, minuteStartTS int64) erro
 		if err != nil {
 			return err
 		}
+		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO instance_speed_1m(instance_id,ts_min,last_finished_ts,predicted_tokens,eval_ms)
+ SELECT instance_id,?,finished_ts,predicted_tokens,eval_ms FROM (
+ SELECT instance_id,finished_ts,predicted_tokens,eval_ms,
+ row_number() OVER (PARTITION BY instance_id ORDER BY finished_ts DESC,id DESC) AS rank
+ FROM requests WHERE finished_ts>=? AND finished_ts<? AND predicted_tokens>0 AND eval_ms>0) WHERE rank=1`, start, start, end)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, "SELECT instance_id,ttft_ms,itl_ms,coalesce(ttft_no_queue,0) FROM requests WHERE finished_ts>=? AND finished_ts<?", start, end)
 		if err != nil {
 			return err
@@ -129,10 +137,21 @@ func (a *Aggregator) CleanupExpired(ctx context.Context, now time.Time, batchLim
 		cutoff int64
 	}{
 		{`DELETE FROM samples_2s WHERE (series_id,ts) IN (SELECT series_id,ts FROM series CROSS JOIN samples_2s s ON series.id=s.series_id WHERE ts<? AND EXISTS (SELECT 1 FROM samples_1m m WHERE m.series_id=s.series_id AND m.ts_min=s.ts-s.ts%60000) LIMIT ?)`, day},
-		{`DELETE FROM requests WHERE id IN (SELECT id FROM requests r WHERE finished_ts<? AND EXISTS (SELECT 1 FROM latency_1m l WHERE l.instance_id=r.instance_id AND l.ts_min=r.finished_ts-r.finished_ts%60000
+		// 旧版只汇总了延迟。删除明细前，先补齐仍有有效请求的分钟。
+		{`INSERT INTO instance_speed_1m(instance_id,ts_min,last_finished_ts,predicted_tokens,eval_ms)
+ SELECT instance_id,ts_min,finished_ts,predicted_tokens,eval_ms FROM (
+ SELECT instance_id,finished_ts-finished_ts%60000 AS ts_min,finished_ts,predicted_tokens,eval_ms,
+ row_number() OVER (PARTITION BY instance_id,finished_ts/60000 ORDER BY finished_ts DESC,id DESC) AS rank
+ FROM requests r WHERE finished_ts<? AND predicted_tokens>0 AND eval_ms>0
+ AND NOT EXISTS (SELECT 1 FROM instance_speed_1m s WHERE s.instance_id=r.instance_id AND s.ts_min=r.finished_ts-r.finished_ts%60000)) WHERE rank=1 LIMIT ?`, day},
+		{`DELETE FROM requests WHERE id IN (SELECT id FROM requests r WHERE finished_ts<?
+ AND (coalesce(predicted_tokens,0)<=0 OR coalesce(eval_ms,0)<=0 OR EXISTS (SELECT 1 FROM instance_speed_1m s
+ WHERE s.instance_id=r.instance_id AND s.ts_min=r.finished_ts-r.finished_ts%60000 AND s.last_finished_ts>=r.finished_ts))
+ AND EXISTS (SELECT 1 FROM latency_1m l WHERE l.instance_id=r.instance_id AND l.ts_min=r.finished_ts-r.finished_ts%60000
  AND l.count >= (SELECT count(*) FROM requests late WHERE late.instance_id=l.instance_id AND late.finished_ts>=l.ts_min AND late.finished_ts<l.ts_min+60000)) LIMIT ?)`, day},
 		{`DELETE FROM samples_1m WHERE (series_id,ts_min) IN (SELECT series_id,ts_min FROM series CROSS JOIN samples_1m ON series.id=series_id WHERE ts_min<? LIMIT ?)`, month},
 		{`DELETE FROM latency_1m WHERE (instance_id,ts_min) IN (SELECT instance_id,ts_min FROM instances CROSS JOIN latency_1m ON instances.id=instance_id WHERE ts_min<? LIMIT ?)`, month},
+		{`DELETE FROM instance_speed_1m WHERE (instance_id,ts_min) IN (SELECT instance_id,ts_min FROM instances CROSS JOIN instance_speed_1m ON instances.id=instance_id WHERE ts_min<? LIMIT ?)`, month},
 		{`DELETE FROM settings WHERE key IN (SELECT key FROM settings WHERE key GLOB 'journal_pending:*' AND updated_at<? LIMIT ?)`, day},
 	} {
 		var n int64
