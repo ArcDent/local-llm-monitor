@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { FrameworkVersion, InstanceDetail, InstanceInfo } from '../../src/api/types';
 import { login } from '../../src/auth/session';
 import { InstanceDetailPage } from '../../src/pages/instances/InstanceDetailPage';
@@ -304,9 +304,12 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
 });
+
+afterAll(() => new Promise(resolve => setTimeout(resolve, 120)));
 
 it('handles lifecycle controls, crash loop & failure logs, command preview, and one-click rollback to last healthy revision', async () => {
   currentDetail = makeDetail({
@@ -447,23 +450,95 @@ it('uses a published short flag and preserves an existing supported alias when a
   ] } });
 });
 
-it('disables unsupported instance parameters with an explanation in each option', async () => {
-  const reasons = {
-    '--api-prefix': '自定义接口前缀', '--ssl-key-file': 'HTTPS', '--ssl-cert-file': 'HTTPS',
-    '--control-vector-layer-range': '两个独立参数值',
+it('disables unsupported instance parameters, prompts deletion for existing unsupported rows, and supports dual-value --control-vector-layer-range', async () => {
+  const unsupportedReasons = {
+    '--api-prefix': '自定义接口前缀',
+    '--ssl-key-file': 'HTTPS',
+    '--ssl-cert-file': 'HTTPS',
   };
-  const capabilities = Object.fromEntries(Object.keys(reasons).map(flag => [flag, {
-    ...framework.capabilities!['--log-file'], canonical: flag,
-  }]));
+  const capabilities: NonNullable<FrameworkVersion['capabilities']> = {
+    ...Object.fromEntries(Object.keys(unsupportedReasons).map(flag => [flag, {
+      ...framework.capabilities!['--log-file'], canonical: flag, common: true,
+    }])),
+    '--control-vector-layer-range': {
+      ...framework.capabilities!['--ctx-size'],
+      canonical: '--control-vector-layer-range',
+      aliases: null,
+      value_type: 'int',
+      arity: 2,
+      ordered: true,
+      common: true,
+      description: '控制向量生效的层范围',
+    },
+  };
+  currentDetail = makeDetail();
+  currentDetail.instance.Config.Args = [
+    { flag: '--api-prefix', value: '/v1' },
+    { flag: '--ctx-size', value: '16384' },
+  ];
   handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities }] });
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { config: InstanceDetail['instance']['Config'] };
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, Config: payload.config } };
+    return currentDetail.instance;
+  };
+
   render(<InstanceDetailPage instanceId="inst-1" />);
-  fireEvent.click(await screen.findByRole('button', { name: '高级配置' }));
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Presets static gray hint is moved into accessible ? HelpTip dialog.
+  expect(screen.queryByText(/按使用场景一键应用推荐参数组合/)).toBeNull();
+  const presetsHelp = screen.getByRole('button', { name: '推荐档位说明' });
+  fireEvent.click(presetsHelp);
+  expect(screen.getByRole('dialog', { name: '推荐档位说明' }).textContent).toContain('自动跳过当前框架不支持的参数');
+  fireEvent.keyDown(presetsHelp, { key: 'Escape' });
+
+  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
   const select = screen.getByLabelText('参数名') as HTMLSelectElement;
-  for (const [flag, reason] of Object.entries(reasons)) {
+  for (const [flag, reason] of Object.entries(unsupportedReasons)) {
     const option = [...select.options].find(item => item.value === flag)!;
     expect(option.disabled).toBe(true);
     expect(option.textContent).toContain(reason);
   }
+
+  // Existing unsupported row displays inline deletion prompt and disables value editing while keeping delete active.
+  const apiPrefixRow = screen.getByText('--api-prefix').closest('.arg-row')! as HTMLElement;
+  expect(apiPrefixRow.textContent).toContain('暂不支持');
+  expect(apiPrefixRow.textContent).toContain('请删除此参数后再保存');
+  expect((within(apiPrefixRow).getByLabelText('--api-prefix 参数值') as HTMLInputElement).disabled).toBe(true);
+  fireEvent.click(within(apiPrefixRow).getByRole('button', { name: '删除' }));
+  expect(screen.queryByLabelText('--api-prefix 参数值')).toBeNull();
+
+  // --control-vector-layer-range is enabled and renders dual numeric inputs with ordered validation.
+  const pairOption = [...select.options].find(item => item.value === '--control-vector-layer-range')!;
+  expect(pairOption.disabled).toBe(false);
+  fireEvent.change(select, { target: { value: '--control-vector-layer-range' } });
+  const startInput = screen.getByLabelText('起始层号') as HTMLInputElement;
+  const endInput = screen.getByLabelText('结束层号') as HTMLInputElement;
+  fireEvent.input(startInput, { target: { value: '18' } });
+  fireEvent.input(endInput, { target: { value: '2' } });
+  fireEvent.click(screen.getByRole('button', { name: '添加参数' }));
+  expect(screen.getByRole('alert').textContent).toContain('起始值不能大于结束值');
+
+  fireEvent.input(startInput, { target: { value: '2' } });
+  fireEvent.input(endInput, { target: { value: '18' } });
+  fireEvent.click(screen.getByRole('button', { name: '添加参数' }));
+
+  const pairRow = screen.getByText('--control-vector-layer-range', { selector: 'code' }).closest('.arg-row')! as HTMLElement;
+  expect((within(pairRow).getByLabelText('--control-vector-layer-range 起始层号') as HTMLInputElement).value).toBe('2');
+  expect((within(pairRow).getByLabelText('--control-vector-layer-range 结束层号') as HTMLInputElement).value).toBe('18');
+
+  // Edit existing dual row and save.
+  fireEvent.input(within(pairRow).getByLabelText('--control-vector-layer-range 结束层号'), { target: { value: '24' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await screen.findByText('配置已保存并生成新修订');
+  await waitFor(() => expect(screen.getByRole('button', { name: '保存配置' }).hasAttribute('disabled')).toBe(false));
+  const saved = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1')?.body as {
+    config: { Args: { flag: string; value?: string; values?: string[] }[] };
+  };
+  expect(saved.config.Args).toEqual(expect.arrayContaining([
+    { flag: '--control-vector-layer-range', value: '', values: ['2', '24'] },
+  ]));
 });
 
 it('preserves lifecycle action errors across post-action refresh and handles 409 revision_conflict with refresh prompt', async () => {
@@ -655,13 +730,86 @@ it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and s
   expect(rbReq?.body).toEqual({ revision_id: 'rev-1' });
 });
 
-it('keeps the server conflict message and asks for a fresh configuration before reordering', async () => {
-  handlers['PUT /api/instances/autostart-order'] = () => ({
-    status: 409, body: { code: 'revision_conflict', error: 'writer 的配置已被修改' },
-  });
+it('distinguishes 409 revision_conflict, conflict, and manual_edit messages in autostart order and clears stale errors on refresh', async () => {
+  let code = 'revision_conflict';
+  let error = 'writer 的配置已被修改';
+  handlers['PUT /api/instances/autostart-order'] = () => ({ status: 409, body: { code, error } });
+
   render(<InstanceDetailPage instanceId="inst-1" />);
-  fireEvent.click(await screen.findByRole('button', { name: '保存开机顺序' }));
-  expect((await screen.findByRole('alert')).textContent).toMatch(/writer 的配置已被修改.*刷新页面.*最新配置.*调整顺序/);
+  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
+  const saveOrderBtn = within(orderSection).getByRole('button', { name: '保存开机顺序' });
+
+  fireEvent.click(saveOrderBtn);
+  const revAlert = await within(orderSection).findByRole('alert');
+  expect(revAlert.textContent).toContain('配置已被其他操作更新，请刷新列表后重新调整顺序');
+  expect(revAlert.textContent).toContain('writer 的配置已被修改');
+
+  code = 'conflict';
+  error = 'instance busy';
+  fireEvent.click(saveOrderBtn);
+  await waitFor(() => expect(within(orderSection).getByRole('alert').textContent).toContain('当前有实例正在执行启停或顺序变更，请稍后重试'));
+
+  code = 'manual_edit';
+  error = 'unit edited manually';
+  fireEvent.click(saveOrderBtn);
+  await waitFor(() => expect(within(orderSection).getByRole('alert').textContent).toContain('检测到服务定义文件存在手工修改，请先到对应实例详情页处理后再调整顺序'));
+
+  // Refreshing the instance list clears the stale conflict banner inside AutostartOrderCard.
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  await waitFor(() => expect(within(orderSection).queryByRole('alert')).toBeNull());
+});
+
+it('uses ModalFrame focus trapping, Escape dismissal, and inert closing on delete confirmation and moves static hints into HelpTip', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Static gray hints must not clutter the page inline; they live inside accessible HelpTip triggers.
+  expect(screen.queryByText(/后序自启实例会等待前序自启实例加载就绪/)).toBeNull();
+  expect(screen.queryByText(/删除实例会停止并移除 systemd 服务定义文件/)).toBeNull();
+  expect(screen.queryByText(/此预览与实际写入的启动命令一致/)).toBeNull();
+
+  const orderHelp = screen.getByRole('button', { name: '开机自启顺序说明' });
+  fireEvent.focus(orderHelp);
+  expect(screen.getByRole('tooltip').textContent).toContain('后序自启实例会等待前序自启实例加载就绪');
+  fireEvent.keyDown(orderHelp, { key: 'Escape' });
+  expect(screen.queryByRole('tooltip')).toBeNull();
+
+  const delHelp = screen.getByRole('button', { name: '删除实例说明' });
+  fireEvent.click(delHelp);
+  expect(screen.getByRole('tooltip').textContent).toContain('保留模型权重文件和全部历史监控数据');
+  fireEvent.keyDown(delHelp, { key: 'Escape' });
+
+  // Delete confirmation uses ModalFrame: focuses cancel, traps Tab, closes on Escape restoring focus, and sets inert on closing.
+  const deleteTrigger = screen.getByRole('button', { name: '删除实例' });
+  deleteTrigger.focus();
+  fireEvent.click(deleteTrigger);
+
+  const dialog = await screen.findByRole('dialog', { name: '确认删除生产实例' });
+  const cancelBtn = within(dialog).getByRole('button', { name: '取消' });
+  const confirmBtn = within(dialog).getByRole('button', { name: '确认删除' });
+  expect(document.activeElement).toBe(cancelBtn);
+
+  fireEvent.keyDown(cancelBtn, { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(confirmBtn);
+  fireEvent.keyDown(confirmBtn, { key: 'Tab' });
+  expect(document.activeElement).toBe(cancelBtn);
+
+  fireEvent.keyDown(cancelBtn, { key: 'Escape' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(document.activeElement).toBe(deleteTrigger);
+  expect(requests.some(r => r.method === 'DELETE')).toBe(false);
+
+  // Closing with animation marks backdrop inert and ignores clicks on confirm button.
+  fireEvent.click(deleteTrigger);
+  const dialog2 = await screen.findByRole('dialog', { name: '确认删除生产实例' });
+  const backdrop = dialog2.parentElement!;
+  vi.spyOn(backdrop, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 600));
+  const confirm2 = within(dialog2).getByRole('button', { name: '确认删除' });
+  fireEvent.click(within(dialog2).getByRole('button', { name: '取消' }));
+  expect(backdrop.getAttribute('aria-hidden')).toBe('true');
+  expect(backdrop.hasAttribute('inert')).toBe(true);
+  fireEvent.click(confirm2);
+  expect(requests.some(r => r.method === 'DELETE')).toBe(false);
 });
 
 it('updates autostart order and requires double confirmation with data-preservation notice before deleting', async () => {

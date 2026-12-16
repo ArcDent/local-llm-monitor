@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { FrameworkVersion, HostSnapshot, RefreshDiff, RemoteStatus } from '../../src/api/types';
+import type { FrameworkProvider, FrameworkVersion, HostSnapshot, RefreshDiff, RemoteStatus } from '../../src/api/types';
 import { login, logout, session } from '../../src/auth/session';
 import { hiddenCharts, saveChartPreferences } from '../../src/charts/preferences';
 import { App } from '../../src/App';
@@ -174,6 +174,53 @@ class FakeEventSource {
   constructor(readonly url: string) {}
 }
 
+const defaultProviders: FrameworkProvider[] = [
+  {
+    id: 'llama.cpp',
+    name: 'llama.cpp',
+    install_kind: 'binary',
+    supports_instances: true,
+    uv_available: false,
+    uv_path: '',
+    python_available: false,
+    python_version: '',
+    unavailable_reason: '',
+  },
+  {
+    id: 'sglang',
+    name: 'SGLang',
+    install_kind: 'venv',
+    supports_instances: false,
+    uv_available: true,
+    uv_path: '/usr/bin/uv',
+    python_available: true,
+    python_version: '3.12.4',
+    unavailable_reason: '',
+  },
+  {
+    id: 'ktransformers',
+    name: 'KTransformers',
+    install_kind: 'venv',
+    supports_instances: false,
+    uv_available: true,
+    uv_path: '/usr/bin/uv',
+    python_available: true,
+    python_version: '3.12.4',
+    unavailable_reason: '',
+  },
+  {
+    id: 'vllm',
+    name: 'vLLM',
+    install_kind: 'venv',
+    supports_instances: false,
+    uv_available: true,
+    uv_path: '/usr/bin/uv',
+    python_available: true,
+    python_version: '3.12.4',
+    unavailable_reason: '',
+  },
+];
+
 beforeEach(() => {
   requests = [];
   handlers = {
@@ -188,6 +235,7 @@ beforeEach(() => {
     'POST /api/auth/logout': () => ({ ok: true }),
     'POST /api/auth/sse-ticket': () => ({ ticket: 'sse-1', expires_at: 2000000000000 }),
     'GET /api/frameworks': () => ({ frameworks: [sampleFramework] }),
+    'GET /api/frameworks/providers': () => ({ providers: defaultProviders }),
     'GET /api/frameworks/dir': () => ({ dir: '/data/frameworks', default_dir: '/data/frameworks', is_custom: false }),
     'GET /api/frameworks/downloads': () => ({ jobs: [] }),
     'GET /api/settings/dashboard-charts': () => ({ hidden: [] }),
@@ -290,7 +338,7 @@ it('manages framework registration errors, unknown flags, refresh diff with affe
   expect(screen.getByText('--old-cache')).toBeTruthy();
   expect(fetchMock.mock.calls.some(([path]) => path === '/api/frameworks/fw-1/refresh?force=1')).toBe(true);
   expect(screen.getByText('chatbot')).toBeTruthy();
-  expect(screen.getByText(/下次启动或重启将被阻止[\s\S]*正在运行的进程不受影响/)).toBeTruthy();
+  expect(screen.getByText(/以下生产实例的配置与新框架版本不兼容，下次启动前需要先更新配置[\s\S]*正在运行的进程不受影响/)).toBeTruthy();
 
   // Delete in-use framework displays backend rejection listing instances.
   fireEvent.click(await screen.findByRole('button', { name: '删除登记' }));
@@ -353,10 +401,13 @@ it('displays CPU, memory, NVIDIA processes, and updates on reprobe to no-NVIDIA,
   expect(screen.getByText('AVX-512: 不支持')).toBeTruthy();
   expect(screen.getByText(/不含 swap/)).toBeTruthy();
   expect(screen.getByText('RTX 4080 Laptop')).toBeTruthy();
-  expect(screen.getByText('llama-server')).toBeTruthy();
-  expect(screen.getByText('gnome-shell')).toBeTruthy();
-  expect(screen.getByText('计算 (C)')).toBeTruthy();
-  expect(screen.getByText('图形 (G)')).toBeTruthy();
+  // Real-time GPU processes live inside the GPU card's HoverSurface dialog.
+  fireEvent.click(screen.getByRole('button', { name: 'RTX 4080 Laptop 设置与进程' }));
+  const gpuDialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
+  expect(within(gpuDialog).getByText('llama-server')).toBeTruthy();
+  expect(within(gpuDialog).getByText('gnome-shell')).toBeTruthy();
+  expect(within(gpuDialog).getByText('计算 (C)')).toBeTruthy();
+  expect(within(gpuDialog).getByText('图形 (G)')).toBeTruthy();
 
   // Trigger manual reprobe -> degraded host snapshot.
   fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
@@ -382,15 +433,29 @@ it('handles remote access config errors and local token reset without displaying
   const { container } = render(<SettingsPage />);
   await screen.findByDisplayValue('100.64.0.10:8765');
 
-  // Compact session identity badge in page header; no verbose two-column permissions card.
-  expect(screen.getByText('当前会话身份：本机')).toBeTruthy();
+  // Duplicate session identity badge is removed from SettingsPage header (carried by topbar capsule).
+  expect(screen.queryByText(/当前会话身份/)).toBeNull();
   expect(screen.queryByRole('region', { name: '会话身份与权限边界' })).toBeNull();
 
-  // Guidance points to local terminal CLI commands and never tells users to read token from key file.
-  expect(container.textContent).toContain('local-llm-monitor open');
-  expect(container.textContent).toContain('local-llm-monitor remote enable');
-  expect(container.textContent).toContain('local-llm-monitor remote reset-token');
-  expect(container.textContent).not.toContain('密钥文件');
+  // Static gray CLI hints are removed inline and moved into accessible ? HelpTip dialogs.
+  expect(container.textContent).not.toContain('local-llm-monitor remote enable');
+  const remoteHelpBtn = screen.getByRole('button', { name: '远程访问加密与本机恢复说明' });
+  fireEvent.click(remoteHelpBtn);
+  const remoteHelpDialog = await screen.findByRole('dialog', { name: '远程访问加密与本机恢复说明' });
+  expect(remoteHelpDialog.textContent).toContain('local-llm-monitor open');
+  expect(remoteHelpDialog.textContent).toContain('local-llm-monitor remote enable');
+  expect(remoteHelpDialog.textContent).not.toContain('密钥文件');
+  fireEvent.click(remoteHelpBtn);
+
+  const tokenHelpBtn = screen.getByRole('button', { name: '访问令牌重置说明与本机命令' });
+  fireEvent.click(tokenHelpBtn);
+  const tokenHelpDialog = await screen.findByRole('dialog', { name: '访问令牌重置说明与本机命令' });
+  expect(tokenHelpDialog.textContent).not.toContain('local-llm-monitor token');
+  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor open');
+  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor local reset-token');
+  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor remote reset-token');
+  expect(tokenHelpDialog.textContent).not.toContain('密钥文件');
+  fireEvent.click(tokenHelpBtn);
 
   // Enable LAN listen without TLS -> shows tls_required error.
   fireEvent.click(screen.getByLabelText('启用远程访问'));
@@ -423,7 +488,7 @@ it('confirms remote listener changes or disabling access, and never repeats a di
   handlers['POST /api/settings/remote'] = () => { throw new TypeError('Failed to fetch'); };
   render(<SettingsPage />);
   await screen.findByText(/监听中/);
-  expect(screen.getByText('当前会话身份：远程')).toBeTruthy();
+  expect(screen.queryByText(/当前会话身份/)).toBeNull();
   expect(screen.queryByRole('region', { name: '会话身份与权限边界' })).toBeNull();
   expect(screen.queryByText(/仅限本机/)).toBeNull();
   for (const name of ['保存', '重置本机访问令牌', '重置远程访问令牌']) {
@@ -980,4 +1045,510 @@ it('rebinds the navigation glider and recomputes its position after logout and l
   left = 125;
   fireEvent(window, new Event('resize'));
   expect(glider.style.getPropertyValue('--glider-x')).toBe('125px');
+});
+
+it('manages per-GPU cards, process filtering without altering VRAM, single-card note/monitor saves, managed actions, and live_stale disabling', async () => {
+  await login('local-token');
+  const navigate = vi.fn();
+  const gpu0 = {
+    ...nvidiaHost.GPUs![0],
+    StableID: 'GPU-uuid-0',
+    StableIDSource: 'uuid',
+    PCIBusID: '0000:01:00.0',
+    note: '',
+    monitored: true,
+    process_filter: 'all' as const,
+    Processes: [
+      { PID: 1001, Name: 'llama-server', Type: 'C', UsedVRAMBytes: 7 * GiB, instance_id: 'inst-1', instance_name: 'chatbot', instance_state: 'running' },
+      { PID: 1002, Name: 'gnome-shell', Type: 'G', UsedVRAMBytes: 350 * MiB },
+    ],
+    managed_instances: [
+      { id: 'inst-1', name: 'chatbot', state: 'running' },
+      { id: 'inst-1', name: 'chatbot', state: 'running' },
+    ],
+  };
+  const gpu1 = {
+    ...nvidiaHost.GPUs![0],
+    Index: 1,
+    Name: 'RTX 4090 Secondary',
+    StableID: 'GPU-uuid-1',
+    StableIDSource: 'uuid',
+    monitored: false,
+    note: '备用卡',
+    process_filter: 'all' as const,
+    Processes: [],
+    managed_instances: [],
+  };
+  let hostState: HostSnapshot = {
+    ...nvidiaHost,
+    GPUs: [gpu0, gpu1],
+    live_stale: false,
+    prefs_revision: 1,
+  };
+  let rev = 1;
+  handlers['GET /api/host'] = () => hostState;
+  handlers['PUT /api/settings/gpus'] = ({ body }) => {
+    const req = body as { stable_id: string; note?: string; monitored?: boolean; process_filter?: 'all' | 'compute_managed' | 'hide_graphics' };
+    rev++;
+    hostState = {
+      ...hostState,
+      prefs_revision: rev,
+      GPUs: hostState.GPUs!.map(g => g.StableID === req.stable_id ? {
+        ...g,
+        ...(req.note !== undefined ? { note: req.note } : {}),
+        ...(req.monitored !== undefined ? { monitored: req.monitored } : {}),
+        ...(req.process_filter !== undefined ? { process_filter: req.process_filter } : {}),
+      } : g),
+    };
+    const updated = hostState.GPUs!.find(g => g.StableID === req.stable_id)!;
+    return {
+      revision: rev,
+      changed_at: 1800000005000,
+      items: {
+        [req.stable_id]: {
+          note: updated.note ?? '',
+          monitored: updated.monitored !== false,
+          process_filter: updated.process_filter ?? 'all',
+        },
+      },
+    };
+  };
+  handlers['POST /api/instances/inst-1/restart'] = () => ({ State: 'running' });
+
+  render(<SettingsPage onNavigate={navigate} />);
+  const card0 = await screen.findByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
+  const card1 = screen.getByRole('button', { name: 'RTX 4090 Secondary 设置与进程' });
+
+  // Unmonitored card stays visible with explicit unmonitored badge and note.
+  expect(card1.textContent).toContain('未监控');
+  expect(card1.textContent).toContain('备用卡');
+
+  // Open GPU 0 editable hover dialog.
+  fireEvent.click(card0);
+  const dialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
+  expect(within(dialog).getByText('8.0 GiB / 12.0 GiB')).toBeTruthy();
+  expect(within(dialog).getByText('gnome-shell')).toBeTruthy();
+  expect(within(dialog).getAllByRole('button', { name: '重启' })).toHaveLength(1); // deduplicated managed_instances
+
+  // Filter out graphics processes -> gnome-shell hidden, VRAM unchanged, persisted via PUT /api/settings/gpus.
+  fireEvent.click(within(dialog).getByRole('button', { name: '隐藏图形进程' }));
+  await waitFor(() => expect(within(dialog).queryByText('gnome-shell')).toBeNull());
+  expect(within(dialog).getByText('llama-server')).toBeTruthy();
+  expect(within(dialog).getByText('8.0 GiB / 12.0 GiB')).toBeTruthy();
+  expect(requests.find(r => r.method === 'PUT' && r.path === '/api/settings/gpus')?.body).toEqual({
+    stable_id: 'GPU-uuid-0',
+    process_filter: 'hide_graphics',
+  });
+
+  // Save single-card note.
+  fireEvent.input(within(dialog).getByLabelText('显卡备注'), { target: { value: '主推理卡' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: '保存备注' }));
+  await within(dialog).findByText('备注已保存');
+  expect(card0.textContent).toContain('主推理卡');
+  expect(requests.filter(r => r.method === 'PUT' && r.path === '/api/settings/gpus').at(-1)?.body).toEqual({
+    stable_id: 'GPU-uuid-0',
+    note: '主推理卡',
+  });
+
+  // Toggle monitoring off -> calls PUT /api/settings/gpus and updates card badge while keeping card visible.
+  fireEvent.click(within(dialog).getByLabelText('纳入监控显卡'));
+  await waitFor(() => expect(card0.textContent).toContain('未监控'));
+
+  // Managed instance restart & details navigation.
+  fireEvent.click(within(dialog).getByRole('button', { name: '重启' }));
+  await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(true));
+  fireEvent.click(within(dialog).getByRole('link', { name: '详情' }));
+  expect(navigate).toHaveBeenCalledWith('/instances/inst-1');
+
+  // When host.live_stale is true, VRAM shows unavailable instead of fake 0.0 GiB, process list shows stale notice, and quick actions are disabled.
+  hostState = {
+    ...hostState,
+    live_stale: true,
+    GPUs: hostState.GPUs!.map(g => ({ ...g, UsedVRAMBytes: 0, Processes: null })),
+  };
+  fireEvent.click(within(dialog).getByRole('button', { name: '刷新实时状态' }));
+  await within(dialog).findByText(/实时进程快照已过期，已禁用快捷实例操作/);
+  expect(within(dialog).getByText('实时进程快照已过期，暂不可用')).toBeTruthy();
+  expect(within(dialog).queryByText('当前无显存占用进程')).toBeNull();
+  expect(dialog.textContent).toContain('暂不可用 / 12.0 GiB');
+  expect(dialog.textContent).not.toContain('0.0 GiB');
+  expect(card0.textContent).toContain('暂不可用 / 12.0 GiB');
+  expect(card0.textContent).not.toContain('0.0 GiB');
+  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(true);
+  expect(within(dialog).getByRole('button', { name: '重启' }).hasAttribute('disabled')).toBe(true);
+});
+
+it('opens topbar identity capsule dialog with session scope, expiry, theme switcher, and logout', async () => {
+  await login('local-token');
+  render(<App />);
+  const identityBtn = await screen.findByRole('button', { name: '本机' });
+  fireEvent.click(identityBtn);
+  const dialog = await screen.findByRole('dialog', { name: '当前会话' });
+  expect(dialog.textContent).toContain('会话身份');
+  expect(dialog.textContent).toContain('会话到期时间');
+  expect(within(dialog).getByLabelText('当前会话 主题')).toBeTruthy();
+  fireEvent.click(within(dialog).getByRole('button', { name: '退出登录' }));
+  await screen.findByText('登录管理界面');
+});
+
+it('supports four-framework downloads, missing uv blocking, custom HTTPS index risk confirmation, and hides empty recent downloads', async () => {
+  await login('local-token');
+  handlers['GET /api/frameworks/providers'] = () => ({
+    providers: defaultProviders.map(p => p.id === 'sglang'
+      ? { ...p, uv_available: false, unavailable_reason: 'PATH 中未找到 uv' }
+      : p),
+  });
+  handlers['GET /api/frameworks/releases'] = ({ path }) => {
+    void path;
+    return {
+      framework: 'ktransformers',
+      cached: false,
+      fetched_at: 1800000000000,
+      index_presets: [
+        { id: 'official', name: '官方 PyPI', url: 'https://pypi.org/simple' },
+        { id: 'tuna', name: '清华 TUNA 镜像', url: 'https://pypi.tuna.tsinghua.edu.cn/simple' },
+      ],
+      releases: [
+        {
+          tag: '0.8.0',
+          name: '0.8.0',
+          prerelease: false,
+          published_at: '',
+          html_url: '',
+          assets: [],
+          installable: false,
+          unavailable_reason: '当前本机 CUDA 12.8 不兼容仅支持 CUDA 13 的预编译包',
+          components: { 'sglang-kt': '0.8.0', 'kt-kernel': '0.8.0' },
+        },
+        {
+          tag: '0.7.2',
+          name: '0.7.2',
+          prerelease: false,
+          published_at: '',
+          html_url: '',
+          assets: [],
+          installable: true,
+          recommended: true,
+          components: { 'sglang-kt': '0.7.2', 'kt-kernel': '0.7.2' },
+          wheel_summary: '匹配 cp312 + CUDA 12.8',
+        },
+      ],
+    };
+  };
+  handlers['POST /api/frameworks/downloads'] = () => ({
+    ...download,
+    id: 'kt-job-1',
+    framework: 'ktransformers',
+    tag: '0.7.2',
+    asset_id: 0,
+    asset_name: '',
+    companion_asset_name: '',
+    total_bytes: 0,
+    downloaded_bytes: 0,
+    state: 'installing',
+    stage_detail: '正在使用 uv 安装 sglang-kt 与 kt-kernel',
+    source_summary: '自定义索引 https://mirror.example/simple',
+    cleanup_pending: true,
+  });
+
+  render(<FrameworksPage />);
+  await screen.findByText('llama.cpp b12977');
+
+  // Empty recent downloads section is hidden when jobs is empty and no pollError.
+  expect(screen.queryByText('进行中与近期下载任务')).toBeNull();
+
+  // Static decorative subtitle & scanHint are removed inline; scanHint lives inside HelpTip.
+  expect(screen.queryByText(/查看已登记的框架版本及支持的参数/)).toBeNull();
+  expect(screen.queryByText(/扫描不会运行程序/)).toBeNull();
+  const scanHelp = screen.getByRole('button', { name: '静态扫描说明' });
+  fireEvent.click(scanHelp);
+  expect(screen.getByRole('dialog', { name: '静态扫描说明' }).textContent).toContain('扫描不会运行程序');
+  fireEvent.click(scanHelp);
+
+  // Switch download framework to SGLang (uv_available: false) -> shows uv guide without mentioning pip and disables install submit.
+  const dlFrameworkSelect = screen.getByLabelText('推理框架') as HTMLSelectElement;
+  fireEvent.change(dlFrameworkSelect, { target: { value: 'sglang' } });
+  const dlSection = screen.getByRole('region', { name: '下载或安装框架版本' });
+  expect(dlSection.textContent).toContain('仅版本管理，暂不支持托管生产实例');
+  expect(dlSection.textContent).toContain('本机未检测到可用 uv');
+  expect(dlSection.textContent).not.toMatch(/\bpip\b/i);
+  fireEvent.click(within(dlSection).getByRole('button', { name: '拉取可用版本' }));
+  await within(dlSection).findByText(/匹配 cp312/);
+  expect(within(dlSection).getByRole('button', { name: '安装并探测登记' }).hasAttribute('disabled')).toBe(true);
+
+  // Switch to KTransformers (uv_available: true) and fetch releases.
+  fireEvent.change(dlFrameworkSelect, { target: { value: 'ktransformers' } });
+  fireEvent.click(within(dlSection).getByRole('button', { name: '拉取可用版本' }));
+  await within(dlSection).findByText(/sglang-kt 0\.7\.2/);
+  expect(dlSection.textContent).toContain('匹配 cp312 + CUDA 12.8');
+
+  // Selecting incompatible release 0.8.0 shows reason and disables submit.
+  fireEvent.change(within(dlSection).getByLabelText(/可用版本/), { target: { value: '0.8.0' } });
+  expect(dlSection.textContent).toContain('CUDA 12.8 不兼容');
+  expect(within(dlSection).getByRole('button', { name: '安装并探测登记' }).hasAttribute('disabled')).toBe(true);
+
+  // Switch back to 0.7.2 and select custom HTTPS index -> persistent risk warning + checkbox required.
+  fireEvent.change(within(dlSection).getByLabelText(/可用版本/), { target: { value: '0.7.2' } });
+  fireEvent.change(within(dlSection).getByLabelText('包索引来源'), { target: { value: 'custom' } });
+  expect(dlSection.textContent).toContain('自定义 HTTPS 索引的软件包完整性与可信度需由操作者自行确认');
+  const installBtn = within(dlSection).getByRole('button', { name: '安装并探测登记' });
+  expect(installBtn.hasAttribute('disabled')).toBe(true);
+  fireEvent.input(within(dlSection).getByLabelText('自定义 HTTPS 索引地址'), { target: { value: 'https://mirror.example/simple' } });
+  expect(installBtn.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(within(dlSection).getByLabelText('我已了解并确认自定义包源风险'));
+  expect(installBtn.hasAttribute('disabled')).toBe(false);
+
+  fireEvent.click(installBtn);
+  await within(dlSection).findByText('安装依赖中');
+  expect(dlSection.textContent).toContain('残留目录清理待重试');
+  expect(dlSection.textContent).toContain('自定义索引 https://mirror.example/simple');
+  expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks/downloads')?.body).toEqual({
+    framework: 'ktransformers',
+    version: '0.7.2',
+    index_preset: 'custom',
+    custom_index_url: 'https://mirror.example/simple',
+    confirm_custom_index: true,
+  });
+
+  // Manual registration switches to install_root for Python frameworks.
+  const regForm = screen.getByRole('form', { name: '登记框架版本' });
+  fireEvent.change(within(regForm).getByLabelText('登记框架版本 推理框架'), { target: { value: 'vllm' } });
+  expect(regForm.textContent).toContain('仅版本管理，暂不支持托管生产实例');
+  handlers['POST /api/frameworks'] = ({ body }) => ({
+    ...sampleFramework,
+    id: 'fw-vllm-1',
+    framework: 'vllm',
+    version: '0.8.2',
+    install_kind: 'venv',
+    install_root: (body as { install_root: string }).install_root,
+    binary_path: '/opt/vllm-venv/bin/vllm',
+    components: { vllm: '0.8.2' },
+    known_count: 142,
+  });
+  fireEvent.input(within(regForm).getByLabelText('虚拟环境路径'), { target: { value: '/opt/vllm-venv' } });
+  fireEvent.click(within(regForm).getByRole('button', { name: '登记框架版本' }));
+  await screen.findByText('框架版本已登记：vllm 0.8.2');
+  expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks')?.body).toEqual({
+    framework: 'vllm',
+    install_root: '/opt/vllm-venv',
+  });
+});
+
+it('merges scanned registration locally when post-register list reload fails, reconciles completed repairs without local clock, and previews param counts', async () => {
+  await login('local-token');
+  // 1. Parameter count badge quick-peek using known_count + jump to full table.
+  const fwWithCount: FrameworkVersion = {
+    ...sampleFramework,
+    known_count: 88,
+    probe_status: 'failed',
+    updated_at: 1000,
+  };
+  let listCalls = 0;
+  handlers['GET /api/frameworks'] = () => {
+    listCalls++;
+    if (listCalls === 1) return { frameworks: [fwWithCount] };
+    if (listCalls === 2) return { frameworks: [{ ...fwWithCount, probe_status: 'ready', updated_at: 2000 }] };
+    throw new TypeError('Reload list failed');
+  };
+  // Server finished_at=2000 is far behind browser Date.now(), yet same-ID repair with state='completed' must reconcile!
+  handlers['GET /api/frameworks/downloads'] = () => ({
+    jobs: [{ ...download, id: 'repair-1', state: 'completed', framework_version_id: 'fw-1', finished_at: 2000 }],
+  });
+  handlers['GET /api/frameworks/discover'] = () => ({
+    truncated: false,
+    candidates: [
+      { framework: 'llama.cpp', install_kind: 'binary', binary_path: '/opt/new/llama-server', real_path: '/opt/new/llama-server',
+        sources: ['path'], lib_paths: null, registered: false, registered_id: '', registered_version: '', running_pids: null },
+    ],
+  });
+  handlers['POST /api/frameworks'] = () => ({
+    ...sampleFramework,
+    id: 'fw-scan-new',
+    version: 'b13302',
+    binary_path: '/opt/new/llama-server',
+    real_path: '/opt/new/llama-server',
+  });
+
+  render(<FrameworksPage />);
+  // Clock-independent reconciliation refreshes list once -> probe status becomes ready!
+  await screen.findByText('就绪');
+  expect(listCalls).toBe(2);
+
+  // Parameter count badge displays known_count (88) and opens HoverSurface quick-peek dialog.
+  const countBtn = screen.getByRole('button', { name: '88 项参数' });
+  fireEvent.click(countBtn);
+  const peekDialog = await screen.findByRole('dialog', { name: 'llama.cpp b12977 已知参数速览' });
+  expect(peekDialog.textContent).toContain('--ctx-size');
+  expect(peekDialog.textContent).toContain('上下文长度');
+  fireEvent.click(countBtn);
+
+  // Unknown flags count badge also opens quick-peek dialog and jumps to full param table.
+  const unknownBtn = screen.getByRole('button', { name: '1 项未知' });
+  fireEvent.click(unknownBtn);
+  const unknownDialog = await screen.findByRole('dialog', { name: 'llama.cpp b12977 未知参数速览' });
+  expect(unknownDialog.textContent).toContain('--experimental-foo');
+  fireEvent.click(within(unknownDialog).getByRole('button', { name: '查看完整参数表' }));
+  expect(screen.getByRole('searchbox')).toBeTruthy();
+
+  // When download jobs endpoint fails even with empty list, recent downloads section stays visible with error + refresh button.
+  handlers['GET /api/frameworks/downloads'] = () => { throw new TypeError('Downloads unavailable'); };
+  const dlRefresh = screen.getByRole('button', { name: '刷新任务' });
+  fireEvent.click(dlRefresh);
+  await screen.findByText(/Downloads unavailable/);
+  expect(screen.getByText('进行中与近期下载任务')).toBeTruthy();
+
+  // Scan and register candidate -> POST succeeds, subsequent GET /api/frameworks fails -> candidate still shows 已登记 b13302 + error banner!
+  const discoverSection = screen.getByRole('region', { name: '本机已有框架' });
+  fireEvent.click(within(discoverSection).getByRole('button', { name: '扫描本机已有框架' }));
+  await within(discoverSection).findByText('/opt/new/llama-server');
+  fireEvent.click(within(discoverSection).getByRole('button', { name: '一键登记' }));
+  await within(discoverSection).findByText('已登记 b13302');
+  expect(screen.getByText('llama.cpp b13302')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: '已登记的框架版本' })).getByRole('alert').textContent).toContain('Reload list failed');
+});
+
+it('polls host every 4s while visible, pauses when hidden, marks GPU controls stale after 6s without fresh data, and keeps saved note if follow-up host fetch fails', async () => {
+  await login('local-token');
+  let visibilityState: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibilityState,
+  });
+
+  const gpu0 = {
+    ...nvidiaHost.GPUs![0],
+    TotalVRAMBytes: 24 * GiB,
+    UsedVRAMBytes: 8 * GiB,
+    StableID: 'GPU-uuid-0',
+    StableIDSource: 'uuid',
+    note: '旧备注',
+    monitored: true,
+    process_filter: 'all' as const,
+    managed_instances: [{ id: 'inst-1', name: 'chatbot', state: 'running' }],
+  };
+  let hostFail = false;
+  let hostCalls = 0;
+  handlers['GET /api/host'] = () => {
+    hostCalls++;
+    if (hostFail) throw new TypeError('host poll timeout');
+    return { ...nvidiaHost, GPUs: [gpu0], live_stale: false, prefs_revision: 3 };
+  };
+  handlers['PUT /api/settings/gpus'] = ({ body }) => {
+    const req = body as { stable_id: string; note?: string; monitored?: boolean; process_filter?: 'all' | 'compute_managed' | 'hide_graphics' };
+    return {
+      // Even when revision matches current host prefs_revision, updated note must be merged locally.
+      revision: 3,
+      changed_at: 1800000009000,
+      items: {
+        [req.stable_id]: {
+          note: req.note ?? gpu0.note,
+          monitored: req.monitored ?? true,
+          process_filter: req.process_filter ?? 'all',
+        },
+      },
+    };
+  };
+
+  vi.useFakeTimers();
+  const { unmount } = render(<SettingsPage />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const card0 = screen.getByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
+  expect(hostCalls).toBe(1);
+
+  fireEvent.click(card0);
+  const dialog = screen.getByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
+  expect(within(dialog).getByText('8.0 GiB / 24.0 GiB')).toBeTruthy();
+  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+
+  // 4s visible poll runs silently and keeps controls fresh.
+  await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+  expect(hostCalls).toBe(2);
+  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+
+  // Hiding the tab stops background polling.
+  visibilityState = 'hidden';
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+  expect(hostCalls).toBe(2);
+
+  // Returning to visible resumes polling and refreshes immediately.
+  visibilityState = 'visible';
+  await act(async () => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(hostCalls).toBe(3);
+  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+
+  // Subsequent host polls fail -> static CPU info stays visible, and after 6s without a fresh snapshot GPU live controls expire.
+  hostFail = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(screen.getByText('Intel Core i9-13900H')).toBeTruthy();
+  expect(within(dialog).getByText(/实时进程快照已过期，已禁用快捷实例操作/)).toBeTruthy();
+  expect(within(dialog).getByText('实时进程快照已过期，暂不可用')).toBeTruthy();
+  expect(within(dialog).queryByText('当前无显存占用进程')).toBeNull();
+  expect(dialog.textContent).toContain('暂不可用 / 24.0 GiB');
+  expect(dialog.textContent).not.toContain('0.0 GiB');
+  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(true);
+  expect(within(dialog).getByRole('button', { name: '重启' }).hasAttribute('disabled')).toBe(true);
+
+  // Saving a note while follow-up GET /api/host fails still retains the new note without reverting to the old note.
+  const noteInput = within(dialog).getByLabelText('显卡备注') as HTMLInputElement;
+  fireEvent.input(noteInput, { target: { value: '主推理卡' } });
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存备注' }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(card0.textContent).toContain('主推理卡');
+  expect(noteInput.value).toBe('主推理卡');
+
+  unmount();
+  delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+});
+
+it('lets keyboard users Tab from first GPU card directly into its note input in dual-GPU settings without closing', async () => {
+  await login('local-token');
+  // Compile-time check for FrameworkVersion.removed_env_vars map contract.
+  const fwWithRemovedEnv: FrameworkVersion = { ...sampleFramework, removed_env_vars: { LD_PRELOAD: '/tmp/hook.so' } };
+  expect(fwWithRemovedEnv.removed_env_vars?.LD_PRELOAD).toBe('/tmp/hook.so');
+
+  const gpu0 = {
+    ...nvidiaHost.GPUs![0],
+    StableID: 'GPU-uuid-0',
+    StableIDSource: 'uuid',
+    note: '卡0',
+    monitored: true,
+    process_filter: 'all' as const,
+  };
+  const gpu1 = {
+    ...nvidiaHost.GPUs![0],
+    Index: 1,
+    Name: 'RTX 4090 Secondary',
+    StableID: 'GPU-uuid-1',
+    StableIDSource: 'uuid',
+    note: '卡1',
+    monitored: true,
+    process_filter: 'all' as const,
+  };
+  handlers['GET /api/host'] = () => ({ ...nvidiaHost, GPUs: [gpu0, gpu1], live_stale: false, prefs_revision: 1 });
+
+  render(<SettingsPage />);
+  const card0 = await screen.findByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
+  const card1 = screen.getByRole('button', { name: 'RTX 4090 Secondary 设置与进程' });
+
+  card0.focus();
+  fireEvent.focus(card0);
+  const dialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
+
+  // Pressing Tab on card 0 moves focus inside GPU 0 dialog instead of jumping to card 1.
+  fireEvent.keyDown(card0, { key: 'Tab' });
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  expect(document.activeElement).not.toBe(card1);
+
+  // Focusing the note input inside GPU 0 dialog keeps the dialog open and editable.
+  const noteInput = within(dialog).getByLabelText('显卡备注') as HTMLInputElement;
+  noteInput.focus();
+  fireEvent.focus(noteInput);
+  expect(document.activeElement).toBe(noteInput);
+  expect(screen.getByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' })).toBe(dialog);
 });

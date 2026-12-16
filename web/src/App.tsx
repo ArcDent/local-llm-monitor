@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from './api/client';
+import type { SessionInfo } from './api/types';
 import { session, sessionReady } from './auth/session';
+import { HoverSurface, useHoverPopover } from './components/HoverSurface';
 import { viewTransition } from './components/motion';
 import { useSlidingGlider } from './components/useSlidingGlider';
 import { t, type MessageKey } from './i18n';
@@ -38,6 +40,12 @@ function matchInstanceId(pathname: string): string | null {
 
 function navIndex(path: string) {
   return matchInstanceId(path) ? null : Math.max(0, navItems.findIndex(item => item.path === path));
+}
+
+function formatExpiry(expiresAt: number): string {
+  if (!expiresAt) return t('unavailable');
+  const ms = expiresAt < 1e12 ? expiresAt * 1000 : expiresAt;
+  return new Date(ms).toLocaleString();
 }
 
 function LoginScreen() {
@@ -124,6 +132,69 @@ function Navigation({ active, navigate }: { active: string | null; navigate: (pa
   </nav>;
 }
 
+function IdentityBadge({
+  currentSession,
+  logoutBusy,
+  onLogout,
+}: {
+  currentSession: SessionInfo;
+  logoutBusy: boolean;
+  onLogout: () => void;
+}) {
+  const pop = useHoverPopover<'identity'>({ mode: 'dialog' });
+  const isLocal = currentSession.scope === 'local';
+  const scopeLabel = isLocal ? t('scopeLocal') : t('scopeRemote');
+
+  return <>
+    <button
+      type="button"
+      class={`badge badge-trigger ${isLocal ? 'good' : 'warning'}`}
+      {...pop.getTriggerProps('identity')}
+    >
+      {scopeLabel}
+    </button>
+    <HoverSurface
+      controller={pop}
+      mode="dialog"
+      label={t('sessionIdentityTitle')}
+      placement="bottom-end"
+      className="identity-panel"
+      freezeSampling={false}
+    >
+      <div class="stack-sm">
+        <dl class="identity-meta">
+          <dt>{t('sessionScopeLabel')}</dt>
+          <dd><span class={`badge ${isLocal ? 'good' : 'warning'}`}>{scopeLabel}</span></dd>
+          <dt>{t('sessionExpiresAt')}</dt>
+          <dd class="mono">{formatExpiry(currentSession.expires_at)}</dd>
+        </dl>
+        <div class="row">
+          <select
+            class="theme"
+            aria-label={`${t('sessionIdentityTitle')} ${t('theme')}`}
+            value={theme.value}
+            onChange={e => setTheme(e.currentTarget.value as Theme)}
+          >
+            {themes.map(key => <option key={key} value={key}>{t(key)}</option>)}
+          </select>
+          <div class="spacer" />
+          <button
+            type="button"
+            class="btn sm"
+            disabled={logoutBusy}
+            onClick={() => {
+              pop.close({ restoreFocus: false });
+              onLogout();
+            }}
+          >
+            {t('logout')}
+          </button>
+        </div>
+      </div>
+    </HoverSurface>
+  </>;
+}
+
 export function App() {
   const [ready, setReady] = useState(settled || session.value !== null);
   const [{ path, transition }, setRoute] = useState({ path: window.location.pathname || '/', transition: 'fade' });
@@ -190,7 +261,7 @@ export function App() {
   } else if (path === '/frameworks') {
     page = <FrameworksPage />;
   } else if (path === '/settings') {
-    page = <SettingsPage />;
+    page = <SettingsPage onNavigate={navigate} />;
   } else {
     page = <DashboardPage onNavigate={navigate} />;
   }
@@ -213,9 +284,11 @@ export function App() {
         <div class="spacer" />
 
         <div class="app-nav-right">
-          <span class={`badge ${currentSession.scope === 'local' ? 'good' : 'warning'}`}>
-            {currentSession.scope === 'local' ? t('scopeLocal') : t('scopeRemote')}
-          </span>
+          <IdentityBadge
+            currentSession={currentSession}
+            logoutBusy={logoutBusy}
+            onLogout={() => void handleLogout()}
+          />
           <select
             class="theme"
             aria-label={t('theme')}

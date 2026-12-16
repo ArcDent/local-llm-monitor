@@ -1,10 +1,53 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
-import type { DiscoveredFramework, FrameworkDir, FrameworkVersion, RefreshDiff } from '../../api/types';
-import { useParamFilter } from '../../components/useParamFilter';
+import type {
+  DiscoveredFramework,
+  FrameworkDir,
+  FrameworkID,
+  FrameworkProvider,
+  FrameworkVersion,
+  RefreshDiff,
+} from '../../api/types';
+import { HelpTip } from '../../components/HelpTip';
+import { HoverSurface, useHoverPopover } from '../../components/HoverSurface';
+import { describeParam, useParamFilter } from '../../components/useParamFilter';
 import { FrameworkDownloads } from './FrameworkDownloads';
 import { t } from '../../i18n';
+
+const FALLBACK_PROVIDERS: FrameworkProvider[] = [
+  {
+    id: 'llama.cpp',
+    name: 'llama.cpp',
+    install_kind: 'binary',
+    supports_instances: true,
+    uv_available: false,
+    uv_path: '',
+    python_available: false,
+    python_version: '',
+    unavailable_reason: '',
+  },
+];
+
+const FRAMEWORK_NAMES: Record<string, string> = {
+  'llama.cpp': 'llama.cpp',
+  sglang: 'SGLang',
+  ktransformers: 'KTransformers',
+  vllm: 'vLLM',
+};
+
+function frameworkDisplayName(id: string | undefined, providers: FrameworkProvider[]): string {
+  if (!id) return 'llama.cpp';
+  return providers.find(p => p.id === id)?.name ?? FRAMEWORK_NAMES[id] ?? id;
+}
+
+function formatComponents(components?: Record<string, string>): string {
+  if (!components) return '';
+  return Object.entries(components)
+    .filter(([, v]) => Boolean(v))
+    .map(([k, v]) => `${k} ${v}`)
+    .join(', ');
+}
 
 function parsePathList(raw: string): string[] {
   return raw
@@ -35,6 +78,86 @@ function ParamTable({ framework }: { framework: FrameworkVersion }) {
       </tr>)}</tbody>
     </table></div>}
     {toggles}
+  </div>;
+}
+
+function ParamPeekContent({
+  fw,
+  kind,
+  onOpenFull,
+}: {
+  fw: FrameworkVersion;
+  kind: 'known' | 'unknown';
+  onOpenFull: () => void;
+}) {
+  if (kind === 'known') {
+    const byCanonical = new Map<string, { flag: string; common: boolean; description: string }>();
+    for (const [flag, def] of Object.entries(fw.capabilities ?? {})) {
+      const key = def.canonical || flag;
+      const existing = byCanonical.get(key);
+      if (!existing || flag === def.canonical) {
+        byCanonical.set(key, {
+          flag: def.canonical || flag,
+          common: Boolean(def.common),
+          description: describeParam(flag, def) || t('unknownParamDesc'),
+        });
+      }
+    }
+    const sorted = [...byCanonical.values()].sort((a, b) => {
+      if (a.common !== b.common) return a.common ? -1 : 1;
+      return a.flag.localeCompare(b.flag);
+    });
+    const totalCount = fw.known_count ?? sorted.length;
+    const preview = sorted.slice(0, 8);
+    const remaining = Math.max(0, totalCount - preview.length);
+    return <div class="stack-sm">
+      <div class="row">
+        <strong>{fw.framework} {fw.version}</strong>
+        <span class="badge">{t('supportedParamCount', { count: totalCount })}</span>
+      </div>
+      {preview.length > 0 ? (
+        <ul class="param-peek-list">
+          {preview.map(item => <li key={item.flag}>
+            <code class="mono">{item.flag}</code>
+            <span class="muted">{item.description}</span>
+          </li>)}
+        </ul>
+      ) : (
+        <span class="muted">{t('none')}</span>
+      )}
+      {remaining > 0 && <span class="muted">{t('moreParamsCount', { count: remaining })}</span>}
+      <div class="row">
+        <button type="button" class="btn sm primary" onClick={onOpenFull}>{t('openFullParamTable')}</button>
+      </div>
+    </div>;
+  }
+
+  const unknowns = fw.unknown_flags ?? [];
+  const preview = unknowns.slice(0, 8);
+  const remaining = Math.max(0, unknowns.length - preview.length);
+  return <div class="stack-sm">
+    <div class="row">
+      <strong>{fw.framework} {fw.version}</strong>
+      <span class="badge warning">{t('unknownFlagCount', { count: unknowns.length })}</span>
+    </div>
+    {preview.length > 0 ? (
+      <ul class="param-peek-list">
+        {preview.map(item => <li key={item.flag}>
+          <code class="mono">{item.flag}</code>
+          <span class="muted">
+            {item.description === '工具不了解此参数的含义，禁止远程修改'
+              ? t('legacyParamDesc')
+              : (item.description || t('unknownParamDesc'))}
+          </span>
+        </li>)}
+      </ul>
+    ) : (
+      <span class="muted">{t('none')}</span>
+    )}
+    {remaining > 0 && <span class="muted">{t('moreParamsCount', { count: remaining })}</span>}
+    <div class="row">
+      <button type="button" class="btn sm primary" onClick={onOpenFull}>{t('openFullParamTable')}</button>
+    </div>
   </div>;
 }
 
@@ -89,18 +212,44 @@ function FrameworkDirectory() {
 const sources = { framework_dir: 'frameworkDir', path: 'sourcePath', common_dir: 'commonDir', running: 'runningProcess' } as const;
 
 type OnRegistered = () => Promise<void>;
-function CandidateRow({ item, registered, onRegistered }: {
-  item: DiscoveredFramework; registered?: Pick<FrameworkVersion, 'id' | 'version'>; onRegistered: OnRegistered;
+
+function CandidateRow({
+  item,
+  providers,
+  registered,
+  onCreated,
+  onRegistered,
+}: {
+  item: DiscoveredFramework;
+  providers: FrameworkProvider[];
+  registered?: Pick<FrameworkVersion, 'id' | 'version'>;
+  onCreated: (created: FrameworkVersion) => void;
+  onRegistered: OnRegistered;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [libs, setLibs] = useState((item.lib_paths ?? []).join('\n'));
+  const fwId = item.framework || 'llama.cpp';
+  const isVenv = item.install_kind === 'venv';
+  const displayPath = isVenv ? (item.install_root || item.binary_path) : item.binary_path;
+  const componentsText = formatComponents(item.components);
+
   async function register() {
     setBusy(true);
     try {
-      const paths = error ? parsePathList(libs) : item.lib_paths ?? [];
-      await api.registerFramework(item.binary_path, paths);
+      let created: FrameworkVersion;
+      if (isVenv) {
+        created = await api.registerFramework({
+          framework: fwId,
+          install_root: item.install_root || item.binary_path,
+        });
+      } else {
+        const paths = error ? parsePathList(libs) : item.lib_paths ?? [];
+        created = await api.registerFramework(item.binary_path, paths);
+      }
       setError('');
+      // Merge the newly registered version locally before refreshing the list so a refresh failure never hides it.
+      onCreated(created);
       await onRegistered();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t('requestFailed'));
@@ -108,38 +257,59 @@ function CandidateRow({ item, registered, onRegistered }: {
       setBusy(false);
     }
   }
+
   return <>
     <tr>
-      <td class="mono" title={item.real_path}>{item.binary_path}</td>
+      <td>
+        <div class="row">
+          <strong>{frameworkDisplayName(fwId, providers)}</strong>
+          {item.version && <span class="badge mono">{item.version}</span>}
+        </div>
+      </td>
+      <td class="mono" title={item.real_path}>{displayPath}</td>
       <td><div class="row">{item.sources.map(source => <span class="badge" key={source}>{t(sources[source])}</span>)}</div></td>
-      <td class="mono">{item.lib_paths?.join(', ') || t('none')}</td>
+      <td class="mono">{isVenv ? (componentsText || t('none')) : (item.lib_paths?.join(', ') || t('none'))}</td>
       <td>{registered ? <span class="badge good">{t('registered')} {registered.version}</span> :
         error ? <span class="badge critical">{t('probeFailed')}</span> :
-        <button class="btn sm" disabled={busy} onClick={() => void register()}>{t(busy ? 'registering' : 'registerCandidate')}</button>}
+        <button type="button" class="btn sm" disabled={busy} onClick={() => void register()}>
+          {t(busy ? 'registering' : 'registerCandidate')}
+        </button>}
       </td>
     </tr>
-    {error && <tr><td colSpan={4}><div class="stack-sm">
+    {error && <tr><td colSpan={5}><div class="stack-sm">
       <div class="banner critical" role="alert">{error}</div>
-      <label class="field">{t('candidateLibPaths')}
+      {!isVenv && <label class="field">{t('candidateLibPaths')}
         <textarea class="textarea" disabled={busy} value={libs} onInput={e => setLibs(e.currentTarget.value)} />
-      </label>
-      <div><button class="btn primary" disabled={busy} onClick={() => void register()}>{t('retryRegister')}</button></div>
+      </label>}
+      <div><button type="button" class="btn primary" disabled={busy} onClick={() => void register()}>{t('retryRegister')}</button></div>
     </div></td></tr>}
   </>;
 }
 
-function DiscoverFrameworks({ frameworks, listReady, reload }: {
-  frameworks: FrameworkVersion[]; listReady: boolean; reload: OnRegistered;
+function DiscoverFrameworks({
+  providers,
+  frameworks,
+  listReady,
+  onCreated,
+  reload,
+}: {
+  providers: FrameworkProvider[];
+  frameworks: FrameworkVersion[];
+  listReady: boolean;
+  onCreated: (created: FrameworkVersion) => void;
+  reload: OnRegistered;
 }) {
+  const [filterFramework, setFilterFramework] = useState<string>('');
   const [result, setResult] = useState<Awaited<ReturnType<typeof api.discoverFrameworks>> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
   async function scan() {
     setBusy(true);
     setResult(null);
     setError('');
     try {
-      const discovered = await api.discoverFrameworks();
+      const discovered = await api.discoverFrameworks(filterFramework || undefined);
       await reload();
       setResult(discovered);
     } catch (err) {
@@ -148,23 +318,68 @@ function DiscoverFrameworks({ frameworks, listReady, reload }: {
       setBusy(false);
     }
   }
+
   return <section class="card stack-sm" aria-label={t('discoverTitle')}>
     <div class="section-head">
-      <h2>{t('discoverTitle')}</h2>
-      <button class="btn" disabled={busy} onClick={() => void scan()}>{t(busy ? 'scanning' : 'scanFrameworks')}</button>
+      <div class="row">
+        <h2>{t('discoverTitle')}</h2>
+        <HelpTip label={t('scanHelpLabel')} mode="dialog" title={t('discoverTitle')}>
+          {t('scanHint')}
+        </HelpTip>
+      </div>
+      <div class="row">
+        <select
+          class="select"
+          aria-label={t('discoverFrameworkFilter')}
+          style={{ width: 'auto' }}
+          disabled={busy}
+          value={filterFramework}
+          onChange={e => setFilterFramework(e.currentTarget.value)}
+        >
+          <option value="">{t('allFrameworks')}</option>
+          {providers.map(provider => (
+            <option key={provider.id} value={provider.id}>{provider.name}</option>
+          ))}
+        </select>
+        <button type="button" class="btn" disabled={busy} onClick={() => void scan()}>
+          {t(busy ? 'scanning' : 'scanFrameworks')}
+        </button>
+      </div>
     </div>
-    <span class="muted">{t('scanHint')}</span>
     {error && <div class="banner critical" role="alert">{error}</div>}
     {result?.truncated && <div class="banner warning" role="status">{t('scanPartial')}</div>}
-    {result && (!result.candidates.length ? <span class="muted">{t('noCandidates')}</span> : <div class="table-wrap">
+    {result && (!result.candidates.length ? <span class="muted">{t('noCandidatesAny')}</span> : <div class="table-wrap">
       <table class="tbl">
-        <thead><tr><th>{t('binaryPath')}</th><th>{t('candidateSource')}</th><th>{t('libPaths')}</th><th>{t('status')}</th></tr></thead>
+        <thead>
+          <tr>
+            <th>{t('frameworkSelectLabel')}</th>
+            <th>{t('installPathCol')}</th>
+            <th>{t('candidateSource')}</th>
+            <th>{t('libOrComponentsCol')}</th>
+            <th>{t('status')}</th>
+          </tr>
+        </thead>
         <tbody>{result.candidates.map(item => {
-          const paths = [item.binary_path, item.real_path];
-          const registered = frameworks.find(fw => fw.id === item.registered_id || paths.includes(fw.binary_path) ||
-            (fw.real_path && paths.includes(fw.real_path))) ?? (!listReady && item.registered
+          const itemFw = item.framework || 'llama.cpp';
+          const isVenv = item.install_kind === 'venv';
+          const paths = [item.binary_path, item.real_path, item.install_root].filter((p): p is string => Boolean(p));
+          const registered = frameworks.find(fw => {
+            if (item.registered_id && fw.id === item.registered_id) return true;
+            if (isVenv) {
+              return fw.framework === itemFw && Boolean(item.install_root) &&
+                (fw.install_root === item.install_root || (Boolean(fw.real_path) && fw.real_path === item.real_path));
+            }
+            return paths.includes(fw.binary_path) || Boolean(fw.real_path && paths.includes(fw.real_path));
+          }) ?? (!listReady && item.registered
             ? { id: item.registered_id, version: item.registered_version } : undefined);
-          return <CandidateRow key={`${item.real_path}:${registered?.id ?? ''}`} item={item} registered={registered} onRegistered={reload} />;
+          return <CandidateRow
+            key={`${itemFw}:${item.install_root || item.real_path}:${registered?.id ?? ''}`}
+            item={item}
+            providers={providers}
+            registered={registered}
+            onCreated={onCreated}
+            onRegistered={reload}
+          />;
         })}</tbody>
       </table>
     </div>)}
@@ -172,22 +387,39 @@ function DiscoverFrameworks({ frameworks, listReady, reload }: {
 }
 
 export function FrameworksPage() {
+  const [providers, setProviders] = useState<FrameworkProvider[]>(FALLBACK_PROVIDERS);
   const [frameworks, setFrameworks] = useState<FrameworkVersion[]>([]);
   const [loadState, setLoadState] = useState<'loading' | 'loaded' | 'error'>('loading');
-  const frameworkIds = useMemo(() => loadState === 'loading' ? null : new Set(frameworks.map(fw => fw.id)), [loadState, frameworks]);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
   const loadId = useRef(0);
   const [notice, setNotice] = useState('');
 
+  const [registerFrameworkId, setRegisterFrameworkId] = useState<FrameworkID>('llama.cpp');
   const [binaryPath, setBinaryPath] = useState('');
   const [libPathsText, setLibPathsText] = useState('');
+  const [installRoot, setInstallRoot] = useState('');
   const [registerBusy, setRegisterBusy] = useState(false);
   const [registerError, setRegisterError] = useState('');
 
   const [busyId, setBusyId] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [refreshDiff, setRefreshDiff] = useState<RefreshDiff | null>(null);
+
+  const paramPop = useHoverPopover<string>({ mode: 'dialog' });
+  const paramRowRefs = useRef(new Map<string, HTMLElement>());
+
+  const mergeCreatedFramework = useCallback((created: FrameworkVersion) => {
+    setFrameworks(prev => {
+      const idx = prev.findIndex(item => item.id === created.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = created;
+        return next;
+      }
+      return [created, ...prev];
+    });
+  }, []);
 
   const loadFrameworks = useCallback(async () => {
     const id = ++loadId.current;
@@ -207,24 +439,60 @@ export function FrameworksPage() {
 
   useEffect(() => {
     void loadFrameworks();
+    let active = true;
+    void api.frameworkProviders().then(res => {
+      if (active && res.providers?.length) setProviders(res.providers);
+    }).catch(() => {
+      // Fall back to default llama.cpp provider when providers endpoint is unavailable.
+    });
+    return () => { active = false; };
   }, [loadFrameworks]);
+
+  const registerProvider = providers.find(p => p.id === registerFrameworkId) ?? providers[0] ?? FALLBACK_PROVIDERS[0];
+  const registerIsVenv = registerProvider.install_kind === 'venv';
 
   async function handleRegister(e: Event) {
     e.preventDefault();
+    setRegisterError('');
+    setActionError('');
+    setNotice('');
+
+    if (registerIsVenv) {
+      const trimmedRoot = installRoot.trim();
+      if (!trimmedRoot) {
+        setRegisterError(t('registerInstallRootRequired'));
+        return;
+      }
+      setRegisterBusy(true);
+      try {
+        const created = await api.registerFramework({
+          framework: registerFrameworkId,
+          install_root: trimmedRoot,
+        });
+        setInstallRoot('');
+        setNotice(t('registerSuccess', { framework: created.framework, version: created.version }));
+        mergeCreatedFramework(created);
+        await loadFrameworks();
+      } catch (err) {
+        setRegisterError(err instanceof ApiError ? err.message : t('requestFailed'));
+      } finally {
+        setRegisterBusy(false);
+      }
+      return;
+    }
+
     const trimmed = binaryPath.trim();
     if (!trimmed) {
       setRegisterError(t('registerBinaryRequired'));
       return;
     }
     setRegisterBusy(true);
-    setRegisterError('');
-    setActionError('');
-    setNotice('');
     try {
       const created = await api.registerFramework(trimmed, parsePathList(libPathsText));
       setBinaryPath('');
       setLibPathsText('');
       setNotice(t('registerSuccess', { framework: created.framework, version: created.version }));
+      mergeCreatedFramework(created);
       await loadFrameworks();
     } catch (err) {
       setRegisterError(err instanceof ApiError ? err.message : t('requestFailed'));
@@ -266,12 +534,32 @@ export function FrameworksPage() {
     }
   }
 
+  function openFullParamTable(fwId: string) {
+    paramPop.close({ restoreFocus: false });
+    setExpandedId(fwId);
+    queueMicrotask(() => {
+      const rowEl = paramRowRefs.current.get(fwId);
+      if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+        rowEl.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  const peekSpec = (() => {
+    const key = paramPop.activeKey;
+    if (!key) return null;
+    const sep = key.indexOf(':');
+    if (sep <= 0) return null;
+    const kind = key.slice(0, sep) as 'known' | 'unknown';
+    const fwId = key.slice(sep + 1);
+    const fw = frameworks.find(item => item.id === fwId);
+    if (!fw) return null;
+    return { kind, fw };
+  })();
+
   return <main class="wrap stack" aria-label={t('frameworksTitle')}>
     <header class="page-head">
-      <div>
-        <h1>{t('frameworksTitle')}</h1>
-        <p>{t('frameworksSubtitle')}</p>
-      </div>
+      <h1>{t('frameworksTitle')}</h1>
       <div class="row">
         <button type="button" class="btn" onClick={() => void loadFrameworks()} disabled={loadState === 'loading'}>
           {t('refresh')}
@@ -323,15 +611,16 @@ export function FrameworksPage() {
       </div>
 
       {loadState === 'error' && <div class="banner critical row" role="alert">
-        {loadError}<button class="btn primary" onClick={() => void loadFrameworks()}>{t('retry')}</button>
+        {loadError}<button type="button" class="btn primary" onClick={() => void loadFrameworks()}>{t('retry')}</button>
       </div>}
-      {loadState === 'loaded' && (!frameworks.length ? <p class="muted">{t('noFrameworks')}</p> : <div class="table-wrap">
+      {loadState === 'loaded' && !frameworks.length && <p class="muted">{t('noFrameworks')}</p>}
+      {frameworks.length > 0 && <div class="table-wrap">
         <table class="tbl">
           <thead>
             <tr>
               <th>{t('frameworkVersionCol')}</th>
-              <th>{t('binaryPath')}</th>
-              <th>{t('libPaths')}</th>
+              <th>{t('installPathCol')}</th>
+              <th>{t('libOrComponentsCol')}</th>
               <th>{t('probeStatusCol')}</th>
               <th>{t('argsSectionTitle')}</th>
               <th />
@@ -339,17 +628,37 @@ export function FrameworksPage() {
           </thead>
           <tbody>
             {frameworks.map(fw => {
-              const count = Object.keys(fw.capabilities ?? {}).length;
+              const knownCount = fw.known_count ?? Object.keys(fw.capabilities ?? {}).length;
               const unknowns = fw.unknown_flags ?? [];
               const expanded = expandedId === fw.id;
               const isBusy = busyId === fw.id;
               const ready = fw.probe_status === 'ready';
+              const isVenv = fw.install_kind === 'venv';
+              const provider = providers.find(p => p.id === fw.framework);
+              const componentsText = formatComponents(fw.components);
+              const displayPath = isVenv ? (fw.install_root || fw.binary_path) : fw.binary_path;
 
               return <Fragment key={fw.id}>
                 <tr>
-                  <td><strong>{fw.framework} {fw.version}</strong></td>
-                  <td class="mono">{fw.binary_path}</td>
-                  <td class="mono">{fw.lib_paths?.length ? fw.lib_paths.join(', ') : t('none')}</td>
+                  <td>
+                    <div class="stack-sm">
+                      <div class="row">
+                        <strong>{fw.framework} {fw.version}</strong>
+                        {fw.install_kind && (
+                          <span class="badge">{t(isVenv ? 'installKindVenv' : 'installKindBinary')}</span>
+                        )}
+                      </div>
+                      {provider && !provider.supports_instances && (
+                        <span class="badge warning">{t('frameworkVersionOnlyNotice')}</span>
+                      )}
+                    </div>
+                  </td>
+                  <td class="mono">{displayPath}</td>
+                  <td class="mono">
+                    {isVenv || componentsText
+                      ? (componentsText || t('none'))
+                      : (fw.lib_paths?.length ? fw.lib_paths.join(', ') : t('none'))}
+                  </td>
                   <td>
                     <div class="stack-sm">
                       <span class={`badge ${ready ? 'good' : 'critical'}`}>
@@ -360,10 +669,20 @@ export function FrameworksPage() {
                   </td>
                   <td>
                     <div class="row">
-                      <span class="badge">{t('supportedParamCount', { count })}</span>
-                      {unknowns.length > 0 && <span class="badge warning">
+                      <button
+                        type="button"
+                        class="badge badge-trigger"
+                        {...paramPop.getTriggerProps(`known:${fw.id}`)}
+                      >
+                        {t('supportedParamCount', { count: knownCount })}
+                      </button>
+                      {unknowns.length > 0 && <button
+                        type="button"
+                        class="badge warning badge-trigger"
+                        {...paramPop.getTriggerProps(`unknown:${fw.id}`)}
+                      >
                         {t('unknownFlagCount', { count: unknowns.length })}
-                      </span>}
+                      </button>}
                     </div>
                   </td>
                   <td>
@@ -396,53 +715,122 @@ export function FrameworksPage() {
                   </td>
                 </tr>
 
-                {expanded && <tr>
+                {expanded && <tr ref={el => {
+                  if (el) paramRowRefs.current.set(fw.id, el);
+                  else paramRowRefs.current.delete(fw.id);
+                }}>
                   <td colSpan={6}><ParamTable framework={fw} /></td>
                 </tr>}
               </Fragment>;
             })}
           </tbody>
         </table>
-      </div>)}
+      </div>}
+
+      <HoverSurface
+        controller={paramPop}
+        mode="dialog"
+        placement="bottom-start"
+        className="param-peek-surface"
+        freezeSampling={false}
+        label={peekSpec
+          ? t(
+            peekSpec.kind === 'known' ? 'knownParamsPeekLabel' : 'unknownParamsPeekLabel',
+            { version: `${peekSpec.fw.framework} ${peekSpec.fw.version}` },
+          )
+          : t('argsSectionTitle')}
+      >
+        {() => (
+          peekSpec
+            ? <ParamPeekContent
+              fw={peekSpec.fw}
+              kind={peekSpec.kind}
+              onOpenFull={() => openFullParamTable(peekSpec.fw.id)}
+            />
+            : null
+        )}
+      </HoverSurface>
     </section>
 
-    <DiscoverFrameworks frameworks={frameworks} listReady={loadState === 'loaded'} reload={loadFrameworks} />
+    <DiscoverFrameworks
+      providers={providers}
+      frameworks={frameworks}
+      listReady={loadState === 'loaded'}
+      onCreated={mergeCreatedFramework}
+      reload={loadFrameworks}
+    />
     <div class="grid c2">
       <FrameworkDirectory />
       <form class="card stack-sm" onSubmit={e => void handleRegister(e)} aria-label={t('registerFrameworkTitle')}>
         <div class="section-head">
-          <h2>{t('registerFrameworkTitle')}</h2>
+          <div class="row">
+            <h2>{t('registerFrameworkTitle')}</h2>
+            {!registerProvider.supports_instances && (
+              <span class="badge warning">{t('frameworkVersionOnlyNotice')}</span>
+            )}
+          </div>
+          <select
+            id="fw-register-framework"
+            aria-label={`${t('registerFrameworkTitle')} ${t('frameworkSelectLabel')}`}
+            class="select"
+            style={{ width: 'auto' }}
+            disabled={registerBusy}
+            value={registerFrameworkId}
+            onChange={e => {
+              setRegisterFrameworkId(e.currentTarget.value as FrameworkID);
+              setRegisterError('');
+            }}
+          >
+            {providers.map(provider => (
+              <option key={provider.id} value={provider.id}>{provider.name}</option>
+            ))}
+          </select>
         </div>
 
-        <div class="grid c2">
+        {registerIsVenv ? (
           <div class="field">
-            <label for="fw-binary-path">{t('registerBinaryLabel')}</label>
+            <label for="fw-install-root">{t('registerInstallRootLabel')}</label>
             <input
-              id="fw-binary-path"
+              id="fw-install-root"
               class="input mono"
               type="text"
-              value={binaryPath}
-              placeholder={t('registerBinaryPlaceholder')}
+              value={installRoot}
+              placeholder={t('registerInstallRootPlaceholder')}
               disabled={registerBusy}
-              onInput={e => setBinaryPath(e.currentTarget.value)}
+              onInput={e => setInstallRoot(e.currentTarget.value)}
             />
           </div>
-          <div class="field">
-            <label for="fw-lib-paths">{t('registerLibPathsLabel')}</label>
-            <textarea
-              id="fw-lib-paths"
-              class="textarea"
-              value={libPathsText}
-              placeholder={t('registerLibPathsPlaceholder')}
-              disabled={registerBusy}
-              onInput={e => setLibPathsText(e.currentTarget.value)}
-            />
+        ) : (
+          <div class="grid c2">
+            <div class="field">
+              <label for="fw-binary-path">{t('registerBinaryLabel')}</label>
+              <input
+                id="fw-binary-path"
+                class="input mono"
+                type="text"
+                value={binaryPath}
+                placeholder={t('registerBinaryPlaceholder')}
+                disabled={registerBusy}
+                onInput={e => setBinaryPath(e.currentTarget.value)}
+              />
+            </div>
+            <div class="field">
+              <label for="fw-lib-paths">{t('registerLibPathsLabel')}</label>
+              <textarea
+                id="fw-lib-paths"
+                class="textarea"
+                value={libPathsText}
+                placeholder={t('registerLibPathsPlaceholder')}
+                disabled={registerBusy}
+                onInput={e => setLibPathsText(e.currentTarget.value)}
+              />
+            </div>
           </div>
-        </div>
+        )}
 
         {registerError && <div class="banner critical stack-sm" role="alert">
           <pre class="log-pre">{registerError}</pre>
-          <div>{t('registerLibPathHint')}</div>
+          {!registerIsVenv && <div>{t('registerLibPathHint')}</div>}
         </div>}
 
         <div class="row">
@@ -452,6 +840,11 @@ export function FrameworksPage() {
         </div>
       </form>
     </div>
-    <FrameworkDownloads frameworkIds={frameworkIds} onRegistered={loadFrameworks} />
+    <FrameworkDownloads
+      providers={providers}
+      frameworks={frameworks}
+      listReady={loadState === 'loaded'}
+      onRegistered={loadFrameworks}
+    />
   </main>;
 }

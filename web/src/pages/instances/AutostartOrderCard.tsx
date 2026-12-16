@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { InstanceInfo } from '../../api/types';
+import { HelpTip } from '../../components/HelpTip';
 import { t } from '../../i18n';
 
 interface OrderRow {
@@ -33,6 +34,22 @@ function buildRows(instances: InstanceInfo[]): OrderRow[] {
     }));
 }
 
+function formatOrderError(err: unknown): string {
+  if (!(err instanceof ApiError)) return t('requestFailed');
+  if (err.status !== 409) return err.message;
+  let guidance = '';
+  if (err.code === 'revision_conflict') {
+    guidance = t('autostartOrderRevisionConflict');
+  } else if (err.code === 'conflict') {
+    guidance = t('autostartOrderBusyConflict');
+  } else if (err.code === 'manual_edit') {
+    guidance = t('autostartOrderManualEditConflict');
+  } else {
+    return t('autostartOrderConflict', { reason: err.message });
+  }
+  return err.message && err.message !== guidance ? `${guidance}\n${err.message}` : guidance;
+}
+
 export function AutostartOrderCard({ currentInstanceId, instances, onSaved }: Props) {
   const [rows, setRows] = useState<OrderRow[]>(() => buildRows(instances));
   const [saving, setSaving] = useState(false);
@@ -45,6 +62,7 @@ export function AutostartOrderCard({ currentInstanceId, instances, onSaved }: Pr
     if (prevInstances.current === instances) return;
     prevInstances.current = instances;
     setRows(buildRows(instances));
+    setError('');
   }, [instances]);
 
   function toggleAutostart(index: number, checked: boolean) {
@@ -79,8 +97,7 @@ export function AutostartOrderCard({ currentInstanceId, instances, onSaved }: Pr
       setMessage(t('autostartOrderSaved'));
       await onSaved();
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 409 ? t('autostartOrderConflict', { reason: err.message })
-        : err instanceof ApiError ? err.message : t('requestFailed'));
+      setError(formatOrderError(err));
     } finally {
       setSaving(false);
     }
@@ -90,12 +107,12 @@ export function AutostartOrderCard({ currentInstanceId, instances, onSaved }: Pr
     <div class="section-head">
       <div class="row">
         <h2>{t('autostartOrderTitle')}</h2>
+        <HelpTip label={t('autostartOrderHelpLabel')}>{t('autostartOrderHint')}</HelpTip>
       </div>
       <button type="button" class="btn primary sm" disabled={saving || !rows.length} onClick={() => void saveOrder()}>
         {saving ? t('saving') : t('saveAutostartOrder')}
       </button>
     </div>
-    <p class="muted">{t('autostartOrderHint')}</p>
     {error && <div class="banner critical" role="alert">{error}</div>}
     {message && <div class="banner good" role="status">{message}</div>}
 

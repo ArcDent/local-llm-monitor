@@ -10,8 +10,7 @@ interface Props {
   onCancel: () => void;
 }
 
-function ChecksTable({ rows, emptyText }: { rows: FieldCheck[]; emptyText: string }) {
-  if (!rows.length) return <p class="muted">{emptyText}</p>;
+function ChecksTable({ rows }: { rows: FieldCheck[] }) {
   return <div class="table-wrap">
     <table class="tbl">
       <thead>
@@ -109,23 +108,27 @@ export function ProposalPanel({ proposal, unitName, busy, onConfirm, onCancel }:
         </div>
         <div class="kv-item">
           <dt>{t('restoredArgs')}</dt>
-          <dd class="mono">{args.length ? args.map(a => (a.value ? `${a.flag} ${a.value}` : a.flag)).join(' ') : t('none')}</dd>
+          <dd class="mono">
+            {args.length
+              ? args.map(a => (a.values?.length ? `${a.flag} ${a.values.join(' ')}` : (a.value ? `${a.flag} ${a.value}` : a.flag))).join(' ')
+              : t('none')}
+          </dd>
         </div>
       </dl>
     </div>
 
-    <div class="grid c2">
-      <div class="stack-sm">
-        <h3>{t('externalFieldChecks')}</h3>
-        <p class="muted">{t('externalFieldChecksHint')}</p>
-        <ChecksTable rows={externalChecks} emptyText={t('noExternalChecks')} />
+    {(externalChecks.length > 0 || modelDiffs.length > 0) && (
+      <div class={externalChecks.length > 0 && modelDiffs.length > 0 ? 'grid c2' : 'stack-sm'}>
+        {externalChecks.length > 0 && <div class="stack-sm">
+          <h3>{t('externalFieldChecks')}</h3>
+          <ChecksTable rows={externalChecks} />
+        </div>}
+        {modelDiffs.length > 0 && <div class="stack-sm">
+          <h3>{t('modelArgDiffs')}</h3>
+          <ChecksTable rows={modelDiffs} />
+        </div>}
       </div>
-      <div class="stack-sm">
-        <h3>{t('modelArgDiffs')}</h3>
-        <p class="muted">{t('modelArgDiffsHint')}</p>
-        <ChecksTable rows={modelDiffs} emptyText={t('noModelArgDiffs')} />
-      </div>
-    </div>
+    )}
 
     {ignored.length > 0 && <div class="banner warning">
       <strong>{t('ignoredDirectives')}</strong>
