@@ -19,6 +19,19 @@ CREATE TABLE IF NOT EXISTS framework_versions (
  lib_paths_json TEXT, binary_digest TEXT, capabilities_json TEXT, unknown_flags_json TEXT,
  probe_status TEXT, probe_error TEXT, created_at INTEGER, updated_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS framework_version_meta (
+ version_id TEXT PRIMARY KEY REFERENCES framework_versions(id),
+ install_kind TEXT NOT NULL DEFAULT 'binary', install_root TEXT NOT NULL DEFAULT '',
+ digest_version INTEGER NOT NULL DEFAULT 1,
+ components_json TEXT NOT NULL DEFAULT '{}', source_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS framework_download_jobs (
+ id TEXT PRIMARY KEY, framework TEXT NOT NULL DEFAULT 'llama.cpp', tag TEXT NOT NULL DEFAULT '',
+ asset_id INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, stage_detail TEXT NOT NULL DEFAULT '',
+ target_dir TEXT NOT NULL DEFAULT '', repair_version_id TEXT NOT NULL DEFAULT '', stage_marker TEXT NOT NULL DEFAULT '',
+ cleanup_pending INTEGER NOT NULL DEFAULT 0, source_summary TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+ payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS instances ` + instanceColumns + `
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_name ON instances(name) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_unit ON instances(unit_name) WHERE deleted_at IS NULL;
@@ -67,6 +80,11 @@ CREATE TABLE IF NOT EXISTS requests (
  UNIQUE(instance_id, invocation_id, task_id, finished_ts)
 );
 CREATE INDEX IF NOT EXISTS requests_finished ON requests(finished_ts);
+CREATE TABLE IF NOT EXISTS instance_speed_1m (
+ instance_id TEXT NOT NULL REFERENCES instances(id), ts_min INTEGER NOT NULL,
+ last_finished_ts INTEGER NOT NULL, predicted_tokens INTEGER NOT NULL, eval_ms REAL NOT NULL,
+ PRIMARY KEY(instance_id, ts_min)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS latency_1m (
  instance_id TEXT NOT NULL REFERENCES instances(id), ts_min INTEGER NOT NULL,
  ttft_buckets_json TEXT, itl_buckets_json TEXT, ttft_no_queue INTEGER, count INTEGER,

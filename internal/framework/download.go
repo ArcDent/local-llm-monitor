@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -34,18 +33,25 @@ import (
 )
 
 type ReleaseList struct {
-	Cached    bool          `json:"cached"`
-	FetchedAt int64         `json:"fetched_at"`
-	Releases  []ReleaseInfo `json:"releases"`
+	Framework    string        `json:"framework"`
+	IndexPresets []IndexPreset `json:"index_presets,omitempty"`
+	Cached       bool          `json:"cached"`
+	FetchedAt    int64         `json:"fetched_at"`
+	Releases     []ReleaseInfo `json:"releases"`
 }
 
 type ReleaseInfo struct {
-	Tag         string         `json:"tag"`
-	Name        string         `json:"name"`
-	Prerelease  bool           `json:"prerelease"`
-	PublishedAt string         `json:"published_at"`
-	HTMLURL     string         `json:"html_url"`
-	Assets      []ReleaseAsset `json:"assets"`
+	Installable       bool              `json:"installable"`
+	UnavailableReason string            `json:"unavailable_reason,omitempty"`
+	Recommended       bool              `json:"recommended"`
+	Components        map[string]string `json:"components,omitempty"`
+	WheelSummary      string            `json:"wheel_summary,omitempty"`
+	Tag               string            `json:"tag"`
+	Name              string            `json:"name"`
+	Prerelease        bool              `json:"prerelease"`
+	PublishedAt       string            `json:"published_at"`
+	HTMLURL           string            `json:"html_url"`
+	Assets            []ReleaseAsset    `json:"assets"`
 }
 
 type AssetFile struct {
@@ -86,34 +92,54 @@ type githubRelease struct {
 type Downloader struct {
 	Dirs                         *FrameworkDirManager
 	Registry                     *Registry
-	Host                         *hostprobe.Prober
+	Host                         interface{ Snapshot() hostprobe.HostSnapshot }
 	APIBaseURL, HostOS, HostArch string
 	HTTPClient                   *http.Client
 	AllowTestHosts               bool
 	maxBytes                     int64
 	maxEntries                   int
+	installTimeout               time.Duration
 
-	cacheMu sync.Mutex
-	fetched time.Time
-	cache   []githubRelease
-	mu      sync.Mutex
-	tasks   []*downloadTask
-	closed  bool
+	PyPIBaseURL, PythonPath, UVPath string
+	pypi                            map[string]packageIndex
+	cacheMu                         sync.Mutex
+	fetched                         time.Time
+	cache                           []githubRelease
+	mu                              sync.Mutex
+	tasks                           []*downloadTask
+	closed                          bool
 }
 
-var sharedNetwork = netip.MustParsePrefix("100.64.0.0/10")
+var globalIPv6 = netip.MustParsePrefix("2000::/3")
+
+var reservedNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+}
 
 // 在实际拨号时检查解析结果，不对同一域名做两次独立解析。
 func publicAddress(_, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	ip := ap.Addr().Unmap()
-	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedNetwork.Contains(ip) {
+	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is6() && !globalIPv6.Contains(ip) ||
+		slices.ContainsFunc(reservedNetworks, func(p netip.Prefix) bool { return p.Contains(ip) }) {
 		return errors.New("拒绝连接非公网地址")
 	}
 	return nil
 }
 
-var githubTransport = &http.Transport{
+var publicTransport = &http.Transport{
 	DialContext:         (&net.Dialer{Timeout: 15 * time.Second, Control: publicAddress}).DialContext,
 	TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: time.Minute,
 }
@@ -142,7 +168,7 @@ func (d *Downloader) get(ctx context.Context, raw string) (*http.Response, error
 	if err != nil || !d.allowed(req.URL) {
 		return nil, errors.New("仅允许从 GitHub 官方 HTTPS 地址下载")
 	}
-	client := http.Client{Transport: githubTransport, Timeout: time.Hour}
+	client := http.Client{Transport: publicTransport, Timeout: time.Hour}
 	if d.HTTPClient != nil {
 		client = *d.HTTPClient
 	} else if d.AllowTestHosts {
@@ -199,13 +225,19 @@ func (d *Downloader) Releases(ctx context.Context, refresh bool) (ReleaseList, e
 		}
 		d.cache, d.fetched = releases, time.Now()
 	}
-	result := ReleaseList{Cached: cached, FetchedAt: d.fetched.UnixMilli(), Releases: []ReleaseInfo{}}
-	nvidia := d.Host != nil && d.Host.Snapshot().HasAvailableNVIDIA
+	result := ReleaseList{Framework: FrameworkLlamaCpp, Cached: cached, FetchedAt: d.fetched.UnixMilli(), Releases: []ReleaseInfo{}}
+	host := d.snapshot()
+	preferred, cuda := preferredBackend(host), cudaLevel(host)
 	for _, r := range d.cache {
 		if r.Draft {
 			continue
 		}
-		result.Releases = append(result.Releases, ReleaseInfo{Tag: r.Tag, Name: r.Name, Prerelease: r.Prerelease, PublishedAt: r.PublishedAt, HTMLURL: r.HTMLURL, Assets: d.assets(r, nvidia)})
+		assets := d.assets(r, preferred, cuda)
+		result.Releases = append(result.Releases, ReleaseInfo{
+			Tag: r.Tag, Name: r.Name, Prerelease: r.Prerelease, PublishedAt: r.PublishedAt, HTMLURL: r.HTMLURL, Assets: assets,
+			Installable: slices.ContainsFunc(assets, func(a ReleaseAsset) bool { return a.Installable }),
+			Recommended: slices.ContainsFunc(assets, func(a ReleaseAsset) bool { return a.Recommended }),
+		})
 	}
 	return result, nil
 }
@@ -248,7 +280,27 @@ func (d *Downloader) matches(stem, tag string) bool {
 	return has(arch) || arch == "amd64" && has("x64") || arch == "arm64" && has("aarch64")
 }
 
-func (d *Downloader) assets(r githubRelease, nvidia bool) []ReleaseAsset {
+func (d *Downloader) snapshot() hostprobe.HostSnapshot {
+	if d.Host != nil {
+		return d.Host.Snapshot()
+	}
+	return hostprobe.HostSnapshot{}
+}
+
+func preferredBackend(h hostprobe.HostSnapshot) string {
+	switch {
+	case !h.Ready && h.ProbedAt.IsZero():
+		return ""
+	case h.HasAvailableNVIDIA || slices.ContainsFunc(h.GPUs, func(g hostprobe.GPUInfo) bool { return strings.EqualFold(g.Vendor, "NVIDIA") }):
+		return "cuda"
+	case len(h.GPUs) > 0:
+		return "vulkan"
+	default:
+		return "cpu"
+	}
+}
+
+func (d *Downloader) assets(r githubRelease, preferred string, cuda int) []ReleaseAsset {
 	companions := map[string][]CompanionAsset{}
 	assets := []ReleaseAsset{}
 	for _, raw := range r.Assets {
@@ -280,11 +332,13 @@ func (d *Downloader) assets(r githubRelease, nvidia bool) []ReleaseAsset {
 	rank := func(a ReleaseAsset) int {
 		switch a.Backend {
 		case "cuda":
-			if nvidia {
+			if preferred == "cuda" && (cuda == 0 || requiredCUDA(a.Name) <= cuda) {
 				return 0
 			}
 		case "vulkan":
-			return 1
+			if preferred != "cpu" {
+				return 1
+			}
 		case "cpu":
 			return 2
 		}
@@ -319,7 +373,7 @@ func (d *Downloader) assets(r githubRelease, nvidia bool) []ReleaseAsset {
 	}
 	for i := range assets {
 		a := &assets[i]
-		if a.Installable && best < 3 && rank(*a) == best {
+		if preferred != "" && a.Installable && best < 3 && rank(*a) == best {
 			a.Recommended = true
 			a.RecommendReason = []string{"本机有可用的 NVIDIA 显卡，推荐 CUDA 版", "推荐使用 Vulkan 版进行显卡加速", "CPU 版不依赖显卡"}[best]
 		}
@@ -337,6 +391,11 @@ func (d *Downloader) assets(r githubRelease, nvidia bool) []ReleaseAsset {
 }
 
 type DownloadJob struct {
+	Framework          string `json:"framework"`
+	RepairVersionID    string `json:"repair_version_id,omitempty"`
+	StageMarker        string `json:"stage_marker,omitempty"`
+	CleanupPending     bool   `json:"cleanup_pending"`
+	SourceSummary      string `json:"source_summary,omitempty"`
 	ID                 string `json:"id"`
 	Tag                string `json:"tag"`
 	AssetID            int64  `json:"asset_id"`
@@ -360,16 +419,6 @@ type downloadTask struct {
 	DownloadJob
 	cancel context.CancelFunc
 	done   chan struct{}
-}
-
-const jobsKey = "framework_download_jobs"
-
-func (d *Downloader) persist(ctx context.Context) error {
-	data, err := json.Marshal(d.tasks)
-	if err != nil {
-		return err
-	}
-	return d.Dirs.Store.SetSetting(ctx, jobsKey, string(data))
 }
 
 func (d *Downloader) Jobs() []DownloadJob {
@@ -414,52 +463,56 @@ func (d *Downloader) Start(ctx context.Context, tag string, id int64) (DownloadJ
 		return DownloadJob{}, err
 	}
 	target := filepath.Join(dir, installName(asset.Name))
-	if _, err := d.targetVersion(ctx, target); err != nil {
+	repair, err := d.targetVersion(ctx, target)
+	if err != nil {
 		return DownloadJob{}, err
 	}
+	j := DownloadJob{ID: rand.Text(), Framework: FrameworkLlamaCpp, RepairVersionID: repair.ID,
+		Tag: tag, AssetID: id, AssetName: asset.Name, TargetDir: target, TotalBytes: asset.TotalSize, SourceSummary: "github"}
+	if asset.CompanionAsset != nil {
+		j.CompanionAssetName = asset.CompanionAsset.Name
+	}
+	return d.submit(ctx, j, func(ctx context.Context, j *DownloadJob, update jobUpdate) error {
+		return d.install(ctx, j, asset, update)
+	})
+}
+
+type installWork func(context.Context, *DownloadJob, jobUpdate) error
+
+func (d *Downloader) submit(ctx context.Context, j DownloadJob, work installWork) (DownloadJob, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return DownloadJob{}, errors.New("服务正在退出")
 	}
+	active := 0
 	for _, t := range d.tasks {
-		if t.cancel != nil && (t.Tag == tag && t.AssetID == id || t.TargetDir == target) {
+		if t.cancel == nil {
+			continue
+		}
+		active++
+		if t.Framework == j.Framework && t.Tag == j.Tag && t.AssetID == j.AssetID || t.TargetDir == j.TargetDir {
 			return DownloadJob{}, errors.New("该安装包正在下载")
 		}
 	}
-	if _, err = os.Lstat(target); !os.IsNotExist(err) {
+	if _, err := os.Lstat(j.TargetDir); !os.IsNotExist(err) {
 		return DownloadJob{}, errors.New("框架版本目录已存在或无法访问，不能覆盖")
 	}
-	now := time.Now().UnixMilli()
-	j := DownloadJob{
-		ID: rand.Text(), Tag: tag, AssetID: id, AssetName: asset.Name,
-		TargetDir: target, TotalBytes: asset.TotalSize, State: "queued", StageDetail: "等待下载",
-		CreatedAt: now, UpdatedAt: now,
+	j.State, j.StageDetail = "queued", "等待下载"
+	j.CreatedAt = time.Now().UnixMilli()
+	j.UpdatedAt = j.CreatedAt
+	j.StageMarker = j.marker()
+	if active >= 20 {
+		return DownloadJob{}, errors.New("已有 20 个下载任务在进行")
 	}
-	if asset.CompanionAsset != nil {
-		j.CompanionAssetName = asset.CompanionAsset.Name
-	}
-	previous := d.tasks
-	next := previous
-	if len(previous) >= 20 {
-		i := len(previous) - 1
-		for i >= 0 && previous[i].cancel != nil {
-			i--
-		}
-		if i < 0 {
-			return DownloadJob{}, errors.New("已有 20 个下载任务在进行")
-		}
-		next = slices.Delete(slices.Clone(previous), i, i+1)
+	if err := d.persist(ctx, j); err != nil {
+		return DownloadJob{}, err
 	}
 	worker, cancel := context.WithCancel(context.Background())
 	task := &downloadTask{DownloadJob: j, cancel: cancel, done: make(chan struct{})}
-	d.tasks = append([]*downloadTask{task}, next...)
-	if err = d.persist(ctx); err != nil {
-		d.tasks = previous
-		cancel()
-		return DownloadJob{}, err
-	}
-	go d.run(worker, task, j, asset)
+	d.tasks = append([]*downloadTask{task}, d.tasks...)
+	d.trimHistory()
+	go d.run(worker, task, j, work)
 	return j, nil
 }
 
@@ -472,11 +525,7 @@ func (d *Downloader) Cancel(ctx context.Context, id string) (DownloadJob, error)
 		if task.cancel != nil {
 			task.cancel()
 			d.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return DownloadJob{}, ctx.Err()
-			case <-task.done:
-			}
+			<-task.done
 			d.mu.Lock()
 		}
 		job := task.DownloadJob
@@ -503,7 +552,7 @@ func (d *Downloader) Close() {
 	}
 }
 
-func (d *Downloader) run(ctx context.Context, t *downloadTask, j DownloadJob, a ReleaseAsset) {
+func (d *Downloader) run(ctx context.Context, t *downloadTask, j DownloadJob, work installWork) {
 	update := func(state, detail string) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -514,29 +563,30 @@ func (d *Downloader) run(ctx context.Context, t *downloadTask, j DownloadJob, a 
 		defer d.mu.Unlock()
 		t.DownloadJob = j
 		if persist {
-			return d.persist(ctx)
+			return d.persist(ctx, j)
 		}
 		return nil
 	}
-	err := d.install(ctx, &j, a, update)
-	switch {
-	case err == nil:
-		j.State, j.StageDetail = "done", "已登记框架版本"
-	case ctx.Err() != nil:
-		j.State, j.StageDetail = "cancelled", "下载已取消"
-	default:
-		j.State, j.StageDetail, j.Error = "failed", "安装失败", auth.ScrubText(err.Error())
+	err := work(ctx, &j, update)
+	if err != nil {
+		j.FrameworkVersionID = ""
+		if ctx.Err() != nil {
+			j.State, j.StageDetail = "cancelled", "下载已取消"
+		} else {
+			j.State, j.StageDetail, j.Error = "failed", "安装失败", auth.ScrubText(err.Error())
+		}
+		j.FinishedAt = time.Now().UnixMilli()
+		j.UpdatedAt = j.FinishedAt
 	}
-	j.FinishedAt = time.Now().UnixMilli()
-	j.UpdatedAt = j.FinishedAt
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	t.cancel()
 	t.cancel = nil
 	t.DownloadJob = j
-	if err := d.persist(context.Background()); err != nil {
+	if err := d.persist(context.Background(), j); err != nil {
 		t.Error += " 下载任务状态未能保存"
 	}
+	d.trimHistory()
 	close(t.done)
 }
 
@@ -545,44 +595,11 @@ func installName(name string) string {
 }
 
 func (j DownloadJob) staging() string { return ".staging-" + j.ID }
-func (j DownloadJob) marker() string  { return ".install-" + j.ID }
-
-func (d *Downloader) RecoverOnStart(ctx context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	data, err := d.Dirs.Store.GetSetting(ctx, jobsKey)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+func (j DownloadJob) marker() string {
+	if j.Framework != "" && j.Framework != FrameworkLlamaCpp {
+		return ".llmmon-installing-" + j.ID
 	}
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal([]byte(data), &d.tasks); err != nil {
-		return err
-	}
-	changed := false
-	for _, t := range d.tasks {
-		switch t.State {
-		case "failed", "done", "cancelled":
-			continue
-		}
-		t.State, t.StageDetail, t.Error = "failed", "下载已中断", "服务重启，下载已中断"
-		if err := d.cleanup(ctx, t.DownloadJob); err != nil {
-			var dbErr cleanupStoreError
-			if errors.As(err, &dbErr) {
-				return dbErr.error
-			}
-			t.Error += auth.ScrubText(fmt.Sprintf("，请人工检查并清理 %s 和 %s：%v", t.TargetDir, filepath.Join(filepath.Dir(t.TargetDir), t.staging()), err))
-			slog.Warn("下载任务恢复时未能清理目录", "job", t.ID, "message", t.Error)
-		}
-		t.FinishedAt = time.Now().UnixMilli()
-		t.UpdatedAt = t.FinishedAt
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return d.persist(ctx)
+	return ".install-" + j.ID
 }
 
 type cleanupStoreError struct{ error }
@@ -660,11 +677,13 @@ func (d *Downloader) targetVersion(ctx context.Context, target string) (Framewor
 	return FrameworkVersion{}, nil
 }
 
-func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
-	d.Registry.pathsMu.Lock()
-	defer d.Registry.pathsMu.Unlock()
+func (d *Downloader) validateJobDir(j DownloadJob) error {
 	base, name := filepath.Dir(j.TargetDir), filepath.Base(j.TargetDir)
-	if j.ID == "" || filepath.Base(j.ID) != j.ID || name != installName(j.AssetName) || !strings.HasPrefix(name, "llama-") {
+	valid := name == installName(j.AssetName) && strings.HasPrefix(name, "llama-")
+	if a, ok := LookupAdapter(j.Framework); ok && a.InstallKind == "venv" {
+		valid = stableVersion.MatchString(j.Tag) && name == j.Framework+"-"+j.Tag+"-"+j.ID
+	}
+	if j.ID == "" || filepath.Base(j.ID) != j.ID || !valid || j.StageMarker != "" && j.StageMarker != j.marker() {
 		return errors.New("下载任务目录无效")
 	}
 	real, err := d.Dirs.validate(base)
@@ -674,6 +693,14 @@ func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
 	if real != base {
 		return errors.New("原框架目录已改变，无法清理")
 	}
+	return nil
+}
+
+func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
+	if err := d.validateJobDir(j); err != nil {
+		return err
+	}
+	base, name := filepath.Dir(j.TargetDir), filepath.Base(j.TargetDir)
 	root, err := os.OpenRoot(base)
 	if os.IsNotExist(err) {
 		return nil
@@ -682,53 +709,69 @@ func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
 		return err
 	}
 	defer root.Close()
-	versions, err := d.registeredPaths(ctx)
-	if err != nil {
-		return cleanupStoreError{err}
-	}
-directories:
 	for _, n := range []string{j.staging(), name} {
-		info, err := root.Lstat(n)
-		if os.IsNotExist(err) {
-			continue
-		}
+		remove, err := d.detach(ctx, root, n, j)
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() {
-			return fmt.Errorf("%s 已被替换，不是原目录", n)
-		}
-		for _, v := range versions {
-			match, err := registeredUnder(filepath.Join(base, n), append(v.LibPaths, v.BinaryPath)...)
-			if err != nil {
+		if remove {
+			if err := root.RemoveAll(j.staging()); err != nil {
 				return err
 			}
-			if match {
-				continue directories
-			}
-		}
-		// 解析登记路径可能很慢。删除前重新确认目录身份和移入目标的任务标记。
-		current, err := root.Lstat(n)
-		if err != nil || !os.SameFile(info, current) {
-			return fmt.Errorf("清理期间 %s 已改变，无法确认目录归属", n)
-		}
-		if n == name {
-			marker, err := root.Lstat(filepath.Join(n, j.marker()))
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !marker.Mode().IsRegular() || marker.Size() != 0 {
-				return errors.New("下载任务的目录标记无效")
-			}
-		}
-		if err := root.RemoveAll(n); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+// 只在核对登记和移走目录时加锁。递归删除大虚拟环境不阻塞其他框架刷新。
+func (d *Downloader) detach(ctx context.Context, root *os.Root, n string, j DownloadJob) (bool, error) {
+	info, err := root.Lstat(n)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s 已被替换，不是原目录", n)
+	}
+	d.Registry.pathsMu.Lock()
+	defer d.Registry.pathsMu.Unlock()
+	versions, err := d.registeredPaths(ctx)
+	if err != nil {
+		return false, cleanupStoreError{err}
+	}
+	target := n == filepath.Base(j.TargetDir)
+	for _, v := range versions {
+		if target && v.ID == j.RepairVersionID && v.ProbeStatus == "failed" && containsPath(j.TargetDir, v.BinaryPath) {
+			continue
+		}
+		match, err := registeredUnder(filepath.Join(filepath.Dir(j.TargetDir), n), append(v.LibPaths, v.BinaryPath)...)
+		if err != nil || match {
+			return false, err
+		}
+	}
+	current, err := root.Lstat(n)
+	if err != nil || !os.SameFile(info, current) {
+		return false, fmt.Errorf("清理期间 %s 已改变，无法确认目录归属", n)
+	}
+	if target {
+		marker, err := root.Lstat(filepath.Join(n, j.marker()))
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !marker.Mode().IsRegular() || marker.Size() != 0 {
+			return false, errors.New("下载任务的目录标记无效")
+		}
+		// 递归删除中途失败时，仍能依靠唯一暂存路径重试。
+		if err := root.Rename(n, j.staging()); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 type jobUpdate func(state, detail string) error
@@ -745,7 +788,9 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, d.cleanup(context.Background(), *j))
+			cleanupErr := d.cleanup(context.Background(), *j)
+			j.CleanupPending = cleanupErr != nil
+			err = errors.Join(err, cleanupErr)
 		}
 	}()
 	stage, err := root.OpenRoot(j.staging())
@@ -793,53 +838,51 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 	if err = update("registering", "正在探测并登记框架版本"); err != nil {
 		return err
 	}
+	v, err := d.moveIntoPlace(ctx, root, *j, binary)
+	if err != nil {
+		return err
+	}
+	if v.ID == "" {
+		_, err = d.Registry.registerVersion(ctx, RegisterRequest{BinaryPath: binary, LibPaths: libs, Source: map[string]any{"source_summary": j.SourceSummary}}, j)
+	} else {
+		err = d.repair(ctx, j, v, libs)
+	}
+	if err != nil {
+		return err
+	}
+	j.CleanupPending = stage.Remove(j.marker()) != nil
+	return nil
+}
+
+func (d *Downloader) repair(ctx context.Context, j *DownloadJob, v FrameworkVersion, libs []string) error {
+	target := v
+	target.LibPaths = libs
+	digest, err := d.Registry.versionDigest(ctx, target, true)
+	if err != nil {
+		return err
+	}
+	_, err = d.Registry.refresh(ctx, v, digest, libs, true, j)
+	if err == nil && j.FrameworkVersionID != v.ID {
+		return errProbeChanged
+	}
+	return err
+}
+
+func (d *Downloader) moveIntoPlace(ctx context.Context, root *os.Root, j DownloadJob, binary string) (FrameworkVersion, error) {
 	d.Registry.pathsMu.Lock()
 	defer d.Registry.pathsMu.Unlock()
 	v, err := d.targetVersion(ctx, j.TargetDir)
 	if err != nil {
-		return err
+		return v, err
 	}
-	if v.ID != "" && (v.ProbeStatus != "failed" || v.BinaryPath != binary) {
-		return errors.New("安装包与原框架版本的登记路径或状态不符，请先删除旧登记")
+	if v.ID != j.RepairVersionID || v.ID != "" && (v.Framework != FrameworkLlamaCpp || v.ProbeStatus != "failed" || v.BinaryPath != binary) {
+		return v, errors.New("安装包与原框架版本的登记路径或状态不符，请先删除旧登记")
 	}
 	name := filepath.Base(j.TargetDir)
 	if _, err = root.Lstat(name); !os.IsNotExist(err) {
-		return errors.New("框架版本目录已存在，不能覆盖")
+		return v, errors.New("框架版本目录已存在，不能覆盖")
 	}
-	if err = root.Rename(j.staging(), name); err != nil {
-		return err
-	}
-	if v.ID == "" {
-		v, err = d.Registry.register(ctx, binary, libs)
-	} else {
-		// 修复失败时只把刚移入的目录退回暂存区，旧登记仍受清理保护。
-		defer func() {
-			if err == nil {
-				return
-			}
-			original, e1 := stage.Stat(".")
-			current, e2 := root.Lstat(name)
-			marker, e3 := stage.Lstat(j.marker())
-			if e1 == nil && e2 == nil && e3 == nil && os.SameFile(original, current) && marker.Mode().IsRegular() && marker.Size() == 0 {
-				err = errors.Join(err, root.Rename(name, j.staging()))
-			}
-		}()
-		digest, e := ComputeBinaryDigest(binary)
-		if e != nil {
-			return e
-		}
-		diff, e := d.Registry.refresh(ctx, v, digest, libs, true)
-		v, err = diff.Version, e
-	}
-	if err != nil {
-		return err
-	}
-	if v.ProbeStatus != "ready" {
-		return errors.New("框架版本探测未就绪，不能完成安装")
-	}
-	j.FrameworkVersionID = v.ID
-	stage.Remove(j.marker())
-	return nil
+	return v, root.Rename(j.staging(), name)
 }
 
 func (d *Downloader) download(ctx context.Context, j *DownloadJob, file CompanionAsset, stage *os.Root, name string, update jobUpdate) error {

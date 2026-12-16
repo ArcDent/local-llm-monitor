@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,7 +23,9 @@ type RefreshDiff struct {
 
 type refreshCall struct {
 	done   chan struct{}
-	probed bool
+	force  bool
+	file   os.FileInfo
+	cancel context.CancelFunc
 	diff   RefreshDiff
 	err    error
 }
@@ -32,57 +35,92 @@ func (r *Registry) RefreshIfChanged(ctx context.Context, id string) (RefreshDiff
 }
 
 func (r *Registry) Refresh(ctx context.Context, id string, force bool) (out RefreshDiff, retErr error) {
-	r.pathsMu.RLock()
-	defer r.pathsMu.RUnlock()
 	for {
 		v, err := r.Get(ctx, id)
 		if err != nil {
 			return RefreshDiff{}, err
 		}
-		digest, err := ComputeBinaryDigest(v.BinaryPath)
-		if err != nil {
-			diff := newRefreshDiff(v)
-			diff.Changed = true
-			return r.recordProbeFailure(ctx, diff, "", err)
+		r.pathsMu.RLock()
+		if v.installing() {
+			r.pathsMu.RUnlock()
+			return newRefreshDiff(v), errors.New("框架版本正在安装")
 		}
-		// 同一份程序只探测一次；程序被替换后，新探测不必等旧程序退出。
-		key := [2]string{id, digest}
-		call := &refreshCall{done: make(chan struct{})}
-		if pending, loaded := r.refreshing.LoadOrStore(key, call); loaded {
+		file, _ := os.Stat(v.probePath())
+		entry := file
+		if v.InstallRoot != "" {
+			entry, _ = os.Stat(v.BinaryPath)
+		}
+		r.pathsMu.RUnlock()
+		probeCtx, cancel := context.WithCancel(ctx)
+		call := &refreshCall{done: make(chan struct{}), force: force, file: entry, cancel: cancel}
+		if pending, loaded := r.refreshing.LoadOrStore(id, call); loaded {
+			cancel()
 			active := pending.(*refreshCall)
+			// 原程序已被替换，先终止旧探测，等它退出后再读取新程序。
+			replaced := active.file != nil && entry != nil && !os.SameFile(active.file, entry)
+			if replaced {
+				active.cancel()
+			}
 			select {
 			case <-ctx.Done():
 				return RefreshDiff{}, ctx.Err()
 			case <-active.done:
-				if !force || active.probed {
-					if actual, err := ComputeBinaryDigest(v.BinaryPath); err == nil && actual == digest {
-						return active.diff, active.err
-					}
+				if replaced || force && !active.force || errors.Is(active.err, errProbeChanged) {
+					continue
 				}
-				continue
+				return active.diff, active.err
 			}
 		}
 		defer func() {
+			cancel()
 			call.diff, call.err = out, retErr
-			r.refreshing.Delete(key)
+			r.refreshing.Delete(id)
 			close(call.done)
 		}()
-		// 计算摘要时另一请求可能已写入新结果并释放了探测名额。
-		latest, err := r.Get(ctx, v.ID)
+		ctx = probeCtx
+		digest, err := r.versionDigest(ctx, v, force)
 		if err != nil {
-			return RefreshDiff{}, err
-		}
-		if latest.UpdatedAt != v.UpdatedAt && latest.BinaryDigest != digest && latest.ProbeStatus != "failed" {
-			return newRefreshDiff(latest), errProbeChanged
+			diff := newRefreshDiff(v)
+			diff.Changed = true
+			return r.recordProbeFailure(ctx, diff, "", err, file, nil)
 		}
 		if !force {
-			if current, err := r.currentProbe(ctx, latest, digest); err != nil || current {
-				return newRefreshDiff(latest), err
+			current, err := r.currentProbe(ctx, v, digest)
+			if err != nil {
+				return newRefreshDiff(v), err
+			}
+			if current {
+				r.pathsMu.RLock()
+				defer r.pathsMu.RUnlock()
+				if v.probeChanged(file, nil) {
+					return newRefreshDiff(v), errProbeChanged
+				}
+				if v.DigestVersion < digestVersion {
+					return r.upgradeDigest(ctx, v, digest)
+				}
+				return newRefreshDiff(v), nil
 			}
 		}
-		call.probed = true
-		return r.refresh(ctx, latest, digest, latest.LibPaths, force)
+		return r.refresh(ctx, v, digest, v.LibPaths, force, nil)
 	}
+}
+
+func (r *Registry) upgradeDigest(ctx context.Context, v FrameworkVersion, digest string) (RefreshDiff, error) {
+	err := r.st.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE framework_versions SET binary_digest=? WHERE id=? AND updated_at=? AND binary_digest=? AND probe_status='ready'`, digest, v.ID, v.UpdatedAt, v.BinaryDigest)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errProbeChanged
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version) VALUES(?,?) ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version`, v.ID, digestVersion)
+		return err
+	})
+	if err == nil {
+		v.BinaryDigest, v.DigestVersion = digest, digestVersion
+	}
+	return newRefreshDiff(v), err
 }
 
 func newRefreshDiff(v FrameworkVersion) RefreshDiff {
@@ -90,14 +128,14 @@ func newRefreshDiff(v FrameworkVersion) RefreshDiff {
 }
 
 func (r *Registry) currentProbe(ctx context.Context, v FrameworkVersion, digest string) (bool, error) {
-	if v.ProbeStatus != "ready" || digest != v.BinaryDigest {
+	if v.ProbeStatus != "ready" || v.DigestVersion >= digestVersion && digest != v.BinaryDigest {
 		return false, nil
 	}
 	previousCatalog, err := r.st.GetSetting(ctx, "framework_catalog_digest:"+v.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	return previousCatalog == CatalogDigest(), nil
+	return previousCatalog == CatalogDigestFor(v.Framework), nil
 }
 
 var errProbeChanged = errors.New("框架版本在探测期间已变化，请刷新后重试")
@@ -112,23 +150,33 @@ func (r *Registry) concurrentProbe(ctx context.Context, id, digest string) (Refr
 		return RefreshDiff{}, err
 	}
 	if current {
-		if actual, err := ComputeBinaryDigest(latest.BinaryPath); err == nil && actual == digest {
+		if actual, err := r.versionDigest(ctx, latest, false); err == nil && actual == digest {
 			return newRefreshDiff(latest), nil
 		}
 	}
 	return newRefreshDiff(latest), errProbeChanged
 }
 
-func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest string, libPaths []string, force bool) (RefreshDiff, error) {
+func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest string, libPaths []string, force bool, job *DownloadJob) (RefreshDiff, error) {
 	diff := newRefreshDiff(v)
 	libsChanged := !slices.Equal(v.LibPaths, libPaths)
-	diff.Changed = force || digest != v.BinaryDigest || libsChanged
-	result, err := probeBinary(ctx, v.BinaryPath, libPaths, DefaultProbeTimeout, r.catalog)
-	if err != nil {
-		return r.recordProbeFailure(ctx, diff, digest, err)
+	diff.Changed = force || v.DigestVersion >= digestVersion && digest != v.BinaryDigest || libsChanged
+	v.LibPaths = libPaths
+	file, _ := os.Stat(v.probePath())
+	var result ProbeResult
+	var err error
+	if a, ok := LookupAdapter(v.Framework); !ok {
+		return diff, fmt.Errorf("不支持的推理框架 %q", v.Framework)
+	} else if a.InstallKind == "venv" {
+		probed := v
+		err = a.probeVenv(ctx, v.InstallRoot, &probed)
+		result, v.Components = probed.ProbeResult, probed.Components
+		v.BinaryPath, v.RealPath = probed.BinaryPath, realBinaryPath(probed.BinaryPath)
+	} else {
+		result, err = probeBinary(ctx, v.BinaryPath, libPaths, DefaultProbeTimeout, r.catalog)
 	}
-	if actual, err := ComputeBinaryDigest(v.BinaryPath); err != nil || actual != digest {
-		return r.concurrentProbe(ctx, v.ID, digest)
+	if err != nil {
+		return r.recordProbeFailure(ctx, diff, digest, err, file, job)
 	}
 	diff.Changed = diff.Changed || v.ProbeStatus != "ready" || v.ProbeError != "" || !reflect.DeepEqual(v.ProbeResult, result)
 	before, after := resultFlags(v.ProbeResult), resultFlags(result)
@@ -144,7 +192,7 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 	}
 	slices.Sort(diff.AddedFlags)
 	slices.Sort(diff.RemovedFlags)
-	v.BinaryDigest, v.ProbeResult, v.LibPaths = digest, result, libPaths
+	v.BinaryDigest, v.ProbeResult, v.DigestVersion = digest, result, digestVersion
 	v.ProbeStatus, v.ProbeError, v.UpdatedAt = "ready", "", max(time.Now().UnixMilli(), v.UpdatedAt+1)
 	capabilities, err := json.Marshal(v.Capabilities)
 	if err != nil {
@@ -159,8 +207,8 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 		return diff, err
 	}
 	save := func(tx *sql.Tx) error {
-		updated, err := tx.ExecContext(ctx, `UPDATE framework_versions SET version=?,binary_digest=?,lib_paths_json=?,capabilities_json=?,unknown_flags_json=?,probe_status=?,probe_error=?,updated_at=? WHERE id=? AND probe_status!='removed' AND updated_at=? AND binary_digest=?`,
-			v.Version, v.BinaryDigest, string(libs), string(capabilities), string(unknown), v.ProbeStatus, v.ProbeError, v.UpdatedAt, v.ID, diff.Version.UpdatedAt, diff.Version.BinaryDigest)
+		updated, err := tx.ExecContext(ctx, `UPDATE framework_versions SET version=?,binary_path=?,binary_digest=?,lib_paths_json=?,capabilities_json=?,unknown_flags_json=?,probe_status=?,probe_error=?,updated_at=? WHERE id=? AND probe_status!='removed' AND updated_at=? AND binary_digest=?`,
+			v.Version, v.BinaryPath, v.BinaryDigest, string(libs), string(capabilities), string(unknown), v.ProbeStatus, v.ProbeError, v.UpdatedAt, v.ID, diff.Version.UpdatedAt, diff.Version.BinaryDigest)
 		if err != nil {
 			return err
 		}
@@ -171,11 +219,33 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 		if count == 0 {
 			return errProbeChanged
 		}
+		components, err := json.Marshal(v.Components)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version,components_json) VALUES(?,?,?)
+   ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version,components_json=excluded.components_json`, v.ID, digestVersion, string(components)); err != nil {
+			return err
+		}
 		if err := saveCatalogDigest(ctx, tx, v); err != nil {
 			return err
 		}
 		diff.AffectedInstances, err = blockAffectedInstances(ctx, tx, v, after, libsChanged)
+		if err == nil && job != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE framework_version_meta SET source_json=json_object('source_summary',?) WHERE version_id=?`, job.SourceSummary, v.ID); err != nil {
+				return err
+			}
+			return job.complete(ctx, tx, v.ID)
+		}
 		return err
+	}
+	if actual, e := r.versionDigest(ctx, v, false); e != nil || actual != digest {
+		return diff, errProbeChanged
+	}
+	r.pathsMu.RLock()
+	defer r.pathsMu.RUnlock()
+	if file == nil || v.probeChanged(file, job) {
+		return diff, errProbeChanged
 	}
 	err = r.st.Write(ctx, save)
 	if errors.Is(err, errProbeChanged) {
@@ -185,7 +255,7 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 		}
 		// 旧探测的失败只推进了时间戳，原能力和摘要没变。复用成功结果，最多重试一次。
 		if latest.ProbeStatus == "failed" && latest.UpdatedAt > diff.Version.UpdatedAt && latest.BinaryDigest == diff.Version.BinaryDigest && slices.Equal(latest.LibPaths, diff.Version.LibPaths) {
-			if actual, e := ComputeBinaryDigest(v.BinaryPath); e == nil && actual == digest {
+			if actual, e := r.versionDigest(ctx, v, false); e == nil && actual == digest {
 				diff.Changed = true
 				diff.Version = latest
 				v.UpdatedAt = max(time.Now().UnixMilli(), latest.UpdatedAt+1)
@@ -215,7 +285,7 @@ func resultFlags(result ProbeResult) map[string]bool {
 }
 
 func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, supported map[string]bool, libsChanged bool) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,name,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),COALESCE(next_start_blocked_reason,'') FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
+	rows, err := tx.QueryContext(ctx, `SELECT id,name,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]') FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -224,9 +294,13 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 	type change struct{ id, reason string }
 	var blocked []change
 	for rows.Next() {
-		var instanceID, name, data, paths, previous string
-		if err := rows.Scan(&instanceID, &name, &data, &paths, &previous); err != nil {
+		var instanceID, name, data, paths, previous, envJSON string
+		if err := rows.Scan(&instanceID, &name, &data, &paths, &previous, &envJSON); err != nil {
 			return nil, err
+		}
+		var env []struct{ Key string }
+		if err := json.Unmarshal([]byte(envJSON), &env); err != nil {
+			return nil, fmt.Errorf("读取实例 %s 的环境变量名失败", name)
 		}
 		var args []struct {
 			Flag  string `json:"flag"`
@@ -265,8 +339,15 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		const libraryReason = "框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义"
 		var reasons []string
 		for part := range strings.SplitSeq(previous, "；") {
-			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) {
+			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) && !(strings.HasPrefix(part, "实例环境变量 ") && strings.Contains(part, " 对应新版本已移除的参数 ")) {
 				reasons = append(reasons, part)
+			}
+		}
+		removedEnv := false
+		for _, e := range env {
+			if err := v.CheckRemovedEnv(e.Key); err != nil {
+				reasons = append(reasons, err.Error())
+				removedEnv = true
 			}
 		}
 		if len(missing) > 0 {
@@ -278,7 +359,7 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		if libsChanged && !slices.Contains(reasons, libraryReason) {
 			reasons = append(reasons, libraryReason)
 		}
-		if len(missing) > 0 || len(incompatible) > 0 || libsChanged {
+		if len(missing) > 0 || len(incompatible) > 0 || libsChanged || removedEnv {
 			names = append(names, name)
 		}
 		if reason := strings.Join(reasons, "；"); reason != previous {
@@ -297,13 +378,18 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 	return names, nil
 }
 
-func (r *Registry) recordProbeFailure(ctx context.Context, diff RefreshDiff, digest string, probeErr error) (RefreshDiff, error) {
+func (r *Registry) recordProbeFailure(ctx context.Context, diff RefreshDiff, digest string, probeErr error, file os.FileInfo, job *DownloadJob) (RefreshDiff, error) {
 	v := &diff.Version
 	// 即使原请求已超时也要记录失败，但不能把旧程序的失败记到替换后的程序上。
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if actual, _ := ComputeBinaryDigest(v.BinaryPath); actual != digest {
+	if actual, _ := r.versionDigest(saveCtx, *v, false); actual != digest {
 		return r.concurrentProbe(saveCtx, v.ID, digest)
+	}
+	r.pathsMu.RLock()
+	defer r.pathsMu.RUnlock()
+	if v.probeChanged(file, job) {
+		return diff, errProbeChanged
 	}
 	previous := v.UpdatedAt
 	v.ProbeStatus, v.ProbeError, v.UpdatedAt = "failed", probeErr.Error(), max(time.Now().UnixMilli(), previous+1)

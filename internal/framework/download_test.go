@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/platform"
 	"local-llm-monitor/internal/store"
 )
@@ -108,6 +109,10 @@ func TestFrameworkDir(t *testing.T) {
 	}
 }
 
+type releaseHost hostprobe.HostSnapshot
+
+func (h releaseHost) Snapshot() hostprobe.HostSnapshot { return hostprobe.HostSnapshot(h) }
+
 func TestReleaseFilteringAndCache(t *testing.T) {
 	d := testDownloader(t)
 	var calls atomic.Int32
@@ -144,10 +149,24 @@ func TestReleaseFilteringAndCache(t *testing.T) {
 		t.Fatal(list, err)
 	}
 	assets := list.Releases[0].Assets
-	if len(assets) != 7 || assets[0].Backend != "vulkan" || !assets[0].Recommended {
+	if len(assets) != 7 || slices.ContainsFunc(assets, func(a ReleaseAsset) bool { return a.Recommended }) {
 		t.Fatal(assets)
 	}
-	assets = d.assets(d.cache[1], true)
+	for _, tc := range []struct{ vendor, backend string }{{"", "cpu"}, {"AMD", "vulkan"}, {"NVIDIA", "cuda"}} {
+		h := releaseHost{Ready: true, ProbedAt: time.Now()}
+		if tc.vendor != "" {
+			h.GPUs = []hostprobe.GPUInfo{{Vendor: tc.vendor}}
+		}
+		d.Host = h
+		result, e := d.Releases(ctx, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		assets = result.Releases[0].Assets
+		if assets[0].Backend != tc.backend || !assets[0].Recommended || tc.vendor == "" && strings.Contains(assets[0].RecommendReason, "显卡加速") {
+			t.Fatal(tc, assets)
+		}
+	}
 	if assets[0].ID != 3 || !assets[0].Recommended || assets[0].CompanionAsset.ID != 4 || assets[0].TotalSize != 7 {
 		t.Fatal(assets[0])
 	}
@@ -196,7 +215,7 @@ func TestDownloadNetworkBoundary(t *testing.T) {
 			t.Error(h)
 		}
 	}
-	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "169.254.2.1:443", "10.0.0.1:443", "0.0.0.0:80", "[::ffff:192.168.0.1]:443", "100.64.1.2:443"} {
+	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "169.254.2.1:443", "10.0.0.1:443", "0.0.0.0:80", "[::ffff:192.168.0.1]:443", "100.64.1.2:443", "192.0.2.1:443", "198.18.0.1:443", "240.0.0.1:443", "[2001:db8::1]:443"} {
 		if publicAddress("tcp", addr, nil) == nil {
 			t.Error(addr)
 		}
@@ -310,7 +329,8 @@ func TestDownloadInstall(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
-					_, err := tx.Exec(`INSERT INTO framework_versions VALUES('unrelated','llama.cpp','b1',?,'[]','','{}','[]','failed','',0,0)`, alias+"/llama-server")
+					_, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('unrelated','llama.cpp','b1',?,'[]','','{}','[]','failed','',0,0)`, alias+"/llama-server")
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -444,7 +464,8 @@ func TestDownloadRecovery(t *testing.T) {
 		}
 	}
 	if err = d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO framework_versions VALUES('v','llama.cpp','b1',?,'[]','','{}','[]','ready','',0,0)`, filepath.Join(jobs[0].TargetDir, "bin/llama-server"))
+		_, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('v','llama.cpp','b1',?,'[]','','{}','[]','ready','',0,0)`, filepath.Join(jobs[0].TargetDir, "bin/llama-server"))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -456,10 +477,20 @@ func TestDownloadRecovery(t *testing.T) {
 	if err = d.RecoverOnStart(ctx); err != nil {
 		t.Fatal(err)
 	}
+	var migrated int
+	if err := d.Dirs.Store.DB().QueryRow(`SELECT count(*) FROM framework_download_jobs WHERE state='failed'`).Scan(&migrated); err != nil || migrated != 3 {
+		t.Fatal("没有逐条迁移旧任务", err, migrated)
+	}
+	if _, err := d.Dirs.Store.GetSetting(ctx, jobsKey); err != sql.ErrNoRows {
+		t.Fatal("旧任务数组没有归档", err)
+	}
 	if len(d.Jobs()) != 3 {
 		t.Fatal(d.Jobs())
 	}
 	for _, job := range d.Jobs() {
+		if job.CleanupPending != (job.ID == "registered") {
+			t.Fatal("仍有归属标记的已引用目录必须保留待清理状态", job)
+		}
 		if job.State != "failed" || job.Error != "服务重启，下载已中断" || job.FinishedAt == 0 {
 			t.Fatal(job)
 		}
@@ -587,7 +618,7 @@ func TestDownloadReinstall(t *testing.T) {
 			}
 			job := install(`case "$LD_LIBRARY_PATH" in */bin:*/bin/lib*) echo 'version: 2';; *) exit 2;; esac`)
 			v, err := d.Registry.Get(ctx, job.FrameworkVersionID)
-			if err != nil || job.State != "done" || (v.ID == old.ID) == removed || v.ProbeStatus != "ready" || v.Version != "b2" || !slices.Equal(v.LibPaths, []string{target + "/bin", target + "/bin/lib"}) {
+			if err != nil || job.State != "done" || v.Source["source_summary"] != "github" || !removed && job.RepairVersionID != old.ID || (v.ID == old.ID) == removed || v.ProbeStatus != "ready" || v.Version != "b2" || !slices.Equal(v.LibPaths, []string{target + "/bin", target + "/bin/lib"}) {
 				t.Fatal(job, v, err)
 			}
 			if !removed {
@@ -622,7 +653,8 @@ func TestCleanupProtectsRegisteredLibraryAlias(t *testing.T) {
 	}
 	libs, _ := json.Marshal([]string{base + "/dangling"})
 	if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO framework_versions VALUES('v','llama.cpp','b1','/other',?,'','{}','[]','failed','',0,0)`, string(libs))
+		_, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('v','llama.cpp','b1','/other',?,'','{}','[]','failed','',0,0)`, string(libs))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -632,5 +664,298 @@ func TestCleanupProtectsRegisteredLibraryAlias(t *testing.T) {
 	}
 	if _, err := os.Stat(base + "/alias"); err != nil {
 		t.Fatal("误删了仍被登记引用的运行库", err)
+	}
+}
+
+func TestDownloadProbeDoesNotBlockRefresh(t *testing.T) {
+	d := testDownloader(t)
+	ctx := t.Context()
+	base := canonicalTemp(t)
+	other := base + "/other"
+	if err := os.WriteFile(other, []byte("#!/bin/sh\necho 'version: 1'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	v, err := d.Registry.Register(ctx, other, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ntouch '" + base + "/entered'\nwhile [ ! -f '" + base + "/exit' ]; do sleep 0.02; done\necho 'version: 2'\n"
+	data := tarData(t, testEntry{"llama-server", script, tar.TypeReg})
+	d.HTTPClient = &http.Client{Transport: releaseTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/archive" {
+			w.Write(data)
+			return
+		}
+		fmt.Fprintf(w, `[{"tag_name":"b2","assets":[{"id":1,"name":"llama-b2-bin-linux-x64.tgz","size":%d,"digest":"sha256:%x","browser_download_url":"https://github.com/archive"}]}]`, len(data), sha256.Sum256(data))
+	})}
+	j, err := d.Start(ctx, "b2", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.WriteFile(base+"/exit", nil, 0600)
+	waitFile(t, base+"/entered")
+	done := make(chan error, 1)
+	go func() { _, err := d.Registry.RefreshIfChanged(ctx, v.ID); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("下载探测阻塞了无关框架版本刷新")
+	}
+	if err := os.WriteFile(base+"/exit", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j = waitDownload(t, d, j.ID); j.State != "done" {
+		t.Fatal(j)
+	}
+}
+
+func waitFile(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+	}
+	t.Fatal("未等到文件", path)
+}
+
+func TestDownloadRecoveryBeyondHistory(t *testing.T) {
+	d := testDownloader(t)
+	ctx := t.Context()
+	base := canonicalTemp(t)
+	target := base + "/sglang-0.7.2-early"
+	if err := os.MkdirAll(target+"/venv", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target+"/.llmmon-installing-early", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO framework_download_jobs(id,framework,tag,state,target_dir,stage_marker,cleanup_pending,created_at,updated_at) VALUES('early','sglang','0.7.2','cancelled',?,'.llmmon-installing-early',1,1,1)`, target); err != nil {
+			return err
+		}
+		for n := range 23 {
+			if _, err := tx.Exec(`INSERT INTO framework_download_jobs(id,state,created_at,updated_at) VALUES(?,'done',?,?)`, fmt.Sprint(n), n+2, n+2); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(base, 0700)
+	if err := d.RecoverOnStart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := d.Dirs.Store.DB().QueryRow(`SELECT cleanup_pending FROM framework_download_jobs WHERE id='early'`).Scan(&pending); err != nil || !pending {
+		t.Fatal(err, pending)
+	}
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := d.RecoverOnStart(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) || len(d.Jobs()) != 20 {
+			t.Fatal("超出 20 条仍须重试清理", err, d.Jobs())
+		}
+	}
+}
+
+func TestDownloadRecoverRenamedRepair(t *testing.T) {
+	for _, mode := range []string{"normal", "broken", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			broken := mode == "broken"
+			d := testDownloader(t)
+			ctx := t.Context()
+			target := d.Dirs.Paths.FrameworksDir + "/llama-b2-bin-linux-x64"
+			binary := target + "/bin/llama-server"
+			if err := os.MkdirAll(filepath.Dir(binary), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target+"/.install-repair", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if !broken {
+				if err := os.WriteFile(binary, []byte("#!/bin/sh\necho 'version: 2'\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('old','llama.cpp','b1',?,'[]','','{}','[]','failed','',0,0)`, binary); err != nil {
+					return err
+				}
+				if mode == "legacy" {
+					data, _ := json.Marshal([]DownloadJob{{ID: "repair", Tag: "b2", State: "registering", TargetDir: target, AssetName: "llama-b2-bin-linux-x64.tgz", MainSHA256OK: true}})
+					_, err := tx.Exec(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,1)`, jobsKey, string(data))
+					return err
+				}
+				_, err := tx.Exec(`INSERT INTO framework_download_jobs(id,framework,tag,asset_id,state,target_dir,repair_version_id,stage_marker,payload_json,created_at,updated_at) VALUES('repair','llama.cpp','b2',1,'registering',?,'old','.install-repair','{"asset_name":"llama-b2-bin-linux-x64.tgz","main_sha256_ok":true}',1,1)`, target)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := d.RecoverOnStart(ctx); err != nil {
+					t.Fatal(err)
+				}
+				v, err := d.Registry.Get(ctx, "old")
+				if err != nil {
+					t.Fatal(err)
+				}
+				j := d.Jobs()[0]
+				if j.CleanupPending || j.RepairVersionID != "old" {
+					t.Fatal(j)
+				}
+				if broken {
+					if _, err := os.Stat(target); !os.IsNotExist(err) || j.State != "failed" || v.ProbeStatus != "failed" {
+						t.Fatal(j, err, v)
+					}
+				} else if _, err := os.Stat(target + "/.install-repair"); !os.IsNotExist(err) || j.State != "done" || j.FrameworkVersionID != "old" || v.Version != "b2" || v.ProbeStatus != "ready" {
+					t.Fatal(j, err, v)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseNVIDIAMatchesDriver(t *testing.T) {
+	d := testDownloader(t)
+	d.Host = releaseHost{Ready: true, HasAvailableNVIDIA: true, GPUs: []hostprobe.GPUInfo{{Vendor: "NVIDIA", DriverVersion: "570.26"}}}
+	d.HTTPClient = &http.Client{Transport: releaseTransport(func(w http.ResponseWriter, r *http.Request) {
+		var files []map[string]any
+		for _, v := range []string{"13.0", "12.8"} {
+			for _, prefix := range []string{"llama", "cudart-llama"} {
+				files = append(files, map[string]any{"name": prefix + "-b2-bin-linux-cuda-" + v + "-x64.zip", "digest": "sha256:" + strings.Repeat("a", 64), "browser_download_url": "https://github.com/release"})
+			}
+		}
+		json.NewEncoder(w).Encode([]any{map[string]any{"tag_name": "b2", "assets": files}})
+	})}
+	list, err := d.Releases(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := list.Releases[0].Assets
+	if len(assets) != 2 || !assets[0].Recommended || !strings.Contains(assets[0].Name, "12.8") || assets[1].Recommended {
+		t.Fatal(assets)
+	}
+}
+
+func TestSlowPythonProbeAllowsDownloadAndUnrelatedRefresh(t *testing.T) {
+	for _, mode := range []string{"register", "refresh"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDownloader(t)
+			ctx := t.Context()
+			base := canonicalTemp(t)
+			put := func(path, body string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(base+"/llama-server", "#!/bin/sh\necho 'version: 1'\n")
+			other, err := d.Registry.Register(ctx, base+"/llama-server", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := base + "/env"
+			if err := os.MkdirAll(root+"/bin", 0700); err != nil {
+				t.Fatal(err)
+			}
+			put(root+"/pyvenv.cfg", "")
+			put(root+"/bin/python", "#!/bin/sh\necho '{\"sglang\":\"1\"}'\n")
+			put(root+"/bin/sglang", `#!/bin/sh
+if [ -f "$0.pause" ]; then
+  touch "$0.entered"
+  while [ ! -f "$0.exit" ]; do sleep 0.02; done
+fi
+echo '  --model-path MODEL  model'
+`)
+			req := RegisterRequest{Framework: FrameworkSGLang, InstallRoot: root}
+			var v FrameworkVersion
+			if mode == "refresh" {
+				v, err = d.Registry.RegisterVersion(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(root+"/bin/sglang.pause", "")
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if mode == "refresh" {
+					_, err = d.Registry.Refresh(ctx, v.ID, true)
+				} else {
+					_, err = d.Registry.RegisterVersion(ctx, req)
+				}
+				done <- err
+			}()
+			defer os.WriteFile(root+"/bin/sglang.exit", nil, 0600)
+			waitFile(t, root+"/bin/sglang.entered")
+			writer := make(chan error, 1)
+			go func() {
+				d.Registry.pathsMu.Lock()
+				err := os.WriteFile(root+"/.install-test", nil, 0600)
+				d.Registry.pathsMu.Unlock()
+				writer <- err
+			}()
+			reader := make(chan error, 1)
+			go func() { _, err := d.Registry.RefreshIfChanged(ctx, other.ID); reader <- err }()
+			for _, ch := range []chan error{writer, reader} {
+				select {
+				case err := <-ch:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("Python 探测阻塞了安装或无关框架刷新")
+				}
+			}
+			put(root+"/bin/sglang.exit", "")
+			if err := <-done; err != errProbeChanged {
+				t.Fatal("探测期间目录进入安装状态，仍提交了结果", err)
+			}
+			list, err := d.Registry.List(ctx)
+			if err != nil || mode == "register" && len(list) != 1 {
+				t.Fatal(list, err)
+			}
+			if mode == "refresh" {
+				got, err := d.Registry.Get(ctx, v.ID)
+				if err != nil || got.UpdatedAt != v.UpdatedAt || got.ProbeStatus != "ready" {
+					t.Fatal(got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestVersionDigestBypassesStaleContentCache(t *testing.T) {
+	path := canonicalTemp(t) + "/llama-server"
+	if err := os.WriteFile(path, []byte("original"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	v := FrameworkVersion{BinaryPath: path}
+	want, _, err := ComputeVersionDigest(v, DigestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, ok := fileDigests.Load(path)
+	if !ok {
+		t.Fatal("未写入文件摘要缓存")
+	}
+	defer fileDigests.Delete(path)
+	stale := cached.(cachedFile)
+	stale.digest = "stale"
+	fileDigests.Store(path, stale)
+	if got, _, err := ComputeVersionDigest(v, DigestOptions{BypassCache: true}); err != nil || got != want {
+		t.Fatal("确认时使用了过期文件摘要", got, want, err)
 	}
 }

@@ -89,6 +89,19 @@ func TestRegistryRejectsUnrunnableBinary(t *testing.T) {
 	}
 }
 
+func TestRegistryDefaultFrameworkMetadata(t *testing.T) {
+	r, _ := openRegistry(t)
+	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", fixtureHelp(t)))
+	v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{BinaryPath: binary, Source: map[string]any{"tag": "b12977"}})
+	if err != nil || v.Framework != framework.FrameworkLlamaCpp || v.InstallKind != "binary" || v.DigestVersion != 2 {
+		t.Fatal(v, err)
+	}
+	got, err := r.Register(t.Context(), binary, nil)
+	if err != nil || got.ID != v.ID || got.Source["tag"] != "b12977" {
+		t.Fatal(got, err)
+	}
+}
+
 func addInstance(t *testing.T, st *store.Store, frameworkID, name, args, reason string, deleted any) {
 	t.Helper()
 	err := st.Write(context.Background(), func(tx *sql.Tx) error {
@@ -541,7 +554,8 @@ func TestRegistryReadsLegacyDescriptionsWithoutPersisting(t *testing.T) {
 	const caps = `{"--ctx-size":{"canonical":"--ctx-size"}}`
 	const unknown = `[{"flag":"--old","description":"工具不了解此参数的含义，禁止远程修改"}]`
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO framework_versions VALUES('id','llama.cpp','b6000','/binary','[]','',?,?,'ready','',0,0)`, caps, unknown)
+		_, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('id','llama.cpp','b6000','/binary','[]','',?,?,'ready','',0,0)`, caps, unknown)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -549,6 +563,9 @@ func TestRegistryReadsLegacyDescriptionsWithoutPersisting(t *testing.T) {
 	v, err := r.Get(ctx, "id")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if v.InstallKind != "binary" || v.DigestVersion != 1 || v.Components != nil || v.Source != nil {
+		t.Fatal("旧框架版本的默认值不正确", v)
 	}
 	list, err := r.List(ctx)
 	if err != nil || len(list) != 1 || !reflect.DeepEqual(v, list[0]) || !v.Capabilities["--ctx-size"].Common || v.Capabilities["--ctx-size"].Description == "" || v.UnknownFlags[0].Description != "" {
@@ -607,5 +624,334 @@ func TestRefreshBlocksIncompatibleLogColors(t *testing.T) {
 				t.Fatal(name, reason, err)
 			}
 		}
+	}
+}
+
+func testVenv(t *testing.T, python string, packages map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(python, filepath.Join(root, "bin/python")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pyvenv.cfg"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, version := range packages {
+		dir := filepath.Join(root, "lib/python3.12/site-packages", strings.ReplaceAll(name, "-", "_")+"-"+version+".dist-info")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "METADATA"), []byte("Name: "+name+"\nVersion: "+version+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestRegistryPythonInstallations(t *testing.T) {
+	r, _ := openRegistry(t)
+	ctx := t.Context()
+	python := writeBinary(t, filepath.Join(t.TempDir(), "python"), "exit 1")
+	pkgs := map[string]string{"vllm": "0.12", "sglang": "0.5"}
+	root := testVenv(t, python, pkgs)
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	register := func(id, path string, components map[string]string, version string) string {
+		t.Helper()
+		if id == "vllm" {
+			writeBinary(t, path+"/bin/vllm", `echo '  --model MODEL   model'`)
+		} else if id == "sglang" {
+			writeBinary(t, path+"/bin/sglang", `echo '  --model-path MODEL   model'`)
+		} else {
+			writeBinary(t, path+"/bin/sglang", `echo '  --kt-method NAME  method
+  --kt-weight-path PATH  weights'`)
+		}
+		v, err := r.RegisterVersion(ctx, framework.RegisterRequest{Framework: id, InstallRoot: path, Source: map[string]any{"index": "local"}})
+		real, _ := filepath.EvalSymlinks(path)
+		if err != nil || v.Framework != id || v.InstallRoot != real || v.InstallKind != "venv" || v.ProbeStatus != "ready" || v.Version != version || !reflect.DeepEqual(v.Components, components) {
+			t.Fatal(v, err)
+		}
+		got, err := r.Get(ctx, v.ID)
+		if err != nil || !reflect.DeepEqual(got, v) || got.Source["index"] != "local" {
+			t.Fatal(got, err)
+		}
+		return v.ID
+	}
+	vllm := map[string]string{"vllm": "0.12"}
+	id := register("vllm", root, vllm, "0.12")
+	if register("vllm", alias, vllm, "0.12") != id || register("vllm", testVenv(t, python, pkgs), vllm, "0.12") == id {
+		t.Fatal("虚拟环境去重错误")
+	}
+	register("sglang", root, map[string]string{"sglang": "0.5"}, "0.5")
+	kt := map[string]string{"sglang-kt": "0.7.2", "kt-kernel": "0.7.1"}
+	register("ktransformers", testVenv(t, python, kt), kt, "0.7.2")
+	if list, err := r.List(ctx); err != nil || len(list) != 4 {
+		t.Fatal(list, err)
+	}
+}
+
+func TestRegistryRejectsInvalidVenv(t *testing.T) {
+	r, _ := openRegistry(t)
+	python := writeBinary(t, filepath.Join(t.TempDir(), "python"), "exit 1")
+	for _, tc := range []struct {
+		id, packages, remove, want string
+	}{
+		{"ktransformers", "sglang-kt", "", "KTransformers 虚拟环境缺少必需包：kt-kernel"},
+		{"ktransformers", "kt-kernel", "", "KTransformers 虚拟环境缺少必需包：sglang-kt"},
+		{"ktransformers", "sglang-kt kt-kernel sglang", "", "KTransformers 虚拟环境不能同时安装普通 sglang 与 sglang-kt，请使用独立的虚拟环境"},
+		{"sglang", "sglang-kt", "", "必需包：sglang"},
+		{"vllm", "vllm", "pyvenv.cfg", "pyvenv.cfg"},
+		{"vllm", "vllm", "bin/python", "bin/python"},
+	} {
+		pkgs := map[string]string{}
+		for _, name := range strings.Fields(tc.packages) {
+			pkgs[name] = "1.0"
+		}
+		root := testVenv(t, python, pkgs)
+		if tc.remove != "" {
+			if err := os.Remove(filepath.Join(root, tc.remove)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: tc.id, InstallRoot: root})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+	if list, err := r.List(t.Context()); err != nil || len(list) != 0 {
+		t.Fatal(list, err)
+	}
+}
+
+func TestPythonHelpAndRefresh(t *testing.T) {
+	ctx := t.Context()
+	r, _ := openRegistry(t)
+	t.Setenv("PROBE_PARENT", "hidden")
+	python := writeBinary(t, t.TempDir()+"/python", `test "$1 $2" = "-I -c" || exit 2
+case "$3" in *importlib.metadata*) echo '{"vllm":"0.14"}';; *) exit 3;; esac`)
+	root := testVenv(t, python, map[string]string{"vllm": "0.13"})
+	bin := writeBinary(t, root+"/bin/vllm", `test "$*" = "serve --help=all" && test -z "$PROBE_PARENT" && test "$PWD" = "$HOME" || exit 2
+cat <<'HELP'
+usage: vllm serve [options]
+  -tp N, --tensor-parallel-size N   parallel size
+  --future {a,b}                   Original help
+                                   with continuation
+  --enable-future                 toggle
+HELP`)
+	req := framework.RegisterRequest{Framework: "vllm", InstallRoot: root}
+	v, err := r.RegisterVersion(ctx, req)
+	if err != nil || v.Version != "0.14" || v.KnownCount != 1 || !v.Capabilities["-tp"].Common || len(v.UnknownFlags) != 2 || v.UnknownFlags[0].TakesValue || !v.UnknownFlags[1].TakesValue || v.UnknownFlags[1].Description != "Original help with continuation" {
+		t.Fatal(v, err)
+	}
+	writeBinary(t, bin, "exit 1")
+	if again, err := r.RegisterVersion(ctx, req); err != nil || again.ID != v.ID {
+		t.Fatal(again, err)
+	}
+	for _, body := range []string{"sleep 30 & wait", "echo '  --partial N  option'; head -c 4194305 /dev/zero"} {
+		writeBinary(t, bin, body)
+		started := time.Now()
+		limited, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err = r.Refresh(limited, v.ID, true)
+		cancel()
+		if time.Since(started) > 5*time.Second {
+			t.Fatal("探测超时后仍在等待子进程")
+		}
+		if err == nil || (strings.HasPrefix(body, "sleep") && !errors.Is(err, context.DeadlineExceeded)) || (strings.HasPrefix(body, "echo") && !strings.Contains(err.Error(), "4 MiB")) {
+			t.Fatal(err)
+		}
+		got, err := r.Get(ctx, v.ID)
+		if err != nil || !reflect.DeepEqual(got.ProbeResult, v.ProbeResult) {
+			t.Fatal(got, err)
+		}
+	}
+	writeBinary(t, python, `echo '{"vllm":"0.15"}'`)
+	writeBinary(t, bin, `echo '  --max-model-len LEN  limit'`)
+	if _, err := r.RefreshIfChanged(ctx, v.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get(ctx, v.ID)
+	if err != nil || got.Version != "0.15" || got.Components["vllm"] != "0.15" || !got.Capabilities["--max-model-len"].Common {
+		t.Fatal(got, err)
+	}
+}
+
+func TestSGLangFallbackAndKTHelp(t *testing.T) {
+	r, _ := openRegistry(t)
+	python := writeBinary(t, t.TempDir()+"/python", `test "$*" = "-I -m sglang.launch_server --help" || exit 1
+ echo '  --model-path MODEL  model'`)
+	root := testVenv(t, python, map[string]string{"sglang": "1"})
+	writeBinary(t, root+"/bin/sglang", "exit 1")
+	v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: "sglang", InstallRoot: root})
+	if err != nil || !v.Capabilities["--model-path"].Protected {
+		t.Fatal(v, err)
+	}
+	kt := testVenv(t, python, map[string]string{"sglang-kt": "2", "kt-kernel": "1"})
+	if _, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: "ktransformers", InstallRoot: kt}); err == nil || !strings.Contains(err.Error(), "--kt-") {
+		t.Fatal(err)
+	}
+}
+
+func TestBackgroundRefreshStaleVersions(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, db := openRegistry(t)
+	var versions []framework.FrameworkVersion
+	for i := range 4 {
+		bin := writeBinary(t, t.TempDir()+"/llama-server", `if [ -f "$0.block" ]; then
+  touch "$0.started"
+  while [ -f "$0.block" ]; do sleep 0.02; done
+fi
+`+scriptOutput("1.1.1 (build 12977, commit abcdef0)", `--offline    offline
+--predict N    count
+--frequency-penalty N    frequency
+--presence-penalty N    presence
+--reasoning MODE    reasoning
+--chat-template-file FILE    template`))
+		v, err := r.Register(ctx, bin, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, v)
+		if i > 1 {
+			addInstance(t, db, v.ID, v.ID, "[]", "", nil)
+		}
+		if err := os.WriteFile(bin+".block", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetSetting(ctx, "framework_catalog_digest:"+versions[1].ID, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_versions SET version='b1',capabilities_json='{}' WHERE id=?`, versions[2].ID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE framework_versions SET capabilities_json='{}',unknown_flags_json='[{"flag":"--offline","description":"工具不了解此参数的含义，禁止远程修改"}]' WHERE id=?`, versions[3].ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wait := r.StartBackgroundRefresh(ctx)
+	defer func() { cancel(); wait() }()
+	for _, v := range versions[2:] {
+		waitForProbe(t, v.BinaryPath+".started")
+	}
+	list, err := r.List(ctx)
+	if err != nil || len(list) != 4 || len(list[3].UnknownFlags) != 1 || list[3].UnknownFlags[0].Description == "" {
+		t.Fatal(list, err)
+	}
+	for i, v := range versions {
+		if _, err := os.Stat(v.BinaryPath + ".started"); i < 2 && !os.IsNotExist(err) {
+			t.Fatal("未优先处理被引用的版本或并发超过 2")
+		}
+		if err := os.Remove(v.BinaryPath + ".block"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait()
+	for i, v := range versions {
+		got, err := r.Get(ctx, v.ID)
+		if err != nil || got.Version != "b12977" || got.KnownCount != 6 || (i == 0) != (got.UpdatedAt == v.UpdatedAt) {
+			t.Fatal(got, err)
+		}
+	}
+}
+
+func TestRefreshBlocksOnlyRemovedEnvironmentNames(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	bin := writeBinary(t, t.TempDir()+"/llama-server", scriptOutput("12977", "--draft-max N    max"))
+	v, err := r.Register(ctx, bin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addInstance(t, db, v.ID, "running", "[]", "保留原限制", nil)
+	addInstance(t, db, v.ID, "other", "[]", "", nil)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE instances SET env_json='[{"Key":"LLAMA_ARG_DRAFT_MAX","Value":"not-for-display"}]' WHERE id='running'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeBinary(t, bin, scriptOutput("13302", `--draft, --draft-n, --draft-max N    the argument has been removed. use --spec-draft-n-max
+                                      (env: LLAMA_ARG_DRAFT_MAX)
+--draft-min, --draft-n-min N        REMOVED: use --spec-draft-n-min (env: LLAMA_ARG_DRAFT_MIN)
+--metrics                           enable metrics (env: LLAMA_ARG_METRICS)`))
+	diff, err := r.RefreshIfChanged(ctx, v.ID)
+	if err != nil || !reflect.DeepEqual(diff.AffectedInstances, []string{"running"}) {
+		t.Fatal(diff, err)
+	}
+	list, err := r.List(ctx)
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].RemovedEnvVars, map[string]string{"LLAMA_ARG_DRAFT_MAX": "--draft-max", "LLAMA_ARG_DRAFT_MIN": "--draft-min"}) {
+		t.Fatal(list, err)
+	}
+	checkReason := func(want string) {
+		var reason string
+		if err := db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='running'`).Scan(&reason); err != nil || reason != want {
+			t.Fatal(reason, err)
+		}
+	}
+	checkReason("保留原限制；实例环境变量 LLAMA_ARG_DRAFT_MAX 对应新版本已移除的参数 --draft-max，请删除该环境变量后重试")
+	writeBinary(t, bin, scriptOutput("13303", "--draft-max N    max"))
+	if _, err := r.RefreshIfChanged(ctx, v.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkReason("保留原限制")
+}
+
+func TestDigestUpgradeOnlySetsBaseline(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	bin := writeBinary(t, t.TempDir()+"/llama-server", `[ ! -f "$0.deny" ] || exit 1
+`+scriptOutput("12977", "--metrics"))
+	v, err := r.Register(ctx, bin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addInstance(t, db, v.ID, "running", `[{"flag":"--old"}]`, "", nil)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM framework_version_meta WHERE version_id=?", v.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE framework_versions SET binary_digest='v1' WHERE id=?", v.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin+".deny", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := r.RefreshIfChanged(ctx, v.ID)
+	if err != nil || diff.Changed || len(diff.AffectedInstances) > 0 {
+		t.Fatal(diff, err)
+	}
+	got, err := r.Get(ctx, v.ID)
+	if err != nil || got.DigestVersion != 2 || got.BinaryDigest == "v1" || got.ProbeStatus != "ready" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestSGLangRefreshFallsBackAfterEntryRemoval(t *testing.T) {
+	r, _ := openRegistry(t)
+	python := writeBinary(t, t.TempDir()+"/python", `test "$*" = "-I -m sglang.launch_server --help" || exit 1
+ echo '  --model-path MODEL  model'`)
+	root := testVenv(t, python, map[string]string{"sglang": "1"})
+	writeBinary(t, root+"/bin/sglang", "echo '  --model-path MODEL  model'")
+	v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: "sglang", InstallRoot: root})
+	if err != nil || v.BinaryPath != v.InstallRoot+"/bin/sglang" {
+		t.Fatal(v.BinaryPath, err)
+	}
+	if err := os.Remove(v.BinaryPath); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := r.RefreshIfChanged(t.Context(), v.ID)
+	if err != nil || !diff.Changed || diff.Version.BinaryPath != v.InstallRoot+"/bin/python" || diff.Version.ProbeStatus != "ready" || diff.Version.BinaryDigest == v.BinaryDigest {
+		t.Fatal(diff, err)
 	}
 }

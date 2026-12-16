@@ -66,3 +66,114 @@ func TestDigestTracksBinaryAndSiblingSharedLibraries(t *testing.T) {
 		t.Fatal("missing binary accepted")
 	}
 }
+
+func TestVersionDigestTiers(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"bin", "cudart", "other"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := writeBinary(t, root+"/bin/llama-server", scriptOutput("12977", "--offline"))
+	external := t.TempDir()
+	lib := external + "/libcuda.so.1"
+	if err := os.WriteFile(lib, []byte("external"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v := framework.FrameworkVersion{BinaryPath: bin, LibPaths: []string{"$ORIGIN/../cudart", external, root + "/other"}}
+	digest := func(force bool) string {
+		got, version, err := framework.ComputeVersionDigest(v, framework.DigestOptions{ForceDeep: force})
+		if err != nil || version != 2 || len(got) != 64 {
+			t.Fatal(got, version, err)
+		}
+		return got
+	}
+	first := digest(false)
+	if digest(true) == first || digest(false) != first {
+		t.Fatal("深查污染常规指纹")
+	}
+	if err := os.Chmod(lib, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if digest(false) == first {
+		t.Fatal("未检测到外部库身份变化")
+	}
+	before := digest(false)
+	v.LibPaths[1], v.LibPaths[2] = v.LibPaths[2], v.LibPaths[1]
+	if digest(false) == before {
+		t.Fatal("搜索顺序未纳入指纹")
+	}
+	r, _ := openRegistry(t)
+	registered, err := r.Register(t.Context(), bin, v.LibPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cudart := root + "/cudart/libcudart.so.12"
+	for _, data := range []string{"one", "two", ""} {
+		if data == "" {
+			err = os.Remove(cudart)
+		} else {
+			err = os.WriteFile(cudart, []byte(data), 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		diff, err := r.RefreshIfChanged(t.Context(), registered.ID)
+		if err != nil || !diff.Changed || diff.Version.BinaryDigest != digest(false) {
+			t.Fatal(diff, err)
+		}
+	}
+	if _, err := r.Refresh(t.Context(), registered.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if diff, err := r.RefreshIfChanged(t.Context(), registered.ID); err != nil || diff.Changed {
+		t.Fatal(diff, err)
+	}
+}
+
+func TestVenvDigestTracksTargetMetadata(t *testing.T) {
+	python := writeBinary(t, t.TempDir()+"/python", "exit 1")
+	root := testVenv(t, python, map[string]string{"vllm": "1", "vllm-addon": "1"})
+	entry := writeBinary(t, root+"/bin/vllm", "echo help")
+	v := framework.FrameworkVersion{Framework: "vllm", InstallKind: "venv", InstallRoot: root, BinaryPath: entry}
+	digest := func() string {
+		d, _, err := framework.ComputeVersionDigest(v, framework.DigestOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	for _, path := range []string{python, entry, root + "/pyvenv.cfg", root + "/lib/python3.12/site-packages/vllm-1.dist-info/METADATA"} {
+		old := digest()
+		if err := os.WriteFile(path, []byte("changed"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if digest() == old {
+			t.Fatal(path)
+		}
+	}
+	old := digest()
+	if err := os.WriteFile(root+"/lib/python3.12/site-packages/vllm_addon-1.dist-info/METADATA", []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if digest() != old {
+		t.Fatal("无关包不应触发重新探测")
+	}
+}
+
+func TestDigestSkipsRepeatedBinaryDirectory(t *testing.T) {
+	root := t.TempDir()
+	v := framework.FrameworkVersion{BinaryPath: writeBinary(t, root+"/llama-server", "echo help"), LibPaths: []string{t.TempDir()}}
+	if err := os.WriteFile(v.LibPaths[0]+"/libext.so", []byte("external"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want, _, err := framework.ComputeVersionDigest(v, framework.DigestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.LibPaths = append(v.LibPaths, "$ORIGIN", root)
+	got, _, err := framework.ComputeVersionDigest(v, framework.DigestOptions{BypassCache: true})
+	if err != nil || got != want {
+		t.Fatal("绕过缓存和重复程序目录不应改变常规指纹", got, want, err)
+	}
+}

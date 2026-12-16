@@ -2,6 +2,8 @@ package framework
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,14 +13,19 @@ import (
 )
 
 type DiscoveredFramework struct {
-	BinaryPath        string   `json:"binary_path"`
-	RealPath          string   `json:"real_path"`
-	Sources           []string `json:"sources"`
-	LibPaths          []string `json:"lib_paths"`
-	Registered        bool     `json:"registered"`
-	RegisteredID      string   `json:"registered_id"`
-	RegisteredVersion string   `json:"registered_version"`
-	RunningPIDs       []int    `json:"running_pids"`
+	Framework         string            `json:"framework"`
+	InstallKind       string            `json:"install_kind"`
+	InstallRoot       string            `json:"install_root,omitempty"`
+	Version           string            `json:"version,omitempty"`
+	Components        map[string]string `json:"components,omitempty"`
+	BinaryPath        string            `json:"binary_path"`
+	RealPath          string            `json:"real_path"`
+	Sources           []string          `json:"sources"`
+	LibPaths          []string          `json:"lib_paths"`
+	Registered        bool              `json:"registered"`
+	RegisteredID      string            `json:"registered_id"`
+	RegisteredVersion string            `json:"registered_version"`
+	RunningPIDs       []int             `json:"running_pids"`
 }
 
 type Discovery struct {
@@ -40,7 +47,7 @@ func NewDiscoverer(dirs *FrameworkDirManager, registry *Registry) *Discoverer {
 	d := &Discoverer{Dirs: dirs, Registry: registry, ProcRoot: "/proc", PathEnv: os.Getenv("PATH"), Timeout: 5 * time.Second,
 		CommonDirs: []string{"/usr/local/bin", "/usr/bin", "/opt"}}
 	if home, err := os.UserHomeDir(); err == nil {
-		for _, p := range []string{".local/bin", "bin", "llama.cpp", "misc/llama.cpp"} {
+		for _, p := range []string{".local/bin", "bin", ".virtualenvs", "venvs", ".venv", "llama.cpp", "misc/llama.cpp"} {
 			d.CommonDirs = append(d.CommonDirs, filepath.Join(home, p))
 		}
 	}
@@ -48,6 +55,13 @@ func NewDiscoverer(dirs *FrameworkDirManager, registry *Registry) *Discoverer {
 }
 
 func (d *Discoverer) Scan(ctx context.Context) (Discovery, error) {
+	return d.ScanFor(ctx, "")
+}
+
+func (d *Discoverer) ScanFor(ctx context.Context, filter string) (Discovery, error) {
+	if _, ok := LookupAdapter(filter); filter != "" && !ok {
+		return Discovery{}, errors.New("不支持的推理框架")
+	}
 	result := Discovery{Candidates: []DiscoveredFramework{}}
 	timeout := d.Timeout
 	if timeout <= 0 {
@@ -66,9 +80,9 @@ func (d *Discoverer) Scan(ctx context.Context) (Discovery, error) {
 	done := make(chan error, 1)
 	go func() {
 		defer func() { <-scanSlots }()
-		done <- d.scan(ctx, found)
+		done <- d.scan(ctx, filter, found)
 	}()
-	indexes := map[string]int{}
+	indexes := map[[2]string]int{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -84,9 +98,10 @@ func (d *Discoverer) Scan(ctx context.Context) (Discovery, error) {
 			}
 			return result, err
 		case c := <-found:
-			i, ok := indexes[c.RealPath]
+			key := [2]string{c.Framework, c.RealPath}
+			i, ok := indexes[key]
 			if !ok {
-				indexes[c.RealPath] = len(result.Candidates)
+				indexes[key] = len(result.Candidates)
 				result.Candidates = append(result.Candidates, c)
 				continue
 			}
@@ -104,17 +119,21 @@ func (d *Discoverer) Scan(ctx context.Context) (Discovery, error) {
 	}
 }
 
-func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework) error {
+func (d *Discoverer) scan(ctx context.Context, filter string, found chan<- DiscoveredFramework) error {
 	versions, err := d.Registry.List(ctx)
 	if err != nil {
 		return err
 	}
-	registered := map[string]FrameworkVersion{}
+	registered := map[[2]string]FrameworkVersion{}
 	for _, v := range versions {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		registered[v.RealPath] = v
+		path := v.RealPath
+		if v.InstallKind == "venv" {
+			path = v.InstallRoot
+		}
+		registered[[2]string{v.Framework, path}] = v
 	}
 	info, err := d.Dirs.Get(ctx)
 	if err != nil {
@@ -122,8 +141,74 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 	}
 	frameworksDir, dirErr := d.Dirs.validate(info.Dir)
 	static := map[string][]string{}
+	emit := func(c DiscoveredFramework, source string, pid int) {
+		if filter != "" && filter != c.Framework {
+			return
+		}
+		v, ok := registered[[2]string{c.Framework, c.RealPath}]
+		c.Registered, c.RegisteredID, c.RegisteredVersion = ok, v.ID, v.Version
+		c.Sources = []string{source}
+		c.RunningPIDs = []int{}
+		if pid != 0 {
+			c.RunningPIDs = append(c.RunningPIDs, pid)
+		}
+		select {
+		case found <- c:
+		case <-ctx.Done():
+		}
+	}
+	visitVenv := func(root, source string, pid int) bool {
+		if filter == FrameworkLlamaCpp || !filepath.IsAbs(root) || ctx.Err() != nil {
+			return false
+		}
+		if st, err := os.Stat(filepath.Join(root, "pyvenv.cfg")); err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil || installing(real) {
+			return true
+		}
+		files, _ := fs.Glob(os.DirFS(real), "lib/python*/site-packages/*.dist-info/METADATA")
+		packages := map[string]string{}
+		for _, file := range files {
+			if ctx.Err() != nil {
+				return true
+			}
+			path := filepath.Join(real, file)
+			if st, e := os.Lstat(path); e != nil || !st.Mode().IsRegular() {
+				continue
+			}
+			if name, version, e := readMetadata(path); e == nil {
+				packages[name] = version
+			}
+		}
+		for _, id := range []string{FrameworkSGLang, FrameworkKTransformers, FrameworkVLLM} {
+			entry, pkg := id, id
+			components := map[string]string{}
+			if id == FrameworkKTransformers {
+				if packages["sglang"] != "" || packages["kt-kernel"] == "" {
+					continue
+				}
+				entry, pkg = "sglang", "sglang-kt"
+				components["kt-kernel"] = packages["kt-kernel"]
+			}
+			if packages[pkg] == "" {
+				continue
+			}
+			components[pkg] = packages[pkg]
+			for _, bin := range []string{entry, "python"} {
+				path := filepath.Join(real, "bin", bin)
+				if st, e := os.Stat(path); e == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+					emit(DiscoveredFramework{Framework: id, InstallKind: "venv", InstallRoot: real, RealPath: real,
+						BinaryPath: path, Version: packages[pkg], Components: components, LibPaths: []string{}}, source, pid)
+					break
+				}
+			}
+		}
+		return true
+	}
 	visit := func(path, source string, pid int, libs []string) {
-		if ctx.Err() != nil || !filepath.IsAbs(path) {
+		if filter != "" && filter != FrameworkLlamaCpp || ctx.Err() != nil || !filepath.IsAbs(path) {
 			return
 		}
 		st, err := os.Stat(path)
@@ -134,13 +219,11 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 		if err != nil {
 			return
 		}
-		v, ok := registered[real]
-		c := DiscoveredFramework{
-			BinaryPath: path, RealPath: real, Sources: []string{source}, LibPaths: []string{}, RunningPIDs: []int{},
-			Registered: ok, RegisteredID: v.ID, RegisteredVersion: v.Version,
+		if installing(filepath.Dir(real)) {
+			return
 		}
+		c := DiscoveredFramework{Framework: FrameworkLlamaCpp, InstallKind: "binary", BinaryPath: path, RealPath: real, LibPaths: []string{}}
 		if pid != 0 {
-			c.RunningPIDs = append(c.RunningPIDs, pid)
 			c.LibPaths = append(c.LibPaths, libs...)
 		} else {
 			if _, ok := static[real]; !ok {
@@ -148,10 +231,7 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 			}
 			c.LibPaths = static[real]
 		}
-		select {
-		case found <- c:
-		case <-ctx.Done():
-		}
+		emit(c, source, pid)
 	}
 	var walk func(string, string, int)
 	walk = func(dir, source string, depth int) {
@@ -159,11 +239,11 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 			return
 		}
 		visit(filepath.Join(dir, "llama-server"), source, 0, nil)
-		if depth == 3 {
+		if visitVenv(dir, source, 0) || depth == 3 {
 			return
 		}
 		scanEntries(ctx, dir, func(e os.DirEntry) {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") && e.Name() != ".venv" {
 				return
 			}
 			switch e.Name() {
@@ -179,6 +259,16 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 	for _, dir := range filepath.SplitList(d.PathEnv) {
 		if filepath.IsAbs(dir) {
 			visit(filepath.Join(dir, "llama-server"), "path", 0, nil)
+			if filepath.Base(dir) == "bin" && visitVenv(filepath.Dir(dir), "path", 0) {
+				continue
+			}
+			for _, entry := range []string{"sglang", "vllm"} {
+				path, err := filepath.EvalSymlinks(filepath.Join(dir, entry))
+				bin := filepath.Dir(path)
+				if err == nil && filepath.Base(bin) == "bin" {
+					visitVenv(filepath.Dir(bin), "path", 0)
+				}
+			}
 		}
 	}
 	for _, dir := range d.CommonDirs {
@@ -193,11 +283,21 @@ func (d *Discoverer) scan(ctx context.Context, found chan<- DiscoveredFramework)
 			return
 		}
 		dir := filepath.Join(d.ProcRoot, entry.Name())
-		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil || filepath.Base(exe) != "llama-server" || !sameUser(dir) {
+		if !sameUser(dir) {
 			return
 		}
-		visit(exe, "running", pid, processLibraries(dir))
+		exe, _ := os.Readlink(filepath.Join(dir, "exe"))
+		if filepath.Base(exe) == "llama-server" {
+			visit(exe, "running", pid, processLibraries(d.ProcRoot, pid, realBinaryPath(exe)))
+			return
+		}
+		args, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
+		for _, path := range append([]string{exe}, strings.SplitN(string(args), "\x00", 3)...) {
+			bin := filepath.Dir(path)
+			if filepath.IsAbs(path) && filepath.Base(bin) == "bin" && visitVenv(filepath.Dir(bin), "running", pid) {
+				break
+			}
+		}
 	})
 	return ctx.Err()
 }
@@ -279,23 +379,33 @@ func sameUser(dir string) bool {
 	return false
 }
 
-func processLibraries(dir string) []string {
-	env, _ := os.ReadFile(filepath.Join(dir, "environ"))
-	for item := range strings.SplitSeq(string(env), "\x00") {
-		value, ok := strings.CutPrefix(item, "LD_LIBRARY_PATH=")
-		if !ok {
-			continue
-		}
-		cwd, _ := os.Readlink(filepath.Join(dir, "cwd"))
-		if !filepath.IsAbs(cwd) {
-			cwd = ""
-		}
-		paths, ok := ParseLDLibraryPath(value, cwd)
-		if !ok {
-			// 无法确定进程工作目录时，不能改用本工具的工作目录。
-			return nil
-		}
+func processLibraries(procRoot string, pid int, exe string) []string {
+	env, _ := ReadProcEnviron(procRoot, pid)
+	cwd, _ := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "cwd"))
+	if !filepath.IsAbs(cwd) {
+		cwd = ""
+	}
+	raw := env.Values["LD_LIBRARY_PATH"]
+	if strings.Contains(raw, "$") {
+		paths, _ := ParseLDLibraryPathForExe(raw, exe, cwd)
 		return paths
 	}
-	return nil
+	paths, _ := ParseLDLibraryPath(raw, cwd)
+	return paths
+}
+
+// PATH 或进程入口可能直接指向安装目录内层，须检查真实路径的上级标记。
+func installing(dir string) bool {
+	for ; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if strings.HasPrefix(filepath.Base(dir), ".staging-") {
+			return true
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".llmmon-installing-") || strings.HasPrefix(e.Name(), ".install-") {
+				return true
+			}
+		}
+	}
+	return false
 }

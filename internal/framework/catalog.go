@@ -10,9 +10,25 @@ import (
 //go:embed llamacpp_params.json
 var llamaParams []byte
 
-// CatalogDigest 同时标识内置参数说明和帮助解析规则。
-func CatalogDigest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(llamaParams)+"\x00"+helpParserVersion)))
+//go:embed sglang_params.json
+var sglangParams []byte
+
+//go:embed ktransformers_params.json
+var ktParams []byte
+
+//go:embed vllm_params.json
+var vllmParams []byte
+
+var catalogs = map[string][]byte{
+	FrameworkLlamaCpp: llamaParams, FrameworkSGLang: sglangParams,
+	FrameworkKTransformers: ktParams, FrameworkVLLM: vllmParams,
+}
+
+func CatalogDigest() string { return CatalogDigestFor(FrameworkLlamaCpp) }
+
+func CatalogDigestFor(framework string) string {
+	const schema = "2"
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(catalogs[framework])+"\x00"+helpParserVersion+"\x00"+versionParserVersion+"\x00"+schema)))
 }
 
 type ParamDef struct {
@@ -20,6 +36,9 @@ type ParamDef struct {
 	Aliases        []string `json:"aliases"`
 	Negated        []string `json:"negated"`
 	ValueType      string   `json:"value_type"`
+	Arity          int      `json:"arity,omitempty"`
+	Ordered        bool     `json:"ordered,omitempty"`
+	Deprecated     bool     `json:"deprecated,omitempty"`
 	EnumValues     []string `json:"enum_values"`
 	Min            *float64 `json:"min"`
 	Max            *float64 `json:"max"`
@@ -38,15 +57,19 @@ type ParamCatalog struct {
 }
 
 func LoadParamCatalog(framework string) (*ParamCatalog, error) {
-	if framework != "llama.cpp" {
+	data, ok := catalogs[framework]
+	if !ok {
 		return nil, fmt.Errorf("不支持的框架 %q", framework)
 	}
 	c := &ParamCatalog{byFlag: make(map[string]*ParamDef)}
-	if err := json.Unmarshal(llamaParams, &c.params); err != nil {
+	if err := json.Unmarshal(data, &c.params); err != nil {
 		return nil, err
 	}
 	for i := range c.params {
 		def := &c.params[i]
+		if def.Arity == 0 && def.ValueType != "bool" {
+			def.Arity = 1
+		}
 		c.byFlag[def.Canonical] = def
 		for _, flag := range def.Aliases {
 			c.byFlag[flag] = def

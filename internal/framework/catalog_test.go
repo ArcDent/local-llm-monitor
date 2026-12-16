@@ -134,3 +134,42 @@ func TestCatalogCommonParametersAndDigest(t *testing.T) {
 		t.Fatalf("目录指纹不是稳定的 SHA-256: %q, %v", digest, err)
 	}
 }
+
+func TestFourFrameworkCatalogs(t *testing.T) {
+	digests := map[string]bool{}
+	for id, flags := range map[string][]string{
+		"llama.cpp":     {"--frequency-penalty", "--chat-template-file", "--reasoning", "--presence-penalty", "--predict", "--offline", "--service-sock", "--chat-input-special", "--no-chat-input-special"},
+		"sglang":        {"--model-path", "--tp", "--mem-fraction-static", "--context-length"},
+		"ktransformers": {"--kt-method", "--kt-weight-path", "--kt-cpuinfer", "--kt-threadpool-count"},
+		"vllm":          {"--tensor-parallel-size", "--max-model-len", "--kv-cache-dtype"},
+	} {
+		c, err := framework.LoadParamCatalog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, flag := range flags {
+			if d, ok := c.Lookup(flag); !ok || d.Description == "" {
+				t.Errorf("%s: %s", id, flag)
+			}
+		}
+		for _, flag := range []string{"--model", "--host", "--port", "--api-key"} {
+			if !c.IsProtected(flag) {
+				t.Errorf("%s: %s 未保护", id, flag)
+			}
+		}
+		digests[framework.CatalogDigestFor(id)] = true
+	}
+	if len(digests) != 4 || !digests[framework.CatalogDigest()] {
+		t.Fatal(digests)
+	}
+	c, _ := framework.LoadParamCatalog("llama.cpp")
+	d, _ := c.Lookup("--control-vector-layer-range")
+	if d.Arity != 2 || !d.Ordered || d.ValueType != "int" {
+		t.Fatal(d)
+	}
+	bin := writeBinary(t, t.TempDir()+"/llama-server", scriptOutput("13302", "-n, --predict N    limit\n--chat-input-special, --no-chat-input-special   parse"))
+	p, err := framework.ProbeBinary(t.Context(), bin, nil, 0)
+	if err != nil || p.KnownCount != 2 || len(p.Capabilities) != 4 {
+		t.Fatal(p, err)
+	}
+}

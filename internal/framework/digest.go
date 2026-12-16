@@ -1,53 +1,242 @@
 package framework
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"strings"
+	"sync"
+
+	"golang.org/x/sys/unix"
+	"local-llm-monitor/internal/platform"
 )
 
-func ComputeBinaryDigest(binaryPath string) (string, error) {
-	libraries, err := filepath.Glob(filepath.Join(filepath.Dir(binaryPath), "*.so*"))
+const digestVersion = 2
+
+type DigestOptions struct {
+	ForceDeep     bool
+	BypassCache   bool
+	FrameworksDir string
+}
+
+type fileIdentity struct {
+	dev, ino           uint64
+	size, mtime, ctime int64
+}
+
+func identity(s *unix.Stat_t) fileIdentity {
+	return fileIdentity{uint64(s.Dev), s.Ino, s.Size, s.Mtim.Nano(), s.Ctim.Nano()}
+}
+
+type cachedFile struct {
+	id     fileIdentity
+	digest string
+}
+
+// 每个真实路径只保留最近一次成功读取的内容摘要。
+var fileDigests sync.Map
+
+func contentDigest(path, real string, id fileIdentity, force bool) (string, error) {
+	if !force {
+		if hit, ok := fileDigests.Load(real); ok && hit.(cachedFile).id == id {
+			return hit.(cachedFile).digest, nil
+		}
+	}
+	f, err := os.Open(real)
 	if err != nil {
 		return "", err
 	}
-	files := append(libraries, binaryPath)
-	sort.Strings(files)
-	digest := sha256.New()
-	for i, path := range files {
-		if i > 0 && files[i-1] == path {
-			continue
-		}
-		file, err := os.Open(path)
+	defer f.Close()
+	var stat unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &stat) != nil || identity(&stat) != id {
+		return "", errProbeChanged
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	after, err := filepath.EvalSymlinks(path)
+	if err != nil || after != real || unix.Stat(path, &stat) != nil || identity(&stat) != id {
+		return "", errProbeChanged
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if !force {
+		fileDigests.Store(real, cachedFile{id, sum})
+	}
+	return sum, nil
+}
+
+func ComputeBinaryDigest(binaryPath string) (string, error) {
+	digest, _, err := ComputeVersionDigest(FrameworkVersion{BinaryPath: binaryPath}, DigestOptions{ForceDeep: true})
+	return digest, err
+}
+
+func ComputeVersionDigest(v FrameworkVersion, opts DigestOptions) (string, int, error) {
+	base, deep, err := versionDigests(v, opts)
+	if opts.ForceDeep && deep != "" {
+		return deep, digestVersion, err
+	}
+	return base, digestVersion, err
+}
+
+func (r *Registry) versionDigest(ctx context.Context, v FrameworkVersion, force bool) (string, error) {
+	paths, _ := platform.ResolvePaths()
+	dir, err := (&FrameworkDirManager{Store: r.st, Paths: paths}).Get(ctx)
+	if err != nil {
+		return "", err
+	}
+	// 强制刷新读取外部库内容，但持久化的仍是常规启动可复核的指纹。
+	base, _, err := versionDigests(v, DigestOptions{ForceDeep: force, FrameworksDir: dir.Dir})
+	return base, err
+}
+
+func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, error) {
+	h := sha256.New()
+	var deep hash.Hash
+	add := func(path string, content bool) error {
+		real, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			return "", err
+			return err
 		}
-		info, err := file.Stat()
+		var stat unix.Stat_t
+		if err := unix.Stat(real, &stat); err != nil {
+			return err
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("不是普通文件：%s", path)
+		}
+		id := identity(&stat)
+		target, _ := os.Readlink(path)
+		fmt.Fprintf(h, "file %q %q %q\n", path, target, real)
+		if !content {
+			fmt.Fprintln(h, id)
+			if !opts.ForceDeep {
+				return nil
+			}
+		}
+		sum, err := contentDigest(path, real, id, opts.ForceDeep || opts.BypassCache)
 		if err != nil {
-			file.Close()
-			return "", err
+			return err
 		}
-		if info.IsDir() {
-			file.Close()
-			continue
+		if content {
+			fmt.Fprintln(h, sum)
+		} else {
+			if deep == nil {
+				deep = sha256.New()
+			}
+			fmt.Fprintln(deep, sum)
 		}
-		// Include names and lengths so renames and file boundaries affect the digest.
-		name := filepath.Base(path)
-		binary.Write(digest, binary.LittleEndian, uint64(len(name)))
-		io.WriteString(digest, name)
-		binary.Write(digest, binary.LittleEndian, uint64(info.Size()))
-		_, readErr := io.Copy(digest, file)
-		closeErr := file.Close()
-		if readErr != nil {
-			return "", readErr
+		return nil
+	}
+	if v.InstallKind == "venv" || v.Framework != "" && v.Framework != FrameworkLlamaCpp {
+		if err := digestVenv(v, h, add); err != nil {
+			return "", "", err
 		}
-		if closeErr != nil {
-			return "", closeErr
+	} else {
+		exe, err := filepath.EvalSymlinks(v.BinaryPath)
+		if err != nil {
+			return "", "", err
+		}
+		if err := add(v.BinaryPath, true); err != nil {
+			return "", "", err
+		}
+		bin := filepath.Dir(exe)
+		managed := opts.FrameworksDir
+		if managed != "" {
+			managed = realBinaryPath(managed)
+		}
+		for i, entry := range append([]string{bin}, v.LibPaths...) {
+			dir, ok := ResolveRuntimePath(entry, exe, bin)
+			if !ok {
+				return "", "", fmt.Errorf("无法解析运行库路径 %s", entry)
+			}
+			if i > 0 && dir == bin {
+				continue
+			}
+			fmt.Fprintf(h, "dir %q\n", dir)
+			files, err := os.ReadDir(dir)
+			if os.IsNotExist(err) {
+				fmt.Fprintln(h, "missing")
+				continue
+			}
+			if err != nil {
+				return "", "", err
+			}
+			content := containsPath(bin, dir) || managed != "" && containsPath(managed, dir) || containsPath(filepath.Join(filepath.Dir(bin), "cudart"), dir)
+			for _, file := range files {
+				name := file.Name()
+				if file.IsDir() || !(strings.HasSuffix(name, ".so") || strings.Contains(name, ".so.")) {
+					continue
+				}
+				path := filepath.Join(dir, name)
+				if err := add(path, content); err != nil {
+					if os.IsNotExist(err) && file.Type()&os.ModeSymlink != 0 {
+						target, _ := os.Readlink(path)
+						fmt.Fprintf(h, "broken %q %q\n", path, target)
+						continue
+					}
+					return "", "", err
+				}
+			}
 		}
 	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+	base := hex.EncodeToString(h.Sum(nil))
+	if deep == nil {
+		return base, "", nil
+	}
+	fmt.Fprint(deep, base)
+	return base, hex.EncodeToString(deep.Sum(nil)), nil
+}
+
+func digestVenv(v FrameworkVersion, h hash.Hash, add func(string, bool) error) error {
+	root := v.InstallRoot
+	entry := v.Framework
+	if entry == FrameworkKTransformers {
+		entry = FrameworkSGLang
+	}
+	var missingPython error
+	for _, file := range []string{"pyvenv.cfg", "bin/python", "bin/" + entry} {
+		path := filepath.Join(root, file)
+		if err := add(path, file != "bin/python"); err != nil {
+			if os.IsNotExist(err) && file == "bin/python" && path != v.BinaryPath {
+				missingPython = err
+				continue
+			}
+			if os.IsNotExist(err) && file == "bin/"+entry {
+				if missingPython != nil {
+					return missingPython
+				}
+				fmt.Fprintf(h, "missing %q\n", path)
+				continue
+			}
+			return err
+		}
+	}
+	files, err := fs.Glob(os.DirFS(root), "lib/python*/site-packages/*.dist-info/METADATA")
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(filepath.Dir(file)), ".dist-info")
+		if i := strings.LastIndexByte(name, '-'); i >= 0 {
+			name = name[:i]
+		}
+		name = strings.ToLower(strings.ReplaceAll(name, "_", "-"))
+		matches := name == v.Framework
+		if v.Framework == FrameworkKTransformers {
+			matches = name == "sglang" || name == "sglang-kt" || name == "kt-kernel"
+		}
+		if matches {
+			if err := add(filepath.Join(root, file), true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
