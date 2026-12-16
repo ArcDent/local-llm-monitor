@@ -159,7 +159,7 @@ func recordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string,
 	if validatedAt != nil && updatedAt != *validatedAt {
 		return ErrFrameworkChanged
 	}
-	if status != "ready" {
+	if !orderOnly && status != "ready" {
 		return errors.New("所选框架版本未就绪")
 	}
 	if i.LastUnitRev == 1 {

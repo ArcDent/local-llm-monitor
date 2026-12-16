@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	sd "github.com/coreos/go-systemd/v22/dbus"
 	"github.com/godbus/dbus/v5"
 )
 
@@ -22,10 +23,30 @@ type fakeBus struct {
 	states       []string
 	polls        []time.Time
 	properties   map[string]any
+	jobs         []sd.JobStatus
+	onSubmit     func()
+	submitErr    error
 }
 
-func (b *fakeBus) Subscribe() error { b.subscribed = true; return nil }
-func (b *fakeBus) Close()           { b.closed = true }
+func (b *fakeBus) Subscribe() error                                        { b.subscribed = true; return nil }
+func (b *fakeBus) Close()                                                  { b.closed = true }
+func (b *fakeBus) ListJobsContext(context.Context) ([]sd.JobStatus, error) { return b.jobs, nil }
+
+func TestListUnitJobs(t *testing.T) {
+	const name = "llmmon-test-job.service"
+	m, err := newManager(&fakeBus{jobs: []sd.JobStatus{
+		{Id: 41, Unit: "other.service", JobType: "start", Status: "waiting"},
+		{Id: 42, Unit: name, JobType: "restart", Status: "running"},
+		{Id: 43, Unit: name, JobType: "start", Status: "done"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := m.(JobInspector).ListUnitJobs(t.Context(), name)
+	if err != nil || len(jobs) != 1 || jobs[0] != (ActiveJob{ID: 42, Unit: name, Type: "restart", State: "running"}) {
+		t.Fatalf("单元的活跃作业: %+v, %v", jobs, err)
+	}
+}
 
 func (b *fakeBus) submit(ctx context.Context, action, name, mode string, ch chan<- string) (int, error) {
 	if !b.subscribed || name != "llmmon-test-job.service" || mode != "replace" {
@@ -36,10 +57,142 @@ func (b *fakeBus) submit(ctx context.Context, action, name, mode string, ch chan
 	}
 	b.calls = append(b.calls, action)
 	b.jobResult = ch
+	if b.onSubmit != nil {
+		b.onSubmit()
+	}
+	if b.submitErr != nil {
+		return 0, b.submitErr
+	}
 	if b.result != "" {
 		ch <- b.result
 	}
 	return 42, nil
+}
+
+type reconcileBus struct {
+	fakeBus
+	canceled []uint32
+	checkCtx func(context.Context)
+}
+
+func (b *reconcileBus) ListJobsContext(ctx context.Context) ([]sd.JobStatus, error) {
+	b.checkCtx(ctx)
+	b.calls = append(b.calls, "list")
+	return b.jobs, nil
+}
+
+func (b *reconcileBus) CancelJobContext(ctx context.Context, id uint32) error {
+	b.checkCtx(ctx)
+	b.calls = append(b.calls, "cancel")
+	b.canceled = append(b.canceled, id)
+	return nil
+}
+
+func (b *reconcileBus) GetAllPropertiesContext(ctx context.Context, name string) (map[string]any, error) {
+	b.checkCtx(ctx)
+	b.calls = append(b.calls, "properties")
+	return b.fakeBus.GetAllPropertiesContext(ctx, name)
+}
+
+func TestCancelSubmittedJob(t *testing.T) {
+	const name = "llmmon-test-job.service"
+	for _, tc := range []struct {
+		action, state string
+		op            func(Manager, context.Context, string, time.Duration) error
+	}{{"start", "waiting", Manager.StartUnit}, {"stop", "running", Manager.StopUnit}, {"restart", "waiting", Manager.RestartUnit}} {
+		t.Run(tc.action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				b := &reconcileBus{checkCtx: func(check context.Context) {
+					if d, ok := check.Deadline(); check.Err() != nil || !ok || time.Until(d) != 5*time.Second {
+						t.Fatalf("未使用独立的 5 秒核对时限: %v", check)
+					}
+				}}
+				cause := context.DeadlineExceeded
+				if tc.action != "start" {
+					b.onSubmit, cause = cancel, context.Canceled
+				}
+				b.jobs = []sd.JobStatus{{Id: 42, Unit: name, JobType: tc.action, Status: tc.state}}
+				b.properties = map[string]any{"ActiveState": "inactive", "MainPID": uint32(0)}
+				m, err := newManager(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = tc.op(m, ctx, name, time.Millisecond)
+				if !errors.Is(err, cause) || errors.Is(err, ErrJobStateUncertain) || strings.Join(b.calls, ",") != tc.action+",list,cancel,properties" || len(b.canceled) != 1 || b.canceled[0] != 42 {
+					t.Fatalf("作业核对: %v, 撤销 %v, %v", b.calls, b.canceled, err)
+				}
+			})
+		})
+	}
+}
+
+func TestUncertainJob(t *testing.T) {
+	const unit = "llmmon-test-job.service"
+	for _, tc := range []struct {
+		name                string
+		id                  uint32
+		unit, action, state string
+		submitErr           error
+	}{
+		{"lost reply", 42, unit, "start", "waiting", context.Canceled},
+		{"lost reply without pending job", 0, "", "", "", context.Canceled},
+		{"replacement", 43, unit, "start", "waiting", nil},
+		{"different action", 42, unit, "restart", "running", nil},
+		{"different unit", 42, "other.service", "start", "waiting", nil},
+		{"unexpected state", 42, unit, "start", "unknown", nil},
+		{"closed connection", 42, unit, "start", "waiting", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b := &reconcileBus{checkCtx: func(context.Context) {}}
+			b.onSubmit, b.submitErr = cancel, tc.submitErr
+			if tc.id != 0 {
+				b.jobs = []sd.JobStatus{{Id: tc.id, Unit: tc.unit, JobType: tc.action, Status: tc.state}}
+			}
+			b.properties = map[string]any{"ActiveState": "inactive"}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "closed connection" {
+				b.onSubmit = func() { m.Close(); cancel() }
+			}
+			err = m.StartUnit(ctx, unit, time.Second)
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrJobStateUncertain) || strings.Join(b.calls, ",") != "start,list,properties" {
+				t.Fatalf("归属不明时只能查询: %v, %v", b.calls, err)
+			}
+		})
+	}
+}
+
+func TestCanceledJobRechecksUnitIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		state      string
+		pid        uint32
+		invocation []byte
+		uncertain  bool
+	}{
+		{"inactive", 0, nil, false}, {"inactive", 71, nil, true},
+		{"deactivating", 71, []byte{1}, true}, {"active", 71, nil, true},
+		{"active", 71, []byte{1}, false},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		b := &fakeBus{onSubmit: cancel, properties: map[string]any{
+			"ActiveState": tc.state, "MainPID": tc.pid, "InvocationID": tc.invocation,
+		}}
+		m, err := newManager(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = m.StopUnit(ctx, "llmmon-test-job.service", time.Second)
+		cancel()
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrJobStateUncertain) != tc.uncertain {
+			t.Errorf("作业已移除，单元属性 %+v: %v", b.properties, err)
+		}
+	}
 }
 
 func (b *fakeBus) StartUnitContext(ctx context.Context, name, mode string, ch chan<- string) (int, error) {

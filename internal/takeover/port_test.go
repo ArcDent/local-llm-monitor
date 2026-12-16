@@ -97,6 +97,61 @@ func TestAddressOverlap(t *testing.T) {
 	}
 }
 
+func TestLinkLocalPortOwnership(t *testing.T) {
+	const host, addr = "fe80::1%eth0", "000080FE000000000000000001000000"
+	d := fixture(t)
+	root := d.ProcRoot
+	listener(t, d, "/u", 11)
+	write(t, root+"/net/tcp6", row(addr, 123))
+	verify := func() error { return VerifyPortOwnedByCgroup(root, d.CgroupRoot, host, 8200, "/u") }
+	free, err := CheckPortFree(root, host, 8200)
+	check(t, err)
+	if free {
+		t.Error("带网卡后缀的地址漏掉了 tcp6 监听")
+	}
+	check(t, verify())
+	check(t, os.Symlink("socket:[124]", root+"/11/fd/6"))
+	write(t, root+"/net/tcp6", row(addr, 123)+row(addr, 124))
+	if verify() == nil {
+		t.Fatal("无法区分两个监听套接字的网卡")
+	}
+	write(t, root+"/net/tcp6", row(addr, 123))
+	check(t, os.MkdirAll(root+"/12/fd", 0700))
+	check(t, os.Symlink("socket:[123]", root+"/12/fd/5"))
+	if verify() == nil {
+		t.Fatal("控制组外的进程也持有同一套接字")
+	}
+	check(t, os.Remove(root+"/12/fd/5"))
+	check(t, os.Remove(root+"/11/fd/5"))
+	if verify() == nil {
+		t.Fatal("没有进程持有匹配的套接字")
+	}
+}
+
+func TestLinkLocalRouterRetainsZone(t *testing.T) {
+	const host = "fe80::1%eth0"
+	d := direct(t, "--host", host, "--models-preset", "preset")
+	write(t, d.ProcRoot+"/net/tcp6", row("000080FE000000000000000001000000", 123))
+	write(t, d.ProcRoot+"/preset", "[demo]\nmodel=m\n")
+	h := serve(fakellama.NewServer(fakellama.Config{Model: "demo", Args: []string{"-m", "m"}}))
+	d.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() != host || r.URL.String() != "http://[fe80::1%25eth0]:8200"+r.URL.Path {
+			t.Fatal(r.URL)
+		}
+		return h(r)
+	})
+	ctx := t.Context()
+	p, err := NewSwitcher(d).CreateProposal(ctx, oldUnit)
+	check(t, err)
+	c := p.Preview.Config
+	if c.ListenHost != host || len(p.Preview.Blockers) != 0 {
+		t.Fatal(c.ListenHost, p.Preview.Blockers)
+	}
+	r, err := d.request(ctx, c.ListenHost, c.ListenPort, "/health", "", nil)
+	check(t, err)
+	r.Body.Close()
+}
+
 func TestRouterAuthOnlyAfterOwnership(t *testing.T) {
 	d := fixture(t)
 	proc(t, d, 10, 1, "old.service", []string{"--models-preset", "ini", "--port", "8200", "--api-key-file", "key"}, nil)

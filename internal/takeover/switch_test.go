@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type machine struct {
 	d                                         SwitchDeps
 	events                                    []string
 	active, badAuth, crash                    string
+	uncertain                                 string
 	failText, steal, changeSource, skipEnable bool
 	wrongCmd, removeFramework, breakPortTable bool
 	onVerify                                  func(string)
@@ -45,6 +47,13 @@ func (m *machine) event(action, unit string) {
 		panic("crash")
 	}
 	m.events = append(m.events, action+":"+strings.TrimSuffix(unit, ".service"))
+}
+
+func (m *machine) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	if m.crash == "inspect"+name {
+		m.event("inspect", name)
+	}
+	return m.manager.GetUnitProperties(ctx, name)
 }
 
 func (m *machine) VerifyUnit(_ context.Context, path string) error {
@@ -88,6 +97,9 @@ func (m *machine) DaemonReload(context.Context) error { return nil }
 func (m *machine) StartUnit(_ context.Context, name string, timeout time.Duration) error {
 	m.lastTimeout = timeout
 	m.event("start", name)
+	if m.uncertain == "start" && name == newUnit {
+		return errors.Join(context.DeadlineExceeded, systemd.ErrJobStateUncertain)
+	}
 	if m.active != "" && m.active != name {
 		return errors.New("端口冲突")
 	}
@@ -108,6 +120,9 @@ func (m *machine) StartUnit(_ context.Context, name string, timeout time.Duratio
 
 func (m *machine) StopUnit(_ context.Context, name string, _ time.Duration) error {
 	m.event("stop", name)
+	if m.uncertain == "stop" && name == oldUnit {
+		return errors.Join(context.DeadlineExceeded, systemd.ErrJobStateUncertain)
+	}
 	if name != m.active {
 		return nil
 	}
@@ -126,6 +141,9 @@ func (m *machine) StopUnit(_ context.Context, name string, _ time.Duration) erro
 
 func (m *machine) EnableUnit(_ context.Context, name string) error {
 	m.event("enable", name)
+	if m.uncertain == "enable" && name == newUnit {
+		return systemd.ErrJobStateUncertain
+	}
 	if m.skipEnable && name == newUnit {
 		return nil
 	}
@@ -201,7 +219,6 @@ func setup(t *testing.T, vision bool) (*machine, ConfirmRequest) {
 		return m.units[newUnit].ExecStart[0], nil
 	}, Manager: m, Locker: d.Locker, Registry: d.Registry, Store: d.Store, Catalog: catalog, UnitDir: d.ProcRoot})
 	m.d = d
-	listener(t, d.DiscoverDeps, m.units[oldUnit].ControlGroup, 10)
 	p, e := NewSwitcher(d).CreateProposal(t.Context(), oldUnit)
 	check(t, e)
 	return m, ConfirmRequest{ProposalID: p.ID, HealthTimeoutSec: 2}
@@ -236,7 +253,7 @@ func TestSwitchRestore(t *testing.T) {
 	revs, e := s.Instances.ListRevisions(ctx, i.ID)
 	check(t, e)
 	if !i.Config.Autostart || i.LastUnitRev != 1 || i.LastUnitSHA256 == "" ||
-		i.CurrentRevisionID != i.LastHealthyRevisionID || len(revs) != 2 || !revs[0].StartSucceeded || !slices.Equal(i.Config.Args, revs[0].Config.Args) ||
+		i.CurrentRevisionID != i.LastHealthyRevisionID || len(revs) != 2 || !revs[0].StartSucceeded || !reflect.DeepEqual(i.Config.Args, revs[0].Config.Args) ||
 		revs[0].ID != i.CurrentRevisionID || !revs[0].Config.Autostart || revs[0].Summary != "接管切换完成并开启开机自启" ||
 		revs[1].ID != duringSmoke.CurrentRevisionID || duringSmoke.Config.Autostart || revs[1].Config.Autostart || revs[1].StartSucceeded ||
 		revs[0].RevNum != revs[1].RevNum+1 {
@@ -339,6 +356,86 @@ func TestRestoreFinishRetriesExpiredAutostartWrite(t *testing.T) {
 	if job.State != "completed" || !strings.Contains(job.ErrorMessage, "刷新自启顺序") || after.Config.Autostart || after.CurrentRevisionID == i.CurrentRevisionID ||
 		o.i.CurrentRevisionID != after.CurrentRevisionID || len(revs) != 3 || revs[0].ID != after.CurrentRevisionID || revs[0].Config.Autostart {
 		t.Fatal(job, after, revs)
+	}
+}
+
+func TestRecoverAutostartRefreshAfterCommit(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run("finished="+strconv.FormatBool(terminal), func(t *testing.T) {
+			m, req := setup(t, false)
+			s, ctx := NewSwitcher(m.d), t.Context()
+			j, err := s.StartSwitch(ctx, req)
+			check(t, err)
+			i, err := s.Instances.Get(ctx, j.InstanceID)
+			check(t, err)
+			cfg := i.Config
+			cfg.Name, cfg.OriginalUnitName = "later", ""
+			cfg.ListenPort++
+			cfg.StartOrder++
+			later, err := s.Instances.Create(ctx, cfg, "later")
+			check(t, err)
+			if terminal {
+				// 让第一次写入失败，改由终态事务提交自启修订。
+				check(t, s.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`CREATE TRIGGER fail_step BEFORE UPDATE OF step ON switch_jobs
+ WHEN NEW.step='refresh_chain' AND NEW.finished_at IS NULL BEGIN SELECT RAISE(ABORT, 'timeout'); END`)
+					return err
+				}))
+			}
+			m.crash = "inspect" + later.UnitName
+			func() {
+				defer func() {
+					if recover() != "crash" {
+						t.Fatal("未在写入后继服务定义之前中断")
+					}
+				}()
+				s.StartRestore(ctx, i.ID)
+			}()
+			jobs, err := s.ListJobs(ctx)
+			check(t, err)
+			restored, err := s.Instances.Get(ctx, i.ID)
+			check(t, err)
+			if restored.Config.Autostart || jobs[0].Direction != "restore" || (jobs[0].FinishedAt != nil) != terminal {
+				t.Fatal(restored, jobs)
+			}
+			key := "pending_autostart_refresh:" + jobs[0].ID
+			_, err = s.Store.GetSetting(ctx, key)
+			check(t, err)
+			path := filepath.Join(m.d.ProcRoot, later.UnitName)
+			before, err := os.ReadFile(path)
+			check(t, err)
+			s = NewSwitcher(m.d)
+			if terminal {
+				busy, err := s.Locker.Acquire(instance.ResourceKeys{InstanceIDs: []string{later.ID}}, "busy")
+				check(t, err)
+				_, err = s.RecoverPendingJobs(ctx)
+				busy.Release()
+				check(t, err)
+				_, err = s.Store.GetSetting(ctx, key)
+				check(t, err)
+				job, err := s.GetJob(ctx, jobs[0].ID)
+				check(t, err)
+				if !strings.Contains(job.ErrorMessage, "刷新自启顺序") {
+					t.Fatal(job)
+				}
+			}
+			_, err = s.RecoverPendingJobs(ctx)
+			check(t, err)
+			after, err := os.ReadFile(path)
+			check(t, err)
+			if !strings.Contains(string(before), newUnit) || strings.Contains(string(after), newUnit) {
+				t.Fatal("未补做后继服务的 After= 刷新")
+			}
+			if _, err := s.Store.GetSetting(ctx, key); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal("刷新成功后标记仍在", err)
+			}
+			m.events = nil
+			_, err = s.RecoverPendingJobs(ctx)
+			check(t, err)
+			if len(m.events) != 0 {
+				t.Fatal("重启重复执行切换或刷新", m.events)
+			}
+		})
 	}
 }
 
@@ -649,6 +746,8 @@ func TestRestoreDifferentPortsAndRollback(t *testing.T) {
 			write(t, i.Config.APIKeyFile, "test-updated")
 			i, e = s.Instances.SaveConfig(ctx, i.ID, i.Config, instance.SaveOptions{})
 			check(t, e)
+			// 模拟生产实例已按新配置重启，来源端口与恢复目标端口不同。
+			check(t, m.StartUnit(ctx, newUnit, time.Second))
 			revs, e := s.Instances.ListRevisions(ctx, i.ID)
 			check(t, e)
 			if rollback {
@@ -878,4 +977,41 @@ func TestRestoreRollbackRecordsChangedAutostart(t *testing.T) {
 		t.Fatal(after)
 	}
 	checkAfter(last.UnitName, first.UnitName)
+}
+
+func TestSwitchUncertainJobDoesNotRollback(t *testing.T) {
+	for _, step := range []string{"stop", "start", "enable"} {
+		t.Run(step, func(t *testing.T) {
+			m, req := setup(t, false)
+			m.uncertain = step
+			j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+			if !errors.Is(err, systemd.ErrJobStateUncertain) || j.State != "failed" || j.FinishedAt == nil || !strings.Contains(j.ErrorMessage, "状态待核对") || j.Step != step || slices.Contains(m.events, "stop:llm-old") || slices.Contains(m.events, "start:old") {
+				t.Fatal(j, err, m.events)
+			}
+		})
+	}
+}
+
+func TestSwitchRechecksSourcePortBeforeStop(t *testing.T) {
+	m, req := setup(t, false)
+	m.onVerify = func(string) {
+		write(t, m.d.ProcRoot+"/net/tcp", row("0100007F", 123)+row("0100007F", 124))
+	}
+	j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+	if err == nil || j.State != "failed" || m.active != oldUnit || slices.Contains(m.events, "stop:old") || slices.Contains(m.events, "stop:llm-old") {
+		t.Fatal(j, err, m.events)
+	}
+}
+
+func TestRestoreRejectsChangedPortOwner(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	j, err := s.StartSwitch(t.Context(), req)
+	check(t, err)
+	write(t, m.d.CgroupRoot+m.units[newUnit].ControlGroup+"/cgroup.procs", "99")
+	m.events = nil
+	j, err = s.StartRestore(t.Context(), j.InstanceID)
+	if err == nil || j.State != "failed" || m.active != newUnit || len(m.events) != 0 {
+		t.Fatal(j, err, m.events)
+	}
 }

@@ -91,7 +91,11 @@ func ParseModelsINI(data []byte) (ModelsINI, error) {
 			}
 			v = ""
 		}
-		ini.Models[section] = append(ini.Models[section], instance.ArgEntry{Flag: key, Value: v})
+		arg := instance.ArgEntry{Flag: key, Value: v}
+		if def != nil && def.Arity > 1 {
+			arg.Value, arg.Values = "", strings.Fields(v)
+		}
+		ini.Models[section] = append(ini.Models[section], arg)
 	}
 	ini.Global = ini.Models["*"]
 	delete(ini.Models, "*")
@@ -130,11 +134,14 @@ type TakeoverPreview struct {
 	Equivalent                         bool
 }
 
-var unsupportedArgs = map[string]struct{ env, reason string }{
-	"--api-prefix":                 {"LLAMA_ARG_API_PREFIX", "健康检查和冒烟请求无法使用自定义路径前缀"},
-	"--ssl-key-file":               {"LLAMA_ARG_SSL_KEY_FILE", "健康检查和冒烟请求无法使用 HTTPS"},
-	"--ssl-cert-file":              {"LLAMA_ARG_SSL_CERT_FILE", "健康检查和冒烟请求无法使用 HTTPS"},
-	"--control-vector-layer-range": {"LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE", "无法按两个独立参数传入起止层号"},
+var unsupportedArgs = map[string]struct {
+	env, reason string
+	envOnly     bool
+}{
+	"--api-prefix":                 {"LLAMA_ARG_API_PREFIX", "健康检查和冒烟请求无法使用自定义路径前缀", false},
+	"--ssl-key-file":               {"LLAMA_ARG_SSL_KEY_FILE", "健康检查和冒烟请求无法使用 HTTPS", false},
+	"--ssl-cert-file":              {"LLAMA_ARG_SSL_CERT_FILE", "健康检查和冒烟请求无法使用 HTTPS", false},
+	"--control-vector-layer-range": {"LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE", "无法按两个独立参数传入起止层号", true},
 }
 
 func (v *TakeoverPreview) checkUnsupportedEnv(p process, unitEnv map[string]bool) {
@@ -172,16 +179,23 @@ func (v *TakeoverPreview) compare(want, actual args, source string) {
 		m := map[string][]string{}
 		for _, x := range a {
 			flag := canonicalFlag(x.Flag)
-			m[flag] = append(m[flag], x.Value)
+			if x.Value != "" || len(x.Values) == 0 {
+				m[flag] = append(m[flag], strconv.Quote(x.Value))
+			}
+			if len(x.Values) != 0 {
+				// 保留每次传参的边界，不能把两次缺值拼成一组完整层号。
+				m[flag] = append(m[flag], fmt.Sprintf("%q", x.Values))
+			}
 		}
 		return m
 	}
+	format := func(values []string) string { return "[" + strings.Join(values, " ") + "]" }
 	left, right := group(want), group(inference(actual, v.Config.WorkingDir))
 	keys := maps.Clone(left)
 	maps.Copy(keys, right)
 	for _, k := range slices.Sorted(maps.Keys(keys)) {
 		if !slices.Equal(left[k], right[k]) {
-			v.ModelArgDiffs = append(v.ModelArgDiffs, FieldCheck{k, fmt.Sprintf("%q", left[k]), fmt.Sprintf("%q", right[k]), source})
+			v.ModelArgDiffs = append(v.ModelArgDiffs, FieldCheck{k, format(left[k]), format(right[k]), source})
 		}
 	}
 }
@@ -218,32 +232,31 @@ func supportedFlag(ver framework.FrameworkVersion, flag string) string {
 	return ""
 }
 
-func (v *TakeoverPreview) checkFlags(ctx context.Context, reg *framework.Registry, flags args) {
-	var ver framework.FrameworkVersion
-	if reg != nil {
-		list, err := reg.List(ctx)
-		if err != nil {
-			v.Blockers = append(v.Blockers, "无法查询框架版本")
-			return
-		}
-		for _, x := range list {
-			if x.BinaryPath == v.BinaryPath {
-				ver = x
-				break
-			}
-		}
+func (v *TakeoverPreview) presetArgs(ver framework.FrameworkVersion, preset, argv args) args {
+	const flag = "--log-colors"
+	isLogColors := func(a instance.ArgEntry) bool { return a.Flag == flag }
+	i := slices.IndexFunc(preset, isLogColors)
+	def, known := ver.Capabilities[flag]
+	if i < 0 || !known || slices.ContainsFunc(argv, isLogColors) {
+		return merge(preset, argv)
 	}
-	if ver.ID == "" {
-		r, err := framework.ProbeBinary(ctx, v.BinaryPath, v.LibPaths, framework.DefaultProbeTimeout)
-		if err != nil {
-			v.Blockers = append(v.Blockers, "无法探测框架参数")
-			return
+	raw := preset[i].Value
+	if def.ValueType == "bool" {
+		on, ok := presetBool(raw)
+		if !ok {
+			v.Blockers = append(v.Blockers, fmt.Sprintf("目标框架版本的 --log-colors 为无值开关，无法无损还原预设值 %s", raw))
+		} else if on {
+			preset[i].Value = ""
+		} else {
+			preset = slices.Delete(preset, i, i+1)
 		}
-		ver.ProbeResult = r
-	} else if ver.ProbeStatus != "ready" || !equalLibPaths(ver.LibPaths, v.LibPaths) {
-		v.Blockers = append(v.Blockers, "已登记框架不可用或运行库路径不同")
+	} else if raw == "" || len(def.EnumValues) > 0 && !slices.Contains(def.EnumValues, raw) {
+		v.Blockers = append(v.Blockers, "目标框架版本的 --log-colors 不支持预设值 "+raw)
 	}
-	v.Config.FrameworkVersionID = ver.ID
+	return merge(preset, argv)
+}
+
+func (v *TakeoverPreview) checkFlags(ver framework.FrameworkVersion, flags args) {
 	for _, a := range flags {
 		if flag := supportedFlag(ver, a.Flag); flag == "" {
 			v.Blockers = append(v.Blockers, "不支持参数 "+a.Flag)
@@ -255,6 +268,25 @@ func (v *TakeoverPreview) checkFlags(ctx context.Context, reg *framework.Registr
 			}
 		}
 		if def, ok := catalog.Lookup(a.Flag); ok {
+			if def.Arity > 1 {
+				if len(a.Values) != def.Arity || a.Value != "" {
+					v.Blockers = append(v.Blockers, fmt.Sprintf("%s 需要 %d 个独立参数值", a.Flag, def.Arity))
+					continue
+				}
+				var prev int
+				for i, value := range a.Values {
+					n, err := strconv.Atoi(value)
+					if err != nil {
+						v.Blockers = append(v.Blockers, a.Flag+" 需要有效整数")
+						break
+					}
+					if def.Ordered && i > 0 && prev > n {
+						v.Blockers = append(v.Blockers, a.Flag+" 的起始层号不能大于结束层号")
+						break
+					}
+					prev = n
+				}
+			}
 			switch def.ValueType {
 			case "file_path", "dir_path":
 				v.checkFile(absolute(v.Config.WorkingDir, a.Value), def.ValueType == "dir_path")
@@ -268,6 +300,18 @@ func (v *TakeoverPreview) checkFlags(ctx context.Context, reg *framework.Registr
 	}
 }
 
+func (d DiscoverDeps) checkSourcePort(host string, port int, group string) error {
+	if _, err := CheckPortFree(d.proc(), host, port); err != nil {
+		return fmt.Errorf("无法核对监听地址或端口表: %w", err)
+	}
+	if group != "" {
+		if err := VerifyPortOwnedByCgroup(d.proc(), d.groups(), host, port, group); err != nil {
+			return fmt.Errorf("无法核对来源服务端口归属: %w", err)
+		}
+	}
+	return nil
+}
+
 func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) (TakeoverPreview, error) {
 	var v TakeoverPreview
 	p, ok := readProcess(d.proc(), target.PID)
@@ -277,6 +321,26 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 	}
 	v.BinaryPath = p.BinaryPath
 	v.LibPaths = p.LibPaths
+	if p.duplicateLDLibraryPath {
+		v.IgnoredDirectives = append(v.IgnoredDirectives, "进程环境中有多条 LD_LIBRARY_PATH，已采用第一条，忽略其余条目")
+	}
+	var ver framework.FrameworkVersion
+	if d.Registry != nil {
+		list, err := d.Registry.List(ctx)
+		if err != nil {
+			v.Blockers = append(v.Blockers, "无法查询框架版本")
+			return v, nil
+		}
+		for _, x := range list {
+			if x.BinaryPath == v.BinaryPath {
+				if err := x.CheckInstanceSupport(); err != nil {
+					return v, err
+				}
+				ver = x
+				break
+			}
+		}
+	}
 	c := &v.Config
 	c.Name = strings.TrimSuffix(p.UnitName, ".service")
 	c.Source = "takeover"
@@ -284,8 +348,8 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 	c.WorkingDir = p.WorkingDir
 	c.ListenHost = p.ListenHost
 	c.ListenPort = p.ListenPort
-	if _, err := CheckPortFree(d.proc(), c.ListenHost, c.ListenPort); err != nil {
-		v.Blockers = append(v.Blockers, "无法核对监听地址或端口表: "+err.Error())
+	if err := d.checkSourcePort(c.ListenHost, c.ListenPort, u.ControlGroup); err != nil {
+		v.Blockers = append(v.Blockers, err.Error())
 	}
 	c.APIKeyFile = p.APIKeyFile
 	c.Args = args{}
@@ -299,6 +363,16 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 		v.Config.Env = nil
 		return v, nil
 	}
+	if ver.ID == "" {
+		ver.ProbeResult, err = framework.ProbeBinary(ctx, v.BinaryPath, v.LibPaths, framework.DefaultProbeTimeout)
+		if err != nil {
+			v.Blockers = append(v.Blockers, "无法探测框架参数")
+			return v, nil
+		}
+	} else if ver.ProbeStatus != "ready" || !equalLibPaths(ver.LibPaths, v.LibPaths, ver.RealPath) {
+		v.Blockers = append(v.Blockers, "已登记框架不可用或运行库路径不同")
+	}
+	c.FrameworkVersionID = ver.ID
 	a := p.argv
 	aliasArg := argument(a, "--alias")
 	alias := aliasArg.Value
@@ -314,7 +388,7 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 		}
 		for name, model := range ini.Models {
 			alias = name
-			a = merge(ini.Global, model, p.argv)
+			a = v.presetArgs(ver, merge(ini.Global, model), p.argv)
 		}
 	} else if value(a, "--model") == "" && p.env["LLAMA_ARG_MODEL"] != "" {
 		a = append(a, instance.ArgEntry{Flag: "--model", Value: p.env["LLAMA_ARG_MODEL"]})
@@ -333,7 +407,7 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 		default:
 			c.Args = append(c.Args, x)
 		}
-		if rule, blocked := unsupportedArgs[x.Flag]; blocked {
+		if rule, blocked := unsupportedArgs[x.Flag]; blocked && !rule.envOnly {
 			v.Blockers = append(v.Blockers, "接管暂不支持 "+x.Flag+"，"+rule.reason)
 		} else {
 			flags = append(flags, x)
@@ -386,7 +460,7 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 	for _, path := range p.LibPaths {
 		v.checkFile(path, true)
 	}
-	v.checkFlags(ctx, d.Registry, flags)
+	v.checkFlags(ver, flags)
 	v.Equivalent = !policyChanged && len(v.ModelArgDiffs) == 0 && len(v.Blockers) == 0
 	return v, nil
 }
@@ -398,13 +472,18 @@ func absoluteIfModel(path, dir, alias string) string {
 	return path
 }
 
-// 兼容升级前旧框架登记记录中带尾部斜杠的绝对运行库路径，保留顺序与重复项。
-func equalLibPaths(a, b []string) bool {
+// 登记可能已展开软链或保留尾部斜杠。只在比对时解析，不改写快照中的路径和顺序。
+func equalLibPaths(a, b []string, exeRealPath string) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if filepath.Clean(a[i]) != filepath.Clean(b[i]) {
+		if a[i] == b[i] {
+			continue
+		}
+		left, ok := framework.ResolveRuntimePath(a[i], exeRealPath, filepath.Dir(exeRealPath))
+		right, valid := framework.ResolveRuntimePath(b[i], exeRealPath, filepath.Dir(exeRealPath))
+		if !ok || !valid || left != right {
 			return false
 		}
 	}

@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
-	"sync"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,93 +20,215 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-func serveAuth(t *testing.T, peer net.Conn) {
+func TestSessionBusAddresses(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1200")
+	for address, want := range map[string][]string{
+		"": {"/run/user/1200/bus"},
+		"tcp:host=example;unix:path=/a%20b%2Cc,guid=123,unix:abstract=bus%3B1;unix:path=/d+e": {"/a b,c", "@bus;1", "/d+e"},
+		"autolaunch:":       nil,
+		"unix:path=/bad%xx": nil,
+	} {
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", address)
+		got, err := sessionBusAddresses()
+		if !slices.Equal(got, want) || (err != nil) != (want == nil) {
+			t.Errorf("解析 %q 得到 %q, %v", address, got, err)
+		}
+	}
+}
+
+func serveAuth(t *testing.T, peer net.Conn) *bufio.Reader {
 	t.Helper()
 	r := bufio.NewReader(peer)
 	for _, reply := range []string{"REJECTED EXTERNAL\r\n", "OK 0123456789abcdef0123456789abcdef\r\n", ""} {
 		if _, err := r.ReadString('\n'); err != nil {
 			t.Errorf("读取认证失败: %v", err)
-			return
+			return r
 		}
 		if reply != "" {
 			if _, err := io.WriteString(peer, reply); err != nil {
 				t.Errorf("写入认证响应失败: %v", err)
-				return
+				return r
 			}
 		}
 	}
+	return r
 }
 
-func connectTestBus(t *testing.T, subscribeDelay time.Duration) (Manager, error, []string) {
+func sessionPeer(t *testing.T, peer net.Conn, stall string) error {
+	defer peer.Close()
+	peer.SetDeadline(time.Now().Add(time.Second))
+	if stall == "Auth" {
+		n, err := io.Copy(io.Discard, peer)
+		if n == 0 {
+			return errors.New("未收到认证请求")
+		}
+		return err
+	}
+	r := serveAuth(t, peer)
+	for _, method := range []string{"Hello", "AddMatch", "Subscribe"} {
+		msg, err := dbus.DecodeMessage(r)
+		if err != nil {
+			return err
+		}
+		if msg.Headers[dbus.FieldMember].Value() != method {
+			return fmt.Errorf("应先调用 %s，收到 %s", method, msg)
+		}
+		if method == "AddMatch" && !strings.Contains(msg.Body[0].(string), "JobRemoved") {
+			return fmt.Errorf("信号规则不符: %v", msg.Body)
+		}
+		if stall == method {
+			break
+		}
+		reply := dbus.Message{Type: dbus.TypeMethodReply, Headers: map[dbus.HeaderField]dbus.Variant{dbus.FieldReplySerial: dbus.MakeVariant(msg.Serial())}}
+		if method == "Hello" {
+			reply.Body = []any{":1.23"}
+		}
+		if method == "AddMatch" && stall == "reject" {
+			reply.Type = dbus.TypeError
+			reply.Headers[dbus.FieldErrorName] = dbus.MakeVariant("org.freedesktop.DBus.Error.MatchRuleInvalid")
+			reply.Body = []any{"拒绝匹配"}
+		}
+		reply.Headers[dbus.FieldSignature] = dbus.MakeVariant(dbus.SignatureOf(reply.Body...))
+		if err := reply.EncodeTo(peer, binary.LittleEndian); err != nil {
+			return err
+		}
+		if reply.Type == dbus.TypeError {
+			break
+		}
+	}
+	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("预期关闭连接，不应再发消息: %v", err)
+	}
+	return nil
+}
+
+func TestSessionBusHandshake(t *testing.T) {
+	// macOS 的 Unix 套接字路径长度有限，测试目录用短路径。
+	t.Chdir(t.TempDir())
+	listener, err := net.Listen("unix", "bus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	testSessionHandshake(t, listener)
+}
+
+func TestSessionHandshakeOverPipe(t *testing.T) {
+	testSessionHandshake(t, nil)
+}
+
+func testSessionHandshake(t *testing.T, listener net.Listener) {
+	t.Setenv("XDG_RUNTIME_DIR", ".")
+	for _, stall := range []string{"Auth", "AddMatch", "reject", "success"} {
+		t.Run(stall, func(t *testing.T) {
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=bus-missing;unix:path=bus")
+			tries := 5
+			if stall == "reject" || stall == "success" {
+				tries = 1
+				t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+			}
+			before := runtime.NumGoroutine()
+			for range tries {
+				closed := make(chan error, 1)
+				dial := (&net.Dialer{}).DialContext
+				if listener == nil {
+					dial = func(ctx context.Context, network, path string) (net.Conn, error) {
+						if _, ok := ctx.Deadline(); !ok || network != "unix" {
+							t.Fatal("拨号未使用限时 unix 连接")
+						}
+						if path != "bus" {
+							return nil, os.ErrNotExist
+						}
+						client, peer := net.Pipe()
+						go func() { closed <- sessionPeer(t, peer, stall) }()
+						return client, nil
+					}
+				} else {
+					go func() {
+						peer, err := listener.Accept()
+						if err == nil {
+							err = sessionPeer(t, peer, stall)
+						}
+						closed <- err
+					}()
+				}
+				start := time.Now()
+				m, err := connectUserManager(t.Context(), 100*time.Millisecond, dial)
+				elapsed := time.Since(start)
+				if m != nil {
+					m.Close()
+				}
+				select {
+				case e := <-closed:
+					if e != nil {
+						t.Fatal(e)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("套接字没有关闭")
+				}
+				switch stall {
+				case "success":
+					if m == nil || err != nil {
+						t.Fatal(err)
+					}
+				case "reject":
+					if m != nil || err == nil || !strings.Contains(err.Error(), "拒绝匹配") {
+						t.Fatalf("未保留首条匹配错误: %v", err)
+					}
+				default:
+					if m != nil || !errors.Is(err, context.DeadlineExceeded) || elapsed > 500*time.Millisecond {
+						t.Fatalf("未按时返回: %v, %v", elapsed, err)
+					}
+				}
+			}
+			runtime.GC()
+			for end := time.Now().Add(500 * time.Millisecond); runtime.NumGoroutine() > before && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			after := runtime.NumGoroutine()
+			t.Logf("重试 %d 次，协程数 %d / %d", tries, before, after)
+			if after > before {
+				t.Fatalf("重试后残留 %d 个协程", after-before)
+			}
+		})
+	}
+}
+
+func connectTestBus(t *testing.T, subscribeDelay time.Duration) (Manager, error) {
 	t.Helper()
-	var (
-		mu      sync.Mutex
-		peers   []net.Conn
-		methods []string
-	)
-	m, err := connectWithTimeout(t.Context(), 2*time.Second, func(hctx context.Context) (handshakeConn, error) {
+	return connectWithTimeout(t.Context(), 2*time.Second, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
 			client, peer := net.Pipe()
 			t.Cleanup(func() { peer.Close(); client.Close() })
-			mu.Lock()
-			idx := len(peers)
-			peers = append(peers, peer)
-			mu.Unlock()
 			go func() {
-				serveAuth(t, peer)
-				if idx == 1 {
-					for range 4 {
-						msg, err := dbus.DecodeMessage(peer)
-						if err != nil {
-							return
-						}
-						member, _ := msg.Headers[dbus.FieldMember].Value().(string)
-						mu.Lock()
-						methods = append(methods, member)
-						mu.Unlock()
-						if member == "Subscribe" {
-							time.Sleep(subscribeDelay)
-						}
-						reply := dbus.Message{
-							Type:    dbus.TypeMethodReply,
-							Headers: map[dbus.HeaderField]dbus.Variant{dbus.FieldReplySerial: dbus.MakeVariant(msg.Serial())},
-						}
-						reply.Headers[dbus.FieldSignature] = dbus.MakeVariant(dbus.SignatureOf(reply.Body...))
-						_ = reply.EncodeTo(peer, binary.LittleEndian)
-					}
+				r := serveAuth(t, peer)
+				msg, err := dbus.DecodeMessage(r)
+				if err != nil || msg.Headers[dbus.FieldMember].Value() != "Subscribe" {
+					t.Errorf("私有端点应直接订阅，不发送 Hello 或总线匹配规则: %v, %v", msg, err)
+					peer.Close()
+					return
 				}
+				time.Sleep(subscribeDelay)
+				reply := dbus.Message{Type: dbus.TypeMethodReply, Headers: map[dbus.HeaderField]dbus.Variant{dbus.FieldReplySerial: dbus.MakeVariant(msg.Serial())}}
+				_ = reply.EncodeTo(peer, binary.LittleEndian)
 			}()
 			return client, nil
 		})
 	})
-	mu.Lock()
-	defer mu.Unlock()
-	return m, err, methods
 }
 
 func TestDialDirectSkipsHelloAndCompletesHandshake(t *testing.T) {
-	m, err, methods := connectTestBus(t, 0)
+	m, err := connectTestBus(t, 0)
 	if err != nil {
-		t.Fatalf("私有直连握手失败: %v", err)
+		t.Fatal(err)
 	}
-	defer m.Close()
-	for _, method := range methods {
-		if method == "Hello" {
-			t.Fatalf("私有连接不应发送 Hello，收到调用序列: %v", methods)
-		}
-	}
-	if len(methods) != 4 || methods[3] != "Subscribe" {
-		t.Fatalf("预期完成 3 次 AddMatch 与 1 次 Subscribe，实际: %v", methods)
-	}
+	m.Close()
 }
 
 func TestSubscribeAtHandshakeDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, delay := range []time.Duration{2*time.Second - 1, 2 * time.Second} {
-			m, err, methods := connectTestBus(t, delay)
-			if len(methods) != 4 || methods[3] != "Subscribe" {
-				t.Fatal(methods)
-			}
+			m, err := connectTestBus(t, delay)
 			if delay == 2*time.Second {
 				if m != nil || !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("握手已到期却返回 %v, %v", m, err)
@@ -114,7 +240,7 @@ func TestSubscribeAtHandshakeDeadline(t *testing.T) {
 			}
 			time.Sleep(time.Second)
 			synctest.Wait()
-			if !m.(*manager).conn.(*sd.Conn).Connected() {
+			if !m.(*manager).conn.(systemBus).Connected() {
 				t.Fatal("握手成功后连接被超时监听关闭")
 			}
 			m.Close()
@@ -126,7 +252,7 @@ func TestConnectTimeoutWhenPeerStopsReading(t *testing.T) {
 	start := time.Now()
 	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
-			// net.Pipe 没有写缓冲，对端读完 BEGIN 就停止，第一次 AddMatch 必然阻塞。
+			// net.Pipe 没有写缓冲，对端读完 BEGIN 就停止，第一次写入必然阻塞。
 			client, peer := net.Pipe()
 			watchdog := time.AfterFunc(2*time.Second, func() { peer.Close() })
 			t.Cleanup(func() { watchdog.Stop(); peer.Close(); client.Close() })
@@ -159,34 +285,17 @@ func TestConnectTimeoutWhenAuthStalls(t *testing.T) {
 }
 
 func TestConnectTimeoutWhenSubscribeStalls(t *testing.T) {
-	var (
-		mu    sync.Mutex
-		count int
-	)
 	start := time.Now()
 	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
 		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
 			client, peer := net.Pipe()
 			t.Cleanup(func() { peer.Close(); client.Close() })
-			mu.Lock()
-			idx := count
-			count++
-			mu.Unlock()
-			go func() {
-				serveAuth(t, peer)
-				if idx == 1 {
-					// 丢弃 AddMatch/Subscribe，不回包。
-					_, _ = io.Copy(io.Discard, peer)
-				}
-			}()
+			go func() { _, _ = io.Copy(io.Discard, serveAuth(t, peer)) }()
 			return client, nil
 		})
 	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("预期订阅握手超时，实际: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("订阅超时耗时过长: %v", elapsed)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Fatalf("订阅未按时中止: %v", err)
 	}
 }
 

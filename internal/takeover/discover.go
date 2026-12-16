@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,12 +67,17 @@ func parseArgs(argv []string) args {
 				value = next
 			}
 		}
-		// 预览会阻断双值参数，但仍要显示两个完整的层号。
-		if flag == "--control-vector-layer-range" && i+1 < len(argv) {
-			if _, err := strconv.Atoi(argv[i+1]); err == nil {
+		if def, ok := catalog.Lookup(flag); ok && def.Arity > 1 {
+			values := []string{value}
+			for len(values) < def.Arity && i+1 < len(argv) {
+				if _, err := strconv.Atoi(argv[i+1]); err != nil {
+					break
+				}
 				i++
-				value += " " + argv[i]
+				values = append(values, argv[i])
 			}
+			out = append(out, instance.ArgEntry{Flag: flag, Values: values})
+			continue
 		}
 		out = append(out, instance.ArgEntry{Flag: flag, Value: value})
 	}
@@ -111,6 +117,7 @@ type process struct {
 	parent                          int
 	group, preset, modelsDir, umask string
 	env                             map[string]string
+	duplicateLDLibraryPath          bool
 	argv                            args
 }
 
@@ -135,7 +142,7 @@ func readProcess(root string, pid int) (process, bool) {
 	if fields("Uid:") != strconv.Itoa(os.Getuid()) {
 		return process{}, false
 	}
-	p := process{env: map[string]string{}}
+	var p process
 	p.PID = pid
 	p.umask = fields("Umask:")
 	p.BinaryPath = exe
@@ -153,20 +160,22 @@ func readProcess(root string, pid int) (process, bool) {
 		return process{}, false
 	}
 	p.argv = parseArgs(strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00")[1:])
-	env, err := os.ReadFile(dir + "/environ")
+	env, err := framework.ReadProcEnviron(root, pid)
 	if err != nil || p.WorkingDir == "" {
 		p.IneligibleReason = "无法读取进程环境或工作目录"
 	}
-	for item := range strings.SplitSeq(string(env), "\x00") {
-		if k, v, ok := strings.Cut(item, "="); ok {
-			p.env[k] = v
-		}
-	}
+	p.env = env.Values
+	p.duplicateLDLibraryPath = env.DuplicateLDLibraryPath
 	get := func(k, e string) string { return cmp.Or(value(p.argv, k), p.env[e]) }
 	p.ListenHost = cmp.Or(get("--host", "LLAMA_ARG_HOST"), "127.0.0.1")
 	p.ListenPort, _ = strconv.Atoi(cmp.Or(get("--port", "LLAMA_ARG_PORT"), "8080"))
 	p.APIKeyFile = absolute(p.WorkingDir, get("--api-key-file", "LLAMA_ARG_API_KEY_FILE"))
-	p.LibPaths, _ = framework.ParseLDLibraryPath(p.env["LD_LIBRARY_PATH"], p.WorkingDir)
+	raw := p.env["LD_LIBRARY_PATH"]
+	if strings.Contains(raw, "$") {
+		p.LibPaths, _ = framework.ParseLDLibraryPathForExe(raw, exe, p.WorkingDir)
+	} else {
+		p.LibPaths, _ = framework.ParseLDLibraryPath(raw, p.WorkingDir)
+	}
 	p.preset = absolute(p.WorkingDir, get("--models-preset", "LLAMA_MODELS_PRESET"))
 	p.modelsDir = get("--models-dir", "LLAMA_MODELS_DIR")
 	model := get("--model", "LLAMA_ARG_MODEL")
@@ -298,7 +307,8 @@ func (d DiscoverDeps) request(ctx context.Context, host string, port int, path, 
 	if body != nil {
 		method = "POST"
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+net.JoinHostPort(host, strconv.Itoa(port))+path, body)
+	endpoint := url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: path}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 	if err != nil {
 		return nil, err
 	}

@@ -199,3 +199,68 @@ func TestDiffGeneratedRevision(t *testing.T) {
 		t.Fatalf("只改了重启间隔和修订，差异不应标记启动参数有变化:\n%s", diff)
 	}
 }
+
+func TestRewriteManagedAfter(t *testing.T) {
+	spec := instanceSpec()
+	existing, _, _, err := RenderInstanceUnit(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, service, _ := strings.Cut(existing, "[Service]\n")
+	path := filepath.Join(t.TempDir(), "successor.service")
+	for _, after := range [][]string{nil, {"llmmon-previous%a.service"}} {
+		spec.Revision++
+		spec.AfterUnits = after
+		text, full, body, err := RewriteManagedAfter([]byte(existing), spec.Revision, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, got, ok := strings.Cut(text, "[Service]\n"); !ok || got != service {
+			t.Fatal("改写前驱时改动了启动命令或其他服务配置")
+		}
+		want, wantFull, wantBody, err := RenderInstanceUnit(spec)
+		if err != nil || text != want || full != wantFull || body != wantBody {
+			t.Fatalf("改写结果与模板不符: %v\n%s", err, text)
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		report, err := InspectManualEdits(path, spec.Revision, full, nil)
+		if err != nil || report.HasEdits() {
+			t.Fatalf("误报手工修改: %+v, %v", report, err)
+		}
+		existing = text
+	}
+}
+
+func TestRewriteManagedAfterBoundaries(t *testing.T) {
+	const prefix = "# local-llm-monitor-managed"
+	const body = "[Unit]\nAfter=network-online.target old.service\n[Service]\nAfter=untouched\nExecStart=/old --removed"
+	current := fmt.Sprintf("%s instance=id revision=1 sha256=%s\n%s", prefix, digest(body), body)
+	got, full, _, err := RewriteManagedAfter([]byte(current), 2, nil)
+	if err != nil || !strings.HasPrefix(got, prefix+" instance=id revision=2 ") || !strings.HasSuffix(got, strings.Replace(body, " old.service", "", 1)) {
+		t.Errorf("应只改写 [Unit] 段内的前驱: %v\n%s", err, got)
+	} else {
+		path := filepath.Join(t.TempDir(), "managed.service")
+		if err := os.WriteFile(path, []byte(got), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := InspectManualEdits(path, 2, full, nil); err != nil || r.HasEdits() {
+			t.Fatalf("检测结果: %+v, %v", r, err)
+		}
+	}
+	text, _, _, err := RenderInstanceUnit(instanceSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{body, text + "# changed", strings.Replace(text, "id-1", "", 1), strings.Replace(text, "revision=2", "revision=x", 1)} {
+		if _, _, _, err := RewriteManagedAfter([]byte(bad), 3, nil); err == nil {
+			t.Error("接受了非托管或损坏的文件")
+		}
+	}
+	for _, bad := range []string{"a.service\nWants=b.service", `a.service\`} {
+		if _, _, _, err := RewriteManagedAfter([]byte(text), 3, []string{bad}); err == nil {
+			t.Errorf("接受了非法依赖 %q", bad)
+		}
+	}
+}

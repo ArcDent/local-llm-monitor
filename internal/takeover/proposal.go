@@ -16,6 +16,7 @@ import (
 
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/instance"
+	"local-llm-monitor/internal/platform"
 )
 
 type SwitchDeps struct {
@@ -55,6 +56,17 @@ type VerifiedProposal struct {
 
 func encoded(v any) string { b, _ := json.Marshal(v); return string(b) }
 
+func (s *Switcher) versionDigest(ctx context.Context, v framework.FrameworkVersion, bypassCache bool) (string, error) {
+	paths, _ := platform.ResolvePaths()
+	dir, err := (&framework.FrameworkDirManager{Store: s.Store, Paths: paths}).Get(ctx)
+	if err != nil {
+		return "", err
+	}
+	// 与登记基线一致，外部共享库按文件元数据核对，自管目录按内容核对。
+	digest, _, err := framework.ComputeVersionDigest(v, framework.DigestOptions{FrameworksDir: dir.Dir, BypassCache: bypassCache})
+	return digest, err
+}
+
 func (s *Switcher) source(ctx context.Context, name string) (DiscoveredService, string, error) {
 	list, err := NewDiscoverer(s.DiscoverDeps).scan(ctx, name)
 	if err != nil {
@@ -91,7 +103,9 @@ func (s *Switcher) source(ctx context.Context, name string) (DiscoveredService, 
 		enc.Encode(path)
 		enc.Encode(b)
 	}
-	digest, err := framework.ComputeBinaryDigest(p.BinaryPath)
+	digest, err := s.versionDigest(ctx, framework.FrameworkVersion{
+		Framework: framework.FrameworkLlamaCpp, InstallKind: "binary", BinaryPath: p.BinaryPath, LibPaths: p.LibPaths,
+	}, false)
 	if err != nil {
 		return target, "", err
 	}
@@ -146,8 +160,31 @@ func (s *Switcher) VerifyAndCommitProposal(ctx context.Context, req ConfirmReque
 		return VerifiedProposal{}, errors.New("原服务已变更，请重新预览")
 	}
 	live, err := BuildPreview(ctx, target, PreviewDeps{s.DiscoverDeps, s.Registry})
-	if err != nil || len(live.Blockers) > 0 || !slices.Equal(live.ModelArgDiffs, v.ModelArgDiffs) {
+	if err != nil || len(live.Blockers) > 0 || !slices.Equal(live.ModelArgDiffs, v.ModelArgDiffs) ||
+		!slices.EqualFunc(live.Config.Args, v.Config.Args, func(a, b instance.ArgEntry) bool {
+			return a.Flag == b.Flag && a.Value == b.Value && slices.Equal(a.Values, b.Values)
+		}) {
 		return VerifiedProposal{}, errors.New("运行配置与预览不符")
+	}
+	version, err := s.Registry.Register(ctx, v.BinaryPath, v.LibPaths)
+	if err == nil && version.DigestVersion < 2 {
+		if _, err = s.Registry.RefreshIfChanged(ctx, version.ID); err != nil {
+			return VerifiedProposal{}, err
+		}
+		version, err = s.Registry.Get(ctx, version.ID)
+	}
+	if err != nil || version.ProbeStatus != "ready" || !equalLibPaths(version.LibPaths, v.LibPaths, version.RealPath) {
+		return VerifiedProposal{}, errors.New("无法按快照登记框架版本")
+	}
+	current, err := s.versionDigest(ctx, version, true)
+	if err != nil || version.BinaryDigest != current {
+		return VerifiedProposal{}, errors.New("框架安装文件已变更")
+	}
+	c := v.Config
+	c.FrameworkVersionID = version.ID
+	c.RestartPolicy.HealthTimeoutSec = req.HealthTimeoutSec
+	if err := instance.ValidateConfig(c, version, catalog); err != nil {
+		return VerifiedProposal{}, err
 	}
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UnixMilli()
@@ -161,20 +198,6 @@ func (s *Switcher) VerifyAndCommitProposal(ctx context.Context, req ConfirmReque
 		return nil
 	})
 	if err != nil {
-		return VerifiedProposal{}, err
-	}
-	version, err := s.Registry.Register(ctx, v.BinaryPath, v.LibPaths)
-	if err != nil || version.ProbeStatus != "ready" || !equalLibPaths(version.LibPaths, v.LibPaths) {
-		return VerifiedProposal{}, errors.New("无法按快照登记框架版本")
-	}
-	current, err := framework.ComputeBinaryDigest(v.BinaryPath)
-	if err != nil || version.BinaryDigest != current {
-		return VerifiedProposal{}, errors.New("框架安装文件已变更")
-	}
-	c := v.Config
-	c.FrameworkVersionID = version.ID
-	c.RestartPolicy.HealthTimeoutSec = req.HealthTimeoutSec
-	if err := instance.ValidateConfig(c, version, catalog); err != nil {
 		return VerifiedProposal{}, err
 	}
 	return VerifiedProposal{c, digest}, nil

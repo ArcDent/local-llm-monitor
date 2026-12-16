@@ -163,7 +163,8 @@ func TestRemoteIsolation(t *testing.T) {
 		}
 	}
 	e = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO framework_versions VALUES('v','llama.cpp','1','/bin/llama','[]','','{}','[]','ready','',0,0);
+		_, err := tx.Exec(`INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at) VALUES('v','llama.cpp','1','/bin/llama','[]','','{}','[]','ready','',0,0);
  INSERT INTO instances(id,name,unit_name,framework_version_id,model_path,companion_paths_json,listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,autostart,start_order,source,original_unit_name,last_unit_rev,last_unit_sha256,created_at,updated_at) VALUES('one','one','llm-one.service','v','m','[]','localhost',8000,'/test/key','[]','[{"Key":"API_KEY","Value":"hidden-secret"}]','/tmp','{}',0,0,'','',1,'',0,0);
  INSERT INTO revisions(id,instance_id,rev_num,summary,config_json,start_succeeded,created_at) VALUES('r','one',1,'','{}',0,0); UPDATE instances SET current_revision_id='r' WHERE id='one';`)
 		return err
@@ -267,6 +268,11 @@ func TestBreakdownCurrentSamples(t *testing.T) {
 	a := testAPI(t)
 	ctx := t.Context()
 	now := time.Now().UnixMilli()
+	a.LiveGPU = &telemetry.LiveGPUStore{}
+	a.LiveGPU.Update(telemetry.LiveGPUSnapshot{UpdatedAt: now, Cards: []telemetry.LiveGPUCard{
+		{StableID: "A", Monitored: true, TelemetrySupported: true, FreeVRAMBytes: 20, Processes: []telemetry.LiveGPUProcess{{UsedVRAMBytes: 5}}},
+		{StableID: "B", Monitored: true, TelemetrySupported: true, FreeVRAMBytes: 30},
+	}})
 	for _, metric := range []struct {
 		kind, id, name string
 		n              float64
@@ -337,16 +343,42 @@ func (snapshotRunner) Run(_ context.Context, name string, _ ...string) ([]byte, 
 	}
 	return []byte("yes"), nil
 }
-func TestBreakdownFallbackAndEstimates(t *testing.T) {
-	a := testAPI(t)
-	ctx := t.Context()
+
+func gpuTestProber(t *testing.T) *hostprobe.Prober {
+	t.Helper()
 	dir := t.TempDir()
-	for name, data := range map[string]string{"version": "Linux version test", "os-release": "NAME=Linux", "model": "weights", "proj": "companion"} {
+	for name, data := range map[string]string{"version": "Linux version test", "os-release": "NAME=Linux"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	a.Host = hostprobe.NewProber(hostprobe.Config{ProcRoot: "../testutil/fixtures", SysRoot: "../testutil/fixtures/sys", Runner: snapshotRunner{}, System: hostprobe.SystemEnv{User: "test", LingerDir: dir, OSReleasePath: dir + "/os-release", ProcVersionPath: dir + "/version"}})
+	return hostprobe.NewProber(hostprobe.Config{
+		ProcRoot: "../testutil/fixtures", SysRoot: "../testutil/fixtures/sys", Runner: snapshotRunner{},
+		System: hostprobe.SystemEnv{User: "test", LingerDir: dir, OSReleasePath: dir + "/os-release", ProcVersionPath: dir + "/version"},
+	})
+}
+
+func addBreakdownSample(t *testing.T, a *Server, kind, id, metric string, ts int64, value float64) {
+	t.Helper()
+	sid, err := a.Store.EnsureSeries(t.Context(), kind, id, metric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Store.InsertSamples2s(t.Context(), []store.Sample2s{{SeriesID: sid, TS: ts, Value: &value}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBreakdownFallbackAndEstimates(t *testing.T) {
+	a := testAPI(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	for name, data := range map[string]string{"model": "weights", "proj": "companion"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Host = gpuTestProber(t)
 	snapshot, err := a.Host.ProbeAll(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -362,17 +394,8 @@ func TestBreakdownFallbackAndEstimates(t *testing.T) {
 		t.Fatal("测试硬件数据缺失")
 	}
 	now := time.Now().UnixMilli()
-	add := func(kind, id, name string, ts int64, n float64) {
-		sid, e := a.Store.EnsureSeries(ctx, kind, id, name)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if e = a.Store.InsertSamples2s(ctx, []store.Sample2s{{SeriesID: sid, TS: ts, Value: &n}}); e != nil {
-			t.Fatal(e)
-		}
-	}
-	add("host", "host", "other_vram_bytes", now-7000, 1)
-	add("gpu", "0", "vram_free_bytes", now-7000, 2)
+	addBreakdownSample(t, a, "host", "host", "other_vram_bytes", now-7000, 1)
+	addBreakdownSample(t, a, "gpu", "0", "vram_free_bytes", now-7000, 2)
 	get := func() telemetry.ResourceBreakdown {
 		result, e := a.breakdown(ctx)
 		if e != nil {
@@ -381,9 +404,14 @@ func TestBreakdownFallbackAndEstimates(t *testing.T) {
 		return result.(telemetry.ResourceBreakdown)
 	}
 	r := get()
-	if r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != free || r.OtherVRAMBytes == nil || *r.OtherVRAMBytes != used {
+	if r.GPUScope.State != "unavailable" || r.FreeVRAMBytes != nil || r.OtherVRAMBytes != nil {
 		t.Fatal(r)
 	}
+	a.LiveGPU = &telemetry.LiveGPUStore{}
+	a.LiveGPU.Update(telemetry.LiveGPUSnapshot{UpdatedAt: now, Cards: []telemetry.LiveGPUCard{{
+		StableID: snapshot.GPUs[0].StableID, TelemetrySupported: true, Monitored: true, FreeVRAMBytes: 123,
+		Processes: []telemetry.LiveGPUProcess{{UsedVRAMBytes: 42}, {InstanceID: "one", UsedVRAMBytes: 8 << 20}},
+	}}})
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, e := tx.Exec(`INSERT INTO instances(id,model_path,working_dir,companion_paths_json,args_json) VALUES('one','model',?,'["proj"]','[{"flag":"--ctx-size","value":"16"},{"flag":"-np","value":"2"},{"flag":"-ngl","value":"all"},{"flag":"-ctk","value":"q8_0"},{"flag":"--cache-type-v","value":"f16"}]')`, dir)
 		return e
@@ -391,11 +419,14 @@ func TestBreakdownFallbackAndEstimates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	add("host", "host", "other_vram_bytes", now, 42)
-	add("instance", "one", "vram_bytes", now, 8<<20)
+	addBreakdownSample(t, a, "host", "host", "other_vram_bytes", now, 42)
+	addBreakdownSample(t, a, "instance", "one", "vram_bytes", now, 8<<20)
 	r = get()
 	v := r.Instances[0].VRAM
-	if r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != free || *r.OtherVRAMBytes != 42 || !v.Weights.Estimated || v.Weights.Bytes != 16 || !v.KV.Estimated || v.KV.Bytes == 0 || v.KV.Bytes+v.Weights.Bytes+v.OtherOverheadBytes != 8<<20 {
+	if r.GPUScope.State != "ok" || r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != 123 || r.OtherVRAMBytes == nil || *r.OtherVRAMBytes != 42 {
+		t.Fatal(r)
+	}
+	if !v.Weights.Estimated || v.Weights.Bytes != 16 || !v.KV.Estimated || v.KV.Bytes == 0 || v.KV.Bytes+v.Weights.Bytes+v.OtherOverheadBytes != 8<<20 {
 		t.Fatal(r)
 	}
 	if err = os.Remove(filepath.Join(dir, "model")); err != nil {
@@ -404,5 +435,20 @@ func TestBreakdownFallbackAndEstimates(t *testing.T) {
 	v = get().Instances[0].VRAM
 	if v.Weights.Estimated || v.KV.Estimated {
 		t.Fatal("缺失模型显示为估计值", v)
+	}
+}
+
+func TestDeleteConflictMessage(t *testing.T) {
+	for _, tc := range []struct{ key, owner, message string }{
+		{"", "实例正在启动加载中，请等待启动完成后再删除", "实例正在启动加载中，请等待启动完成后再删除"},
+		{"unit:demo", "启动 demo", "已有操作正在进行"},
+	} {
+		err := &instance.ConflictError{Key: tc.key, Owner: tc.owner}
+		w := httptest.NewRecorder()
+		apiError(w, err)
+		var got map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &got) != nil || w.Code != 409 || got["error"] != tc.message || got["owner"] != tc.owner || tc.key == "" && err.Error() != tc.owner {
+			t.Fatal(err, w.Code, w.Body.String())
+		}
 	}
 }

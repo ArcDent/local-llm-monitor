@@ -16,6 +16,7 @@ import (
 
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/instance"
+	"local-llm-monitor/internal/systemd"
 )
 
 func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJob, error) {
@@ -27,6 +28,15 @@ func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJ
 		return SwitchJob{}, err
 	}
 	c := p.Preview.Config
+	if c.FrameworkVersionID != "" {
+		v, err := s.Registry.Get(ctx, c.FrameworkVersionID)
+		if err != nil {
+			return SwitchJob{}, err
+		}
+		if err := v.CheckInstanceSupport(); err != nil {
+			return SwitchJob{}, err
+		}
+	}
 	i, err := s.Instances.GetByName(ctx, c.Name)
 	if errors.Is(err, sql.ErrNoRows) {
 		i = instance.Instance{ID: rand.Text(), UnitName: s.UnitPrefix + c.Name + ".service"}
@@ -137,7 +147,11 @@ func (o *operation) prepare(ctx context.Context, req ConfirmRequest) error {
 		if err != nil || digest != v.SourceDigest {
 			return errors.New("服务重载后原定义已变化，请重新预览")
 		}
-		if _, err := CheckPortFree(o.proc(), o.ListenHost, o.ListenPort); err != nil {
+		p, err := o.Manager.GetUnitProperties(ctx, o.SourceUnit)
+		if err != nil {
+			return err
+		}
+		if err := o.checkSourcePort(o.ListenHost, o.ListenPort, p.ControlGroup); err != nil {
 			return err
 		}
 		o.i = next
@@ -146,10 +160,11 @@ func (o *operation) prepare(ctx context.Context, req ConfirmRequest) error {
 }
 
 const (
-	maxPhaseTimeout = 24 * time.Hour
-	portWaitTimeout = 30 * time.Second
-	checkTimeout    = 15 * time.Second
-	smokeTimeout    = 60 * time.Second
+	pendingRefreshPrefix = "pending_autostart_refresh:"
+	maxPhaseTimeout      = 24 * time.Hour
+	portWaitTimeout      = 30 * time.Second
+	checkTimeout         = 15 * time.Second
+	smokeTimeout         = 60 * time.Second
 )
 
 func timeoutBudget(stages ...time.Duration) time.Duration {
@@ -168,6 +183,8 @@ func stopBudget(micros uint64) time.Duration {
 	return min(maxPhaseTimeout, max(75*time.Second, timeoutBudget(stop, 15*time.Second)))
 }
 
+var errSourcePort = errors.New("来源服务端口归属未确认，未停止来源服务")
+
 func (o *operation) move(ctx context.Context, rollback bool) error {
 	from, to, prefix := o.SourceUnit, o.TargetUnit, ""
 	if rollback {
@@ -181,6 +198,12 @@ func (o *operation) move(ctx context.Context, rollback bool) error {
 	p, err := o.Manager.GetUnitProperties(prep, from)
 	if err != nil {
 		return err
+	}
+	if !rollback && p.ControlGroup != "" {
+		c := o.config(from)
+		if err := VerifyPortOwnedByCgroup(o.proc(), o.groups(), c.ListenHost, c.ListenPort, p.ControlGroup); err != nil {
+			return fmt.Errorf("%w: %w", errSourcePort, err)
+		}
 	}
 	stopTimeout := stopBudget(p.TimeoutStopUSec)
 	if rollback {
@@ -243,7 +266,10 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 			return err
 		}
 		target, err = o.Manager.GetUnitProperties(ctx, to)
-		if err != nil || !strings.HasPrefix(target.UnitFileState, "enabled") {
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(target.UnitFileState, "enabled") {
 			return errors.New("目标自启未确认")
 		}
 	}
@@ -265,7 +291,10 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 			return err
 		}
 		source, err = o.Manager.GetUnitProperties(ctx, from)
-		if err != nil || strings.HasPrefix(source.UnitFileState, "enabled") {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(source.UnitFileState, "enabled") {
 			return errors.New("来源自启未关闭")
 		}
 	}
@@ -289,7 +318,15 @@ func (o *operation) run(ctx context.Context, recovering bool) error {
 		err = o.autostart(ctx, false)
 	}
 	if err != nil {
-		return o.rollback(context.WithoutCancel(ctx))
+		switch {
+		case errors.Is(err, systemd.ErrJobStateUncertain):
+			o.ErrorMessage = "systemd 作业状态待核对，未自动回退，请核对来源和目标服务状态。失败步骤: " + o.Step
+		case errors.Is(err, errSourcePort):
+			o.ErrorMessage = errSourcePort.Error()
+		default:
+			return o.rollback(context.WithoutCancel(ctx))
+		}
+		return errors.Join(err, o.finish(ctx, "failed"))
 	}
 	if o.Direction == "restore" {
 		chainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -300,41 +337,61 @@ func (o *operation) run(ctx context.Context, recovering bool) error {
 		if err != nil {
 			return o.finishAfterWriteFailure(ctx, "completed", err)
 		}
+		return o.finish(ctx, "completed")
 	}
-	return o.finish(ctx, "completed")
+	if err := o.finish(ctx, "completed"); err != nil {
+		return err
+	}
+	return o.refreshAfterFinish(ctx)
 }
 
 func (o *operation) refreshChain(ctx context.Context) error {
-	refresh := o.SourceWasEnabled || o.i.Config.Autostart
 	if err := o.saveAutostart(ctx, "completed"); err != nil {
 		return err
 	}
-	if refresh {
-		o.refreshSuccessors(ctx)
-	}
+	o.refreshSuccessors(ctx)
 	return nil
 }
 
 func (o *operation) refreshSuccessors(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := o.Instances.RefreshAutostartChainLocked(ctx, o.InstanceID); err != nil {
-		if o.ErrorMessage == "" {
-			o.ErrorMessage = "原服务已恢复"
-		}
-		o.ErrorMessage += "；请在本机核对并刷新自启顺序: " + auth.ScrubText(err.Error())
-		return false
+	key := pendingRefreshPrefix + o.ID
+	_, err := o.Store.GetSetting(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
 	}
-	return true
+	if err == nil {
+		err = o.Instances.RefreshAutostartChainLocked(ctx, o.InstanceID)
+	}
+	if err == nil {
+		err = o.Store.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key=?", key)
+			return err
+		})
+	}
+	if err == nil {
+		return true
+	}
+	const warning = "请在本机核对并刷新自启顺序: "
+	prior, _, _ := strings.Cut(o.ErrorMessage, warning)
+	if prior != "" && !strings.HasSuffix(prior, "；") {
+		prior += "；"
+	}
+	o.ErrorMessage = prior + warning + auth.ScrubText(err.Error())
+	return false
 }
 
 // 先让终态事务补写自启，再持锁刷新后继，不能按过期的顺序改服务定义。
 func (o *operation) finishAfterWriteFailure(ctx context.Context, state string, cause error) error {
-	refresh := o.SourceWasEnabled || o.i.Config.Autostart
 	if err := o.finish(ctx, state); err != nil {
 		return errors.Join(cause, err)
 	}
-	if !refresh || o.refreshSuccessors(ctx) {
+	return o.refreshAfterFinish(ctx)
+}
+
+func (o *operation) refreshAfterFinish(ctx context.Context) error {
+	if o.refreshSuccessors(ctx) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -407,6 +464,22 @@ func (s *Switcher) RecoverPendingJobs(ctx context.Context) ([]SwitchJob, error) 
 		if e != nil && o.FinishedAt == nil {
 			err = errors.Join(err, e)
 		}
+	}
+	// 终态可能先于后继服务定义落盘。这里只补做刷新，不再启停服务。
+	marked, e := s.jobs(ctx, ` WHERE id IN (SELECT substr(key, instr(key, ':')+1) FROM settings WHERE key GLOB '`+pendingRefreshPrefix+`*')`)
+	if e != nil {
+		return result, errors.Join(err, e)
+	}
+	for _, j := range marked {
+		lease, e := s.Locker.Acquire(instance.ResourceKeys{InstanceIDs: []string{j.InstanceID, "@autostart"}}, j.ID)
+		if e != nil {
+			err = errors.Join(err, e)
+			continue
+		}
+		o := operation{Switcher: s, SwitchJob: j}
+		e = o.refreshAfterFinish(ctx)
+		lease.Release()
+		err = errors.Join(err, e)
 	}
 	return result, err
 }

@@ -30,6 +30,7 @@ type Deps struct {
 	Auth          *auth.Manager
 	Store         *store.Store
 	Broker        *telemetry.EventBroker
+	LiveGPU       *telemetry.LiveGPUStore
 	Host          *hostprobe.Prober
 	Registry      *framework.Registry
 	FrameworksDir *framework.FrameworkDirManager
@@ -42,7 +43,7 @@ type Server struct {
 	Deps
 	listeners DualListener
 	mu        sync.Mutex
-	remote    RemoteConfig
+	remote    RemoteConfig // 与监听状态一起由 listeners.mu 保护。
 }
 type object = map[string]any
 
@@ -54,57 +55,70 @@ func (a *Server) Start(ctx context.Context, port int) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var remote RemoteConfig
 	if data != "" {
-		if err = json.Unmarshal([]byte(data), &a.remote); err != nil {
+		if err = json.Unmarshal([]byte(data), &remote); err != nil {
 			return err
 		}
 	}
+	a.listeners.mu.Lock()
+	a.remote = remote
+	a.listeners.mu.Unlock()
 	cfg := RemoteConfig{Listen: "127.0.0.1:" + strconv.Itoa(port)}
 	if err = a.listeners.Start(port, a.Handler(auth.Local, cfg)); err != nil {
 		return err
 	}
 	// 远程配置失效时仍能从本机进入设置页修复。
-	if a.remote.Enabled {
+	if remote.Enabled {
 		if _, err = a.Auth.EnableRemoteToken(ctx); err != nil {
 			a.listeners.Close()
 			return err
 		}
-		_ = a.listeners.SetRemote(a.remote, a.Handler(auth.Remote, a.remote))
+		_ = a.listeners.SetRemote(remote, a.Handler(auth.Remote, remote))
 	}
 	return nil
 }
 
-func (a *Server) Close() { a.listeners.Close() }
-func (a *Server) RemoteStatus() object {
+func (a *Server) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return object{"config": a.remote, "status": a.listeners.Status()}
+	a.listeners.Close()
+}
+
+func (a *Server) RemoteStatus() object {
+	a.listeners.mu.Lock()
+	defer a.listeners.mu.Unlock()
+	return object{"config": a.remote, "status": a.listeners.statusLocked()}
 }
 
 func (a *Server) ConfigureRemote(ctx context.Context, cfg RemoteConfig) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	d := &a.listeners
+	h := a.Handler(auth.Remote, cfg)
+	d.mu.Lock()
+	pending, err := d.prepareRemote(cfg)
 	var token string
-	var err error
-	if cfg.Enabled {
-		if err = ValidateRemoteListen(cfg, nil); err != nil {
-			return "", err
+	if err == nil {
+		d.mu.Unlock()
+		if cfg.Enabled {
+			token, err = a.Auth.EnableRemoteToken(ctx)
 		}
-		if token, err = a.Auth.EnableRemoteToken(ctx); err != nil {
-			return "", err
+		if err == nil {
+			data, _ := json.Marshal(cfg)
+			err = a.Store.SetSetting(ctx, "remote", string(data))
 		}
+		d.mu.Lock()
 	}
-	apply := func(c RemoteConfig) error { return a.listeners.SetRemote(c, a.Handler(auth.Remote, c)) }
-	data, _ := json.Marshal(cfg)
-	if err = apply(cfg); err != nil {
-		return "", err
+	old, err := d.finishRemote(pending, cfg, h, err)
+	if err == nil {
+		a.remote = cfg
+	} else {
+		token = ""
 	}
-	if err = a.Store.SetSetting(ctx, "remote", string(data)); err != nil {
-		_ = apply(a.remote)
-		return "", err
-	}
-	a.remote = cfg
-	return token, nil
+	d.mu.Unlock()
+	d.drain(old)
+	return token, err
 }
 
 func write(w http.ResponseWriter, status int, v any) {

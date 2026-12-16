@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"net/http"
 	"os"
@@ -16,7 +17,9 @@ import (
 
 func (m *manager) StartUnit(_ context.Context, name string, _ time.Duration) error {
 	m.calls = append(m.calls, "start")
-	m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 42}
+	if m.props[name].ActiveState != "active" {
+		m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: rand.Text()}
+	}
 	return nil
 }
 
@@ -40,7 +43,7 @@ func TestStartAndRollback(t *testing.T) {
 	d, m, cfg := setup(t)
 	cfg.RestartPolicy.HealthTimeoutSec = 1
 	cfg.RestartPolicy.StartLimitBurst = 3
-	cfg.Args = []ArgEntry{{"--alias", "$model"}}
+	cfg.Args = []ArgEntry{{Flag: "--alias", Value: "$model"}}
 	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
 	check(t, err)
 	raw := []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--alias", "$model"}
@@ -84,7 +87,7 @@ func TestStartAndRollback(t *testing.T) {
 	if status.State != "running" || attempts != 2 {
 		t.Fatal(status, attempts)
 	}
-	cfg.Args = []ArgEntry{{"--alias", "broken"}}
+	cfg.Args = []ArgEntry{{Flag: "--alias", Value: "broken"}}
 	_, err = s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
 	check(t, err)
 	if _, err := s.Restart(ctx, a.ID); err == nil || !strings.Contains(err.Error(), "cmdline") {
@@ -142,7 +145,7 @@ func TestUpgradeBlocksStart(t *testing.T) {
 	d, m, cfg := setup(t)
 	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) { t.Fatal("不应提交重启或探测"); return nil, nil })}
 	s := NewService(d)
-	cfg.Args = []ArgEntry{{"-c", "42"}}
+	cfg.Args = []ArgEntry{{Flag: "-c", Value: "42"}}
 	a, err := s.Create(ctx, cfg, "initial")
 	check(t, err)
 	path := filepath.Join(filepath.Dir(m.dir), "llama-server")
@@ -171,6 +174,104 @@ func TestStartRejectsChangedProcess(t *testing.T) {
 	check(t, err)
 	if _, err = s.Start(ctx, i.ID); err == nil {
 		t.Fatal("把另一个进程的健康结果记给了原启动批次")
+	}
+}
+
+type interruptedStart struct {
+	*manager
+	cancel context.CancelFunc
+}
+
+func (m interruptedStart) StartUnit(ctx context.Context, _ string, _ time.Duration) error {
+	m.cancel()
+	return ctx.Err()
+}
+
+func (m interruptedStart) RestartUnit(ctx context.Context, name string, _ time.Duration) error {
+	m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 44, InvocationID: "replacement"}
+	m.cancel()
+	return errors.Join(ctx.Err(), systemd.ErrJobStateUncertain)
+}
+
+func TestInterruptedStartChecksJobsBeforeCleanup(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		d, m, cfg := setup(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		d.Manager = interruptedStart{m, cancel}
+		d.TailLogs = func(context.Context, string) (string, error) { return "", nil }
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "inactive"}
+		checked := false
+		m.listJobs = func(check context.Context, name string) ([]systemd.ActiveJob, error) {
+			deadline, ok := check.Deadline()
+			checked = name == i.UnitName && check.Err() == nil && ok && time.Until(deadline) <= 5*time.Second
+			if restart {
+				return nil, nil
+			}
+			return []systemd.ActiveJob{{Unit: name, Type: "start", State: "waiting"}}, nil
+		}
+		run := s.Start
+		if restart {
+			run = s.Restart
+		}
+		st, err := run(ctx, i.ID)
+		if !checked || !errors.Is(err, context.Canceled) || !errors.Is(err, systemd.ErrJobStateUncertain) || !strings.Contains(st.Reason, "状态待核对") || slices.Contains(m.calls, "stop") {
+			t.Errorf("重启=%v，未核对排队作业或误停了其他进程: %v, %v, %v", restart, st, err, m.calls)
+		}
+	}
+}
+
+type interruptedStop struct {
+	*manager
+	state string
+	err   error
+}
+
+func (m interruptedStop) StopUnit(_ context.Context, name string, _ time.Duration) error {
+	m.calls = append(m.calls, "stop")
+	m.props[name] = systemd.UnitProperties{ActiveState: m.state}
+	return m.err
+}
+
+func (m interruptedStop) StartUnit(context.Context, string, time.Duration) error {
+	m.calls = append(m.calls, "start")
+	return errors.New("停服作业仍待核对")
+}
+
+func TestInterruptedStopDoesNotSubmitAnotherJob(t *testing.T) {
+	for _, tc := range []struct {
+		restart, pending bool
+		state            string
+		cause            error
+	}{
+		{false, true, "inactive", context.Canceled},
+		{true, false, "inactive", errors.Join(systemd.ErrJobStateUncertain, context.DeadlineExceeded)},
+		{true, false, "deactivating", context.DeadlineExceeded},
+	} {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		d.Manager = interruptedStop{m, tc.state, tc.cause}
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42}
+		m.listJobs = func(context.Context, string) ([]systemd.ActiveJob, error) {
+			if tc.pending {
+				return []systemd.ActiveJob{{Unit: i.UnitName, Type: "stop", State: "running"}}, nil
+			}
+			return nil, nil
+		}
+		if tc.restart {
+			_, err = s.Restart(ctx, i.ID)
+		} else {
+			err = s.Stop(ctx, i.ID)
+		}
+		if !errors.Is(err, tc.cause) || !errors.Is(err, systemd.ErrJobStateUncertain) || slices.Contains(m.calls, "start") {
+			t.Errorf("停服状态 %s 未核实就继续操作: %v, %v", tc.state, err, m.calls)
+		}
 	}
 }
 
@@ -317,5 +418,78 @@ func TestStartTimeoutKeepsFailure(t *testing.T) {
 	check(t, e)
 	if got.State != "failed" || got.TailLogs != "startup error" {
 		t.Fatal(got)
+	}
+}
+
+func TestRestartPersistsHealthAfterDisconnect(t *testing.T) {
+	d, m, cfg := setup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.Manager = canceledStopManager{restoreManager{m, false}, cancel, true}
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	d.ReadCmdline = func(uint32) ([]string, error) {
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200"}, nil
+	}
+	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 41}
+	_, err = s.Restart(ctx, i.ID)
+	check(t, err)
+	st, err := s.Status(t.Context(), i.ID)
+	check(t, err)
+	got, err := s.Get(t.Context(), i.ID)
+	check(t, err)
+	revs, err := s.ListRevisions(t.Context(), i.ID)
+	check(t, err)
+	if ctx.Err() == nil || st.State != "running" || st.MainPID != 44 || got.LastHealthyRevisionID != i.CurrentRevisionID || !revs[0].StartSucceeded {
+		t.Fatal(st, got.LastHealthyRevisionID, revs)
+	}
+}
+
+func TestStartKeepsExistingProcessOnHealthFailure(t *testing.T) {
+	d, m, cfg := setup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+	})}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "initial")
+	check(t, err)
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
+	st, err := s.Start(ctx, i.ID)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "/health") || slices.Contains(m.calls, "stop") || st.State != "running" {
+		t.Fatal(st, err, m.calls)
+	}
+	st, err = s.Status(t.Context(), i.ID)
+	check(t, err)
+	if st.State != "running" || st.InvocationID != "old" {
+		t.Fatal(st)
+	}
+}
+
+func TestStartKeepsExistingProcessOnCmdlineMismatch(t *testing.T) {
+	d, m, cfg := setup(t)
+	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	d.ReadCmdline = func(uint32) ([]string, error) { return []string{"wrong"}, nil }
+	s := NewService(d)
+	i, err := s.Create(t.Context(), cfg, "initial")
+	check(t, err)
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
+	if _, err := s.Start(t.Context(), i.ID); err == nil || !strings.Contains(err.Error(), "cmdline") {
+		t.Fatal(err)
+	}
+	st, err := s.Status(t.Context(), i.ID)
+	check(t, err)
+	if st.State != "running" || st.InvocationID != "old" || slices.Contains(m.calls, "stop") {
+		t.Fatal(st, m.calls)
 	}
 }

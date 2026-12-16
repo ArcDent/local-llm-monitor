@@ -1,13 +1,16 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -22,6 +25,7 @@ import (
 	"time"
 
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/telemetry"
 )
 
 func TestRemoteBoundary(t *testing.T) {
@@ -107,7 +111,7 @@ func testRemoteTLS(t *testing.T) RemoteConfig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +144,10 @@ func TestListenOverlaps(t *testing.T) {
 		a, b string
 		want bool
 	}{
-		{"0.0.0.0:80", "127.0.0.1:80", true}, {"0.0.0.0:80", "[::1]:80", true},
+		{"0.0.0.0:80", "127.0.0.1:80", true}, {"0.0.0.0:80", "[::1]:80", false},
+		{"0.0.0.0:80", "[fd7a::1]:80", false}, {"0.0.0.0:80", "0.0.0.0:80", true},
+		{"[::]:80", "[::]:80", true}, {"[::]:80", "[fd7a::1]:80", true},
+		{"[::]:80", "[::1]:81", false}, {"[::]:80", "0.0.0.0:81", false},
 		{"[::]:80", "[::1]:80", true}, {"[::]:80", "127.0.0.1:80", true}, {"[::]:80", "0.0.0.0:80", true},
 		{":80", "[::1]:80", true}, {":80", "127.0.0.1:80", true}, {"[::]:81", ":80", false},
 		{"[0:0:0:0:0:0:0:1]:80", "[::1]:80", true}, {"[::1]:80", "[::2]:80", false},
@@ -181,7 +188,7 @@ func TestRemoteOverlapRebindAndRollback(t *testing.T) {
 	if err := d.SetRemote(cfg, h); err != nil {
 		t.Fatal(err)
 	}
-	for _, addr := range []string{"[::1]:9443", "0.0.0.0:9443", "127.0.0.1:9443", "[::]:9443", "[::1]:9443"} {
+	for _, addr := range []string{"[::]:9443", "0.0.0.0:9443", "127.0.0.1:9443", "[::]:9443", "[::1]:9443"} {
 		old, previous := active, cfg.Listen
 		failNext = true
 		cfg.Listen = addr
@@ -216,6 +223,19 @@ func (l pipeListener) Accept() (net.Conn, error) {
 	case c := <-l.incoming:
 		return c, nil
 	}
+}
+
+func (l pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case l.incoming <- server:
+		return client, nil
+	case <-l.ctx.Done():
+	case <-ctx.Done():
+	}
+	server.Close()
+	client.Close()
+	return nil, net.ErrClosed
 }
 
 func TestRemoteReconfigureOverTCP(t *testing.T) { checkRemoteChanges(t, true) }
@@ -254,15 +274,7 @@ func checkRemoteChanges(t *testing.T, tcp bool) {
 			if !ok {
 				return nil, net.ErrClosed
 			}
-			server, client := net.Pipe()
-			select {
-			case l.incoming <- server:
-				return client, nil
-			case <-ctx.Done():
-				server.Close()
-				client.Close()
-				return nil, ctx.Err()
-			}
+			return l.dial(ctx, network, addr)
 		}
 	}
 	cfg := RemoteConfig{Enabled: true, Listen: addr}
@@ -355,4 +367,90 @@ func checkRemoteChanges(t *testing.T, tcp bool) {
 	addr = cfg.Listen
 	post(RemoteConfig{}, 200)
 	checkClosed()
+}
+
+func TestRemoteIPv4WildcardKeepsSSEOnIPv6Conflict(t *testing.T) {
+	t.Run("tcp", func(t *testing.T) {
+		occupied, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer occupied.Close()
+		_, port, _ := net.SplitHostPort(occupied.Addr().String())
+		checkRemoteIPv6Conflict(t, port, true)
+	})
+	t.Run("pipe", func(t *testing.T) { checkRemoteIPv6Conflict(t, "9443", false) })
+}
+
+func checkRemoteIPv6Conflict(t *testing.T, port string, tcp bool) {
+	a := testAPI(t)
+	ctx := t.Context()
+	cfg := testRemoteTLS(t)
+	cfg.Enabled, cfg.Listen, cfg.AllowedHosts = true, "0.0.0.0:"+port, []string{"127.0.0.1"}
+	cert, err := os.ReadFile(cfg.TLSCert)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(cert) {
+		t.Fatal("无法加载测试证书", err)
+	}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+	client := http.Client{Transport: tr, Timeout: 3 * time.Second}
+	next := RemoteConfig{Enabled: true, Listen: "[::1]:" + port}
+	if !tcp {
+		a.listeners.bind = func(addr, _ string) (net.Listener, error) {
+			if addr == next.Listen {
+				return nil, syscall.EADDRINUSE
+			}
+			c, cancel := context.WithCancel(ctx)
+			l := pipeListener{idleListener{nil, c, cancel}, make(chan net.Conn)}
+			if addr == cfg.Listen {
+				tr.DialContext = l.dial
+			}
+			return l, nil
+		}
+	}
+	if err := a.Start(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	token, err := a.ConfigureRemote(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := a.Auth.LoginWithToken(ctx, auth.Remote, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := a.Auth.IssueSSETicket(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "https://127.0.0.1:" + port
+	stream, err := client.Get(base + "/api/events?ticket=" + ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	if stream.StatusCode != 200 || stream.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatal(stream.Status)
+	}
+	old := a.listeners.remote
+	if _, err = a.ConfigureRemote(ctx, next); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatal("预期 IPv6 端口已被占用", err)
+	}
+	if old != a.listeners.remote || a.listeners.Status() != "listening" {
+		t.Error("不应关闭或重建原 IPv4 监听")
+	}
+	resp, err := client.Get(base + "/api/host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatal(resp.Status)
+	}
+	a.Broker.Publish(telemetry.Event{TS: 123, Unavailable: map[string]string{"gpu": "after-conflict"}})
+	line, err := bufio.NewReader(stream.Body).ReadString('\n')
+	if err != nil || !strings.Contains(line, "after-conflict") {
+		t.Fatalf("原实时推送未收到切换失败后的事件：%q %v", line, err)
+	}
 }
