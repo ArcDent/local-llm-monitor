@@ -18,3 +18,4 @@ WebUI 能启停生产实例、按登记的路径运行框架程序，等于能�
 - 访问令牌、下载令牌存成 600 权限的文件，所在目录 700；每次读取前校验目录和文件权限以及文件属主，发现权限比这宽就拒绝读取并提示修复。密钥不在页面、日志、启动命令预览和 SSE 推送里出现，也不通过 Environment= 传给实例，环境变量会出现在 /proc 和 systemd 的状态里。
 - llama.cpp 实例用 `--api-key-file` 读 key 文件；接管时 key 文件保留原路径和权限，工具不复制。SGLang 的 `--api-key` 只能写在命令行，会出现在进程参数里；接入 SGLang 时先试把它写进 `--config` 指定的参数文件，不行就在界面上提示这个风险。
 - 模型目录的扫描和下载用 Go 的 os.Root 限定在登记的目录里，防止文件名里的 `..` 或符号链接跳出目录。
+- 框架下载边界：`llama.cpp` 二进制框架继续执行 GitHub 官方 HTTPS 白名单、官方 SHA-256 严格校验与 `os.Root` 解压防穿越；`SGLang`、`KTransformers` 与 `vLLM` 等 Python 推理框架的 `uv` 隔离虚拟环境在线安装与包源信任边界见 [ADR 0009](./0009-multi-framework-uv-isolation.md)。
