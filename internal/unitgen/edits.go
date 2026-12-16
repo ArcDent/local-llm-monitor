@@ -21,12 +21,53 @@ func (r ManualEditReport) HasEdits() bool {
 	return r.BodyMismatch || r.RecordMismatch || len(r.DropInPaths) > 0
 }
 
-var headerPattern = regexp.MustCompile(`^` + marker + ` instance=(.*) revision=([0-9]+) sha256=([0-9a-f]{64})$`)
+var headerPattern = regexp.MustCompile(`^(?:` + marker + `|# local-llm-monitor-managed) instance=(\S+) revision=([0-9]+) sha256=([0-9a-f]{64})$`)
+
+// RewriteManagedAfter 只替换托管的前驱行，不重新生成启动命令。
+func RewriteManagedAfter(existing []byte, newRev int, after []string) (content string, fullSHA256 string, bodySHA256 string, err error) {
+	header, body, ok := strings.Cut(string(existing), "\n")
+	fields := headerPattern.FindStringSubmatch(header)
+	if !ok || fields == nil || fields[3] != digest(body) {
+		return "", "", "", errors.New("托管单元头部或正文摘要不符")
+	}
+	if newRev < 1 {
+		return "", "", "", errors.New("单元修订号必须为正数")
+	}
+	lines := strings.Split(body, "\n")
+	inUnit, index := false, -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "[") {
+			inUnit = line == "[Unit]"
+		}
+		if inUnit && strings.HasPrefix(line, "After=") {
+			if index != -1 {
+				return "", "", "", errors.New("托管单元有多行 After=")
+			}
+			index = i
+		}
+	}
+	if index < 0 {
+		return "", "", "", errors.New("托管单元缺少 After=")
+	}
+	value := strings.Join(append([]string{"network-online.target"}, after...), " ")
+	if err := checkText(value); err != nil {
+		return "", "", "", fmt.Errorf("After: %w", err)
+	}
+	if strings.HasSuffix(value, `\`) {
+		return "", "", "", errors.New("After 不能以续行符结尾")
+	}
+	lines[index] = "After=" + literalPercent(value)
+	body = strings.Join(lines, "\n")
+	bodySHA256 = digest(body)
+	prefix, _, _ := strings.Cut(header, " revision=")
+	content = fmt.Sprintf("%s revision=%d sha256=%s\n%s", prefix, newRev, bodySHA256, body)
+	return content, digest(content), bodySHA256, nil
+}
 
 func InitialUnitID(data []byte) string {
 	header, body, ok := strings.Cut(string(data), "\n")
 	match := headerPattern.FindStringSubmatch(header)
-	if !ok || match == nil || match[2] != "1" || match[3] != digest(body) {
+	if !ok || !strings.HasPrefix(header, marker) || match == nil || match[2] != "1" || match[3] != digest(body) {
 		return ""
 	}
 	return match[1]

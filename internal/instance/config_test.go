@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,23 +34,23 @@ func TestValidateConfig(t *testing.T) {
 	v, c := capabilities(t)
 	cfg := config()
 	cfg.Args = []ArgEntry{
-		{"-ot", "A"}, {"--override-tensor", "B"}, {"-ot", "C"}, {"--future", "ok"},
-		{"--lora", "a"}, {"--lora", "b"}, {"--override-kv", "one"}, {"--override-kv", "two"},
+		{Flag: "-ot", Value: "A"}, {Flag: "--override-tensor", Value: "B"}, {Flag: "-ot", Value: "C"}, {Flag: "--future", Value: "ok"},
+		{Flag: "--lora", Value: "a"}, {Flag: "--lora", Value: "b"}, {Flag: "--override-kv", Value: "one"}, {Flag: "--override-kv", Value: "two"},
 	}
 	original := slices.Clone(cfg.Args)
-	if err := ValidateConfig(cfg, v, c); err != nil || !slices.Equal(cfg.Args, original) {
+	if err := ValidateConfig(cfg, v, c); err != nil || !reflect.DeepEqual(cfg.Args, original) {
 		t.Fatalf("可重复参数或本机未知参数: %v %v", err, cfg.Args)
 	}
 	for _, flag := range strings.Fields("--port --host --model -m --mmproj -mm --api-key --api-key-file") {
-		cfg.Args = []ArgEntry{{flag, "value"}}
+		cfg.Args = []ArgEntry{{Flag: flag, Value: "value"}}
 		if err := ValidateConfig(cfg, v, c); err == nil || !strings.Contains(err.Error(), "专用") {
 			t.Errorf("%s: %v", flag, err)
 		}
 	}
 	for _, bad := range [][]ArgEntry{
-		{{"-t", "2"}}, {{"--absent", ""}}, {{"--ctx-size", "1"}, {"-c", "2"}}, {{"--future", ""}, {"--future", ""}}, {{"--jinja", ""}, {"--no-jinja", ""}},
-		{{"--ctx-size", "-1"}}, {{"-c", "1.2"}}, {{"--top-p", "1.1"}}, {{"--top-p", "NaN"}}, {{"--fit", "yes"}},
-		{{"--metrics", "--port"}}, {{"-ot", "line\nbreak"}},
+		{{Flag: "-t", Value: "2"}}, {{Flag: "--absent", Value: ""}}, {{Flag: "--ctx-size", Value: "1"}, {Flag: "-c", Value: "2"}}, {{Flag: "--future", Value: ""}, {Flag: "--future", Value: ""}}, {{Flag: "--jinja", Value: ""}, {Flag: "--no-jinja", Value: ""}},
+		{{Flag: "--ctx-size", Value: "-1"}}, {{Flag: "-c", Value: "1.2"}}, {{Flag: "--top-p", Value: "1.1"}}, {{Flag: "--top-p", Value: "NaN"}}, {{Flag: "--fit", Value: "yes"}},
+		{{Flag: "--metrics", Value: "--port"}}, {{Flag: "-ot", Value: "line\nbreak"}},
 	} {
 		cfg.Args = bad
 		if err := ValidateConfig(cfg, v, c); err == nil || !strings.Contains(err.Error(), bad[0].Flag) {
@@ -81,7 +82,7 @@ func TestValidateConfig(t *testing.T) {
 	}
 	d, _ := c.Lookup("--threads")
 	d.Conflicts = []string{"--ctx-size"}
-	cfg.Args = []ArgEntry{{"-c", "8"}, {"--threads", "2"}}
+	cfg.Args = []ArgEntry{{Flag: "-c", Value: "8"}, {Flag: "--threads", Value: "2"}}
 	if err := ValidateConfig(cfg, v, c); err == nil {
 		t.Error("忽略了参数互斥")
 	}
@@ -114,35 +115,35 @@ func TestValidateConfigKeepsExistingLlamaOptions(t *testing.T) {
 	}
 	cfg := config()
 	cfg.Args = []ArgEntry{
-		{"--ctx-size", "32768"}, {"--parallel", "-1"}, {"--fit", "on"},
-		{"--fit-target", "1024"}, {"--cache-type-k", "q8_0"},
-		{"-ot", "blk.*.ffn_.*=CPU"}, {"--jinja", ""},
-		{"--device", "none"}, {"--tensor-split", "3,1"},
-		{"--mcp-servers-json", `{"mcpServers":{}}`},
+		{Flag: "--ctx-size", Value: "32768"}, {Flag: "--parallel", Value: "-1"}, {Flag: "--fit", Value: "on"},
+		{Flag: "--fit-target", Value: "1024"}, {Flag: "--cache-type-k", Value: "q8_0"},
+		{Flag: "-ot", Value: "blk.*.ffn_.*=CPU"}, {Flag: "--jinja", Value: ""},
+		{Flag: "--device", Value: "none"}, {Flag: "--tensor-split", Value: "3,1"},
+		{Flag: "--mcp-servers-json", Value: `{"mcpServers":{}}`},
 	}
 	for _, gpu := range []string{"auto", "all", "99"} {
 		for _, format := range []string{"auto", "deepseek"} {
 			args := slices.Clone(cfg.Args)
-			cfg.Args = append(args, ArgEntry{"--n-gpu-layers", gpu}, ArgEntry{"--reasoning-format", format})
+			cfg.Args = append(args, ArgEntry{Flag: "--n-gpu-layers", Value: gpu}, ArgEntry{Flag: "--reasoning-format", Value: format})
 			check(t, ValidateConfig(cfg, v, catalog))
 			cfg.Args = args
 		}
 	}
 	for _, value := range []string{"on", "off", "enabled", "disabled", "true", "false", "1", "0"} {
-		cfg.Args = []ArgEntry{{"--fit", value}}
+		cfg.Args = []ArgEntry{{Flag: "--fit", Value: value}}
 		check(t, ValidateConfig(cfg, v, catalog))
 	}
 	for _, flag := range []string{"--log-colors", "--flash-attn", "-fa"} {
 		for _, value := range []string{"on", "off", "auto", "1", "0", "true", "false", "enabled", "disabled", "-1"} {
-			cfg.Args = []ArgEntry{{flag, value}}
+			cfg.Args = []ArgEntry{{Flag: flag, Value: value}}
 			check(t, ValidateConfig(cfg, v, catalog))
 		}
 	}
-	cfg.Args = []ArgEntry{{"--log-colors", "auto"}, {"--spec-type", "draft-simple"}, {"--spec-type", "draft-mtp"}}
+	cfg.Args = []ArgEntry{{Flag: "--log-colors", Value: "auto"}, {Flag: "--spec-type", Value: "draft-simple"}, {Flag: "--spec-type", Value: "draft-mtp"}}
 	check(t, ValidateConfig(cfg, v, catalog))
 	for _, arg := range []ArgEntry{
-		{"--flash-attn", "ON"}, {"-fa", "Auto"}, {"--flash-attn", ""}, {"--log-colors", "other"}, {"--log-colors", "Auto"}, {"--log-colors", ""},
-		{"--fit-target", "abc"}, {"-fitt", ""}, {"--fit-target", "1,-2"}, {"--fit-target", "1.5"}, {"--fit-target", "1//2"}, {"--fit-target", "1,"},
+		{Flag: "--flash-attn", Value: "ON"}, {Flag: "-fa", Value: "Auto"}, {Flag: "--flash-attn", Value: ""}, {Flag: "--log-colors", Value: "other"}, {Flag: "--log-colors", Value: "Auto"}, {Flag: "--log-colors", Value: ""},
+		{Flag: "--fit-target", Value: "abc"}, {Flag: "-fitt", Value: ""}, {Flag: "--fit-target", Value: "1,-2"}, {Flag: "--fit-target", Value: "1.5"}, {Flag: "--fit-target", Value: "1//2"}, {Flag: "--fit-target", Value: "1,"},
 	} {
 		cfg.Args = []ArgEntry{arg}
 		if err := ValidateConfig(cfg, v, catalog); err == nil || !strings.Contains(err.Error(), arg.Flag) {
@@ -150,21 +151,21 @@ func TestValidateConfigKeepsExistingLlamaOptions(t *testing.T) {
 		}
 	}
 	for flag, reason := range map[string]string{
-		"--control-vector-layer-range": "暂不支持需要两个独立参数值的 --control-vector-layer-range",
+		"--control-vector-layer-range": "需要 2 个独立参数值",
 		"--api-prefix":                 "自定义接口前缀", "--ssl-key-file": "推理接口 HTTPS", "--ssl-cert-file": "推理接口 HTTPS",
 	} {
-		cfg.Args = []ArgEntry{{flag, "1 2"}}
+		cfg.Args = []ArgEntry{{Flag: flag, Value: "1 2"}}
 		if err := ValidateConfig(cfg, v, catalog); err == nil || !strings.Contains(err.Error(), reason) || !strings.Contains(err.Error(), flag) {
 			t.Errorf("未说明 %s 的限制: %v", flag, err)
 		}
 	}
 	for _, value := range []string{"0", "1024,2048", "1024/2048"} {
-		cfg.Args = []ArgEntry{{"--fit-target", value}}
+		cfg.Args = []ArgEntry{{Flag: "--fit-target", Value: value}}
 		check(t, ValidateConfig(cfg, v, catalog))
 	}
 	for _, flag := range []string{"--cache-type-k", "--cache-type-v"} {
 		for _, value := range []string{"f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"} {
-			cfg.Args = []ArgEntry{{flag, value}}
+			cfg.Args = []ArgEntry{{Flag: flag, Value: value}}
 			check(t, ValidateConfig(cfg, v, catalog))
 		}
 	}
@@ -174,7 +175,7 @@ func TestLegacyLogColorsHasNoEmptyArgument(t *testing.T) {
 	v, catalog := capabilities(t)
 	v.Capabilities["--log-colors"] = framework.ParamDef{Canonical: "--log-colors", ValueType: "bool"}
 	cfg := config()
-	cfg.Args = []ArgEntry{{"--log-colors", ""}, {"-c", "4096"}}
+	cfg.Args = []ArgEntry{{Flag: "--log-colors", Value: ""}, {Flag: "-c", Value: "4096"}}
 	check(t, ValidateConfig(cfg, v, catalog))
 	s := NewService(Deps{Catalog: catalog})
 	args := s.unitSpec(Instance{Config: cfg}, v, nil).Args
@@ -217,5 +218,15 @@ func TestValidateConfigEnvironmentAndTimeoutLimits(t *testing.T) {
 		if err := ValidateConfig(cfg, v, c); err == nil {
 			t.Errorf("接受了越界秒数 %+v", p)
 		}
+	}
+}
+
+func TestValidateRemovedEnvironment(t *testing.T) {
+	v, c := capabilities(t)
+	v.RemovedEnvVars = map[string]string{"LLAMA_ARG_DRAFT_MIN": "--draft-min"}
+	cfg := config()
+	cfg.Env = []unitgen.EnvPair{{Key: "LLAMA_ARG_DRAFT_MIN", Value: "not-for-display"}}
+	if err := ValidateConfig(cfg, v, c); err == nil || err.Error() != "实例环境变量 LLAMA_ARG_DRAFT_MIN 对应新版本已移除的参数 --draft-min，请删除该环境变量后重试" {
+		t.Fatal(err)
 	}
 }

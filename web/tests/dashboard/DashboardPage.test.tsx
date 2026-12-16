@@ -95,7 +95,7 @@ it('renders five unit-bearing cards, real instance data, load ratios and separat
   expect(row('chatbot').querySelector('[data-metric="prompt_throughput"]')?.textContent).toBe('20');
   const speed = row('chatbot').querySelector('[data-metric="generation_speed"]')!;
   expect(speed.textContent).toBe('18');
-  expect(speed.getAttribute('title')).toBe(`最近采样时间：${timeLabel(end - 4000, '15m')}`);
+  expect(speed.getAttribute('title')).toBe(`区间统计（平均生成速度）：${timeLabel(end - 4000, '15m')} 至 ${timeLabel(end - 2000, '15m')}`);
   expect(container.querySelectorAll('.end-label')).toHaveLength(0);
   expect(region('生成吞吐').querySelector('.legend')?.textContent).toContain('chatbot');
   expect(region('GPU 利用率').textContent).toContain('card0');
@@ -104,9 +104,15 @@ it('renders five unit-bearing cards, real instance data, load ratios and separat
   expect(within(region('KV 缓存占用')).getByRole('table').textContent).toContain('49');
   await waitFor(() => expect(Stream.all).toHaveLength(1));
   expect(Stream.all[0].url).toContain(`since=${end - 1}`);
+  // Live SSE sample after initialEndTS is labeled as raw sample, distinct from initial 15m 2s bucket.
+  Stream.all[0].emit({ TS: end + 2000, Metrics: [
+    { ObjectID: '0', ObjectType: 'instance', Metric: 'generation_speed', Missing: false, Value: 24 },
+  ] });
+  expect(speed.textContent).toBe('24');
+  expect(speed.getAttribute('title')).toBe(`最近采样时间：${timeLabel(end + 2000, '15m')}`);
 });
 
-it('focuses by click or keyboard, exposes safe details and actions, and keeps colors through filtering', async () => {
+it('focuses by click or keyboard without expanding rows, keeps failure reasons inline, and exposes quick control popover', async () => {
   const navigate = vi.fn();
   const { container } = render(<DashboardPage onNavigate={navigate} />);
   await screen.findByText('总生成吞吐 tok/s');
@@ -118,28 +124,43 @@ it('focuses by click or keyboard, exposes safe details and actions, and keeps co
   expect(region('内存').querySelector('.stack-fill')?.getAttribute('fill')).toBe(stroke);
   expect(region('显存').querySelector('.stack-fill')?.getAttribute('fill')).toBe(stroke);
   expect(container.querySelector('.hero .memory rect')?.getAttribute('fill')).toBe(stroke);
-  fireEvent.click(row('writer'));
-  expect(screen.getByText('port unavailable')).toBeTruthy();
-  fireEvent.click(row('writer'));
-  expect(screen.queryByText('port unavailable')).toBeNull();
+
+  // Failed instance reason is visible inline directly in the row without clicking or hovering.
+  expect(within(row('writer')).getByText(/port unavailable/)).toBeTruthy();
+
+  // Clicking or pressing Enter on a row only focuses/highlights the curve and does not insert an expanded <tr>.
   fireEvent.keyDown(row('chatbot'), { key: 'Enter' });
-  expect(screen.getByText('上下文 16384')).toBeTruthy();
+  expect(table().querySelector('tr.expanded')).toBeNull();
   expect(curve('2').classList.contains('dim')).toBe(true);
   expect(curve('0').classList.contains('dim')).toBe(false);
   expect(container.innerHTML).not.toMatch(/never-display|test-permanent|test-session|private\/secret/);
-  fireEvent.click(screen.getByRole('link', { name: '详情' }));
-  expect(navigate).toHaveBeenCalledWith('/instances/0');
+
+  // Escape clears curve focus.
   fireEvent.keyDown(window, { key: 'Escape' });
   expect(curve('2').classList.contains('dim')).toBe(false);
-  expect(screen.queryByText('上下文 16384')).toBeNull();
+
+  // Filtering hides assistant curve while keeping chatbot color stable.
   fireEvent.click(screen.getByRole('button', { name: 'assistant' }));
   expect(curve('2')).toBeNull();
   expect(curve('0').querySelector('path')!.getAttribute('stroke')).toBe(stroke);
-  fireEvent.click(row('chatbot'));
+
+  // Quick-control popover opens via row action trigger without freezing sampling.
+  fireEvent.click(within(row('chatbot')).getByRole('button', { name: 'chatbot 快捷控制' }));
+  const quickDialog = await screen.findByRole('dialog', { name: 'chatbot 快捷控制' });
+  expect(quickDialog.textContent).toContain('上下文 16384');
+  expect(quickDialog.textContent).toContain('开机自启');
+  expect(quickDialog.innerHTML).not.toMatch(/never-display|test-permanent|test-session|private\/secret/);
+  expect(within(quickDialog).getByRole('button', { name: '重启' })).toBeTruthy();
+
+  fireEvent.click(within(quickDialog).getByRole('link', { name: '详情' }));
+  expect(navigate).toHaveBeenCalledWith('/instances/0');
+
+  fireEvent.click(within(row('chatbot')).getByRole('button', { name: 'chatbot 快捷控制' }));
+  const quickDialog2 = await screen.findByRole('dialog', { name: 'chatbot 快捷控制' });
   responses['/api/instances/0/stop'] = { ok: true };
   responses['/api/instances'] = { instances: [{ ...instances[0], status: { State: 'stopped' } }] };
-  fireEvent.click(screen.getByRole('button', { name: '停止' }));
-  await screen.findByRole('button', { name: '启动' });
+  fireEvent.click(within(quickDialog2).getByRole('button', { name: '停止' }));
+  await within(quickDialog2).findByRole('button', { name: '启动' });
   expect(fetchMock.mock.calls.map(([url]) => url)).toContain('/api/instances/0/stop');
   expect(row('chatbot').textContent).toContain('已停止');
 });
@@ -226,18 +247,19 @@ it('keeps the same plot mounted during a range change, morphs its curve and igno
 it('applies a stop during a range change immediately and ignores the range request’s older instance list', async () => {
   render(<DashboardPage />);
   await waitFor(() => expect(Stream.all).toHaveLength(1));
-  fireEvent.click(row('chatbot'));
   let finish!: (data: RangeResponse) => void;
   responses['/api/telemetry/range'] = new Promise<RangeResponse>(resolve => { finish = resolve; });
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '1 小时' })); });
+  fireEvent.click(within(row('chatbot')).getByRole('button', { name: 'chatbot 快捷控制' }));
+  const quickDialog = await screen.findByRole('dialog', { name: 'chatbot 快捷控制' });
   responses['/api/instances/0/stop'] = { ok: true };
   responses['/api/instances'] = { instances: [{ ...instances[0], status: { State: 'stopped' } }] };
-  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  fireEvent.click(within(quickDialog).getByRole('button', { name: '停止' }));
   await waitFor(() => expect(row('chatbot').textContent).toContain('已停止'));
   finish({ ...history, StartTS: end - 3600000 });
   await waitFor(() => expect(Stream.all).toHaveLength(2));
   expect(row('chatbot').textContent).toContain('已停止');
-  expect(screen.getByRole('button', { name: '启动' })).toBeTruthy();
+  expect(within(quickDialog).getByRole('button', { name: '启动' })).toBeTruthy();
 });
 
 it('resumes live updates after hovering the old plot while loading an empty range', async () => {
@@ -671,4 +693,274 @@ it('remembers a displaced historical color after a shorter range drops that inst
   expect(screen.queryByRole('button', { name: second })).toBeNull();
   await switchRange('7 天', [second]);
   expect(color(second)).toBe(remembered);
+});
+
+it('decouples status capsule manual pause from non-freezing action dialogs and view-freezing hero tooltips', async () => {
+  const { container } = render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  const live = Stream.all[0];
+  act(() => live.onopen());
+
+  // Opening a non-freezing action dialog (status capsule or quick control) does NOT pause live SSE updates.
+  const pillBtn = screen.getByRole('status').closest('button')!;
+  fireEvent.click(pillBtn);
+  const statusDialog = await screen.findByRole('dialog', { name: '看板连接与刷新状态' });
+  expect(screen.getByRole('status').textContent).toBe('实时');
+  live.emit(update(end + 2000, 31));
+  expect(total()).toBe('31');
+
+  // Clicking manual pause freezes the snapshot.
+  fireEvent.click(within(statusDialog).getByRole('button', { name: '手动暂停' }));
+  expect(screen.getByRole('status').textContent).toBe('已暂停');
+  live.emit(update(end + 4000, 48));
+  expect(total()).toBe('31');
+
+  // Closing the status dialog keeps manual pause active.
+  fireEvent.click(pillBtn);
+  expect(screen.queryByRole('dialog', { name: '看板连接与刷新状态' })).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('已暂停');
+  expect(total()).toBe('31');
+
+  // Opening and leaving a view-freezing hero tooltip MUST NOT release manual pause.
+  const memCard = container.querySelector('.hero .memory')!;
+  fireEvent.mouseEnter(memCard);
+  await screen.findByRole('tooltip');
+  fireEvent.mouseLeave(memCard);
+  await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+  expect(screen.getByRole('status').textContent).toBe('已暂停');
+  expect(total()).toBe('31');
+
+  // Resuming live via status capsule catches up immediately.
+  fireEvent.click(pillBtn);
+  const statusDialog2 = await screen.findByRole('dialog', { name: '看板连接与刷新状态' });
+  fireEvent.click(within(statusDialog2).getByRole('button', { name: '恢复实时' }));
+  expect(screen.getByRole('status').textContent).toBe('实时');
+  expect(total()).toBe('48');
+
+  // Reconnect button re-establishes the SSE stream.
+  fireEvent.click(within(statusDialog2).getByRole('button', { name: '重新连接' }));
+  await waitFor(() => expect(Stream.all).toHaveLength(2));
+});
+
+it('shares one morphing tooltip across all five top hero cards with per-instance throughput and request splits', async () => {
+  const navigate = vi.fn();
+  const { container } = render(<DashboardPage onNavigate={navigate} />);
+  await screen.findByText('总生成吞吐 tok/s');
+
+  const tiles = [...container.querySelectorAll<HTMLElement>('.hero .tile')];
+  expect(tiles).toHaveLength(5);
+
+  // 1. Generation throughput card
+  fireEvent.mouseEnter(tiles[0]);
+  const tip = await screen.findByRole('tooltip');
+  expect(tip.textContent).toContain('chatbot');
+  expect(tip.textContent).toContain('22 tok/s');
+  expect(within(tip).queryAllByRole('link')).toHaveLength(0);
+  expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+
+  // 2. Prompt throughput card handoff reuses the single tooltip
+  fireEvent.mouseEnter(tiles[1]);
+  expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+  expect(screen.getByRole('tooltip').textContent).toContain('20 tok/s');
+  expect(within(screen.getByRole('tooltip')).queryAllByRole('link')).toHaveLength(0);
+
+  // 3. Requests card handoff (read-only tooltip with no interactive links)
+  fireEvent.mouseEnter(tiles[2]);
+  expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+  expect(screen.getByRole('tooltip').textContent).toContain('1 / 0');
+  expect(screen.getByRole('tooltip').textContent).toContain('chatbot');
+  expect(within(screen.getByRole('tooltip')).queryAllByRole('link')).toHaveLength(0);
+  expect(navigate).not.toHaveBeenCalled();
+
+  // 4. VRAM card handoff
+  fireEvent.mouseEnter(tiles[3]);
+  expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+  await within(screen.getByRole('tooltip')).findByText('10 GB');
+});
+
+it('handles GPUScope all_unmonitored, unavailable without boot-snapshot fallback, and scope-changed indicator', async () => {
+  // Case 1: all_unmonitored -> shows explicit label instead of fake 0 GB.
+  responses['/api/host'] = {
+    ...host,
+    GPUs: host.GPUs.map(g => ({ ...g, monitored: false })),
+    gpu_scope: { state: 'all_unmonitored', monitored_count: 0, total_count: 2, monitored_vram_bytes: 0 },
+  };
+  responses['/api/telemetry/range'] = {
+    ...history,
+    GPUScope: { state: 'all_unmonitored', monitored_count: 0, total_count: 2, monitored_vram_bytes: 0 },
+  };
+  const first = render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const vramCard1 = first.container.querySelectorAll<HTMLElement>('.hero .tile')[3];
+  expect(vramCard1.textContent).toContain('已关闭全部显卡监控');
+  expect(vramCard1.textContent).not.toContain('0 GB');
+  fireEvent.mouseEnter(vramCard1);
+  const tip1 = await screen.findByRole('tooltip');
+  expect(tip1.textContent).toContain('已关闭全部显卡监控');
+  expect(tip1.textContent).not.toContain('0 GB');
+  first.unmount();
+
+  // Case 2: unavailable with boot host.GPUs UsedVRAMBytes=6GB -> MUST NOT fall back to boot snapshot!
+  responses['/api/host'] = {
+    ...host,
+    gpu_scope: { state: 'unavailable', monitored_count: 2, total_count: 2, monitored_vram_bytes: 24 * GB },
+  };
+  responses['/api/telemetry/range'] = {
+    ...history,
+    Series: history.Series!.filter(s => s.Metric !== 'vram_used_bytes'),
+    GPUScope: { state: 'unavailable', monitored_count: 2, total_count: 2, monitored_vram_bytes: 24 * GB },
+    GPUScopeChangedAt: end - 30000,
+  };
+  const second = render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  const vramCard2 = second.container.querySelectorAll<HTMLElement>('.hero .tile')[3];
+  expect(vramCard2.textContent).toContain('暂不可用');
+  expect(vramCard2.textContent).not.toContain('12');
+  expect(vramCard2.textContent).toContain('监控范围已变更');
+  second.unmount();
+});
+
+it('falls back to LastRequestSpeed on long ranges within [StartTS, EndTS) and ignores out-of-window entries', async () => {
+  const weekStart = end - 7 * 86400 * 1000;
+  responses['/api/telemetry/range'] = {
+    ...history,
+    StartTS: weekStart,
+    EndTS: end,
+    StepMs: 600000,
+    Series: [],
+    Requests: null,
+    LastRequestSpeed: {
+      '0': { tokens_per_sec: 46.5, finished_ts: end - 3 * 86400 * 1000, predicted_tokens: 93, eval_ms: 2000 },
+      '1': { tokens_per_sec: 30, finished_ts: weekStart - 1000, predicted_tokens: 60, eval_ms: 2000 },
+    },
+  };
+  render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+  fireEvent.click(screen.getByRole('button', { name: '7 天' }));
+
+  const speed0 = () => row('chatbot').querySelector<HTMLElement>('[data-metric="generation_speed"]')!;
+  await waitFor(() => expect(speed0().textContent).toBe('46.5'));
+  expect(speed0().title).toContain('来自最近完成请求');
+  const speed1 = row('demo').querySelector<HTMLElement>('[data-metric="generation_speed"]')!;
+  expect(speed1.textContent).toBe('不可用');
+});
+
+it('auto-refreshes host GPUs on live SSE GPUScope transitions for disabling one GPU and re-enabling from all_unmonitored', async () => {
+  const dualScope = { state: 'ok', monitored_count: 2, total_count: 2, monitored_vram_bytes: 24 * GB, scope_changed_at: start };
+  responses['/api/host'] = {
+    ...host,
+    GPUs: host.GPUs.map(g => ({ ...g, monitored: true })),
+    gpu_scope: dualScope,
+  };
+  responses['/api/telemetry/range'] = { ...history, GPUScope: dualScope };
+
+  const { container } = render(<DashboardPage />);
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  const vramTile = () => container.querySelectorAll<HTMLElement>('.hero .tile')[3];
+  expect(vramTile().textContent).toContain('12');
+  expect(vramTile().textContent).toContain('24');
+  expect(region('GPU 利用率').textContent).toContain('card0');
+  expect(region('GPU 利用率').textContent).toContain('card1');
+
+  // 1. Disable card1 while live dashboard stays open: SSE emits GPUScope(monitored_count=1) + GPU 0 samples.
+  const oneCardScope = { state: 'ok', monitored_count: 1, total_count: 2, monitored_vram_bytes: 12 * GB, scope_changed_at: end + 2000 };
+  responses['/api/host'] = {
+    ...host,
+    GPUs: [
+      { ...host.GPUs[0], monitored: true },
+      { ...host.GPUs[1], monitored: false },
+    ],
+    gpu_scope: oneCardScope,
+  };
+  Stream.all[0].emit({
+    TS: end + 2000,
+    Metrics: [
+      { ObjectType: 'gpu', ObjectID: '0', Metric: 'vram_used_bytes', Value: 5 * GB, Missing: false },
+      { ObjectType: 'gpu', ObjectID: '0', Metric: 'utilization_pct', Value: 55, Missing: false },
+    ],
+    Requests: null,
+    Unavailable: null,
+    GPUScope: oneCardScope,
+  });
+
+  await waitFor(() => expect(vramTile().textContent).toContain('5'));
+  expect(vramTile().textContent).toContain('/ 12');
+  expect(region('GPU 利用率').textContent).toContain('card0');
+  expect(region('GPU 利用率').textContent).not.toContain('card1');
+  expect(fetchMock.mock.calls.filter(([url]) => url === '/api/host')).toHaveLength(2);
+
+  // 2. Disable all GPUs via GPUScope-only SSE event (no metrics).
+  const noneScope = { state: 'all_unmonitored', monitored_count: 0, total_count: 2, monitored_vram_bytes: 0, scope_changed_at: end + 4000 };
+  responses['/api/host'] = {
+    ...host,
+    GPUs: host.GPUs.map(g => ({ ...g, monitored: false })),
+    gpu_scope: noneScope,
+  };
+  Stream.all[0].emit({
+    TS: end + 4000,
+    Metrics: null,
+    Requests: null,
+    Unavailable: null,
+    GPUScope: noneScope,
+  });
+  await waitFor(() => expect(vramTile().textContent).toContain('已关闭全部显卡监控'));
+  await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === '/api/host')).toHaveLength(3));
+  expect(within(region('GPU 利用率')).queryByRole('img')).toBeNull();
+
+  // 3. Re-enable card0 while live dashboard stays open.
+  const reEnabledScope = { state: 'ok', monitored_count: 1, total_count: 2, monitored_vram_bytes: 12 * GB, scope_changed_at: end + 6000 };
+  responses['/api/host'] = {
+    ...host,
+    GPUs: [
+      { ...host.GPUs[0], monitored: true },
+      { ...host.GPUs[1], monitored: false },
+    ],
+    gpu_scope: reEnabledScope,
+  };
+  Stream.all[0].emit({
+    TS: end + 6000,
+    Metrics: [
+      { ObjectType: 'gpu', ObjectID: '0', Metric: 'vram_used_bytes', Value: 4 * GB, Missing: false },
+      { ObjectType: 'gpu', ObjectID: '0', Metric: 'utilization_pct', Value: 42, Missing: false },
+    ],
+    Requests: null,
+    Unavailable: null,
+    GPUScope: reEnabledScope,
+  });
+
+  await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === '/api/host')).toHaveLength(4));
+  await waitFor(() => {
+    expect(vramTile().textContent).toContain('4');
+    expect(vramTile().textContent).toContain('/ 12');
+  });
+  expect(region('GPU 利用率').textContent).toContain('card0');
+  expect(within(region('GPU 利用率')).getByRole('img')).toBeTruthy();
+});
+
+it('keeps instance quick-control dialog open when moving pointer from quick action button back into the same row', async () => {
+  render(<DashboardPage />);
+  await screen.findByText('总生成吞吐 tok/s');
+
+  const chatbotRow = row('chatbot');
+  const quickBtn = within(chatbotRow).getByRole('button', { name: 'chatbot 快捷控制' });
+  const statusCell = chatbotRow.querySelectorAll('td')[1]!;
+
+  vi.useFakeTimers();
+  fireEvent.mouseEnter(chatbotRow);
+  fireEvent.mouseEnter(quickBtn);
+  const dialog = screen.getByRole('dialog', { name: 'chatbot 快捷控制' });
+  expect(dialog).toBeTruthy();
+
+  // Sliding pointer from the quick button back onto another cell in the same <tr> must NOT schedule close.
+  const pointerLeaveToRow = new MouseEvent('pointerleave', { bubbles: false, cancelable: true, relatedTarget: statusCell });
+  Object.defineProperty(pointerLeaveToRow, 'pointerType', { value: 'mouse' });
+  fireEvent(quickBtn, pointerLeaveToRow);
+  fireEvent.mouseLeave(quickBtn, { relatedTarget: statusCell });
+  act(() => { vi.advanceTimersByTime(200); });
+  expect(screen.getByRole('dialog', { name: 'chatbot 快捷控制' })).toBe(dialog);
+
+  // Leaving the row completely closes the dialog after the hover bridge delay.
+  fireEvent.mouseLeave(chatbotRow, { relatedTarget: document.body });
+  act(() => { vi.advanceTimersByTime(150); });
+  expect(screen.queryByRole('dialog', { name: 'chatbot 快捷控制' })).toBeNull();
 });

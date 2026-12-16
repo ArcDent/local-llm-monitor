@@ -88,6 +88,10 @@ func resolvedRegistration(abs string) (string, error) {
 		if part == "" || part == "." {
 			continue
 		}
+		if part == ".." {
+			base = filepath.Dir(base)
+			continue
+		}
 		next := filepath.Join(base, part)
 		info, err := os.Lstat(next)
 		if err != nil && !os.IsNotExist(err) {

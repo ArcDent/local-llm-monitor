@@ -81,7 +81,8 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 		return fmt.Errorf("恢复数据库中的下载任务失败：%w", err)
 	}
 	defer downloader.Close()
-	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
+	liveGPU := &telemetry.LiveGPUStore{}
+	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, LiveGPU: liveGPU, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
 		FrameworksDir: dirs, Downloader: downloader, Discoverer: framework.NewDiscoverer(dirs, sw.Registry)})
 	if err = api.Start(parent, port); err != nil {
 		return err
@@ -90,12 +91,13 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 	collector := telemetry.NewInstanceCollector(telemetry.InstanceCollectorDeps{CheckPortOwner: func(ctx context.Context, host string, port int, cg string) error {
 		return takeover.VerifyPortOwnedByCgroup("/proc", "/sys/fs/cgroup", host, port, cg)
 	}})
-	scheduler := telemetry.Scheduler{Store: db, Host: telemetry.NewHostCollector(telemetry.HostCollectorDeps{}), Instances: collector, Broker: broker, List: instances.List, Properties: m.GetUnitProperties}
+	scheduler := telemetry.Scheduler{Store: db, Host: telemetry.NewHostCollector(telemetry.HostCollectorDeps{}), Instances: collector, Broker: broker, LiveGPU: liveGPU, List: instances.List, Properties: m.GetUnitProperties}
 	follower := telemetry.NewLogFollower(telemetry.LogFollowerDeps{Store: db})
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
+	wg.Go(sw.Registry.StartBackgroundRefresh(ctx))
 	wg.Go(func() {
 		if _, err := probe.ProbeAll(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("本机硬件探测失败")

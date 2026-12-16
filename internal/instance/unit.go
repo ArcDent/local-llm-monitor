@@ -50,7 +50,14 @@ func ProbeHost(host string) string {
 	return host
 }
 
-func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) []string {
+func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) ([]string, error) {
+	if err := v.CheckInstanceSupport(); err != nil {
+		return nil, err
+	}
+	return s.commandArgs(c, v), nil
+}
+
+func (s *Service) commandArgs(c InstanceConfig, v framework.FrameworkVersion) []string {
 	args := []string{"--model", c.ModelPath, "--host", c.ListenHost, "--port", strconv.Itoa(c.ListenPort)}
 	if c.APIKeyFile != "" {
 		args = append(args, "--api-key-file", c.APIKeyFile)
@@ -61,7 +68,9 @@ func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) []
 	for _, a := range c.Args {
 		args = append(args, a.Flag)
 		def, ok := paramDefinition(v, s.d.Catalog, a.Flag)
-		if ok && def.ValueType != "bool" || !ok && a.Value != "" {
+		if ok && def.Arity > 1 {
+			args = append(args, a.Values...)
+		} else if ok && def.ValueType != "bool" || !ok && a.Value != "" {
 			args = append(args, a.Value)
 		}
 	}
@@ -71,7 +80,7 @@ func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) []
 func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []string) unitgen.UnitSpec {
 	c := i.Config
 	p := c.RestartPolicy.defaults()
-	args := s.CommandArgs(c, v)
+	args := s.commandArgs(c, v)
 	env := c.Env
 	if len(v.LibPaths) > 0 {
 		env = append([]unitgen.EnvPair{{Key: "LD_LIBRARY_PATH", Value: strings.Join(v.LibPaths, ":")}}, env...)
@@ -127,7 +136,7 @@ type unitChange struct {
 	wasRunning                           bool
 	wasEnabled, toggle, toggled, removed bool
 	next                                 Instance
-	spec                                 unitgen.UnitSpec
+	spec                                 *unitgen.UnitSpec
 	path, content, summary               string
 	before                               []byte
 	overrides                            []string
@@ -150,13 +159,14 @@ func inspect(path string, i Instance, p systemd.UnitProperties, content string) 
 }
 
 func (s *Service) prepare(ctx context.Context, i Instance, v framework.FrameworkVersion, after []string, force bool) (*unitChange, error) {
-	ch := &unitChange{next: i, path: filepath.Join(s.d.UnitDir, i.UnitName), spec: s.unitSpec(i, v, after)}
+	spec := s.unitSpec(i, v, after)
+	ch := &unitChange{next: i, path: filepath.Join(s.d.UnitDir, i.UnitName), spec: &spec}
 	var err error
-	ch.content, ch.next.LastUnitSHA256, _, err = unitgen.RenderInstanceUnit(ch.spec)
+	ch.content, ch.next.LastUnitSHA256, _, err = unitgen.RenderInstanceUnit(spec)
 	if err != nil {
 		return nil, err
 	}
-	ch.next.LastUnitRev = ch.spec.Revision
+	ch.next.LastUnitRev = spec.Revision
 	var props systemd.UnitProperties
 	if i.LastUnitRev > 0 {
 		props, err = s.d.Manager.GetUnitProperties(ctx, i.UnitName)
@@ -179,6 +189,24 @@ func (s *Service) prepare(ctx context.Context, i Instance, v framework.Framework
 		}
 		err = nil
 	}
+	return ch, err
+}
+
+func (s *Service) prepareAfter(ctx context.Context, i Instance, after []string) (*unitChange, error) {
+	p, err := s.d.Manager.GetUnitProperties(ctx, i.UnitName)
+	if err != nil {
+		return nil, err
+	}
+	ch := &unitChange{
+		next: i, path: filepath.Join(s.d.UnitDir, i.UnitName),
+		previousState: p.UnitFileState, wasEnabled: strings.HasPrefix(p.UnitFileState, "enabled"),
+	}
+	ch.before, err = inspect(ch.path, i, p, "")
+	if err != nil {
+		return nil, err
+	}
+	ch.next.LastUnitRev++
+	ch.content, ch.next.LastUnitSHA256, _, err = unitgen.RewriteManagedAfter(ch.before, ch.next.LastUnitRev, after)
 	return ch, err
 }
 
@@ -278,8 +306,22 @@ func sameBody(ch *unitChange) bool {
 	return a == b
 }
 
+func (s *Service) checkDelete(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	p, pending, err := s.unitState(ctx, name)
+	switch p.ActiveState {
+	case "activating":
+		return p, &ConflictError{Owner: "实例正在启动加载中，请等待启动完成后再删除"}
+	case "deactivating":
+		return p, &ConflictError{Owner: "实例正在停止中，请等待停止完成后再删除"}
+	}
+	if pending {
+		return p, &ConflictError{Owner: "实例存在进行中的 systemd 作业，请等待完成后再删除"}
+	}
+	return p, err
+}
+
 func (s *Service) planDelete(ctx context.Context, i Instance) (*unitChange, error) {
-	p, err := s.d.Manager.GetUnitProperties(ctx, i.UnitName)
+	p, err := s.checkDelete(ctx, i.UnitName)
 	if err != nil {
 		return nil, err
 	}
@@ -288,8 +330,7 @@ func (s *Service) planDelete(ctx context.Context, i Instance) (*unitChange, erro
 	if err != nil {
 		return nil, err
 	}
-	return &unitChange{path: path, next: i, before: before, wasEnabled: strings.HasPrefix(p.UnitFileState, "enabled"),
-		wasRunning: p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading")}, nil
+	return &unitChange{path: path, next: i, before: before}, nil
 }
 
 func (s *Service) setEnabled(ctx context.Context, name string, enable bool) error {
@@ -351,15 +392,18 @@ func (s *Service) restoreDeleted(ctx context.Context, ch *unitChange) error {
 	name := ch.next.UnitName
 	until := time.Now().Add(time.Second)
 	for {
-		p, err := s.d.Manager.GetUnitProperties(check, name)
+		p, pending, err := s.unitState(check, name)
 		if err != nil {
-			return err
+			return errors.Join(systemd.ErrJobStateUncertain, err)
 		}
-		if p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading") {
+		if !pending && p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading") {
 			return nil
 		}
-		if p.ActiveState != "deactivating" || time.Now().After(until) {
+		if !pending && unitStopped(p) {
 			break
+		}
+		if time.Now().After(until) {
+			return systemd.ErrJobStateUncertain
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -389,6 +433,12 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 	}()
 	for _, ch := range changes {
 		if ch.next.DeletedAt != nil {
+			p, err := s.checkDelete(ctx, ch.next.UnitName)
+			if err != nil {
+				return err
+			}
+			ch.wasEnabled = strings.HasPrefix(p.UnitFileState, "enabled")
+			ch.wasRunning = p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading")
 			// 停止作业可能已被 systemd 接受，即使请求随后被取消。
 			touched = append(touched, ch)
 			if err := s.stopLocked(ctx, ch.next); err != nil {
@@ -440,8 +490,10 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 		if _, err := inspect(ch.path, ch.next, p, ch.content); err != nil {
 			return err
 		}
-		if err := compare(ch.spec, p); err != nil {
-			return err
+		if ch.spec != nil {
+			if err := compare(*ch.spec, p); err != nil {
+				return err
+			}
 		}
 	}
 	reload := false

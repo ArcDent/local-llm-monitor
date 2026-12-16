@@ -1,0 +1,17 @@
+[
+  {"canonical": "--model-path", "aliases": ["--model"], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "模型权重路径或仓库名称"},
+  {"canonical": "--host", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "监听地址"},
+  {"canonical": "--port", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": true, "description": "监听端口"},
+  {"canonical": "--api-key", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "访问推理接口所需的密钥"},
+  {"canonical": "--tp-size", "aliases": ["--tp", "--tensor-parallel-size"], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "共同计算一份模型权重的显卡数量"},
+  {"canonical": "--dp-size", "aliases": ["--dp", "--data-parallel-size"], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "并行处理不同请求的模型副本数"},
+  {"canonical": "--mem-fraction-static", "aliases": ["--mem-fraction"], "negated": [], "value_type": "float", "common": true, "protected": false, "description": "模型权重和 KV 缓存预留的显存比例"},
+  {"canonical": "--context-length", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "每个请求允许的最大上下文 token 数"},
+  {"canonical": "--kv-cache-dtype", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "KV 缓存的数据类型，影响显存占用和精度"},
+  {"canonical": "--quantization", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "模型权重的量化方式"},
+  {"canonical": "--dtype", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "模型计算使用的数据类型"},
+  {"canonical": "--kt-method", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "专家层在 CPU 上使用的计算方法"},
+  {"canonical": "--kt-weight-path", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "专家层配套权重的路径"},
+  {"canonical": "--kt-cpuinfer", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "CPU 推理使用的线程数量"},
+  {"canonical": "--kt-threadpool-count", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "CPU 推理使用的线程池数量"}
+]

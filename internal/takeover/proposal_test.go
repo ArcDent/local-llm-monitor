@@ -3,6 +3,7 @@ package takeover
 import (
 	"database/sql"
 	"encoding/json"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ func direct(t *testing.T, extra ...string) SwitchDeps {
 	proc(t, d, 10, 1, "old.service", append([]string{"-m", "m", "--port", "8200", "--api-key-file", "key", "--alias", "demo"}, extra...), []string{"LD_LIBRARY_PATH=" + root})
 	m := d.Manager.(*manager)
 	p := m.units["old.service"]
+	listener(t, d, p.ControlGroup, 10)
 	p.DropInPaths = []string{root + "/override"}
 	m.units[p.Name] = p
 	write(t, p.FragmentPath, "[Service]\nExecStart=%h/llama-server\n")
@@ -90,7 +92,7 @@ func TestConfirmDiffs(t *testing.T) {
 	d := direct(t)
 	ctx := t.Context()
 	s := NewSwitcher(d)
-	write(t, d.ProcRoot+"/10/cmdline", "llama-server\x00--models-preset\x00preset\x00")
+	write(t, d.ProcRoot+"/10/cmdline", "llama-server\x00--models-preset\x00preset\x00--port\x008200\x00")
 	write(t, d.ProcRoot+"/preset", "[chatbot]\nmodel=m\n")
 	p, err := s.CreateProposal(ctx, "old.service")
 	check(t, err)
@@ -110,5 +112,96 @@ func TestInlineKeyNeverEntersProposal(t *testing.T) {
 	data, _ := json.Marshal(p)
 	if len(p.Preview.Blockers) == 0 || strings.Contains(string(data), "private-value") {
 		t.Fatal("明文 key 未阻断或被写入预览")
+	}
+}
+
+func TestProposalRestoresLayerRange(t *testing.T) {
+	d := direct(t, "--control-vector-layer-range", "2", "18", "--metrics")
+	list, err := NewDiscoverer(d.DiscoverDeps).Scan(t.Context())
+	check(t, err)
+	if len(list) != 1 || !list[0].TakeoverEligible {
+		t.Fatal(list)
+	}
+	p, err := NewSwitcher(d).CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	a := p.Preview.Config.Args
+	if len(a) < 2 || a[0].Value != "" || !slices.Equal(a[0].Values, []string{"2", "18"}) || a[1].Flag != "--metrics" {
+		t.Fatal(a)
+	}
+}
+
+func TestProposalVersionDigest(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "before-preview", "after-preview"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := direct(t)
+			ctx, root := t.Context(), d.ProcRoot
+			bin, lib := root+"/bin", root+"/cudart/libcudart.so.12"
+			fakeBinary(t, bin)
+			check(t, os.Remove(root+"/10/exe"))
+			check(t, os.Symlink(bin+"/llama-server", root+"/10/exe"))
+			managed := t.TempDir()
+			check(t, d.Store.SetSetting(ctx, "framework_dir", managed))
+			write(t, lib, "original")
+			write(t, managed+"/libmanaged.so", "managed")
+			write(t, root+"/external/libexternal.so", "external")
+			libs := []string{bin, root + "/cudart", managed, root + "/external"}
+			write(t, root+"/10/environ", "LD_LIBRARY_PATH="+strings.Join(libs, ":")+"\x00")
+			if scenario != "after-preview" {
+				_, err := d.Registry.Register(ctx, bin+"/llama-server", libs)
+				check(t, err)
+			}
+			if scenario == "before-preview" {
+				write(t, lib, "replaced")
+			}
+			s := NewSwitcher(d)
+			p, err := s.CreateProposal(ctx, oldUnit)
+			check(t, err)
+			if scenario == "after-preview" {
+				check(t, os.Remove(lib))
+			}
+			_, err = s.VerifyAndCommitProposal(ctx, ConfirmRequest{ProposalID: p.ID})
+			switch scenario {
+			case "unchanged":
+				check(t, err)
+			case "before-preview":
+				if err == nil || !strings.Contains(err.Error(), "框架安装文件已变更") {
+					t.Fatal("未核对已登记运行库", err)
+				}
+				if _, err := s.proposal(ctx, p.ID); err != nil {
+					t.Fatal("核对失败不应消费提案", err)
+				}
+			case "after-preview":
+				if err == nil || !strings.Contains(err.Error(), "原服务已变更") {
+					t.Fatal("未在登记前识别快照变化", err)
+				}
+			}
+		})
+	}
+}
+
+func TestProposalUpgradesLegacyOriginVersion(t *testing.T) {
+	d := direct(t)
+	ctx := t.Context()
+	v, err := d.Registry.Register(ctx, d.ProcRoot+"/llama-server", []string{"$ORIGIN"})
+	check(t, err)
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE framework_version_meta SET digest_version=1 WHERE version_id=?", v.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE framework_versions SET binary_digest='legacy' WHERE id=?", v.ID)
+		return err
+	}))
+	s := NewSwitcher(d)
+	p, err := s.CreateProposal(ctx, oldUnit)
+	check(t, err)
+	if len(p.Preview.Blockers) != 0 {
+		t.Fatal(p.Preview.Blockers)
+	}
+	got, err := s.VerifyAndCommitProposal(ctx, ConfirmRequest{ProposalID: p.ID})
+	check(t, err)
+	updated, err := d.Registry.Get(ctx, got.Config.FrameworkVersionID)
+	check(t, err)
+	if updated.ID != v.ID || updated.DigestVersion != 2 || updated.BinaryDigest != v.BinaryDigest {
+		t.Fatal(updated)
 	}
 }

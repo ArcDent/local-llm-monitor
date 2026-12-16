@@ -16,6 +16,8 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
   const [instances, setInstances] = useState<InstanceInfo[]>([]);
   const [jobs, setJobs] = useState<SwitchJob[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [error, setError] = useState('');
 
   const [proposal, setProposal] = useState<{ unitName: string; data: Proposal } | null>(null);
@@ -27,6 +29,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
+    setLoadError(false);
     try {
       const [svcRes, instRes, jobRes] = await Promise.all([
         api.services(),
@@ -41,7 +44,9 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
         if (!prev) return list.find(j => !isJobTerminal(j.State)) ?? null;
         return list.find(j => j.ID === prev.ID) ?? prev;
       });
+      setLoaded(true);
     } catch (err) {
+      setLoadError(true);
       setError(err instanceof ApiError ? err.message : t('requestFailed'));
     } finally {
       setLoading(false);
@@ -130,14 +135,14 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
     setError('');
     try {
       const job = await api.restore(targetId);
-      restoreTarget.value = null;
       setActiveJob(job);
       setJobs(prev => [job, ...prev.filter(j => j.ID !== job.ID)]);
+      setActionBusy(false);
+      restoreTarget.value = null;
       if (isJobTerminal(job.State)) {
         void loadAll();
       }
     } catch (err) {
-      restoreTarget.value = null;
       setError(err instanceof ApiError ? err.message : t('requestFailed'));
       try {
         const jobRes = await api.jobs();
@@ -148,19 +153,22 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       } catch {
         // Keep the primary error visible.
       }
+      // Re-enable trigger button before closing ModalFrame so focus returns to it.
+      setActionBusy(false);
+      restoreTarget.value = null;
     } finally {
       setActionBusy(false);
     }
   }
 
   const takenOver = instances.filter(item => Boolean(item.instance.Config.OriginalUnitName) && !item.instance.DeletedAt);
+  const hasJobs = Boolean(activeJob) || jobs.length > 0;
+  const hasAnySection = services.length > 0 || Boolean(proposal) || hasJobs || takenOver.length > 0;
+  const showAllEmpty = loaded && !loading && !loadError && !error && !hasAnySection;
 
   return <main class="wrap stack" aria-label={t('takeoverTitle')}>
     <header class="page-head">
-      <div>
-        <h1>{t('takeoverTitle')}</h1>
-        <p>{t('takeoverSubtitle')}</p>
-      </div>
+      <h1>{t('takeoverTitle')}</h1>
       <div class="row">
         <button type="button" class="btn" onClick={() => void loadAll()} disabled={loading}>
           {t('refresh')}
@@ -168,14 +176,30 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       </div>
     </header>
 
-    {error && <div class="banner critical" role="alert">{error}</div>}
+    {error && <div class="banner critical" role="alert">
+      <div>{error}</div>
+      {loadError && <div class="row" style={{ marginTop: '8px' }}>
+        <button type="button" class="btn sm" onClick={() => void loadAll()} disabled={loading}>
+          {t('retry')}
+        </button>
+      </div>}
+    </div>}
 
-    <section class="card stack-sm" aria-label={t('discoveredServices')}>
+    {loading && !loaded && !hasAnySection && <p class="muted">{t('loadingData')}</p>}
+
+    {showAllEmpty && <section class="card stack" style={{ alignItems: 'center', textAlign: 'center', padding: '36px 20px' }}>
+      <p class="muted" style={{ margin: 0 }}>{t('takeoverEmptyState')}</p>
+      <button type="button" class="btn primary" onClick={() => void loadAll()} disabled={loading}>
+        {t('refresh')}
+      </button>
+    </section>}
+
+    {services.length > 0 && <section class="card stack-sm" aria-label={t('discoveredServices')}>
       <div class="section-head">
         <h2>{t('discoveredServices')}</h2>
         {loading && <span class="muted">{t('loadingData')}</span>}
       </div>
-      {!loading && !services.length ? <p class="muted">{t('noDiscoveredServices')}</p> : <div class="table-wrap">
+      <div class="table-wrap">
         <table class="tbl">
           <thead>
             <tr>
@@ -225,8 +249,8 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
             })}
           </tbody>
         </table>
-      </div>}
-    </section>
+      </div>
+    </section>}
 
     {proposal && <ProposalPanel
       key={proposal.data.proposal_id}
@@ -237,11 +261,11 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       onCancel={() => setProposal(null)}
     />}
 
-    <JobPanel activeJob={activeJob} jobs={jobs} onSelectJob={setActiveJob} />
+    {hasJobs && <JobPanel activeJob={activeJob} jobs={jobs} onSelectJob={setActiveJob} />}
 
-    <section class="card stack-sm" aria-label={t('takenOverInstances')}>
+    {takenOver.length > 0 && <section class="card stack-sm" aria-label={t('takenOverInstances')}>
       <h2>{t('takenOverInstances')}</h2>
-      {!takenOver.length ? <p class="muted">{t('noTakenOverInstances')}</p> : <div class="table-wrap">
+      <div class="table-wrap">
         <table class="tbl">
           <thead>
             <tr>
@@ -289,8 +313,8 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
             })}
           </tbody>
         </table>
-      </div>}
-    </section>
+      </div>
+    </section>}
 
     <ModalFrame open={Boolean(restoreTarget.value)} label={t('restoreModalTitle')}>
       {restoreTarget.value && <>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ArgEntry, FrameworkVersion, InstanceConfig } from '../../api/types';
+import type { ArgEntry, FrameworkVersion, InstanceConfig, ParamDef } from '../../api/types';
+import { HelpTip } from '../../components/HelpTip';
 import { describeParam, isNegatedFlag, useParamFilter } from '../../components/useParamFilter';
 import { t, type MessageKey } from '../../i18n';
 
@@ -65,10 +66,25 @@ function cloneConfig(cfg: InstanceConfig): InstanceConfig {
   return {
     ...cfg,
     CompanionPaths: cfg.CompanionPaths ? [...cfg.CompanionPaths] : null,
-    Args: cfg.Args ? cfg.Args.map(a => ({ ...a })) : [],
+    Args: cfg.Args ? cfg.Args.map(a => ({ ...a, ...(a.values ? { values: [...a.values] } : {}) })) : [],
     Env: cfg.Env ? cfg.Env.map(e => ({ ...e })) : null,
     RestartPolicy: { ...cfg.RestartPolicy },
   };
+}
+
+function isDualArg(def?: ParamDef, entry?: ArgEntry): boolean {
+  return def?.arity === 2 || (entry?.values !== undefined && entry.values.length >= 2);
+}
+
+function entryDualValues(entry: ArgEntry): [string, string] {
+  if (entry.values && entry.values.length >= 2) {
+    return [entry.values[0] ?? '', entry.values[1] ?? ''];
+  }
+  return ['', ''];
+}
+
+function isIntegerText(raw: string): boolean {
+  return /^-?\d+$/.test(raw.trim());
 }
 
 export function ArgsEditor({ config, framework, busy, onSave }: Props) {
@@ -76,6 +92,7 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
   const [companionsText, setCompanionsText] = useState(() => (config.CompanionPaths ?? []).join('\n'));
   const [newFlag, setNewFlag] = useState('');
   const [newValue, setNewValue] = useState('');
+  const [newValues, setNewValues] = useState<[string, string]>(['', '']);
   const [argError, setArgError] = useState('');
   const [summary, setSummary] = useState('');
   const [activePreset, setActivePreset] = useState<PresetId | null>(null);
@@ -114,12 +131,24 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
       case '--api-prefix': return t('unsupportedApiPrefix');
       case '--ssl-key-file':
       case '--ssl-cert-file': return t('unsupportedInferenceHttps');
-      case '--control-vector-layer-range': return t('unsupportedArgPair');
     }
   }
 
   function describeArg(flag: string): string {
     return describeParam(flag, findDef(flag)) || unknownMap.get(flag)?.description || t('unknownParamDesc');
+  }
+
+  function validateDual(flag: string, pair: [string, string], def?: ParamDef): string {
+    const startRaw = pair[0].trim();
+    const endRaw = pair[1].trim();
+    if (!isIntegerText(startRaw) || !isIntegerText(endRaw)) {
+      return t('argPairRequiredError', { flag });
+    }
+    const mustOrder = def?.ordered !== false;
+    if (mustOrder && Number(startRaw) > Number(endRaw)) {
+      return t('argPairOrderError', { flag });
+    }
+    return '';
   }
 
   function resolvePresetParam(param: PresetParam): ArgEntry | null {
@@ -167,6 +196,7 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
   }
 
   const selectedDef = findDef(chosenFlag);
+  const selectedIsDual = selectedDef?.arity === 2;
   const disabledReason = unsupportedReason(chosenFlag.trim());
   const args = draft.Args ?? [];
   const unknownCount = args.filter(entry => isUnknown(entry.flag)).length;
@@ -178,6 +208,21 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
     setDraft(prev => ({
       ...prev,
       Args: (prev.Args ?? []).map((entry, i) => (i === index ? { ...entry, value } : entry)),
+    }));
+  }
+
+  function updateDualArg(index: number, slot: 0 | 1, rawValue: string) {
+    setActivePreset(null);
+    setPresetNotice('');
+    setArgError('');
+    setDraft(prev => ({
+      ...prev,
+      Args: (prev.Args ?? []).map((entry, i) => {
+        if (i !== index) return entry;
+        const pair = entryDualValues(entry);
+        pair[slot] = rawValue;
+        return { flag: entry.flag, value: '', values: [pair[0], pair[1]] };
+      }),
     }));
   }
 
@@ -215,14 +260,25 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
       return;
     }
     const def = findDef(flag);
-    const entry: ArgEntry = {
-      flag,
-      value: def?.value_type === 'bool' ? '' : newValue,
-    };
+    let entry: ArgEntry;
+    if (def?.arity === 2) {
+      const err = validateDual(flag, newValues, def);
+      if (err) {
+        setArgError(err);
+        return;
+      }
+      entry = { flag, value: '', values: [newValues[0].trim(), newValues[1].trim()] };
+      setNewValues(['', '']);
+    } else {
+      entry = {
+        flag,
+        value: def?.value_type === 'bool' ? '' : newValue,
+      };
+      setNewValue('');
+    }
     setActivePreset(null);
     setPresetNotice('');
     setDraft(prev => ({ ...prev, Args: [...(prev.Args ?? []), entry] }));
-    setNewValue('');
     setArgError('');
   }
 
@@ -249,6 +305,17 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
 
   async function handleSubmit(e: Event) {
     e.preventDefault();
+    for (const entry of draft.Args ?? []) {
+      const def = findDef(entry.flag);
+      if (isDualArg(def, entry)) {
+        const err = validateDual(entry.flag, entryDualValues(entry), def);
+        if (err) {
+          setAdvancedOpen(true);
+          setArgError(err);
+          return;
+        }
+      }
+    }
     const ok = await onSave(draft, summary.trim());
     if (ok) {
       setSummary('');
@@ -261,9 +328,11 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
     <h2 class="section-title">{t('configSectionTitle')}</h2>
 
     <div class="stack-sm">
-      <div>
-        <h3>{t('presetsTitle')}</h3>
-        <p class="muted" style={{ margin: 0 }}>{t('presetsHint')}</p>
+      <div class="row">
+        <h3 style={{ margin: 0 }}>{t('presetsTitle')}</h3>
+        <HelpTip label={t('presetsHelpLabel')} mode="dialog" title={t('presetsTitle')}>
+          {t('presetsHint')}
+        </HelpTip>
       </div>
       <div class="grid c3" role="group" aria-label={t('presetsTitle')}>
         {PRESETS.map(preset => {
@@ -314,6 +383,11 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
         {!args.length && <p class="muted">{t('noConfiguredArgs')}</p>}
         {args.map((entry, idx) => {
           const def = findDef(entry.flag);
+          const displayVal = def?.value_type === 'bool'
+            ? t(isNegatedFlag(entry.flag, def) ? 'negatedFlagValue' : 'enabled')
+            : entry.values?.length
+              ? entry.values.join(' ')
+              : entry.value || t('none');
           return <div key={`${entry.flag}-${idx}`} class="param-summary-item" data-summary-flag={entry.flag}>
             <div class="row">
               <strong class="mono">{entry.flag}</strong>
@@ -321,7 +395,7 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
               {def?.repeatable && <span class="badge info">{t('repeatableBadge')}</span>}
               {!def && <span class="badge warning">{t('unknownFlagBadge')}</span>}
             </div>
-            <code class="mono param-summary-val">{def?.value_type === 'bool' ? t(isNegatedFlag(entry.flag, def) ? 'negatedFlagValue' : 'enabled') : entry.value || t('none')}</code>
+            <code class="mono param-summary-val">{displayVal}</code>
             <span class="muted param-summary-desc">{describeArg(entry.flag)}</span>
           </div>;
         })}
@@ -338,7 +412,6 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
       >
         {advancedOpen ? t('hideAdvancedConfig') : t('showAdvancedConfig')}
       </button>
-      <span class="muted">{t('advancedConfigHint')}</span>
     </div>
 
     {advancedOpen && <div id="instance-advanced-config" class="stack advanced-panel">
@@ -565,6 +638,9 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
             const def = findDef(entry.flag);
             const unknownFlag = isUnknown(entry.flag);
             const repeatable = isRepeatable(entry.flag);
+            const rowUnsupported = unsupportedReason(entry.flag);
+            const dual = isDualArg(def, entry);
+            const val = entry.value ?? '';
             if (def?.protected) return null;
 
             return <div key={`${entry.flag}-${idx}`} class="arg-row" data-arg-flag={entry.flag}>
@@ -573,12 +649,47 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
                   <code class="mono">{entry.flag}</code>
                   {repeatable && <span class="badge info">{t('repeatableBadge')}</span>}
                   {unknownFlag && <span class="badge warning">{t('unknownFlagBadge')}</span>}
+                  {rowUnsupported && <span class="badge critical">{t('unsupportedBadge')}</span>}
                 </div>
-                <small class="muted param-help">{describeArg(entry.flag)}</small>
+                {rowUnsupported ? (
+                  <small class="arg-unsupported-hint" role="status">
+                    {t('unsupportedRowDeleteHint', { reason: rowUnsupported })}
+                  </small>
+                ) : (
+                  <small class="muted param-help">{describeArg(entry.flag)}</small>
+                )}
               </div>
 
               <div>
-                {def?.value_type === 'bool' ? (
+                {rowUnsupported ? (
+                  <input
+                    class="input mono"
+                    aria-label={`${entry.flag} ${t('argValue')}`}
+                    value={entry.values?.length ? entry.values.join(' ') : val}
+                    disabled
+                  />
+                ) : dual ? (
+                  <div class="arg-pair-inputs">
+                    <input
+                      class="input mono"
+                      type="number"
+                      aria-label={`${entry.flag} ${t('argRangeStart')}`}
+                      placeholder={t('argRangeStart')}
+                      value={entryDualValues(entry)[0]}
+                      disabled={busy}
+                      onInput={e => updateDualArg(idx, 0, e.currentTarget.value)}
+                    />
+                    <input
+                      class="input mono"
+                      type="number"
+                      aria-label={`${entry.flag} ${t('argRangeEnd')}`}
+                      placeholder={t('argRangeEnd')}
+                      value={entryDualValues(entry)[1]}
+                      disabled={busy}
+                      onInput={e => updateDualArg(idx, 1, e.currentTarget.value)}
+                    />
+                  </div>
+                ) : def?.value_type === 'bool' ? (
                   <input
                     class="input mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
@@ -590,18 +701,18 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
                   <select
                     class="select mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
-                    value={entry.value}
+                    value={val}
                     disabled={busy}
                     onChange={e => updateArg(idx, e.currentTarget.value)}
                   >
-                    {!def.enum_values.includes(entry.value) && <option value={entry.value}>{entry.value}</option>}
-                    {def.enum_values.map(val => <option key={val} value={val}>{val}</option>)}
+                    {!def.enum_values.includes(val) && <option value={val}>{val}</option>}
+                    {def.enum_values.map(opt => <option key={opt} value={opt}>{opt}</option>)}
                   </select>
                 ) : (
                   <input
                     class="input mono"
                     aria-label={`${entry.flag} ${t('argValue')}`}
-                    value={entry.value}
+                    value={val}
                     disabled={busy}
                     onInput={e => updateArg(idx, e.currentTarget.value)}
                   />
@@ -656,6 +767,7 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
                   setNewFlag(chosen);
                   const def = findDef(chosen);
                   setNewValue(def?.value_type === 'enum' && def.enum_values?.length ? def.enum_values[0] : '');
+                  setNewValues(['', '']);
                   setArgError('');
                 }}
               >
@@ -681,30 +793,65 @@ export function ArgsEditor({ config, framework, busy, onSave }: Props) {
             )}
           </div>
 
-          <div class="field" style={{ flex: '1 1 200px' }}>
-            <label for="add-arg-value">{t('argValue')}</label>
-            {selectedDef?.value_type === 'enum' && selectedDef.enum_values?.length ? (
-              <select
-                id="add-arg-value"
-                class="select mono"
-                value={newValue}
-                disabled={busy}
-                onChange={e => setNewValue(e.currentTarget.value)}
-              >
-                {selectedDef.enum_values.map(val => <option key={val} value={val}>{val}</option>)}
-              </select>
-            ) : (
-              <input
-                id="add-arg-value"
-                class="input mono"
-                type="text"
-                value={selectedDef?.value_type === 'bool' ? '' : newValue}
-                placeholder={t('argValuePlaceholder')}
-                disabled={busy || selectedDef?.value_type === 'bool'}
-                onInput={e => setNewValue(e.currentTarget.value)}
-              />
-            )}
-          </div>
+          {selectedIsDual ? (
+            <div class="arg-pair-inputs" style={{ flex: '1 1 220px' }}>
+              <div class="field">
+                <label for="add-arg-value-start">{t('argRangeStart')}</label>
+                <input
+                  id="add-arg-value-start"
+                  class="input mono"
+                  type="number"
+                  value={newValues[0]}
+                  placeholder={t('argRangeStart')}
+                  disabled={busy}
+                  onInput={e => {
+                    setNewValues([e.currentTarget.value, newValues[1]]);
+                    setArgError('');
+                  }}
+                />
+              </div>
+              <div class="field">
+                <label for="add-arg-value-end">{t('argRangeEnd')}</label>
+                <input
+                  id="add-arg-value-end"
+                  class="input mono"
+                  type="number"
+                  value={newValues[1]}
+                  placeholder={t('argRangeEnd')}
+                  disabled={busy}
+                  onInput={e => {
+                    setNewValues([newValues[0], e.currentTarget.value]);
+                    setArgError('');
+                  }}
+                />
+              </div>
+            </div>
+          ) : (
+            <div class="field" style={{ flex: '1 1 200px' }}>
+              <label for="add-arg-value">{t('argValue')}</label>
+              {selectedDef?.value_type === 'enum' && selectedDef.enum_values?.length ? (
+                <select
+                  id="add-arg-value"
+                  class="select mono"
+                  value={newValue}
+                  disabled={busy}
+                  onChange={e => setNewValue(e.currentTarget.value)}
+                >
+                  {selectedDef.enum_values.map(val => <option key={val} value={val}>{val}</option>)}
+                </select>
+              ) : (
+                <input
+                  id="add-arg-value"
+                  class="input mono"
+                  type="text"
+                  value={selectedDef?.value_type === 'bool' ? '' : newValue}
+                  placeholder={t('argValuePlaceholder')}
+                  disabled={busy || selectedDef?.value_type === 'bool'}
+                  onInput={e => setNewValue(e.currentTarget.value)}
+                />
+              )}
+            </div>
+          )}
 
           <button type="button" class="btn" disabled={busy || !chosenFlag.trim() || !!disabledReason} onClick={addArg}>
             {t('addArg')}

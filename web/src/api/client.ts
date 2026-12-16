@@ -10,19 +10,35 @@ export const api = {
   host: () => get<T.HostSnapshot>('host'),
   reprobe: () => write<T.HostSnapshot>('host/reprobe'),
   frameworks: () => get<{ frameworks: T.FrameworkVersion[] | null }>('frameworks'),
-  registerFramework: (binary_path: string, lib_paths: string[] = []) =>
-    write<T.FrameworkVersion>('frameworks', 'POST', { binary_path, lib_paths }),
+  frameworkProviders: () => get<{ providers: T.FrameworkProvider[] }>('frameworks/providers'),
+  registerFramework: (input: string | T.RegisterFrameworkRequest, lib_paths: string[] = []) =>
+    write<T.FrameworkVersion>('frameworks', 'POST', typeof input === 'string' ? { binary_path: input, lib_paths } : input),
   refreshFramework: (key: string, force = true) => write<T.RefreshDiff>(`frameworks/${id(key)}/refresh${force ? '?force=1' : ''}`),
   deleteFramework: (key: string) => write<T.OK>(`frameworks/${id(key)}`, 'DELETE'),
 
   frameworkDir: () => get<T.FrameworkDir>('frameworks/dir'),
   setFrameworkDir: (dir: string) => write<T.FrameworkDir>('frameworks/dir', 'PUT', { dir }),
-  frameworkReleases: (refresh = false) => get<{ cached: boolean; fetched_at: number; releases: T.FrameworkRelease[] }>(
-    `frameworks/releases${refresh ? '?refresh=1' : ''}`),
-  downloadFramework: (tag: string, asset_id: number) => write<T.DownloadJob>('frameworks/downloads', 'POST', { tag, asset_id }),
-  frameworkDownloads: () => get<{ jobs: T.DownloadJob[] }>('frameworks/downloads'),
+  frameworkReleases: (refresh = false, framework?: string) => {
+    const params = new URLSearchParams();
+    if (framework && framework !== 'llama.cpp') params.set('framework', framework);
+    if (refresh) params.set('refresh', '1');
+    const query = params.toString();
+    return get<{ framework?: string; cached: boolean; fetched_at: number; releases: T.FrameworkRelease[]; index_presets?: T.IndexPreset[] }>(
+      `frameworks/releases${query ? `?${query}` : ''}`);
+  },
+  downloadFramework: (
+    input: string | T.DownloadFrameworkRequest,
+    asset_id?: number,
+  ) => write<T.DownloadJob>(
+    'frameworks/downloads',
+    'POST',
+    typeof input === 'string' ? { tag: input, asset_id } : input,
+  ),
+  frameworkDownloads: (framework?: string) => get<{ jobs: T.DownloadJob[] }>(
+    `frameworks/downloads${framework ? `?framework=${id(framework)}` : ''}`),
   cancelFrameworkDownload: (key: string) => write<T.DownloadJob>(`frameworks/downloads/${id(key)}`, 'DELETE'),
-  discoverFrameworks: () => get<{ truncated: boolean; candidates: T.DiscoveredFramework[] }>('frameworks/discover'),
+  discoverFrameworks: (framework?: string) => get<{ truncated: boolean; candidates: T.DiscoveredFramework[] }>(
+    `frameworks/discover${framework ? `?framework=${id(framework)}` : ''}`),
 
   instance: (key: string) => get<T.InstanceDetail>(instance(key)),
   revisions: (key: string) => get<T.Revisions>(`${instance(key)}/revisions`),
@@ -49,6 +65,8 @@ export const api = {
   breakdown: () => get<T.ResourceBreakdown>('telemetry/breakdown'),
   dashboardCharts: () => get<{ hidden: string[] }>('settings/dashboard-charts'),
   setDashboardCharts: (hidden: string[]) => write<{ hidden: string[] }>('settings/dashboard-charts', 'PUT', { hidden }),
+  gpuPreferences: () => get<T.GPUPreferencesState>('settings/gpus'),
+  updateGpuPreference: (body: T.UpdateGPUPreferenceRequest) => write<T.GPUPreferencesState>('settings/gpus', 'PUT', body),
   remote: () => get<T.RemoteStatus>('settings/remote'),
   setRemote: (body: T.RemoteConfig) => write<T.RemoteStatus>('settings/remote', 'POST', body),
   resetToken,

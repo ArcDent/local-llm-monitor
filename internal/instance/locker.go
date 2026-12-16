@@ -16,6 +16,9 @@ type ResourceKeys struct {
 type ConflictError struct{ Key, Owner string }
 
 func (e *ConflictError) Error() string {
+	if e.Key == "" {
+		return e.Owner
+	}
 	return fmt.Sprintf("%s 正由任务 %s 使用", e.Key, e.Owner)
 }
 

@@ -16,6 +16,7 @@ type Metric struct {
 	Missing                      bool
 }
 type Event struct {
+	GPUScope           *GPUScope `json:"GPUScope,omitempty"`
 	LatencyUnavailable map[string]bool
 	TS                 int64
 	Metrics            []Metric

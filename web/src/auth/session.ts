@@ -197,7 +197,7 @@ export function connectTelemetryStream(sinceTS: number, onEvent: (event: Telemet
           seen.set(key, lastTS);
           return true;
         }) ?? null;
-        if (ev.Metrics?.length || ev.Requests?.length || Object.keys(ev.Unavailable ?? {}).length || Object.keys(ev.LatencyUnavailable ?? {}).length) onEvent(ev);
+        if (ev.Metrics?.length || ev.Requests?.length || Object.keys(ev.Unavailable ?? {}).length || Object.keys(ev.LatencyUnavailable ?? {}).length || Boolean(ev.GPUScope)) onEvent(ev);
       };
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) stop();

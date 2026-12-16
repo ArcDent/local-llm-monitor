@@ -1,13 +1,25 @@
 import { useSignal } from '@preact/signals';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
-import type { HostSnapshot, RemoteConfig, RemoteStatus, Scope } from '../../api/types';
+import type {
+  GPUPreferencesState,
+  HostSnapshot,
+  RemoteConfig,
+  RemoteStatus,
+  Scope,
+  UpdateGPUPreferenceRequest,
+} from '../../api/types';
 import { chartGroups } from '../../charts/catalog';
 import { loadChartPreferences, saveChartPreferences } from '../../charts/preferences';
+import { HelpTip } from '../../components/HelpTip';
 import { ModalFrame } from '../../components/ModalFrame';
 import { session } from '../../auth/session';
 import { t } from '../../i18n';
 import { HardwareSection } from './HardwareSection';
+
+export interface SettingsPageProps {
+  onNavigate?: (path: string) => void;
+}
 
 function formatRemoteStatus(status: string): { label: string; cls: string } {
   switch (status) {
@@ -20,6 +32,66 @@ function formatRemoteStatus(status: string): { label: string; cls: string } {
 
 function normalizeHosts(hosts: string[]): string[] {
   return [...new Set(hosts.map(host => host.trim().toLowerCase()).filter(Boolean))].sort();
+}
+
+const HOST_POLL_INTERVAL_MS = 4000;
+const HOST_LIVE_STALE_MS = 6000;
+const HOST_STALE_CHECK_MS = 1000;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function applyGpuPrefsToHost(host: HostSnapshot, prefs: GPUPreferencesState): HostSnapshot {
+  if ((host.prefs_revision ?? 0) > prefs.revision) return host;
+  const gpus = (host.GPUs ?? []).map(gpu => {
+    const pref = gpu.StableID ? prefs.items?.[gpu.StableID] : undefined;
+    if (!pref) return gpu;
+    return {
+      ...gpu,
+      note: pref.note,
+      monitored: pref.monitored,
+      process_filter: pref.process_filter,
+    };
+  });
+  const totalCount = gpus.filter(g => g.Vendor === 'NVIDIA' && g.TelemetrySupported).length;
+  const monitoredGpus = gpus.filter(g => g.Vendor === 'NVIDIA' && g.TelemetrySupported && g.monitored !== false);
+  const monitoredVram = monitoredGpus.reduce((sum, g) => sum + g.TotalVRAMBytes, 0);
+  const nextScope = totalCount > 0
+    ? {
+      state: monitoredGpus.length === 0
+        ? ('all_unmonitored' as const)
+        : host.gpu_scope?.state === 'unavailable'
+          ? ('unavailable' as const)
+          : ('ok' as const),
+      monitored_count: monitoredGpus.length,
+      total_count: totalCount,
+      monitored_vram_bytes: monitoredVram,
+      scope_changed_at: prefs.changed_at || host.gpu_scope?.scope_changed_at,
+    }
+    : host.gpu_scope;
+  return {
+    ...host,
+    GPUs: host.GPUs ? gpus : null,
+    prefs_revision: Math.max(host.prefs_revision ?? 0, prefs.revision),
+    gpu_scope: nextScope,
+  };
+}
+
+function CopyCmd({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  function handleCopy() {
+    void navigator.clipboard?.writeText(command).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  }
+  return <div class="help-cmd-row">
+    <code class="mono">{command}</code>
+    <button type="button" class="btn sm" onClick={handleCopy}>{t(copied ? 'copied' : 'copyCmd')}</button>
+  </div>;
 }
 
 function ChartSettings() {
@@ -77,11 +149,20 @@ function ChartSettings() {
   </section>;
 }
 
-export function SettingsPage() {
+export function SettingsPage({ onNavigate }: SettingsPageProps = {}) {
   const [host, setHost] = useState<HostSnapshot | null>(null);
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [reprobing, setReprobing] = useState(false);
+  const [clientLiveStale, setClientLiveStale] = useState(false);
   const [error, setError] = useState('');
+  const latestPrefsRef = useRef<GPUPreferencesState | null>(null);
+  const hostFetchedAtRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const reprobingRef = useRef(false);
+  const inFlightHostCountRef = useRef(0);
+  const hostReqSeqRef = useRef(0);
+  const hostAppliedSeqRef = useRef(0);
+  reprobingRef.current = reprobing;
 
   const [enabled, setEnabled] = useState(false);
   const [listen, setListen] = useState('');
@@ -101,6 +182,25 @@ export function SettingsPage() {
   const scope = session.value?.scope ?? 'remote';
   const isRemote = scope === 'remote';
 
+  const acceptHost = useCallback((nextHost: HostSnapshot) => {
+    const prefs = latestPrefsRef.current;
+    const merged = prefs ? applyGpuPrefsToHost(nextHost, prefs) : nextHost;
+    if (merged.live_stale) {
+      hostFetchedAtRef.current = null;
+      setClientLiveStale(true);
+    } else {
+      hostFetchedAtRef.current = nowMs();
+      setClientLiveStale(false);
+    }
+    setHost(merged);
+  }, []);
+
+  const commitHost = useCallback((seq: number, nextHost: HostSnapshot) => {
+    if (!mountedRef.current || seq < hostAppliedSeqRef.current) return;
+    hostAppliedSeqRef.current = seq;
+    acceptHost(nextHost);
+  }, [acceptHost]);
+
   function syncRemoteForm(status: RemoteStatus) {
     setRemote(status);
     setEnabled(status.config.enabled);
@@ -112,29 +212,143 @@ export function SettingsPage() {
 
   const loadAll = useCallback(async () => {
     setError('');
+    const seq = ++hostReqSeqRef.current;
+    inFlightHostCountRef.current += 1;
     try {
       const [hostSnap, remoteSnap] = await Promise.all([api.host(), api.remote()]);
-      setHost(hostSnap);
+      if (!mountedRef.current) return;
+      commitHost(seq, hostSnap);
       syncRemoteForm(remoteSnap);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      if (mountedRef.current) {
+        setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      }
+    } finally {
+      inFlightHostCountRef.current = Math.max(0, inFlightHostCountRef.current - 1);
     }
-  }, []);
+  }, [commitHost]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadAll();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [loadAll]);
+
+  useEffect(() => {
+    let pollTimer: number | undefined;
+    let staleTimer: number | undefined;
+    let disposed = false;
+
+    const syncStale = () => {
+      const fetchedAt = hostFetchedAtRef.current;
+      if (fetchedAt === null) return;
+      if (nowMs() - fetchedAt >= HOST_LIVE_STALE_MS) {
+        setClientLiveStale(true);
+      }
+    };
+
+    const stopTimers = () => {
+      if (pollTimer !== undefined) {
+        window.clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+      if (staleTimer !== undefined) {
+        window.clearInterval(staleTimer);
+        staleTimer = undefined;
+      }
+    };
+
+    const silentRefresh = async () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      if (reprobingRef.current || inFlightHostCountRef.current > 0) return;
+      const seq = ++hostReqSeqRef.current;
+      inFlightHostCountRef.current += 1;
+      try {
+        const next = await api.host();
+        if (!disposed) commitHost(seq, next);
+      } catch {
+        // Keep static hardware info visible; local 6s expiry handles stale marking.
+      } finally {
+        inFlightHostCountRef.current = Math.max(0, inFlightHostCountRef.current - 1);
+      }
+    };
+
+    const startTimers = () => {
+      stopTimers();
+      if (disposed || document.visibilityState === 'hidden') return;
+      syncStale();
+      pollTimer = window.setInterval(() => { void silentRefresh(); }, HOST_POLL_INTERVAL_MS);
+      staleTimer = window.setInterval(syncStale, HOST_STALE_CHECK_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopTimers();
+      } else {
+        syncStale();
+        startTimers();
+        void silentRefresh();
+      }
+    };
+
+    startTimers();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      disposed = true;
+      stopTimers();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [commitHost]);
+
+  async function refreshHost() {
+    const seq = ++hostReqSeqRef.current;
+    inFlightHostCountRef.current += 1;
+    try {
+      const next = await api.host();
+      commitHost(seq, next);
+    } finally {
+      inFlightHostCountRef.current = Math.max(0, inFlightHostCountRef.current - 1);
+    }
+  }
+
+  async function handleUpdateGpu(req: UpdateGPUPreferenceRequest) {
+    const prefs = await api.updateGpuPreference(req);
+    latestPrefsRef.current = prefs;
+    setHost(prev => (prev ? applyGpuPrefsToHost(prev, prefs) : prev));
+    const seq = ++hostReqSeqRef.current;
+    inFlightHostCountRef.current += 1;
+    try {
+      const next = await api.host();
+      commitHost(seq, next);
+    } catch {
+      // Keep the already-merged preference state if live host refresh fails transiently.
+    } finally {
+      inFlightHostCountRef.current = Math.max(0, inFlightHostCountRef.current - 1);
+    }
+  }
+
+  async function handleInstanceAction(instanceId: string, action: 'start' | 'stop' | 'restart') {
+    await api[action](instanceId);
+    await refreshHost();
+  }
 
   async function handleReprobe() {
     setReprobing(true);
+    reprobingRef.current = true;
     setError('');
+    const seq = ++hostReqSeqRef.current;
     try {
       const updated = await api.reprobe();
-      setHost(updated);
+      commitHost(seq, updated);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      if (mountedRef.current) {
+        setError(err instanceof ApiError ? err.message : t('requestFailed'));
+      }
     } finally {
-      setReprobing(false);
+      reprobingRef.current = false;
+      if (mountedRef.current) setReprobing(false);
     }
   }
 
@@ -211,14 +425,20 @@ export function SettingsPage() {
   return <main class="wrap stack" aria-label={t('settingsTitle')}>
     <header class="page-head">
       <h1>{t('settingsTitle')}</h1>
-      <span class={`badge ${isRemote ? 'warning' : 'good'}`}>
-        {t('currentSessionScopeLabel', { scope: isRemote ? t('scopeRemote') : t('scopeLocal') })}
-      </span>
     </header>
 
     {error && <div class="banner critical" role="alert">{error}</div>}
 
-    <HardwareSection host={host} reprobing={reprobing} onReprobe={() => void handleReprobe()} />
+    <HardwareSection
+      host={host}
+      liveStale={Boolean(host?.live_stale) || clientLiveStale}
+      reprobing={reprobing}
+      onReprobe={() => void handleReprobe()}
+      onRefreshHost={refreshHost}
+      onUpdateGpu={handleUpdateGpu}
+      onInstanceAction={handleInstanceAction}
+      onNavigate={onNavigate}
+    />
 
     <ChartSettings />
 
@@ -226,11 +446,16 @@ export function SettingsPage() {
       <div class="section-head">
         <div class="row">
           <h2>{t('remoteConfigTitle')}</h2>
+          <HelpTip label={t('remoteHelpLabel')} mode="dialog" title={t('remoteConfigTitle')}>
+            <div class="stack-sm">
+              <div>{t('remoteTlsHint')}</div>
+              <CopyCmd command="local-llm-monitor open" />
+              <CopyCmd command="local-llm-monitor remote enable --listen <IP:端口>" />
+            </div>
+          </HelpTip>
           <span class={`badge ${runtimeBadge.cls}`}>{t('remoteRuntimeStatus')}: {runtimeBadge.label}</span>
         </div>
       </div>
-
-      <p class="muted">{t('remoteTlsHint')}</p>
 
       <label class="checkbox-row">
         <input
@@ -302,9 +527,18 @@ export function SettingsPage() {
 
     <section class="card stack-sm" aria-label={t('tokenResetTitle')}>
       <div class="section-head">
-        <h2>{t('tokenResetTitle')}</h2>
+        <div class="row">
+          <h2>{t('tokenResetTitle')}</h2>
+          <HelpTip label={t('tokenResetHelpLabel')} mode="dialog" title={t('tokenResetTitle')}>
+            <div class="stack-sm">
+              <div>{t('tokenViewCmdHint')}</div>
+              <CopyCmd command="local-llm-monitor open" />
+              <CopyCmd command="local-llm-monitor local reset-token" />
+              <CopyCmd command="local-llm-monitor remote reset-token" />
+            </div>
+          </HelpTip>
+        </div>
       </div>
-      <p class="muted">{t('tokenResetHint')}</p>
       {resetError && <div class="banner critical" role="alert">{resetError}</div>}
       {resetNotice && <div class="banner good" role="status">{resetNotice}</div>}
       <div class="row">

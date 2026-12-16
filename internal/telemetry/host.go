@@ -30,6 +30,7 @@ type HostCollector struct {
 	mu          sync.Mutex
 	total, idle uint64
 	hasCPU      bool
+	isWSL2      bool
 }
 
 func NewHostCollector(d HostCollectorDeps) *HostCollector {
@@ -42,7 +43,10 @@ func NewHostCollector(d HostCollectorDeps) *HostCollector {
 	if d.Runner == nil {
 		d.Runner = hostprobe.ExecRunner{}
 	}
-	return &HostCollector{d: d}
+	// 周期采集与首次硬件探测并行启动，不能依赖首次探测的完成时间。
+	version, _ := os.ReadFile(filepath.Join(d.ProcRoot, "version"))
+	lower := strings.ToLower(string(version))
+	return &HostCollector{d: d, isWSL2: strings.Contains(lower, "microsoft") || strings.Contains(lower, "wsl")}
 }
 func (c *HostCollector) CollectOnce(ctx context.Context, now time.Time) (HostSample, error) {
 	s := HostSample{TS: now.UnixMilli()}
@@ -57,6 +61,10 @@ func (c *HostCollector) CollectOnce(ctx context.Context, now time.Time) (HostSam
 		}
 	})
 	wg.Go(func() {
+		if c.isWSL2 {
+			s.Missing = true
+			return
+		}
 		gpuCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 		defer cancel()
 		cards, ok, _, err := hostprobe.ProbeGPUs(gpuCtx, c.d.Runner, filepath.Join(c.d.SysRoot, "bus/pci/devices"))

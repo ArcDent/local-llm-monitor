@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/systemd"
+	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/unitgen"
 )
 
@@ -210,4 +212,248 @@ func TestRemoteBusinessOperations(t *testing.T) {
 		}
 	}
 	remote("GET", "/api/frameworks", nil, 401)
+}
+
+func TestFrameworkProviders(t *testing.T) {
+	a := testAPI(t)
+	remote := apiSession(t, a, auth.Remote)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	providers := func() []any {
+		p := remote("GET", "/api/frameworks/providers", nil, 200)["providers"].([]any)
+		if len(p) != 4 {
+			t.Fatal(p)
+		}
+		return p
+	}
+	for i, raw := range providers() {
+		p := raw.(object)
+		name := []string{"llama.cpp", "SGLang", "KTransformers", "vLLM"}[i]
+		kind := []string{"binary", "venv", "venv", "venv"}[i]
+		reason, ok := p["unavailable_reason"].(string)
+		if p["id"] != strings.ToLower(name) || p["name"] != name || p["install_kind"] != kind ||
+			p["supports_instances"] != (i == 0) || !ok || (reason == "") != (i == 0) ||
+			p["uv_available"] != false || p["uv_path"] != "" || p["python_available"] != false || p["python_version"] != "" {
+			t.Fatal(p)
+		}
+	}
+	for name, body := range map[string]string{"uv": "exit 1", "python3": "echo 'Python 3.12.4'"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range providers() {
+		p := raw.(object)
+		if p["uv_available"] != true || p["uv_path"] != filepath.Join(bin, "uv") || p["python_available"] != true || p["python_version"] != "3.12.4" || p["unavailable_reason"] != "" {
+			t.Fatal(p)
+		}
+	}
+}
+
+func TestFrameworkRegisterVenv(t *testing.T) {
+	call := apiSession(t, testAPI(t), auth.Remote)
+	root := t.TempDir()
+	for path, data := range map[string]string{
+		"pyvenv.cfg": "", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  model path'\n",
+		"lib/python3.11/site-packages/vllm-1.2.dist-info/METADATA": "Name: vllm\nVersion: 1.2\n",
+	} {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const endpoint = "/api/frameworks"
+	v := call("POST", endpoint, object{"framework": "vllm", "install_root": root}, 200)
+	if v["framework"] != "vllm" || v["install_kind"] != "venv" || v["version"] != "1.2" {
+		t.Fatal(v)
+	}
+	for _, bad := range []object{
+		{"framework": "vllm"}, {"framework": "other", "install_root": root},
+		{"framework": "vllm", "install_root": root, "lib_paths": []string{}},
+		{"framework": "vllm", "install_root": root, "binary_path": "/other"},
+		{"framework": "vllm", "install_root": root, "source": "client"},
+		{"binary_path": "/other", "install_root": root},
+	} {
+		call("POST", endpoint, bad, 400)
+	}
+}
+
+func TestInstanceRejectsUnsupportedFrameworkHTTP(t *testing.T) {
+	a, call, i, _ := managedAPI(t)
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_versions SET framework='sglang' WHERE id=?`, i.Config.FrameworkVersionID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := "/api/instances/" + i.ID
+	for _, resp := range []object{
+		call("GET", endpoint+"/command-preview", nil, 400),
+		call("PUT", endpoint, object{"config": i.Config}, 400),
+		call("POST", endpoint+"/start", nil, 400),
+		call("POST", endpoint+"/restart", nil, 400),
+		call("POST", endpoint+"/rollback", object{"revision_id": i.CurrentRevisionID}, 400),
+	} {
+		if resp["error"] != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 sglang" {
+			t.Fatal(resp)
+		}
+	}
+}
+
+type previewManager struct {
+	systemd.Manager
+	unit systemd.UnitProperties
+}
+
+func (m previewManager) GetUnitProperties(context.Context, string) (systemd.UnitProperties, error) {
+	return m.unit, nil
+}
+
+func TestFrameworkRejectsTakeoverPreviewAndSwitch(t *testing.T) {
+	a, call, i, binary := managedAPI(t)
+	root := t.TempDir()
+	for file, data := range map[string]string{
+		"10/status": fmt.Sprintf("Uid: %d\n", os.Getuid()), "10/cmdline": "llama-server\x00--model\x00demo.gguf\x00",
+		"10/environ": "", "10/cgroup": "0::/old.service\n", "net/tcp": "", "old.service": "[Service]\nExecStart=" + binary + "\n",
+	} {
+		path := filepath.Join(root, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(binary, root+"/10/exe"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, root+"/10/cwd"); err != nil {
+		t.Fatal(err)
+	}
+	mgr := previewManager{unit: systemd.UnitProperties{MainPID: 10, ControlGroup: "/old.service", ActiveState: "active", FragmentPath: root + "/old.service"}}
+	a.Switcher = takeover.NewSwitcher(takeover.SwitchDeps{DiscoverDeps: takeover.DiscoverDeps{ProcRoot: root, Store: a.Store, Manager: mgr},
+		Registry: a.Registry, Instances: a.Instances, Locker: instance.NewOpLocker()})
+	const endpoint = "/api/takeover/proposals"
+	req := object{"unit_name": "old.service"}
+	p := call("POST", endpoint, req, 200)
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_versions SET framework='ktransformers' WHERE id=?`, i.Config.FrameworkVersionID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, resp := range []object{
+		call("POST", endpoint, req, 400),
+		call("POST", "/api/takeover/switch", object{"proposal_id": p["proposal_id"]}, 400),
+	} {
+		if resp["error"] != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 ktransformers" {
+			t.Fatal(resp)
+		}
+	}
+	if jobs, err := a.Switcher.ListJobs(t.Context()); err != nil || len(jobs) != 0 {
+		t.Fatal(jobs, err)
+	}
+}
+
+func TestFrameworkDiscoveryFilter(t *testing.T) {
+	a := testAPI(t)
+	call := apiSession(t, a, auth.Local)
+	root := t.TempDir()
+	a.Discoverer.CommonDirs = []string{root}
+	a.Discoverer.PathEnv = ""
+	a.Discoverer.ProcRoot = ""
+	for path, body := range map[string]string{"pyvenv.cfg": "", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  path'\n", "lib/python3.12/site-packages/vllm-1.dist-info/METADATA": "Name: vllm\nVersion: 1\n"} {
+		p := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := call("POST", "/api/frameworks", object{"framework": "vllm", "install_root": root}, 200)
+	const path = "/api/frameworks/discover?framework="
+	call("GET", path+"other", nil, 400)
+	if got := call("GET", path+"sglang", nil, 200)["candidates"].([]any); len(got) != 0 {
+		t.Fatal(got)
+	}
+	got := call("GET", path+"vllm", nil, 200)["candidates"].([]any)
+	if len(got) != 1 || got[0].(object)["registered_id"] != v["id"] || got[0].(object)["registered_version"] != "1" {
+		t.Fatal(got)
+	}
+}
+
+func TestFrameworkPythonReleaseRoutes(t *testing.T) {
+	a := testAPI(t)
+	call := apiSession(t, a, auth.Local)
+	t.Setenv("PATH", t.TempDir())
+	a.Downloader.HTTPClient = &http.Client{Transport: apiReleaseTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/simple/sglang/" {
+			t.Error(r.URL)
+		}
+		fmt.Fprint(w, `{"files":[{"filename":"sglang-0.7.0-py3-none-any.whl"}]}`)
+	})}
+	const list = "/api/frameworks/releases?framework="
+	const jobs = "/api/frameworks/downloads"
+	call("GET", list+"bogus", nil, 400)
+	got := call("GET", list+"sglang&refresh=1", nil, 200)
+	if got["framework"] != "sglang" || got["cached"] != false || len(got["index_presets"].([]any)) < 2 {
+		t.Fatal(got)
+	}
+	for _, bad := range []object{{"framework": "vllm", "tag": "1", "asset_id": 2}, {"tag": "b1", "asset_id": 1, "index_preset": "tuna"}, {"framework": "invalid", "version": "1"}, {"framework": "vllm", "tag": "1", "version": "2"}, {"framework": "sglang", "version": "1", "arbitrary": true}} {
+		call("POST", jobs, bad, 400)
+	}
+	msg := call("POST", jobs, object{"framework": "sglang", "version": "0.7.0", "index_preset": "official"}, 400)
+	if msg["error"] != "本机未检测到 uv，暂不支持在线安装 Python 推理框架，请先安装 uv" {
+		t.Fatal(msg)
+	}
+}
+
+func TestFrameworkDownloadPythonHTTP(t *testing.T) {
+	a := testAPI(t)
+	call := apiSession(t, a, auth.Remote)
+	dir := t.TempDir()
+	a.Downloader.UVPath = dir + "/uv"
+	a.Downloader.PythonPath = dir + "/python"
+	if err := os.WriteFile(a.Downloader.PythonPath, []byte("#!/bin/sh\necho 'Python 3.11.8'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.Downloader.UVPath, []byte(`#!/bin/sh
+if [ "$1" = venv ]; then
+ mkdir -p "$6/bin"; touch "$6/pyvenv.cfg"
+ printf '#!/bin/sh\necho "{\\"vllm\\":\\"1.0\\"}"\n' > "$6/bin/python"
+ printf '#!/bin/sh\necho "  --model MODEL  path"\n' > "$6/bin/vllm"
+ chmod +x "$6/bin/python" "$6/bin/vllm"
+fi
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a.Downloader.HTTPClient = &http.Client{Transport: apiReleaseTransport(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"files":[{"filename":"vllm-1.0-py3-none-any.whl"}]}`)
+	})}
+	const path = "/api/frameworks/downloads"
+	bad := call("POST", path, object{"framework": "vllm", "tag": "1.0", "index_preset": "custom", "custom_index_url": "https://private@example.org/?key=hidden", "confirm_custom_index": true}, 400)
+	if strings.Contains(fmt.Sprint(bad), "private") || strings.Contains(fmt.Sprint(bad), "hidden") {
+		t.Fatal(bad)
+	}
+	j := call("POST", path, object{"framework": "vllm", "tag": "1.0", "index_preset": "tuna"}, 200)
+	if j["framework"] != "vllm" || j["state"] != "queued" || j["source_summary"] != "tuna" {
+		t.Fatal(j)
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if a.Downloader.Jobs()[0].FinishedAt != 0 {
+			break
+		}
+	}
+	jobs := call("GET", path+"?framework=vllm", nil, 200)["jobs"].([]any)
+	if len(jobs) != 1 || jobs[0].(object)["state"] != "completed" || jobs[0].(object)["cleanup_pending"] != false {
+		t.Fatal(jobs)
+	}
+	if jobs := call("GET", path+"?framework=sglang", nil, 200)["jobs"].([]any); len(jobs) != 0 {
+		t.Fatal(jobs)
+	}
+	call("GET", path+"?framework=invalid", nil, 400)
 }

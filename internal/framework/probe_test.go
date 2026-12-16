@@ -202,3 +202,19 @@ func TestProbeSkipsRemovedHelpBlocks(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestProbeBuildNumber(t *testing.T) {
+	for _, tc := range []struct{ output, want string }{
+		{"CUDA version: 12.8\nversion: 1.1.1 (build 12977, commit abcdef0)", "b12977"},
+		{"version: 12977\nllama.cpp b12977", "b12977"},
+		{"version: 1.1.1", ""},
+		{"version: 1.1.1 (build 12977, commit abcdef0)\nllama.cpp b13302", ""},
+		{"version: 12977\nversion: 13302", ""},
+	} {
+		bin := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), "echo '"+tc.output+"'")
+		got, err := framework.ProbeBinary(t.Context(), bin, nil, 0)
+		if got.Version != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("%q: version=%q err=%v", tc.output, got.Version, err)
+		}
+	}
+}

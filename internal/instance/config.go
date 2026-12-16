@@ -13,8 +13,9 @@ import (
 )
 
 type ArgEntry struct {
-	Flag  string `json:"flag"`
-	Value string `json:"value"`
+	Flag   string   `json:"flag"`
+	Value  string   `json:"value"`
+	Values []string `json:"values,omitempty"`
 }
 
 type RestartPolicy struct {
@@ -44,6 +45,13 @@ var instanceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 const maxPolicySeconds = 86400
 
 func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *framework.ParamCatalog) error {
+	// 旧调用方只传参数能力，不含框架标识和安装形态。登记记录始终带安装形态。
+	if v.Framework == "" && v.InstallKind == "" {
+		v.Framework = framework.FrameworkLlamaCpp
+	}
+	if err := v.CheckInstanceSupport(); err != nil {
+		return err
+	}
 	if !instanceName.MatchString(cfg.Name) {
 		return fmt.Errorf("实例名只能用小写字母、数字和连字符，不能以连字符开头")
 	}
@@ -75,6 +83,9 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		}
 	}
 	for _, e := range cfg.Env {
+		if err := v.CheckRemovedEnv(e.Key); err != nil {
+			return err
+		}
 		switch e.Key {
 		case "LLAMA_API_KEY", "LLAMA_ARG_API_KEY":
 			return fmt.Errorf("禁止通过环境变量传入 API key，请使用专用文件字段")
@@ -103,8 +114,6 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 			return fmt.Errorf("%s 只能通过专用字段设置", a.Flag)
 		}
 		switch a.Flag {
-		case "--control-vector-layer-range":
-			return fmt.Errorf("暂不支持需要两个独立参数值的 --control-vector-layer-range")
 		case "--api-prefix":
 			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀 %s", a.Flag)
 		case "--ssl-key-file", "--ssl-cert-file":
@@ -114,9 +123,28 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 			return fmt.Errorf("当前框架版本不支持参数 %s", a.Flag)
 		}
 		name := a.Flag
-		if def, ok := paramDefinition(v, catalog, a.Flag); ok {
+		def, known := paramDefinition(v, catalog, a.Flag)
+		if (!known || def.Arity <= 1) && a.Values != nil {
+			return fmt.Errorf("%s 不接受多值数组", a.Flag)
+		}
+		if known {
 			name = def.Canonical
-			if !validValue(def, a.Value) {
+			if def.Arity > 1 {
+				if a.Value != "" || len(a.Values) != def.Arity {
+					return fmt.Errorf("%s 需要 %d 个独立参数值，不能混填单值", a.Flag, def.Arity)
+				}
+				var prev int
+				for i, value := range a.Values {
+					n, err := strconv.Atoi(value)
+					if err != nil || !validValue(def, value) {
+						return fmt.Errorf("%s 需要有效整数", a.Flag)
+					}
+					if def.Ordered && i > 0 && prev > n {
+						return fmt.Errorf("%s 的起始层号不能大于结束层号", a.Flag)
+					}
+					prev = n
+				}
+			} else if !validValue(def, a.Value) {
 				return fmt.Errorf("%s 的值不符合类型、范围或枚举限制", a.Flag)
 			}
 		}
@@ -146,6 +174,9 @@ func unknown(v framework.FrameworkVersion, flag string) bool {
 
 func paramDefinition(v framework.FrameworkVersion, catalog *framework.ParamCatalog, flag string) (*framework.ParamDef, bool) {
 	def, known := catalog.Lookup(flag)
+	if known && def.Arity > 1 {
+		return def, true
+	}
 	// 同一拼写在不同版本中可能是无值开关或带值参数。类型相同时用最新目录的取值范围。
 	if probed, ok := v.Capabilities[flag]; ok && probed.ValueType != "" && (!known || def.ValueType != probed.ValueType) {
 		return &probed, true

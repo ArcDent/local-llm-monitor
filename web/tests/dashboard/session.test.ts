@@ -138,6 +138,16 @@ it('replaces single-use tickets with backoff and deduplicates overlapping sample
   next.emit({ ...batch, TS: 170, Requests: null });
   expect(receive.mock.calls.at(-1)?.[0].Metrics).toEqual(batch.Metrics);
   expect(receive).toHaveBeenCalledTimes(4);
+  const scopeOnly = {
+    TS: 180,
+    Metrics: null,
+    Requests: null,
+    Unavailable: null,
+    GPUScope: { state: 'all_unmonitored', monitored_count: 0, total_count: 2, monitored_vram_bytes: 0, scope_changed_at: 180 },
+  };
+  next.emit(scopeOnly);
+  expect(receive).toHaveBeenCalledTimes(5);
+  expect(receive.mock.calls.at(-1)?.[0].GPUScope).toEqual(scopeOnly.GPUScope);
   next.onerror();
   await vi.advanceTimersByTimeAsync(30000);
   expect(fetchMock).toHaveBeenCalledTimes(5);

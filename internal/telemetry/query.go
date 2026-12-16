@@ -13,6 +13,7 @@ import (
 type QueryService struct {
 	Store    *store.Store
 	ProcRoot string
+	LiveGPU  *LiveGPUStore
 }
 type RangeQuery struct {
 	Range     string
@@ -20,11 +21,20 @@ type RangeQuery struct {
 	MaxPoints int
 }
 type RangeResponse struct {
+	LastRequestSpeed       map[string]SpeedSummary `json:"LastRequestSpeed,omitempty"`
+	GPUScope               *GPUScope
+	GPUScopeChangedAt      int64
 	LatencyUnavailable     map[string]bool
 	StartTS, EndTS, StepMs int64
 	Series                 []MetricSeries
 	Requests               []store.Request
 	Latency                []LatencyPoint
+}
+type SpeedSummary struct {
+	TokensPerSec    float64 `json:"tokens_per_sec"`
+	FinishedTS      int64   `json:"finished_ts"`
+	PredictedTokens int     `json:"predicted_tokens"`
+	EvalMs          float64 `json:"eval_ms"`
 }
 type MetricSeries struct {
 	ObjectType, ObjectID, Metric string
@@ -53,6 +63,15 @@ func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeRes
 		r.EndTS = time.Now().UnixMilli() + 1
 	}
 	r.StartTS = r.EndTS - span
+	prefs, err := LoadGPUPreferences(ctx, q.Store)
+	if err != nil {
+		return r, err
+	}
+	r.GPUScopeChangedAt = prefs.ChangedAt
+	r.GPUScope = &GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}
+	if live, stale := q.LiveGPU.read(time.Now()); !stale {
+		r.GPUScope = new(scopeWithPrefs(live.Cards, prefs))
+	}
 	short := span <= 60*minuteMS
 	base := int64(minuteMS)
 	// 速率合并分子和分母，瞬时值只给有数据的采样计权。
@@ -99,6 +118,8 @@ func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeRes
 	}
 	if short {
 		r.Requests, err = readRequests(ctx, q.Store, r.StartTS, r.EndTS, nil)
+	} else {
+		r.LastRequestSpeed, err = q.lastRequestSpeeds(ctx, r.StartTS, r.EndTS)
 	}
 	if err != nil {
 		return r, err
@@ -108,6 +129,32 @@ func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeRes
 	}
 	r.LatencyUnavailable, err = latencyUnavailable(ctx, q.Store)
 	return r, err
+}
+
+func (q *QueryService) lastRequestSpeeds(ctx context.Context, start, end int64) (map[string]SpeedSummary, error) {
+	rows, err := q.Store.DB().QueryContext(ctx, `WITH speeds AS (
+ SELECT instance_id,last_finished_ts AS finished_ts,predicted_tokens,eval_ms,0 AS id FROM instance_speed_1m
+ WHERE last_finished_ts>=?1 AND last_finished_ts<?2 AND predicted_tokens>0 AND eval_ms>0
+ UNION ALL
+ SELECT instance_id,finished_ts,predicted_tokens,eval_ms,id FROM requests
+ WHERE finished_ts>=?1 AND finished_ts<?2 AND predicted_tokens>0 AND eval_ms>0)
+ SELECT instance_id,finished_ts,predicted_tokens,eval_ms FROM (
+ SELECT *,row_number() OVER (PARTITION BY instance_id ORDER BY finished_ts DESC,id DESC) AS rank FROM speeds) WHERE rank=1`, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string]SpeedSummary{}
+	for rows.Next() {
+		var id string
+		var s SpeedSummary
+		if err := rows.Scan(&id, &s.FinishedTS, &s.PredictedTokens, &s.EvalMs); err != nil {
+			return nil, err
+		}
+		s.TokensPerSec = float64(s.PredictedTokens) * 1000 / s.EvalMs
+		result[id] = s
+	}
+	return result, rows.Err()
 }
 
 func latencyUnavailable(ctx context.Context, db *store.Store) (map[string]bool, error) {

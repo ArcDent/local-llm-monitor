@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +30,14 @@ type manager struct {
 	mismatch     bool
 	verifyErr    error
 	duringVerify func(string)
+	listJobs     func(context.Context, string) ([]systemd.ActiveJob, error)
+}
+
+func (m *manager) ListUnitJobs(ctx context.Context, name string) ([]systemd.ActiveJob, error) {
+	if m.listJobs == nil {
+		return nil, nil
+	}
+	return m.listJobs(ctx, name)
 }
 
 func (m *manager) VerifyUnit(_ context.Context, path string) error {
@@ -99,7 +108,7 @@ func setup(t *testing.T) (Deps, *manager, InstanceConfig) {
 	path := filepath.Join(dir, "llama-server")
 	help, err := testutil.LoadFixture("llama-b12977-help.txt")
 	check(t, err)
-	check(t, os.WriteFile(path, []byte("#!/bin/sh\ncat <<'EOF'\n"+string(help)+"\nEOF\n"), 0700))
+	check(t, os.WriteFile(path, []byte("#!/bin/sh\ncat <<'EOF'\n"+string(help)+"\n--control-vector-layer-range START END    layers\nEOF\n"), 0700))
 	v, err := registry.Register(t.Context(), path, []string{"/lib/llama"})
 	check(t, err)
 	cfg := config()
@@ -115,7 +124,7 @@ func TestSaveRevision(t *testing.T) {
 	cfg.CompanionPaths = []string{"/model/proj"}
 	cfg.APIKeyFile = "/path/key"
 	cfg.Env = []unitgen.EnvPair{{Key: "X", Value: "$HOME"}}
-	cfg.Args = []ArgEntry{{"-ot", "one"}, {"-ot", "two"}, {"--metrics", ""}, {"-c", "80"}}
+	cfg.Args = []ArgEntry{{Flag: "-ot", Value: "one"}, {Flag: "-ot", Value: "two"}, {Flag: "--metrics", Value: ""}, {Flag: "-c", Value: "80"}}
 	a, err := s.Create(ctx, cfg, "初始")
 	check(t, err)
 	if a.UnitName != "llm-test-1.service" || !slices.Equal(m.calls, []string{"verify", "reload", "read"}) {
@@ -168,7 +177,7 @@ func TestManualEditsAndFailedSave(t *testing.T) {
 	check(t, err)
 	path := filepath.Join(d.UnitDir, a.UnitName)
 	first := read(t, path)
-	cfg.Args = []ArgEntry{{"-c", "100"}}
+	cfg.Args = []ArgEntry{{Flag: "-c", Value: "100"}}
 	b, err := s.SaveConfig(ctx, a.ID, cfg, SaveOptions{})
 	check(t, err)
 	second := read(t, path)
@@ -277,7 +286,7 @@ func TestRemoteSaveAndRollbackUseUnifiedValidation(t *testing.T) {
 	next.RestartPolicy.RestartSec = 3
 	next.Description, next.Documentation = "远程保存", []string{"https://example.org/docs"}
 	next.Autostart, next.StartOrder = true, 3
-	next.Args = []ArgEntry{{"--log-file", "/logs/llama.log"}, {"-ot", "tensor=CPU"}, {"--future", "value"}}
+	next.Args = []ArgEntry{{Flag: "--log-file", Value: "/logs/llama.log"}, {Flag: "-ot", Value: "tensor=CPU"}, {Flag: "--future", Value: "value"}}
 	saved, err := s.SaveConfig(ctx, initial.ID, next, SaveOptions{Remote: true})
 	check(t, err)
 	if !reflect.DeepEqual(saved.Config, next) || m.props[saved.UnitName].UnitFileState != "enabled" {
@@ -285,7 +294,7 @@ func TestRemoteSaveAndRollbackUseUnifiedValidation(t *testing.T) {
 	}
 	for _, remote := range []bool{false, true} {
 		for _, edit := range []func(*InstanceConfig){
-			func(c *InstanceConfig) { c.Args = []ArgEntry{{"--api-key", "synthetic"}} },
+			func(c *InstanceConfig) { c.Args = []ArgEntry{{Flag: "--api-key", Value: "synthetic"}} },
 			func(c *InstanceConfig) { c.Env = []unitgen.EnvPair{{Key: "LLAMA_API_KEY", Value: "synthetic"}} },
 			func(c *InstanceConfig) { c.Env = []unitgen.EnvPair{{Key: "LLAMA_ARG_API_KEY", Value: "synthetic"}} },
 		} {
@@ -311,7 +320,7 @@ func TestSaveRejectsFrameworkRefreshDuringValidation(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
 	s := NewService(d)
-	cfg.Args = []ArgEntry{{"-c", "42"}}
+	cfg.Args = []ArgEntry{{Flag: "-c", Value: "42"}}
 	i, err := s.Create(ctx, cfg, "initial")
 	check(t, err)
 	path := filepath.Join(m.dir, i.UnitName)
@@ -331,5 +340,84 @@ func TestSaveRejectsFrameworkRefreshDuringValidation(t *testing.T) {
 	check(t, err)
 	if got.CurrentRevisionID != i.CurrentRevisionID || !strings.Contains(got.NextStartBlockedReason, "-c") || read(t, path) != before {
 		t.Fatal("保存冲突未保留原修订和刷新后的阻断原因", got)
+	}
+}
+
+func TestInstanceRejectsPythonFramework(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	path := filepath.Join(m.dir, i.UnitName)
+	before := read(t, path)
+	m.calls = nil
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE framework_versions SET framework='vllm',binary_path='/missing' WHERE id=?`, cfg.FrameworkVersionID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE instances SET last_healthy_revision_id=current_revision_id WHERE id=?`, i.ID)
+		return err
+	}))
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	reject := func(op string, err error) {
+		t.Helper()
+		if err == nil || err.Error() != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 vllm" {
+			t.Fatalf("%s: %v", op, err)
+		}
+	}
+	reject("校验", ValidateConfig(cfg, v, d.Catalog))
+	_, err = s.CommandArgs(cfg, v)
+	reject("命令预览", err)
+	other := cfg
+	other.Name = "other"
+	_, err = s.Create(ctx, other, "新建")
+	reject("新建", err)
+	_, err = s.SaveConfig(ctx, i.ID, cfg, SaveOptions{})
+	reject("保存", err)
+	_, err = s.RollbackToRevision(ctx, i.ID, i.CurrentRevisionID, SaveOptions{})
+	reject("回退修订", err)
+	_, err = s.RollbackToLastHealthy(ctx, i.ID, SaveOptions{})
+	reject("回退至上次启动成功", err)
+	_, err = s.Start(ctx, i.ID)
+	reject("启动", err)
+	_, err = s.Restart(ctx, i.ID)
+	reject("重启", err)
+	if len(m.calls) != 0 || read(t, path) != before {
+		t.Fatal("拒绝前已操作服务定义", m.calls)
+	}
+	if _, err := os.Stat(filepath.Join(m.dir, "llm-other.service")); !os.IsNotExist(err) {
+		t.Fatal("新建时写入了服务定义", err)
+	}
+}
+
+func TestLayerRangeRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	const flag = "--control-vector-layer-range"
+	cfg.Args = []ArgEntry{{Flag: flag, Values: []string{"2", "18"}}}
+	_, err = s.SaveConfig(ctx, i.ID, cfg, SaveOptions{})
+	check(t, err)
+	got, err := s.GetByName(ctx, cfg.Name)
+	check(t, err)
+	args, err := s.CommandArgs(got.Config, v)
+	check(t, err)
+	if !reflect.DeepEqual(got.Config.Args, cfg.Args) || !slices.Equal(args[len(args)-3:], []string{flag, "2", "18"}) || !strings.Contains(read(t, filepath.Join(m.dir, i.UnitName)), `"--control-vector-layer-range" "2" "18"`) {
+		t.Fatal(args)
+	}
+	for _, bad := range []ArgEntry{
+		{Flag: flag, Values: []string{"18", "2"}}, {Flag: flag, Values: []string{"1"}}, {Flag: flag, Values: []string{"1.2", "3"}},
+		{Flag: flag, Value: "1", Values: []string{"2", "3"}}, {Flag: "--metrics", Values: []string{"1"}}, {Flag: "-c", Value: "3", Values: []string{"1"}},
+	} {
+		cfg.Args = []ArgEntry{bad}
+		if err := ValidateConfig(cfg, v, d.Catalog); err == nil || !strings.Contains(err.Error(), bad.Flag) {
+			t.Errorf("%+v: %v", bad, err)
+		}
 	}
 }

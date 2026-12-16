@@ -31,6 +31,11 @@ func listeners(root, host string, port int) (map[string]bool, error) {
 	}
 	sockets := map[string]bool{}
 	for _, table := range []string{"tcp", "tcp6"} {
+		target := ip
+		if table == "tcp6" {
+			// tcp6 不记录网卡，同地址的所有监听都可能占用目标端口。
+			target = ip.WithZone("")
+		}
 		data, err := os.ReadFile(filepath.Join(root, "net", table))
 		if table == "tcp6" && os.IsNotExist(err) {
 			continue
@@ -66,7 +71,7 @@ func listeners(root, host string, port int) (map[string]bool, error) {
 				binary.BigEndian.PutUint32(raw[i:], binary.NativeEndian.Uint32(raw[i:]))
 			}
 			addr, _ := netip.AddrFromSlice(raw)
-			if addrsOverlap(ip, addr) {
+			if addrsOverlap(target, addr) {
 				sockets["socket:["+fields[9]+"]"] = true
 			}
 		}
@@ -89,6 +94,9 @@ func VerifyPortOwnedByCgroup(procRoot, cgroupRoot, host string, port int, contro
 	}
 	if len(sockets) == 0 {
 		return errors.New("目标端口未监听")
+	}
+	if len(sockets) > 1 {
+		return errors.New("目标端口匹配多个监听套接字，无法唯一确认归属")
 	}
 	data, err := os.ReadFile(filepath.Join(cgroupRoot, controlGroup, "cgroup.procs"))
 	if err != nil {

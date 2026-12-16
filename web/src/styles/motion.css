@@ -190,22 +190,26 @@ select.theme,
   animation: none;
 }
 
-/* --- Floating resource breakdown window: pop-in, geometry morph, directional swap, retract close --- */
+/* --- Floating hover surfaces (.hover-surface & legacy .dashboard .pop): pop-in, morph, swap, retract --- */
+.hover-surface,
 .dashboard .pop {
   position: fixed;
-  z-index: 40;
+  z-index: 45;
   top: 0;
   left: 0;
   right: auto;
   background: var(--surface);
+  color: var(--ink);
   border-radius: 12px;
   box-shadow: 0 0 0 1px var(--ring), 0 16px 40px rgba(0, 0, 0, 0.22);
   padding: 14px 16px;
   width: min(392px, calc(100vw - 24px));
   font-size: 12px;
+  line-height: 1.5;
   font-variant-numeric: tabular-nums;
-  max-height: 65vh;
-  overflow: auto;
+  max-height: 70vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   contain: layout style;
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
@@ -213,15 +217,36 @@ select.theme,
   animation: llm-pop-in var(--dur-morph) var(--ease-modern);
 }
 
+.dashboard .pop {
+  z-index: 40;
+  max-height: 65vh;
+  overflow: auto;
+}
+
+.hover-surface:focus {
+  outline: none;
+}
+
+.hover-surface[data-align="start"] {
+  transform-origin: top left;
+}
+
+.hover-surface.is-above,
 .dashboard .pop.is-above {
   transform-origin: bottom right;
   animation-name: llm-pop-in-up;
 }
 
+.hover-surface.is-above[data-align="start"] {
+  transform-origin: bottom left;
+}
+
+.hover-surface.is-instant,
 .dashboard .pop.is-instant {
   animation: none !important;
 }
 
+.hover-surface.is-morphing,
 .dashboard .pop.is-morphing {
   overflow: hidden;
   will-change: left, top, width, height;
@@ -234,6 +259,7 @@ select.theme,
     transform 150ms var(--ease-modern);
 }
 
+.hover-surface.is-closing,
 .dashboard .pop.is-closing {
   pointer-events: none;
   opacity: 0;
@@ -245,20 +271,24 @@ select.theme,
     transform 150ms var(--ease-modern);
 }
 
+.hover-surface.is-above.is-closing,
 .dashboard .pop.is-above.is-closing {
   transform: translate3d(0, 4px, 0) scale(0.98);
 }
 
+.hover-surface-content,
 .pop-content {
   min-width: 0;
 }
 
+.hover-surface-content.is-content-enter-from,
 .pop-content.is-content-enter-from {
   opacity: 0.16;
   transform: translate3d(var(--llm-swap-x, 0px), 0, 0);
   transition: none;
 }
 
+.hover-surface-content.is-content-entering,
 .pop-content.is-content-entering {
   opacity: 1;
   transform: translate3d(0, 0, 0);
@@ -266,6 +296,65 @@ select.theme,
   transition:
     opacity 170ms var(--ease-modern),
     transform var(--dur-morph) var(--ease-modern);
+}
+
+/* --- Compact ? HelpTip trigger & surface --- */
+.help-tip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.help-tip-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--wash);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--ring);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  transition:
+    background-color var(--dur-fast) var(--ease-modern),
+    color var(--dur-fast) var(--ease-modern),
+    box-shadow var(--dur-fast) var(--ease-modern),
+    transform var(--dur-instant) var(--ease-fast);
+}
+
+.help-tip-trigger:hover,
+.help-tip-trigger:focus-visible,
+.help-tip-trigger.is-open {
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+}
+
+.help-tip-trigger:active {
+  transform: scale(0.94);
+}
+
+.help-tip-surface {
+  width: max-content;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 10px 12px;
+}
+
+.help-tip-title {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.help-tip-body {
+  color: var(--ink);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 /* --- Sliding pill gliders (top navigation & dashboard range segmented control) --- */
@@ -407,11 +496,17 @@ select.theme,
   position: absolute;
   top: 4px;
   left: 0;
-  z-index: 2;
+  z-index: 12;
   width: max-content;
   max-width: 95%;
   pointer-events: none;
   will-change: transform;
+}
+
+.chart .readout-position.is-compact {
+  z-index: 15;
+  max-width: min(460px, calc(100vw - 24px));
+  pointer-events: auto;
 }
 
 .chart .readout.is-open {
@@ -441,6 +536,7 @@ select.theme,
   .banner,
   .modal-backdrop,
   .modal,
+  .hover-surface,
   .dashboard .pop,
   .chart .readout.is-open {
     animation: none !important;
@@ -458,6 +554,10 @@ select.theme,
   .dtbl tr[tabindex],
   .modal-backdrop,
   .modal,
+  .hover-surface.is-morphing,
+  .hover-surface.is-closing,
+  .hover-surface-content.is-content-entering,
+  .help-tip-trigger,
   .dashboard .pop.is-morphing,
   .dashboard .pop.is-closing,
   .pop-content.is-content-entering,

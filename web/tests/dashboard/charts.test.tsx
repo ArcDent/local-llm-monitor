@@ -133,3 +133,96 @@ it('probes colliding slots in sorted order, ignores duplicates and distributes o
   expect(assignInstanceColors(repeated, prior).get(repeated[1])).toBe(prior.get(repeated[1]));
   expect(new Set(assignInstanceColors(repeated, prior).values()).size).toBe(repeated.length);
 });
+
+it('switches 12-instance (24-series) hover readout to compact two-column grid with vertical viewport avoidance', () => {
+  const frame: ChartFrame = { start: 0, end: 4000, range: '15m', cursor: signal(null) };
+  const manySeries = Array.from({ length: 12 }, (_, idx) => ([
+    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P50' as const, step: 1000, points: [{ ts: 1000, value: 8 + idx }, { ts: 2000, value: 10 + idx }, { ts: 3000, value: 12 + idx }] },
+    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P95' as const, step: 1000, points: [{ ts: 1000, value: 45 + idx }, { ts: 2000, value: 50 + idx }, { ts: 3000, value: 55 + idx }] },
+  ])).flat();
+
+  vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1200);
+  const vhSpy = vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('readout-position') || this.classList.contains('readout') ? 360 : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('readout-position') || this.classList.contains('readout') ? 240 : 0;
+  });
+
+  const { container } = render(<ChartCard title="latency-12" unit="ms" series={manySeries} frame={frame} />);
+  const chart = container.querySelector<HTMLElement>('.chart')!;
+  const svg = screen.getByRole('img', { name: 'latency-12' });
+
+  // Place chart near bottom of viewport so downward readout would overflow viewport bottom and lower cards.
+  let chartTop = 620;
+  vi.spyOn(chart, 'getBoundingClientRect').mockImplementation(() => new DOMRect(20, chartTop, 560, 164));
+
+  fireEvent.mouseMove(svg, { clientX: 300 });
+  const posEl = container.querySelector<HTMLElement>('.readout-position')!;
+  const readout = container.querySelector<HTMLElement>('.readout.is-open')!;
+  expect(readout.classList.contains('is-compact-grid')).toBe(true);
+  expect(posEl.classList.contains('is-compact')).toBe(true);
+  expect(readout.querySelectorAll('div')).toHaveLength(24);
+  expect(readout.textContent).toContain('model-0 P50');
+  expect(readout.textContent).toContain('model-11 P95');
+
+  const matchBottom = posEl.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)(?:px)?,\s*0\)/);
+  expect(matchBottom).not.toBeNull();
+  const offsetYNearBottom = Number(matchBottom![2]);
+  // Should flip above chart when near bottom of viewport.
+  expect(offsetYNearBottom).toBeLessThan(0);
+  expect(posEl.classList.contains('is-above')).toBe(true);
+  // Viewport top must stay >= 12px margin.
+  expect(chartTop + 4 + offsetYNearBottom).toBeGreaterThanOrEqual(12);
+
+  // Mid-page chart where 240px readout exceeds 164px plot height: shifts up to avoid occluding cards below.
+  chartTop = 320;
+  fireEvent.mouseMove(svg, { clientX: 420 });
+  const matchMid = posEl.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)(?:px)?,\s*0\)/);
+  expect(matchMid).not.toBeNull();
+  const offsetYMid = Number(matchMid![2]);
+  expect(offsetYMid).toBeLessThan(0);
+  expect(chartTop + 4 + offsetYMid + 240).toBeLessThanOrEqual(chartTop + 164);
+
+  // Very short viewport clamps readout maxHeight within viewport margins.
+  vhSpy.mockReturnValue(240);
+  chartTop = 60;
+  fireEvent.mouseMove(svg, { clientX: 160 });
+  expect(parseInt(readout.style.maxHeight, 10)).toBeLessThanOrEqual(240 - 24);
+  vi.restoreAllMocks();
+});
+
+it('allows pointer interaction on compact 24-series readout and preserves cursor until pointer leaves chart', async () => {
+  const fs = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
+  const chartsCss = fs.readFileSync('src/charts/charts.css', 'utf8');
+  const motionCss = fs.readFileSync('src/styles/motion.css', 'utf8');
+  expect(chartsCss).toMatch(/\.readout\s*\{[^}]*pointer-events:\s*none;/);
+  expect(chartsCss).toMatch(/\.readout\.is-compact-grid\s*\{[^}]*pointer-events:\s*auto;/);
+  expect(motionCss).toMatch(/\.chart \.readout-position\.is-compact\s*\{[^}]*pointer-events:\s*auto;/);
+
+  const frame: ChartFrame = { start: 0, end: 4000, range: '15m', cursor: signal(null) };
+  const manySeries = Array.from({ length: 12 }, (_, idx) => ([
+    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P50' as const, step: 1000, points: [{ ts: 1000, value: 8 + idx }, { ts: 2000, value: 10 + idx }] },
+    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P95' as const, step: 1000, points: [{ ts: 1000, value: 45 + idx }, { ts: 2000, value: 50 + idx }] },
+  ])).flat();
+
+  const { container } = render(<ChartCard title="latency-scroll" unit="ms" series={manySeries} frame={frame} />);
+  const chart = container.querySelector<HTMLElement>('.chart')!;
+  const svg = screen.getByRole('img', { name: 'latency-scroll' });
+
+  fireEvent.mouseMove(svg, { clientX: 300 });
+  expect(frame.cursor.value).toBe(2000);
+  const readout = container.querySelector<HTMLElement>('.readout.is-compact-grid')!;
+  expect(readout).toBeTruthy();
+
+  // Moving pointer from plot SVG into the compact scrollable readout must NOT clear cursor.
+  fireEvent.mouseLeave(svg, { relatedTarget: readout });
+  expect(frame.cursor.value).toBe(2000);
+  expect(container.querySelector('.readout.is-compact-grid')).toBe(readout);
+
+  // Leaving the shared .chart wrapper clears cursor and dismisses readout.
+  fireEvent.mouseLeave(chart, { relatedTarget: document.body });
+  expect(frame.cursor.value).toBeNull();
+  expect(container.querySelector('.readout.is-compact-grid')).toBeNull();
+});

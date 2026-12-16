@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
@@ -31,11 +32,24 @@ type Manager interface {
 	Close() error
 }
 
+type ActiveJob struct {
+	ID    uint32
+	Unit  string
+	Type  string
+	State string
+}
+
+type JobInspector interface {
+	ListUnitJobs(ctx context.Context, name string) ([]ActiveJob, error)
+}
+
 type bus interface {
 	Subscribe() error
 	StartUnitContext(context.Context, string, string, chan<- string) (int, error)
 	StopUnitContext(context.Context, string, string, chan<- string) (int, error)
 	RestartUnitContext(context.Context, string, string, chan<- string) (int, error)
+	ListJobsContext(context.Context) ([]sd.JobStatus, error)
+	CancelJobContext(context.Context, uint32) error
 	GetUnitPropertiesContext(context.Context, string) (map[string]any, error)
 	GetAllPropertiesContext(context.Context, string) (map[string]any, error)
 	EnableUnitFilesContext(context.Context, []string, bool, bool) (bool, []sd.EnableUnitFileChange, error)
@@ -44,18 +58,24 @@ type bus interface {
 	Close()
 }
 
-type manager struct{ conn bus }
+type manager struct {
+	connGen uint64
+	conn    bus
+}
+
+var nextConnGen atomic.Uint64
 
 func newManager(conn bus) (Manager, error) {
-	// NewConnection 已注册 JobRemoved 匹配规则；先让管理器开始发送信号，再开放作业调用。
+	// 先让管理器开始发送信号，再开放作业调用。
 	if err := conn.Subscribe(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("订阅 systemd 作业: %w", err)
 	}
-	return &manager{conn}, nil
+	return &manager{conn: conn, connGen: nextConnGen.Add(1)}, nil
 }
 
 func (m *manager) Close() error {
+	atomic.StoreUint64(&m.connGen, 0)
 	m.conn.Close()
 	return nil
 }

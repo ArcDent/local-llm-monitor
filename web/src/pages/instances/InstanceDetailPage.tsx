@@ -2,6 +2,8 @@ import { useSignal } from '@preact/signals';
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
 import type { ApiFailure, FrameworkVersion, InstanceConfig, InstanceDetail, InstanceInfo, Rollback } from '../../api/types';
+import { HelpTip } from '../../components/HelpTip';
+import { ModalFrame } from '../../components/ModalFrame';
 import { t } from '../../i18n';
 import { ArgsEditor } from './ArgsEditor';
 import { AutostartOrderCard } from './AutostartOrderCard';
@@ -164,9 +166,11 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     setRevisionConflict(false);
     try {
       await api.deleteInstance(instanceId);
+      setBusy(false);
       setDeleteOpen(false);
       navigateTo('/');
     } catch (err) {
+      setBusy(false);
       setDeleteOpen(false);
       setError(err instanceof ApiError ? err.message : t('requestFailed'));
     } finally {
@@ -203,16 +207,13 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
 
   return <main class="wrap stack" aria-label={t('instanceDetailTitle')}>
     <header class="page-head">
-      <div class="stack-sm">
-        <div class="row">
-          <a href="/" class="btn sm" onClick={e => { e.preventDefault(); navigateTo('/'); }}>
-            {t('backToDashboard')}
-          </a>
-          <h1>{cfg.Name}</h1>
-          <span class={`badge ${stateCls}`}>{t(status.State)}</span>
-          {status.CrashLoop && <span class="badge critical">{t('crashLoop')}</span>}
-        </div>
-        <div class="muted mono">{instance.UnitName} · {cfg.ListenHost}:{cfg.ListenPort}</div>
+      <div class="row">
+        <a href="/" class="btn sm" onClick={e => { e.preventDefault(); navigateTo('/'); }}>
+          {t('backToDashboard')}
+        </a>
+        <h1>{cfg.Name}</h1>
+        <span class={`badge ${stateCls}`}>{t(status.State)}</span>
+        {status.CrashLoop && <span class="badge critical">{t('crashLoop')}</span>}
       </div>
 
       <div class="row">
@@ -297,8 +298,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     </section>
 
     <section class="card stack-sm" aria-label={t('commandPreviewTitle')}>
-      <h2>{t('commandPreviewTitle')}</h2>
-      <p class="muted">{t('commandPreviewHint')}</p>
+      <div class="section-head">
+        <div class="row">
+          <h2>{t('commandPreviewTitle')}</h2>
+          <HelpTip label={t('commandPreviewHelpLabel')}>{t('commandPreviewHint')}</HelpTip>
+        </div>
+      </div>
       <pre class="code-pre">{command || t('unavailable')}</pre>
     </section>
 
@@ -309,9 +314,9 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       onSave={(nextConfig, summaryText) => executeSave(nextConfig, summaryText, false)}
     />
 
-    <section class="card stack-sm" aria-label={t('revisionsTitle')}>
+    {revisions.length > 0 && <section class="card stack-sm" aria-label={t('revisionsTitle')}>
       <h2>{t('revisionsTitle')}</h2>
-      {!revisions.length ? <p class="muted">{t('noRevisions')}</p> : <div class="table-wrap">
+      <div class="table-wrap">
         <table class="tbl">
           <thead>
             <tr>
@@ -355,8 +360,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
             })}
           </tbody>
         </table>
-      </div>}
-    </section>
+      </div>
+    </section>}
 
     <AutostartOrderCard
       currentInstanceId={instance.ID}
@@ -368,12 +373,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       <div class="section-head">
         <div class="row">
           <h2>{t('dangerZoneTitle')}</h2>
+          <HelpTip label={t('dangerZoneHelpLabel')}>{t('dangerZoneHint')}</HelpTip>
         </div>
         <button type="button" class="btn danger" disabled={busy} onClick={() => setDeleteOpen(true)}>
           {t('deleteInstance')}
         </button>
       </div>
-      <p class="muted">{t('dangerZoneHint')}</p>
     </section>
 
     <ManualEditModal
@@ -383,19 +388,17 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       onAbandon={() => { manualEdit.value = null; }}
     />
 
-    {deleteOpen && <div class="modal-backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-label={t('deleteModalTitle')}>
-        <h2>{t('deleteModalTitle')}</h2>
-        <p>{t('deleteModalBody', { name: cfg.Name, unit: instance.UnitName })}</p>
-        <div class="modal-actions">
-          <button type="button" class="btn" onClick={() => setDeleteOpen(false)} disabled={busy}>
-            {t('cancel')}
-          </button>
-          <button type="button" class="btn danger" onClick={() => void handleConfirmDelete()} disabled={busy}>
-            {t('confirmDelete')}
-          </button>
-        </div>
+    <ModalFrame open={deleteOpen} label={t('deleteModalTitle')}>
+      <h2>{t('deleteModalTitle')}</h2>
+      <p>{t('deleteModalBody', { name: cfg.Name, unit: instance.UnitName })}</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" onClick={() => setDeleteOpen(false)} disabled={busy}>
+          {t('cancel')}
+        </button>
+        <button type="button" class="btn danger" onClick={() => void handleConfirmDelete()} disabled={busy}>
+          {t('confirmDelete')}
+        </button>
       </div>
-    </div>}
+    </ModalFrame>
   </main>;
 }

@@ -152,7 +152,8 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 				return ErrRevisionConflict
 			}
 		}
-		ch, err := s.planUnit(ctx, i, old[i.ID], after[i.ID], direct, opts)
+		_, requested := order[i.ID]
+		ch, err := s.planUnit(ctx, i, old[i.ID], after[i.ID], direct, requested, opts)
 		if err != nil {
 			return err
 		}
@@ -171,9 +172,9 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 		}
 		changes = append(changes, ch)
 	}
-	// 先写入并校验后继服务定义，再停止要删除的生产实例。
+	// 停服前的复核也可能拒绝删除，此时不能写入任何后继服务定义。
 	if deletion != nil {
-		changes = append(changes, deletion)
+		changes = append([]*unitChange{deletion}, changes...)
 	}
 	if len(changes) == 0 {
 		return nil
@@ -181,35 +182,39 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	return s.publish(ctx, changes, func() error { return s.recordChanges(ctx, changes) })
 }
 
-func (s *Service) planUnit(ctx context.Context, i, old Instance, after []string, direct bool, opts SaveOptions) (*unitChange, error) {
+func (s *Service) planUnit(ctx context.Context, i, old Instance, after []string, direct, requested bool, opts SaveOptions) (*unitChange, error) {
 	if i.DeletedAt != nil {
 		return s.planDelete(ctx, i)
 	}
-	v, err := s.d.Registry.Get(ctx, i.Config.FrameworkVersionID)
-	if err != nil {
-		return nil, err
-	}
+	var ch *unitChange
 	if direct {
-		err = ValidateConfig(i.Config, v, s.d.Catalog)
+		v, err := s.d.Registry.Get(ctx, i.Config.FrameworkVersionID)
 		if err != nil {
 			return nil, err
 		}
+		if err := ValidateConfig(i.Config, v, s.d.Catalog); err != nil {
+			return nil, err
+		}
 		i.NextStartBlockedReason = ""
-	}
-	ch, err := s.prepare(ctx, i, v, after, direct && opts.ForceOverwrite)
-	if err != nil {
-		return nil, err
-	}
-	if direct {
+		ch, err = s.prepare(ctx, i, v, after, opts.ForceOverwrite)
+		if err != nil {
+			return nil, err
+		}
 		ch.validatedAt = &v.UpdatedAt
+	} else {
+		var err error
+		ch, err = s.prepareAfter(ctx, i, after)
+		if err != nil {
+			return nil, err
+		}
+		if old.Config.Autostart == i.Config.Autostart && old.Config.StartOrder == i.Config.StartOrder && sameBody(ch) {
+			return nil, nil
+		}
 	}
 	if ch.previousState == "" {
 		ch.wasEnabled = old.Config.Autostart
 	}
-	ch.toggle = ch.wasEnabled != i.Config.Autostart && (!direct || old.Config.Autostart != i.Config.Autostart)
-	if !direct && !ch.toggle && old.Config.Autostart == i.Config.Autostart && old.Config.StartOrder == i.Config.StartOrder && sameBody(ch) {
-		return nil, nil
-	}
+	ch.toggle = (direct || requested) && old.Config.Autostart != i.Config.Autostart && ch.wasEnabled != i.Config.Autostart
 	ch.next.CurrentRevisionID = rand.Text()
 	ch.next.UpdatedAt = time.Now().UnixMilli()
 	return ch, nil

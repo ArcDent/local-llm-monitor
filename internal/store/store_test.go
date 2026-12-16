@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -215,6 +216,60 @@ func TestWritesSerializeRollbackCancelAndClose(t *testing.T) {
 	}
 	if err := s.Write(ctx, func(*sql.Tx) error { return nil }); !errors.Is(err, store.ErrClosed) {
 		t.Fatalf("write after close: %v", err)
+	}
+}
+
+func TestOpenLegacyFrameworkVersions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "monitor.db")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.Exec(`CREATE TABLE framework_versions (
+ id TEXT PRIMARY KEY, framework TEXT, version TEXT, binary_path TEXT,
+ lib_paths_json TEXT, binary_digest TEXT, capabilities_json TEXT, unknown_flags_json TEXT,
+ probe_status TEXT, probe_error TEXT, created_at INTEGER, updated_at INTEGER);
+CREATE TABLE instances (id TEXT PRIMARY KEY, name TEXT, unit_name TEXT, deleted_at INTEGER,
+ framework_version_id TEXT REFERENCES framework_versions(id));
+INSERT INTO framework_versions(id,framework,version,binary_path,lib_paths_json,binary_digest,
+ capabilities_json,unknown_flags_json,probe_status,probe_error,created_at,updated_at)
+ VALUES('v','llama.cpp','b12977','/llama-server','[]','old','{}','[]','ready','',1,2);
+INSERT INTO instances(id,framework_version_id) VALUES('i','v');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var valid bool
+		err = s.DB().QueryRow(`SELECT
+ (SELECT count(*) FROM pragma_table_info('framework_versions'))=12 AND
+ (SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+ ('framework_version_meta','framework_download_jobs'))=2 AND
+ EXISTS(SELECT 1 FROM pragma_table_list WHERE name='instance_speed_1m' AND wr=1) AND
+ EXISTS(SELECT 1 FROM instances i JOIN framework_versions v ON i.framework_version_id=v.id
+ WHERE i.id='i' AND v.id='v' AND v.version='b12977' AND v.binary_path='/llama-server'
+ AND v.framework='llama.cpp' AND v.probe_status='ready' AND v.binary_digest='old') AND
+ EXISTS(SELECT 1 FROM pragma_foreign_key_list('instances') WHERE "from"='framework_version_id'
+ AND "table"='framework_versions' AND "to"='id') AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`).Scan(&valid)
+		if err != nil || !valid {
+			t.Fatalf("升级后表结构、框架版本或生产实例引用不完整: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

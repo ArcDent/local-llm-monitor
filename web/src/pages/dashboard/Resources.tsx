@@ -1,25 +1,22 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../../api/client';
 import type { ResourceBreakdown, ResourceUsage } from '../../api/types';
 import { SegmentBar, formatSample } from '../../charts';
+import { HoverSurface, type HoverSurfaceBindings, type HoverTriggerProps } from '../../components/HoverSurface';
 import { OdometerText } from '../../components/OdometerText';
-import {
-  canAnimateInBrowser,
-  captureBox,
-  elementCenterX,
-  resolveHorizontalDirection,
-  type BoxRect,
-} from '../../components/motion';
-import { createSurfaceMorphController, type SurfaceMorphController } from '../../components/surfaceMorph';
 import { t } from '../../i18n';
 import { GB, latest, numberText, type Model } from './model';
 
 export type ResourceKind = 'memory' | 'vram';
+export type HeroCardKind =
+  | 'generation_throughput'
+  | 'prompt_throughput'
+  | 'requests'
+  | 'vram'
+  | 'memory';
+
 interface Props { kind: ResourceKind; model: Model }
 const amount = (bytes: number | null) => bytes === null ? t('unavailable') : `${numberText(bytes / GB)} GB`;
-const POP_CLOSE_MS = 165;
-const VIEWPORT_MARGIN = 12;
-const ANCHOR_GAP = 8;
 
 function Parts({ usage }: { usage: ResourceUsage }) {
   const { MeasuredBytes: measured, Weights, KV } = usage;
@@ -42,10 +39,29 @@ function Parts({ usage }: { usage: ResourceUsage }) {
 }
 
 function Breakdown({ kind, model, info, error }: Props & { info?: ResourceBreakdown; error: boolean }) {
-  if (!info) return <span>{t(error ? 'unavailable' : 'loading')}</span>;
   const ram = kind === 'memory';
+  const scope = ram ? null : (info?.GPUScope ?? model.gpuScope);
+  if (!ram && scope?.state === 'all_unmonitored') {
+    return <>
+      <header>
+        <b>{t('current', { kind: t(kind) })}</b>
+        <b>{t('heroAllUnmonitored')}</b>
+      </header>
+      <div class="muted" style={{ marginTop: '6px' }}>{t('gpuScopeAllUnmonitoredHint')}</div>
+    </>;
+  }
+  if (!info) return <span>{t(error ? 'unavailable' : 'loading')}</span>;
+  if (!ram && scope?.state === 'unavailable') {
+    return <>
+      <header>
+        <b>{t('current', { kind: t(kind) })}</b>
+        <b>{t('heroUnavailable')}</b>
+      </header>
+      {model.gpuScopeChangedInWindow && <div class="badge warning" style={{ marginTop: '6px' }}>{t('gpuScopeChangedBadge')}</div>}
+    </>;
+  }
   const mem = info.Memory;
-  const total = ram ? mem.TotalBytes : model.vram * GB;
+  const total = ram ? mem.TotalBytes : (scope?.state === 'ok' && scope.monitored_vram_bytes > 0 ? scope.monitored_vram_bytes : model.vram * GB);
   const free = ram ? info.FreeMemoryBytes : info.FreeVRAMBytes;
   const available = ram ? mem.AvailableBytes : free;
   const other = ram ? info.OtherMemoryBytes : info.OtherVRAMBytes;
@@ -65,9 +81,10 @@ function Breakdown({ kind, model, info, error }: Props & { info?: ResourceBreakd
     <header><b>{t('current', { kind: t(kind) })}</b>
       <b>{available === null ? t('unavailable') : `${numberText((total - available) / GB)} / ${amount(total)}`}</b>
     </header>
+    {!ram && model.gpuScopeChangedInWindow && <div class="badge warning" style={{ marginTop: '6px' }}>{t('gpuScopeChangedBadge')}</div>}
     <SegmentBar parts={[...parts, rest]} total={total} tall />
     <ul>
-      {parts.map(p => <li><i class="key" style={{ color: p.color }} /><span>{p.name}</span><b>{amount(p.value)}</b>
+      {parts.map(p => <li key={p.name}><i class="key" style={{ color: p.color }} /><span>{p.name}</span><b>{amount(p.value)}</b>
         <Parts usage={p.usage} /></li>)}
       <li><i class="key" style={{ color: rest.color }} />{rest.name}<b>{amount(other)}</b></li>
       {ram && <>
@@ -80,242 +97,166 @@ function Breakdown({ kind, model, info, error }: Props & { info?: ResourceBreakd
   </>;
 }
 
-function positionPopover(popEl: HTMLElement, anchorEl: HTMLElement | null) {
-  if (!anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return;
-  const anchor = anchorEl.getBoundingClientRect();
-  if (!(anchor.width > 0) || !(anchor.height > 0)) return;
-  const vw = window.innerWidth || 1280;
-  const vh = window.innerHeight || 800;
-  const popW = popEl.offsetWidth || Math.min(392, vw - VIEWPORT_MARGIN * 2);
-  const popH = popEl.offsetHeight || 120;
-
-  let left = anchor.right - popW;
-  left = Math.max(VIEWPORT_MARGIN, Math.min(vw - popW - VIEWPORT_MARGIN, left));
-
-  let top = anchor.bottom + ANCHOR_GAP;
-  let above = false;
-  if (top + popH > vh - VIEWPORT_MARGIN && anchor.top - ANCHOR_GAP - popH >= VIEWPORT_MARGIN) {
-    top = anchor.top - ANCHOR_GAP - popH;
-    above = true;
-  } else {
-    top = Math.max(VIEWPORT_MARGIN, Math.min(vh - popH - VIEWPORT_MARGIN, top));
+function MetricBreakdown({
+  kind,
+  model,
+}: {
+  kind: 'generation_throughput' | 'prompt_throughput' | 'requests';
+  model: Model;
+}) {
+  if (kind === 'requests') {
+    const items = model.requestItems();
+    const procTotal = numberText(model.sum('requests_processing'));
+    const queueTotal = numberText(model.sum('requests_queued'));
+    return <>
+      <header>
+        <b>{t('requests')}</b>
+        <b>{procTotal} / {queueTotal}</b>
+      </header>
+      {!items.length ? (
+        <div class="muted" style={{ marginTop: '8px' }}>{t('noActiveInstances')}</div>
+      ) : (
+        <ul>
+          {items.map(item => (
+            <li key={item.id}>
+              <i class="key" style={{ color: item.color }} />
+              <span>{item.name}</span>
+              <b>{numberText(item.processing)} / {numberText(item.queued)}</b>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>;
   }
 
-  popEl.style.left = `${Math.round(left)}px`;
-  popEl.style.top = `${Math.round(top)}px`;
-  popEl.classList.toggle('is-above', above);
+  const items = model.metricItems(kind);
+  const totalVal = model.sum(kind);
+  const titleKey = kind === 'generation_throughput' ? 'total' : 'prompt';
+  return <>
+    <header>
+      <b>{t(titleKey)}</b>
+      <b>{totalVal === null ? t('unavailable') : `${numberText(totalVal)} tok/s`}</b>
+    </header>
+    {!items.length ? (
+      <div class="muted" style={{ marginTop: '8px' }}>{t('noActiveInstances')}</div>
+    ) : (
+      <ul>
+        {items.map(item => (
+          <li key={item.id}>
+            <i class="key" style={{ color: item.color }} />
+            <span>{item.name}</span>
+            <b>{item.value === null ? t('unavailable') : `${numberText(item.value)} tok/s`}</b>
+          </li>
+        ))}
+      </ul>
+    )}
+  </>;
 }
 
-export interface ResourcePopoverProps {
-  kind: ResourceKind | null;
+export interface HeroPopoverProps {
+  controller: HoverSurfaceBindings<HeroCardKind>;
   model: Model;
-  anchors: Record<ResourceKind, HTMLElement | null>;
-  onHoverEnter: () => void;
-  onHoverLeave: () => void;
+  onNavigate?: (path: string) => void;
 }
 
 /**
- * Shared floating breakdown window for VRAM and Memory cards:
- * - Pop-in on fresh open, soft retract fade-out on close;
- * - Smooth geometry morphing + directional content swap on direct VRAM <-> Memory handoff;
- * - Smooth height morph when async breakdown payload finishes loading.
+ * Shared floating morphing popover for all five top dashboard hero cards:
+ * - Generation throughput, prompt throughput, requests, VRAM, and memory;
+ * - Smooth geometry morphing + directional content swap on sibling handoff;
+ * - Lazy breakdown fetch with smooth height morph when VRAM/Memory data loads.
  */
-export function ResourcePopover({ kind, model, anchors, onHoverEnter, onHoverLeave }: ResourcePopoverProps) {
-  const [renderedKind, setRenderedKind] = useState<ResourceKind | null>(kind);
-  const [closing, setClosing] = useState(false);
+export function HeroPopover({ controller, model }: HeroPopoverProps) {
   const [info, setInfo] = useState<ResourceBreakdown | undefined>(undefined);
   const [error, setError] = useState(false);
 
-  const popRef = useRef<HTMLElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const morphRef = useRef<SurfaceMorphController | null>(null);
-  if (!morphRef.current) morphRef.current = createSurfaceMorphController();
+  const activeKey = controller.activeKey;
+  const needsBreakdown = activeKey === 'memory' || (activeKey === 'vram' && model.gpuScope?.state !== 'all_unmonitored');
 
-  const prevKindRef = useRef<ResourceKind | null>(null);
-  const prevAnchorXRef = useRef<number>(NaN);
-  const prevLoadedRef = useRef(false);
-  const lastRectRef = useRef<BoxRect | null>(null);
-  const closeTimerRef = useRef(0);
-
-  // Manage open/handoff/close lifecycle.
   useEffect(() => {
-    if (closeTimerRef.current) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = 0;
-    }
-    if (kind !== null) {
-      if (popRef.current) {
-        lastRectRef.current = captureBox(popRef.current);
-      }
-      setClosing(false);
-      setRenderedKind(kind);
-      return;
-    }
-    if (renderedKind === null) return;
-    if (!canAnimateInBrowser(popRef.current)) {
-      morphRef.current?.cancel(popRef.current);
-      setClosing(false);
-      setRenderedKind(null);
+    if (activeKey === null) {
       setInfo(undefined);
       setError(false);
-      prevKindRef.current = null;
-      prevLoadedRef.current = false;
-      lastRectRef.current = null;
-      return;
     }
-    morphRef.current?.cancel(popRef.current);
-    setClosing(true);
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = 0;
-      setClosing(false);
-      setRenderedKind(null);
-      setInfo(undefined);
-      setError(false);
-      prevKindRef.current = null;
-      prevLoadedRef.current = false;
-      lastRectRef.current = null;
-    }, POP_CLOSE_MS);
-    return () => {
-      if (closeTimerRef.current) {
-        window.clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = 0;
-      }
-    };
-  }, [kind, renderedKind]);
+  }, [activeKey]);
 
-  // Fetch breakdown once per open session; preserve pre-load rect for smooth height expansion.
   useEffect(() => {
-    if (renderedKind === null || closing) return;
+    if (!needsBreakdown) return;
     if (info !== undefined || error) return;
     let active = true;
     api.breakdown().then(
       result => {
-        if (!active) return;
-        if (popRef.current) lastRectRef.current = captureBox(popRef.current);
-        setInfo(result);
+        if (active) setInfo(result);
       },
       () => {
-        if (!active) return;
-        if (popRef.current) lastRectRef.current = captureBox(popRef.current);
-        setError(true);
+        if (active) setError(true);
       },
     );
     return () => { active = false; };
-  }, [renderedKind, closing, info, error]);
+  }, [needsBreakdown, info, error]);
 
-  // Position & trigger smooth geometry morph on card handoff or async data arrival.
-  useLayoutEffect(() => {
-    const popEl = popRef.current;
-    if (!popEl || renderedKind === null || closing) return;
-    const anchorEl = anchors[renderedKind];
-    const prevKind = prevKindRef.current;
-    const loadedNow = info !== undefined || error;
-    const wasLoaded = prevLoadedRef.current;
-    const nextAnchorX = elementCenterX(anchorEl);
+  const morphKey = needsBreakdown
+    ? (info !== undefined ? 'loaded' : error ? 'error' : 'loading')
+    : (activeKey ?? 'idle');
 
-    if (prevKind === null) {
-      popEl.classList.remove('is-instant', 'is-morphing', 'is-closing');
-      positionPopover(popEl, anchorEl);
-      lastRectRef.current = captureBox(popEl);
-    } else if (prevKind !== renderedKind) {
-      const fromRect = lastRectRef.current ?? captureBox(popEl);
-      const direction = resolveHorizontalDirection(prevAnchorXRef.current, nextAnchorX);
-      morphRef.current?.morphFrom(popEl, fromRect, {
-        contentEl: contentRef.current,
-        direction,
-        animateContent: true,
-        measureTarget: () => positionPopover(popEl, anchorEl),
-      });
-    } else if (!wasLoaded && loadedNow) {
-      const fromRect = lastRectRef.current;
-      morphRef.current?.morphFrom(popEl, fromRect, {
-        contentEl: contentRef.current,
-        direction: 0,
-        animateContent: false,
-        measureTarget: () => positionPopover(popEl, anchorEl),
-      });
-    } else {
-      positionPopover(popEl, anchorEl);
-      lastRectRef.current = captureBox(popEl);
-    }
-
-    prevKindRef.current = renderedKind;
-    prevAnchorXRef.current = nextAnchorX;
-    prevLoadedRef.current = loadedNow;
-  }, [renderedKind, closing, info, error, anchors]);
-
-  // Keep anchored on window resize/scroll while open.
-  useEffect(() => {
-    if (renderedKind === null || closing) return;
-    const sync = () => {
-      if (popRef.current && renderedKind) {
-        positionPopover(popRef.current, anchors[renderedKind]);
-        lastRectRef.current = captureBox(popRef.current);
-      }
-    };
-    window.addEventListener('resize', sync);
-    window.addEventListener('scroll', sync, true);
-    return () => {
-      window.removeEventListener('resize', sync);
-      window.removeEventListener('scroll', sync, true);
-    };
-  }, [renderedKind, closing, anchors]);
-
-  useEffect(() => () => {
-    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
-    morphRef.current?.cancel(popRef.current);
-  }, []);
-
-  if (renderedKind === null) return null;
-
-  const isClosing = kind === null && closing;
-  return <aside
-    ref={popRef}
-    class={`pop${isClosing ? ' is-closing' : ''}`}
-    role={isClosing ? undefined : 'tooltip'}
-    aria-hidden={isClosing ? 'true' : undefined}
-    onMouseEnter={onHoverEnter}
-    onMouseLeave={onHoverLeave}
-    onPointerEnter={onHoverEnter}
-    onPointerLeave={onHoverLeave}
+  return <HoverSurface
+    controller={controller}
+    mode="tooltip"
+    placement="bottom-end"
+    className="pop hero-pop"
+    freezeSampling
+    morphKey={morphKey}
   >
-    <div ref={contentRef} class="pop-content">
-      <Breakdown kind={renderedKind} model={model} info={info} error={error} />
-    </div>
-  </aside>;
+    {key => (
+      key === 'vram' || key === 'memory'
+        ? <Breakdown kind={key} model={model} info={info} error={error} />
+        : <MetricBreakdown kind={key} model={model} />
+    )}
+  </HoverSurface>;
 }
 
-export function ResourceCard({ kind, model, open, focus, cardRef, onHoverEnter, onHoverLeave }: Props & {
+export function ResourceCard({
+  kind,
+  model,
+  open,
+  focus,
+  triggerProps,
+}: Props & {
   focus: string | null;
   open: boolean;
-  cardRef?: (el: HTMLElement | null) => void;
-  onHoverEnter: (kind: ResourceKind) => void;
-  onHoverLeave: () => void;
+  triggerProps: HoverTriggerProps;
 }) {
+  const isAllUnmonitored = kind === 'vram' && model.gpuScope?.state === 'all_unmonitored';
+  const isScopeUnavailable = kind === 'vram' && model.gpuScope?.state === 'unavailable';
   const used = kind === 'vram' ? model.vramUsed : model.memoryUsed;
+  const interactive = kind === 'memory'
+    ? Boolean(model.memory)
+    : Boolean(model.vram || isAllUnmonitored || isScopeUnavailable);
   const parts = model.parts[kind].map(s => ({
     name: s.name, value: latest(s), color: s.id === 'other' ? 'var(--other)' : model.colorOf(s.id),
     dim: focus !== null && focus !== s.id,
   }));
-  const enter = () => { if (model[kind]) onHoverEnter(kind); };
-  const leave = () => onHoverLeave();
+
   return <section
-    ref={cardRef}
-    class={`card tile resource ${kind}${open ? ' is-open' : ''}`}
-    tabIndex={model[kind] ? 0 : undefined}
-    onMouseEnter={enter}
-    onMouseLeave={leave}
-    onPointerEnter={enter}
-    onPointerLeave={leave}
-    onFocus={enter}
-    onBlur={leave}
-    onKeyDown={e => { if (e.key === 'Escape') leave(); }}
+    class={`card tile resource hero-trigger ${kind}${open ? ' is-open' : ''}`}
+    tabIndex={interactive ? 0 : undefined}
+    {...(interactive ? triggerProps : {})}
   >
     <h3>{t(kind)} GB</h3>
     <div>
-      <OdometerText value={numberText(used)} />
-      {used !== null && <small>/ <OdometerText value={numberText(model[kind])} /></small>}
+      {isAllUnmonitored ? (
+        <span class="hero-status-text">{t('heroAllUnmonitored')}</span>
+      ) : isScopeUnavailable && used === null ? (
+        <OdometerText value={t('heroUnavailable')} />
+      ) : (
+        <>
+          <OdometerText value={numberText(used)} />
+          {used !== null && <small>/ <OdometerText value={numberText(model[kind])} /></small>}
+        </>
+      )}
     </div>
-    {used !== null && <SegmentBar parts={parts} total={model[kind]} />}
+    {kind === 'vram' && model.gpuScopeChangedInWindow && (
+      <span class="badge warning scope-changed-badge">{t('gpuScopeChangedBadge')}</span>
+    )}
+    {used !== null && model[kind] > 0 && <SegmentBar parts={parts} total={model[kind]} />}
   </section>;
 }

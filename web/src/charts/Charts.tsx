@@ -126,9 +126,19 @@ function Cursor({ frame, series, x, y, stacked }: ChartProps & { x: Scale; y: Sc
   </g>;
 }
 
-function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: number }) {
+const COMPACT_SERIES_THRESHOLD = 8;
+const READOUT_VIEWPORT_MARGIN = 12;
+const READOUT_COMPACT_MAX_H = 260;
+
+function Readout({ frame, series, x, width, containerRef }: ChartProps & {
+  x: Scale;
+  width: number;
+  containerRef: { current: HTMLDivElement | null };
+}) {
   const ts = frame.cursor.value;
+  const compact = series.length > COMPACT_SERIES_THRESHOLD;
   const elRef = useRef<HTMLDivElement>(null);
+  const readoutRef = useRef<HTMLDivElement>(null);
   const trackingRef = useRef(false);
   const rafRef = useRef(0);
 
@@ -138,16 +148,72 @@ function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: nu
       rafRef.current = 0;
     }
     const el = elRef.current;
+    const readout = readoutRef.current;
     if (ts === null || !el) {
       trackingRef.current = false;
       return;
     }
     const cx = x(ts);
-    const tipW = el.offsetWidth || 168;
+    const tipW = el.offsetWidth || (compact ? 320 : 168);
     const preferRight = cx + 12 + tipW <= width - 4;
     const rawX = preferRight ? cx + 12 : cx - tipW - 12;
-    const clampedX = Math.max(4, Math.min(Math.max(4, width - tipW - 4), rawX));
-    el.style.transform = `translate3d(${Math.round(clampedX)}px, 0, 0)`;
+    let clampedX = Math.max(4, Math.min(Math.max(4, width - tipW - 4), rawX));
+
+    let offsetY = 0;
+    let above = false;
+    const chartRect = containerRef.current?.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+
+    if (readout) {
+      if (compact) {
+        const cappedMaxH = Math.max(120, Math.min(READOUT_COMPACT_MAX_H, vh - READOUT_VIEWPORT_MARGIN * 2));
+        readout.style.maxHeight = `${Math.round(cappedMaxH)}px`;
+      } else {
+        readout.style.maxHeight = '';
+      }
+    }
+
+    if (chartRect && chartRect.width > 0 && chartRect.height > 0) {
+      if (tipW > width - 8) {
+        const minViewportX = READOUT_VIEWPORT_MARGIN - chartRect.left;
+        const maxViewportX = vw - READOUT_VIEWPORT_MARGIN - tipW - chartRect.left;
+        if (maxViewportX >= minViewportX) {
+          clampedX = Math.max(minViewportX, Math.min(maxViewportX, rawX));
+        }
+      }
+
+      const rawTipH = readout?.offsetHeight || el.offsetHeight || 0;
+      if (rawTipH > 0) {
+        const maxAllowedH = Math.max(120, vh - READOUT_VIEWPORT_MARGIN * 2);
+        const effH = Math.min(rawTipH, compact ? Math.min(READOUT_COMPACT_MAX_H, maxAllowedH) : maxAllowedH);
+        if (readout && rawTipH > maxAllowedH) {
+          readout.style.maxHeight = `${Math.round(maxAllowedH)}px`;
+        }
+        const defaultTop = chartRect.top + 4;
+        const bottomEdge = vh - READOUT_VIEWPORT_MARGIN;
+        let targetTop = defaultTop;
+
+        if (defaultTop + effH > bottomEdge) {
+          const aboveTop = chartRect.top - 8 - effH;
+          if (aboveTop >= READOUT_VIEWPORT_MARGIN) {
+            targetTop = aboveTop;
+            above = true;
+          } else {
+            targetTop = Math.max(READOUT_VIEWPORT_MARGIN, bottomEdge - effH);
+            above = targetTop < defaultTop;
+          }
+        } else if (effH > chartRect.height - 4) {
+          targetTop = Math.max(READOUT_VIEWPORT_MARGIN, chartRect.bottom - effH);
+          above = targetTop < defaultTop;
+        }
+        offsetY = Math.round(targetTop - defaultTop);
+      }
+    }
+
+    el.classList.toggle('is-above', above);
+    const yStr = offsetY === 0 ? '0' : `${offsetY}px`;
+    el.style.transform = `translate3d(${Math.round(clampedX)}px, ${yStr}, 0)`;
 
     if (!trackingRef.current) {
       el.classList.remove('is-tracking');
@@ -163,17 +229,17 @@ function Readout({ frame, series, x, width }: ChartProps & { x: Scale; width: nu
     } else {
       el.classList.add('is-tracking');
     }
-  }, [ts, x, width, series]);
+  }, [ts, x, width, series, compact, containerRef]);
 
   useEffect(() => () => {
     if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
   }, []);
 
   if (ts === null) return null;
-  return <div ref={elRef} class="readout-position">
-    <div class="readout is-open">
+  return <div ref={elRef} class={`readout-position${compact ? ' is-compact' : ''}`}>
+    <div ref={readoutRef} class={`readout is-open${compact ? ' is-compact-grid' : ''}`}>
       <time>{timeLabel(ts, frame.range)}</time>
-      {series.map(s => <div><i class="key" style={{ background: color(s) }} />{label(s)}
+      {series.map(s => <div><i class="key" style={{ background: color(s) }} /><span>{label(s)}</span>
         <b>{values(readAt(s, ts))}</b></div>)}
     </div>
   </div>;
@@ -282,11 +348,24 @@ function Plot(props: ChartProps) {
     const px = (e.clientX - rect.left) * width / (rect.width || width);
     pointAt(frame, series, (px - left) / (right - left), right - left);
   }
-  const leave = () => { frame.cursor.value = null; };
-  return <div class="chart" ref={box}>
+  function isInCompactReadout(target: EventTarget | null) {
+    return target instanceof Node && Boolean(box.current?.querySelector('.readout.is-compact-grid')?.contains(target));
+  }
+  function leaveChart(e: MouseEvent | PointerEvent) {
+    const related = e.relatedTarget;
+    if (related instanceof Node && box.current?.contains(related)) return;
+    if (isInCompactReadout(related)) return;
+    frame.cursor.value = null;
+  }
+  function leavePlot(e: MouseEvent | PointerEvent) {
+    if (isInCompactReadout(e.relatedTarget)) return;
+    if (e.relatedTarget instanceof Node && box.current?.contains(e.relatedTarget)) return;
+    frame.cursor.value = null;
+  }
+  return <div class="chart" ref={box} onMouseLeave={leaveChart} onPointerLeave={leaveChart}>
     <svg class="plot" role="img" aria-label={title} viewBox={`0 0 ${width} ${height}`} width="100%" height={height}
-      onMouseMove={move} onMouseEnter={move} onMouseLeave={leave}
-      onPointerEnter={move} onPointerMove={move} onPointerLeave={leave}>
+      onMouseMove={move} onMouseEnter={move} onMouseLeave={leavePlot}
+      onPointerEnter={move} onPointerMove={move} onPointerLeave={leavePlot}>
       {ticks.map(v => <g>
         <line x1={left} x2={right} y1={y(v)} y2={y(v)} stroke={v ? 'var(--grid)' : 'var(--axis)'} />
         <text class="tick" x={left - 7} y={y(v) + 4} text-anchor="end">{+v.toPrecision(4)}</text>
@@ -314,7 +393,7 @@ function Plot(props: ChartProps) {
       </g>}
       <Cursor {...props} x={x} y={y} />
     </svg>
-    <Readout {...props} x={x} width={width} />
+    <Readout {...props} x={x} width={width} containerRef={box} />
   </div>;
 }
 

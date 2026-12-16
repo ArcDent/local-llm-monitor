@@ -76,8 +76,8 @@
   margin: 0;
 }
 
-/* Hide DashboardPage's own theme selector inside the global shell to avoid duplication. */
-.app-shell .dashboard > .top .theme {
+/* Hide DashboardPage's own top-level theme selector inside the global shell to avoid duplication. */
+.app-shell .dashboard > .top > .theme {
   display: none;
 }
 
@@ -565,6 +565,145 @@
 .advanced-panel {
   padding-top: 12px;
   border-top: 1px solid var(--grid);
+}
+
+/* --- Interactive badge & topbar identity triggers --- */
+.badge-trigger {
+  border: 0;
+  cursor: pointer;
+}
+
+.badge-trigger:hover,
+.badge-trigger:focus-visible,
+.badge-trigger[aria-expanded="true"] {
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+}
+
+.identity-panel {
+  width: min(300px, calc(100vw - 24px));
+}
+
+.identity-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 0;
+  align-items: center;
+}
+
+.identity-meta dt {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.identity-meta dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* --- Copyable CLI command rows inside HelpTip dialogs --- */
+.help-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--page);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.help-cmd-row code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* --- Settings GPU cards grid & hover panel --- */
+.gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+}
+
+.gpu-card {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.gpu-card:hover,
+.gpu-card:focus-visible,
+.gpu-card.is-open {
+  box-shadow: 0 0 0 1px var(--ink-2);
+}
+
+.gpu-card.is-unmonitored {
+  opacity: 0.72;
+}
+
+.gpu-card-metrics {
+  width: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.gpu-note-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gpu-hover-surface {
+  width: min(520px, calc(100vw - 24px));
+}
+
+.gpu-panel-controls {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--page);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.gpu-managed-row {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--page);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+/* --- Framework parameter quick-peek hover panel --- */
+.param-peek-surface {
+  width: min(440px, calc(100vw - 24px));
+}
+
+.param-peek-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.param-peek-list li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  align-items: baseline;
+}
+
+/* --- Dual-value parameter inputs & unsupported existing arg hint --- */
+.arg-pair-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.arg-unsupported-hint {
+  color: var(--critical);
+  font-size: 12px;
 }
 
 @media (max-width: 720px) {

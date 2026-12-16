@@ -1,0 +1,13 @@
+[
+  {"canonical": "--model", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "模型权重路径或仓库名称"},
+  {"canonical": "--host", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "监听地址"},
+  {"canonical": "--port", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": true, "description": "监听端口"},
+  {"canonical": "--api-key", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": true, "description": "访问推理接口所需的密钥"},
+  {"canonical": "--tensor-parallel-size", "aliases": ["-tp", "--tp"], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "共同计算一份模型权重的显卡数量"},
+  {"canonical": "--data-parallel-size", "aliases": ["-dp", "--dp"], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "并行处理不同请求的模型副本数"},
+  {"canonical": "--gpu-memory-utilization", "aliases": [], "negated": [], "value_type": "float", "common": true, "protected": false, "description": "每张显卡可用于推理的显存比例"},
+  {"canonical": "--max-model-len", "aliases": [], "negated": [], "value_type": "int", "common": true, "protected": false, "description": "输入和生成内容合计的最大 token 数"},
+  {"canonical": "--kv-cache-dtype", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "KV 缓存的数据类型，影响显存占用和精度"},
+  {"canonical": "--quantization", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "模型权重的量化方式"},
+  {"canonical": "--dtype", "aliases": [], "negated": [], "value_type": "string", "common": true, "protected": false, "description": "模型计算使用的数据类型"}
+]

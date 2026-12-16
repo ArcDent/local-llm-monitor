@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/takeover"
@@ -43,7 +44,8 @@ func (a *Server) routes() *http.ServeMux {
 		"GET /api/takeover/services", "GET /api/takeover/jobs", "GET /api/takeover/jobs/{id}", "POST /api/takeover/proposals", "POST /api/takeover/switch", "POST /api/takeover/restore/{id}", "GET /api/telemetry/range", "GET /api/telemetry/breakdown", "GET /api/settings/remote")
 	register("PUT /api/instances/autostart-order", "DELETE /api/instances/{id}", "POST /api/frameworks", "POST /api/frameworks/{id}/refresh", "DELETE /api/frameworks/{id}", "POST /api/settings/remote", "POST /api/settings/tokens/local/reset", "POST /api/settings/tokens/remote/reset")
 	register("GET /api/settings/dashboard-charts", "PUT /api/settings/dashboard-charts",
-		"GET /api/frameworks/dir", "PUT /api/frameworks/dir", "GET /api/frameworks/discover", "GET /api/frameworks/releases",
+		"GET /api/settings/gpus", "PUT /api/settings/gpus",
+		"GET /api/frameworks/providers", "GET /api/frameworks/dir", "PUT /api/frameworks/dir", "GET /api/frameworks/discover", "GET /api/frameworks/releases",
 		"GET /api/frameworks/downloads", "POST /api/frameworks/downloads", "DELETE /api/frameworks/downloads/{id}")
 	return mux
 }
@@ -61,7 +63,11 @@ func apiError(w http.ResponseWriter, err error) {
 	case errors.Is(err, instance.ErrFrameworkChanged):
 		fail(w, 409, "framework_changed", instance.ErrFrameworkChanged.Error())
 	case errors.As(err, &conflict):
-		write(w, 409, object{"code": "conflict", "error": "已有操作正在进行", "owner": conflict.Owner})
+		msg := "已有操作正在进行"
+		if conflict.Key == "" && conflict.Owner != "" {
+			msg = conflict.Owner
+		}
+		write(w, 409, object{"code": "conflict", "error": msg, "owner": conflict.Owner})
 	case errors.Is(err, sql.ErrNoRows):
 		fail(w, 404, "not_found", "记录不存在")
 	case errors.Is(err, errBody):
@@ -77,6 +83,15 @@ func safeDiff(diff string) string {
 	return auth.ScrubText(diff)
 }
 
+func (a *Server) hostWithLive(ctx context.Context, base hostprobe.HostSnapshot) (telemetry.HostWithLiveGPU, error) {
+	prefs, err := telemetry.LoadGPUPreferences(ctx, a.Store)
+	if err != nil {
+		return telemetry.HostWithLiveGPU{}, err
+	}
+	live, stale := a.LiveGPU.Latest(time.Now())
+	return telemetry.MergeHostLiveSnapshot(base, live, stale, prefs), nil
+}
+
 func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 	ctx, id := r.Context(), r.PathValue("id")
 	svc := a.Instances
@@ -90,9 +105,28 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		key, until, err := a.Auth.IssueSSETicket(s)
 		return object{"ticket": key, "expires_at": until}, err
 	case "GET /api/host":
-		return a.Host.Snapshot(), nil
+		return a.hostWithLive(ctx, a.Host.Snapshot())
 	case "POST /api/host/reprobe":
-		return a.Host.ProbeAll(ctx)
+		base, err := a.Host.ProbeAll(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return a.hostWithLive(ctx, base)
+	case "GET /api/settings/gpus":
+		return telemetry.LoadGPUPreferences(ctx, a.Store)
+	case "PUT /api/settings/gpus":
+		var in struct {
+			StableID      string  `json:"stable_id"`
+			Note          *string `json:"note"`
+			Monitored     *bool   `json:"monitored"`
+			ProcessFilter *string `json:"process_filter"`
+		}
+		if decode(r, &in) != nil || strings.TrimSpace(in.StableID) == "" || (in.Note == nil && in.Monitored == nil && in.ProcessFilter == nil) {
+			return nil, errBody
+		}
+		return telemetry.PatchGPUPreference(ctx, a.Store, in.StableID, telemetry.GPUPreferencePatch{
+			Note: in.Note, Monitored: in.Monitored, ProcessFilter: in.ProcessFilter,
+		})
 	case "GET /api/settings/dashboard-charts":
 		hidden := []string{}
 		data, err := a.Store.GetSetting(ctx, "dashboard_charts")
@@ -127,6 +161,8 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		data, _ := json.Marshal(hidden)
 		return object{"hidden": hidden}, a.Store.SetSetting(ctx, "dashboard_charts", string(data))
+	case "GET /api/frameworks/providers":
+		return object{"providers": framework.DetectProviders(ctx)}, nil
 	case "GET /api/frameworks/dir":
 		return a.FrameworksDir.Get(ctx)
 	case "PUT /api/frameworks/dir":
@@ -138,20 +174,24 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		return a.FrameworksDir.Set(ctx, *in.Dir)
 	case "GET /api/frameworks/discover":
-		return a.Discoverer.Scan(ctx)
+		return a.Discoverer.ScanFor(ctx, r.URL.Query().Get("framework"))
 	case "GET /api/frameworks/releases":
-		return a.Downloader.Releases(ctx, r.URL.Query().Get("refresh") == "1")
+		return a.Downloader.ReleasesFor(ctx, r.URL.Query().Get("framework"), r.URL.Query().Get("refresh") == "1")
 	case "GET /api/frameworks/downloads":
-		return object{"jobs": a.Downloader.Jobs()}, nil
-	case "POST /api/frameworks/downloads":
-		var in struct {
-			Tag     string `json:"tag"`
-			AssetID int64  `json:"asset_id"`
+		jobs := a.Downloader.Jobs()
+		if filter := r.URL.Query().Get("framework"); filter != "" {
+			if _, ok := framework.LookupAdapter(filter); !ok {
+				return nil, errBody
+			}
+			jobs = slices.DeleteFunc(jobs, func(j framework.DownloadJob) bool { return j.Framework != filter })
 		}
-		if decode(r, &in) != nil || in.Tag == "" || in.AssetID <= 0 {
+		return object{"jobs": jobs}, nil
+	case "POST /api/frameworks/downloads":
+		var in framework.DownloadRequest
+		if decode(r, &in) != nil {
 			return nil, errBody
 		}
-		return a.Downloader.Start(ctx, in.Tag, in.AssetID)
+		return a.Downloader.StartFor(ctx, in)
 	case "DELETE /api/frameworks/downloads/{id}":
 		return a.Downloader.Cancel(ctx, id)
 	case "GET /api/frameworks":
@@ -161,14 +201,11 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		return object{"frameworks": v}, err
 	case "POST /api/frameworks":
-		var in struct {
-			Binary string   `json:"binary_path"`
-			Libs   []string `json:"lib_paths"`
-		}
-		if decode(r, &in) != nil || in.Binary == "" {
+		var in framework.RegisterRequest
+		if decode(r, &in) != nil || in.BinaryPath == "" && in.InstallRoot == "" {
 			return nil, errBody
 		}
-		v, err := a.Registry.Register(ctx, in.Binary, in.Libs)
+		v, err := a.Registry.RegisterVersion(ctx, in)
 		v.ProbeError = safeReason(v.ProbeError)
 		return v, err
 	case "POST /api/frameworks/{id}/refresh":
@@ -322,7 +359,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		if params.Has("max_points") {
 			n, _ = strconv.Atoi(params.Get("max_points"))
 		}
-		q := telemetry.QueryService{Store: a.Store}
+		q := telemetry.QueryService{Store: a.Store, LiveGPU: a.LiveGPU}
 		return q.QueryRange(ctx, telemetry.RangeQuery{Range: params.Get("range"), MaxPoints: n})
 	case "GET /api/telemetry/breakdown":
 		return a.breakdown(ctx)
@@ -439,19 +476,22 @@ func (a *Server) preview(ctx context.Context, id string) (object, error) {
 		return nil, err
 	}
 	c.Args = slices.DeleteFunc(c.Args, func(x instance.ArgEntry) bool { return sensitive(x.Flag) })
-	args := a.Instances.CommandArgs(c, v)
+	args, err := a.Instances.CommandArgs(c, v)
+	if err != nil {
+		return nil, err
+	}
 	cmd, err := unitgen.FormatExecStart(v.BinaryPath, args)
 	return object{"command": cmd}, err
 }
 
 func (a *Server) breakdown(ctx context.Context) (any, error) {
-	q := telemetry.QueryService{Store: a.Store}
+	q := telemetry.QueryService{Store: a.Store, LiveGPU: a.LiveGPU}
 	// 同一次采集共享时间戳，不能把已停止实例的旧读数算入本轮。
-	rows, err := a.Store.DB().QueryContext(ctx, `SELECT object_id,metric,value,coalesce(i.model_path,''),coalesce(i.working_dir,''),
+	rows, err := a.Store.DB().QueryContext(ctx, `SELECT ts,object_id,metric,value,coalesce(i.model_path,''),coalesce(i.working_dir,''),
  coalesce(i.companion_paths_json,'[]'),coalesce(i.args_json,'[]')
  FROM series CROSS JOIN samples_2s ON series_id=series.id
  LEFT JOIN instances i ON object_type='instance' AND i.id=object_id
- WHERE i.deleted_at IS NULL AND value IS NOT NULL AND metric IN ('memory_bytes','vram_bytes','vram_free_bytes','other_vram_bytes') AND missing=0 AND ts>=?
+ WHERE i.deleted_at IS NULL AND value IS NOT NULL AND metric IN ('memory_bytes','vram_bytes') AND missing=0 AND ts>=?
  AND ts=(SELECT max((SELECT max(ts) FROM samples_2s WHERE series_id=s.id)) FROM series s
  WHERE s.metric IN ('memory_bytes','vram_bytes','vram_free_bytes','other_vram_bytes'))
  ORDER BY object_id`, time.Now().Add(-6*time.Second).UnixMilli())
@@ -459,26 +499,15 @@ func (a *Server) breakdown(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var free, other *uint64
+	var sampleTS int64
 	var data []telemetry.InstanceResourceSummary
 	var configs []instance.InstanceConfig
 	for rows.Next() {
 		var id, metric, paths, args string
 		var cfg instance.InstanceConfig
 		var n float64
-		if err := rows.Scan(&id, &metric, &n, &cfg.ModelPath, &cfg.WorkingDir, &paths, &args); err != nil {
+		if err := rows.Scan(&sampleTS, &id, &metric, &n, &cfg.ModelPath, &cfg.WorkingDir, &paths, &args); err != nil {
 			return nil, err
-		}
-		switch metric {
-		case "other_vram_bytes":
-			other = new(uint64(n))
-			continue
-		case "vram_free_bytes":
-			if free == nil {
-				free = new(uint64)
-			}
-			*free += uint64(n)
-			continue
 		}
 		if len(data) == 0 || data[len(data)-1].InstanceID != id {
 			if err := json.Unmarshal([]byte(paths), &cfg.CompanionPaths); err != nil {
@@ -508,11 +537,11 @@ func (a *Server) breakdown(ctx context.Context) (any, error) {
 		snap.Memory = mem
 	}
 	result, err := q.ComputeResourceBreakdown(ctx, snap, data)
-	if free != nil {
-		result.FreeVRAMBytes = free
-	}
-	if other != nil {
-		result.OtherVRAMBytes = other
+	// 监控范围刚变更时，上一轮实例显存合计无法按卡拆分。
+	if sampleTS < result.GPUScope.ScopeChangedAt {
+		for i := range result.Instances {
+			result.Instances[i].VRAM = telemetry.ResourceUsage{}
+		}
 	}
 	return result, err
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,7 @@ type GPUProcess struct {
 
 type GPUInfo struct {
 	Index                                        int
+	StableID, StableIDSource, PCIBusID           string
 	Vendor, Name, DriverVersion, ComputeCap      string
 	TotalVRAMBytes, UsedVRAMBytes, FreeVRAMBytes uint64
 	UtilizationPct, PowerWatts, TempC            *float64
@@ -37,6 +39,8 @@ type GPUInfo struct {
 }
 
 type nvidiaCard struct {
+	PCIBusID   string `xml:"id,attr"`
+	UUID       string `xml:"uuid"`
 	Name       string `xml:"product_name"`
 	ComputeCap string `xml:"compute_capability"`
 	Memory     struct {
@@ -84,8 +88,10 @@ func ProbeGPUs(ctx context.Context, runner CommandRunner, sysPCIDir string) (gpu
 			device, _ := os.ReadFile(filepath.Join(dir, "device"))
 			label = fmt.Sprintf("AMD 显卡 (PCI %s %s)", entry.Name(), strings.TrimSpace(string(device)))
 		}
+		bus := strings.ToLower(entry.Name())
 		gpus = append(gpus, GPUInfo{
 			Index: len(gpus), Vendor: "AMD", Name: label,
+			PCIBusID: bus, StableID: "amd:" + bus, StableIDSource: "pci_slot",
 			UnsupportedReason: "AMD 显卡的数据采集将在后续版本支持，显存和 GPU 相关数据不可用",
 		})
 	}
@@ -105,14 +111,29 @@ func probeNVIDIA(ctx context.Context, runner CommandRunner) (gpus []GPUInfo, has
 		return nil, false, "", fmt.Errorf("无法解析 nvidia-smi 输出: %w", err)
 	}
 	for index, card := range document.GPUs {
+		total, totalOK := parseMiBBytes(card.Memory.Total)
+		used, usedOK := parseMiBBytes(card.Memory.Used)
+		free, freeOK := parseMiBBytes(card.Memory.Free)
 		gpu := GPUInfo{
 			Index: index, Vendor: "NVIDIA", Name: card.Name, DriverVersion: document.Driver, ComputeCap: card.ComputeCap,
-			TotalVRAMBytes: mibBytes(card.Memory.Total), UsedVRAMBytes: mibBytes(card.Memory.Used), FreeVRAMBytes: mibBytes(card.Memory.Free),
+			PCIBusID:       strings.ToLower(strings.TrimSpace(card.PCIBusID)),
+			TotalVRAMBytes: total, UsedVRAMBytes: used, FreeVRAMBytes: free,
 			UtilizationPct: optionalNumber(card.Utilization), PowerWatts: firstOptionalNumber(card.Power.Draw, card.Power.Instant, card.Power.Average), TempC: optionalNumber(card.Temperature),
-			TelemetrySupported: true,
+			TelemetrySupported: totalOK && total > 0 && usedOK && freeOK,
+		}
+		if !gpu.TelemetrySupported {
+			gpu.UnsupportedReason = "无法解析显卡显存读数"
+		}
+		if uuid := strings.TrimSpace(card.UUID); uuid != "" && uuid != "N/A" {
+			gpu.StableID, gpu.StableIDSource = uuid, "uuid"
+		} else if gpu.PCIBusID != "" {
+			gpu.StableID, gpu.StableIDSource = "nvidia:"+gpu.PCIBusID, "pci_slot"
+		} else {
+			gpu.StableID, gpu.StableIDSource = "nvidia:index:"+strconv.Itoa(index), "index"
 		}
 		for _, proc := range card.Processes {
-			gpu.Processes = append(gpu.Processes, GPUProcess{PID: proc.PID, Name: proc.Name, Type: proc.Type, UsedVRAMBytes: mibBytes(proc.Memory)})
+			memory, _ := parseMiBBytes(proc.Memory)
+			gpu.Processes = append(gpu.Processes, GPUProcess{PID: proc.PID, Name: proc.Name, Type: proc.Type, UsedVRAMBytes: memory})
 		}
 		gpus = append(gpus, gpu)
 	}
@@ -122,10 +143,13 @@ func probeNVIDIA(ctx context.Context, runner CommandRunner) (gpus []GPUInfo, has
 	return gpus, len(gpus) > 0, note, nil
 }
 
-func mibBytes(text string) uint64 {
-	var value uint64
-	fmt.Sscan(text, &value)
-	return value * 1024 * 1024
+func parseMiBBytes(text string) (uint64, bool) {
+	value := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "MiB"))
+	mib, err := strconv.ParseUint(value, 10, 64-20)
+	if err != nil {
+		return 0, false
+	}
+	return mib << 20, true
 }
 
 func optionalNumber(text string) *float64 {

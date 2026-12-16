@@ -145,6 +145,37 @@ func TestScanIgnoresDeletedUnits(t *testing.T) {
 	}
 }
 
+func TestScanDuplicateLibraryPath(t *testing.T) {
+	d := direct(t)
+	ctx, root := t.Context(), d.ProcRoot
+	check(t, os.Mkdir(root+"/lib", 0700))
+	real, err := filepath.EvalSymlinks(root)
+	check(t, err)
+	check(t, os.Symlink(real, root+"/current"))
+	_, err = d.Registry.Register(ctx, root+"/llama-server", []string{real + "/lib", real})
+	check(t, err)
+	for _, tc := range []struct {
+		raw  string
+		want []string
+	}{
+		{root + "/lib:" + root, []string{root + "/lib", root}},
+		{root + "/current/lib:" + root, []string{root + "/current/lib", root}},
+		{"$ORIGIN/lib:${ORIGIN}", []string{real + "/lib", real}},
+	} {
+		write(t, root+"/10/environ", "LD_LIBRARY_PATH="+tc.raw+"\x00LD_LIBRARY_PATH=/ignored\x00")
+		services, err := NewDiscoverer(d.DiscoverDeps).Scan(ctx)
+		check(t, err)
+		if len(services) != 1 || !slices.Equal(services[0].LibPaths, tc.want) {
+			t.Errorf("未按首项还原运行库路径: %+v", services)
+		}
+		p, err := NewSwitcher(d).CreateProposal(ctx, oldUnit)
+		check(t, err)
+		if v := p.Preview; len(v.Blockers) != 0 || !slices.Equal(v.LibPaths, tc.want) || !strings.Contains(strings.Join(v.IgnoredDirectives, " "), "LD_LIBRARY_PATH") {
+			t.Error(v.Blockers, v.IgnoredDirectives)
+		}
+	}
+}
+
 func TestPreviewUsesDiscoveredLibraryPaths(t *testing.T) {
 	for _, suffix := range []string{"/", ":"} {
 		t.Run(suffix, func(t *testing.T) {

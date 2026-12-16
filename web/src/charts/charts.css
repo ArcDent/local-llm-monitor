@@ -19,7 +19,12 @@
 .readout { position: absolute; top: 4px; z-index: 2; pointer-events: none; background: var(--surface); border-radius: 10px; box-shadow: 0 0 0 1px var(--ring), 0 8px 24px #0002; padding: 8px 10px; min-width: 150px; max-width: 95%; font-size: 12px; font-variant-numeric: tabular-nums; }
 .readout time { color: var(--ink-2); }
 .readout div { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-.readout b { margin-left: auto; }
+.readout div > span { min-width: 0; }
+.readout b { margin-left: auto; flex: none; }
+.readout.is-compact-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 14px; min-width: min(300px, calc(100vw - 32px)); max-height: min(260px, calc(100vh - 24px)); overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; }
+.readout.is-compact-grid time { grid-column: 1 / -1; margin-bottom: 2px; }
+.readout.is-compact-grid div { min-width: 0; gap: 6px; font-size: 11px; line-height: 1.35; }
+.readout.is-compact-grid div > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spark .ln { stroke-width: 1.6; }
 .segbar { display: block; margin-top: 10px; background: var(--grid); border-radius: 4px; }
 .segbar rect { stroke: var(--surface); stroke-width: 1; }

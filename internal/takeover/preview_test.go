@@ -3,7 +3,9 @@ package takeover
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +18,7 @@ import (
 func fakeBinary(t *testing.T, root string) {
 	help, err := testutil.LoadFixture("llama-b12977-help.txt")
 	check(t, err)
-	write(t, root+"/llama-server", "#!/bin/sh\ncat <<'END'\n"+string(help)+"\n--image-min-tokens N\n--custom\nEND\n")
+	write(t, root+"/llama-server", "#!/bin/sh\ncat <<'END'\n"+string(help)+"\n--image-min-tokens N\n--control-vector-layer-range START END    layers\n--custom\nEND\n")
 	check(t, os.Chmod(root+"/llama-server", 0700))
 }
 
@@ -47,6 +49,8 @@ func TestPreview(t *testing.T) {
 	d.Transport = serve(fakellama.NewServer(fakellama.Config{Model: "chatbot", Args: actual}))
 	m := d.Manager.(*manager)
 	u := m.units["old.service"]
+	listener(t, d, u.ControlGroup, 20)
+	write(t, root+"/net/tcp", strings.Replace(row("0100007F", 123), ":2008", ":2328", 1))
 	u.DropInPaths = []string{root + "/a", root + "/b"}
 	m.units[u.Name] = u
 	write(t, u.FragmentPath, "[Unit]\nDescription=Chatbot LLM Service\nDocumentation=https://example.org\nDocumentation=man:llama-server(1)\nStartLimitIntervalSec=1min\nStartLimitBurst=3\n[Service]\nWorkingDirectory=%h\nExecStart=%h/llama-server\nRestart=on-failure\nRestartSec=1\n")
@@ -222,7 +226,7 @@ func TestModelsINIBooleanFlags(t *testing.T) {
 		{"nkvo=false", "--kv-offload"}, {"no-ui=true", "--no-ui"},
 	} {
 		ini, err := ParseModelsINI([]byte("[demo]\n" + tc.line))
-		if err != nil || !slices.Equal(ini.Models["demo"], args{{Flag: tc.want}}) {
+		if err != nil || !reflect.DeepEqual(ini.Models["demo"], args{{Flag: tc.want}}) {
 			t.Errorf("%s 解析为 %v，期望 %s，错误 %v", tc.line, ini.Models["demo"], tc.want, err)
 		}
 	}
@@ -230,6 +234,47 @@ func TestModelsINIBooleanFlags(t *testing.T) {
 	ver.Capabilities = map[string]framework.ParamDef{"--ui": {}, "--no-ui": {}}
 	if supportedFlag(ver, "--webui") != "--ui" || supportedFlag(ver, "--no-webui") != "--no-ui" {
 		t.Fatal("未按框架版本选择相同含义的布尔开关")
+	}
+}
+
+func TestPreviewPresetLogColors(t *testing.T) {
+	for _, tc := range []struct {
+		value, help, blocker string
+		actual               []string
+	}{
+		{"true", "", "", []string{"--log-colors"}},
+		{"false", "", "", nil},
+		{"auto", "", "目标框架版本的 --log-colors 为无值开关，无法无损还原预设值 auto", nil},
+		{"auto", " [on|off|auto]", "", []string{"--log-colors", "auto"}},
+		{"invalid", " [on|off|auto]", "--log-colors", nil},
+	} {
+		t.Run(tc.value+tc.help, func(t *testing.T) {
+			d := direct(t, "--models-preset", "preset")
+			root, ctx := d.ProcRoot, t.Context()
+			write(t, root+"/llama-server", "#!/bin/sh\ncat <<'EOF'\nversion: 6000\n--model FILE\n--host HOST\n--port PORT\n--alias NAME\n--api-key-file FILE\n--log-colors"+tc.help+"    log colors\nEOF\n")
+			write(t, root+"/override", "Restart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\n")
+			write(t, root+"/preset", "[*]\nlog-colors=true\n[demo]\nmodel=m\nlog-colors="+tc.value+"\n")
+			d.Transport = serve(fakellama.NewServer(fakellama.Config{Model: "demo", Args: append([]string{"-m", "m"}, tc.actual...)}))
+			if tc.value == "false" || tc.help != "" {
+				_, err := d.Registry.Register(ctx, root+"/llama-server", []string{root})
+				check(t, err)
+			}
+			s := NewSwitcher(d)
+			p, err := s.CreateProposal(ctx, oldUnit)
+			check(t, err)
+			v := p.Preview
+			if tc.blocker != "" {
+				if !strings.Contains(strings.Join(v.Blockers, " "), tc.blocker) {
+					t.Fatal(v.Blockers)
+				}
+				return
+			}
+			if !v.Equivalent || slices.Contains(flagNames(v.Config.Args), "--log-colors") != (len(tc.actual) > 0) {
+				t.Fatal(v.Config.Args, v.ModelArgDiffs, v.Blockers)
+			}
+			_, err = s.VerifyAndCommitProposal(ctx, ConfirmRequest{ProposalID: p.ID})
+			check(t, err)
+		})
 	}
 }
 
@@ -278,7 +323,7 @@ END
 	v, err := s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID})
 	check(t, err)
 	want := args{{Flag: "--model-draft", Value: "draft"}, {Flag: "--threads-draft", Value: "4"}, {Flag: "--draft-p-min", Value: "0.1"}, {Flag: "--alias", Value: "demo"}}
-	if !slices.Equal(v.Config.Args, want) || v.Config.ModelPath != d.ProcRoot+"/m" {
+	if !reflect.DeepEqual(v.Config.Args, want) || v.Config.ModelPath != d.ProcRoot+"/m" {
 		t.Fatal(v.Config)
 	}
 }
@@ -290,16 +335,55 @@ func TestPreviewBlocksUnsupportedArguments(t *testing.T) {
 	p, err := s.CreateProposal(t.Context(), oldUnit)
 	check(t, err)
 	blocked := strings.Join(p.Preview.Blockers, " ")
-	for _, flag := range []string{"--api-prefix", "--ssl-key-file", "--ssl-cert-file", "--control-vector-layer-range"} {
+	for _, flag := range []string{"--api-prefix", "--ssl-key-file", "--ssl-cert-file"} {
 		if !strings.Contains(blocked, "接管暂不支持 "+flag) {
 			t.Errorf("未明确阻断 %s: %s", flag, blocked)
 		}
 	}
-	if a := p.Preview.Config.Args; value(a, "--control-vector-layer-range") != "2 15" || !slices.Contains(flagNames(a), "--metrics") {
-		t.Fatal(a)
+	const flag = "--control-vector-layer-range"
+	if a := p.Preview.Config.Args; strings.Contains(blocked, flag) || !slices.Equal(argument(a, flag).Values, []string{"2", "15"}) || !slices.Contains(flagNames(a), "--metrics") {
+		t.Fatal(a, blocked)
 	}
 	if _, err := s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID, ConfirmDiffs: true}); err == nil {
 		t.Fatal("确认差异不应放行不支持的参数")
+	}
+}
+
+func TestPreviewAndSwitchLayerRange(t *testing.T) {
+	const flag = "--control-vector-layer-range"
+	m, _ := setup(t, false)
+	root, ctx := m.d.ProcRoot, t.Context()
+	write(t, root+"/10/cmdline", "llama-server\x00--models-preset\x00preset\x00--port\x008200\x00--api-key-file\x00key\x00"+flag+"\x002\x0018\x00")
+	write(t, root+"/preset", "[demo]\nmodel=m\n")
+	write(t, root+"/override", "Restart=on-failure\nStartLimitIntervalSec=300\nStartLimitBurst=10\n")
+	s := NewSwitcher(m.d)
+	preview := func(rest ...string) Proposal {
+		models := serve(fakellama.NewServer(fakellama.Config{Model: "demo", Args: append([]string{"-m", "m", flag, "2"}, rest...)}))
+		s.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/models" {
+				return models(r)
+			}
+			return m.RoundTrip(r)
+		})
+		p, err := s.CreateProposal(ctx, oldUnit)
+		check(t, err)
+		return p
+	}
+	if v := preview("15").Preview; len(v.ModelArgDiffs) != 1 || v.ModelArgDiffs[0].Flag != flag || !strings.Contains(v.ModelArgDiffs[0].Actual, "15") {
+		t.Fatal(v.ModelArgDiffs, v.Blockers)
+	}
+	if v := preview(flag, "18").Preview; len(v.ModelArgDiffs) != 1 {
+		t.Fatal("两次各缺一个层号不等于一组完整层号", v.ModelArgDiffs)
+	}
+	p := preview("18")
+	if !p.Preview.Equivalent {
+		t.Fatal(p.Preview.ModelArgDiffs, p.Preview.Blockers)
+	}
+	j, err := s.StartSwitch(ctx, ConfirmRequest{ProposalID: p.ID, HealthTimeoutSec: 2})
+	check(t, err)
+	argv := m.units[j.TargetUnit].ExecStart[0]
+	if n := slices.Index(argv, flag); n < 0 || n+2 >= len(argv) || !slices.Equal(argv[n+1:n+3], []string{"2", "18"}) {
+		t.Fatal(argv)
 	}
 }
 
@@ -328,4 +412,39 @@ Environment=LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE="1 2"
 	}
 	_, err = s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID})
 	check(t, err)
+}
+
+func TestPreviewBlocksAmbiguousLinkLocalPort(t *testing.T) {
+	d := direct(t, "--host", "fe80::1%eth0")
+	const addr = "000080FE000000000000000001000000"
+	write(t, d.ProcRoot+"/net/tcp6", row(addr, 123)+row(addr, 124))
+	p, err := NewSwitcher(d).CreateProposal(t.Context(), oldUnit)
+	check(t, err)
+	if !strings.Contains(strings.Join(p.Preview.Blockers, " "), "多个监听套接字") {
+		t.Fatal(p.Preview.Blockers)
+	}
+}
+
+func TestPreviewPresetLayerRange(t *testing.T) {
+	const flag = "--control-vector-layer-range"
+	d := direct(t, "--models-preset", "preset")
+	d.Transport = serve(fakellama.NewServer(fakellama.Config{Model: "demo", Args: []string{"-m", "m", flag, "2", "18"}}))
+	s := NewSwitcher(d)
+	for _, text := range []string{"2\t 18", "2", "2 3 4", "two 18", "18 2"} {
+		write(t, d.ProcRoot+"/preset", "[demo]\nmodel=m\ncontrol-vector-layer-range="+text+"\n")
+		p, err := s.CreateProposal(t.Context(), oldUnit)
+		check(t, err)
+		if text != "2\t 18" {
+			if !strings.Contains(strings.Join(p.Preview.Blockers, " "), flag) {
+				t.Fatal(text, p.Preview.Blockers)
+			}
+			continue
+		}
+		v, err := s.VerifyAndCommitProposal(t.Context(), ConfirmRequest{ProposalID: p.ID})
+		check(t, err)
+		a := v.Config.Args[0]
+		if a.Flag != flag || a.Value != "" || !slices.Equal(a.Values, []string{"2", "18"}) {
+			t.Fatal(a)
+		}
+	}
 }

@@ -18,7 +18,7 @@ export interface ApiFailure {
   owner?: string;
 }
 
-export interface ArgEntry { flag: string; value: string }
+export interface ArgEntry { flag: string; value?: string; values?: string[] }
 export interface RestartPolicy {
   RestartSec: number;
   StartLimitIntervalSec: number;
@@ -123,6 +123,7 @@ export interface TelemetryEvent {
   Requests: TelemetryRequest[] | null;
   Unavailable: Record<string, string> | null;
   LatencyUnavailable?: Record<string, boolean> | null;
+  GPUScope?: GPUScope;
 }
 export interface Point { TS: number; Value: number | null; Max: number | null; Missing: boolean }
 export interface MetricSeries extends MetricKey { Points: Point[] }
@@ -135,6 +136,12 @@ export interface LatencyPoint {
   ITLP95: number | null;
   TTFTNoQueue: boolean;
 }
+export interface SpeedSummary {
+  tokens_per_sec: number;
+  finished_ts: number;
+  predicted_tokens: number;
+  eval_ms: number;
+}
 export interface RangeResponse {
   StartTS: number;
   EndTS: number;
@@ -143,6 +150,9 @@ export interface RangeResponse {
   Requests: TelemetryRequest[] | null;
   Latency: LatencyPoint[] | null;
   LatencyUnavailable?: Record<string, boolean> | null;
+  GPUScope?: GPUScope;
+  GPUScopeChangedAt?: number;
+  LastRequestSpeed?: Record<string, SpeedSummary>;
 }
 
 export interface MemoryInfo {
@@ -167,8 +177,31 @@ export interface ResourceBreakdown {
   FreeVRAMBytes: number | null;
   OtherVRAMBytes: number | null;
   Instances: InstanceUsage[] | null;
+  GPUScope?: GPUScope;
 }
-export interface GPUProcess { PID: number; Name: string; Type: string; UsedVRAMBytes: number }
+export type GPUProcessFilter = 'all' | 'compute_managed' | 'hide_graphics';
+export type GPUScopeState = 'ok' | 'all_unmonitored' | 'unavailable';
+export interface GPUScope {
+  state: GPUScopeState;
+  monitored_count: number;
+  total_count: number;
+  monitored_vram_bytes: number;
+  scope_changed_at?: number;
+}
+export interface ManagedGPUInstance {
+  id: string;
+  name: string;
+  state: string;
+}
+export interface GPUProcess {
+  PID: number;
+  Name: string;
+  Type: string;
+  UsedVRAMBytes: number;
+  instance_id?: string;
+  instance_name?: string;
+  instance_state?: string;
+}
 export interface GPUInfo {
   Index: number;
   Vendor: string;
@@ -184,6 +217,29 @@ export interface GPUInfo {
   TelemetrySupported: boolean;
   UnsupportedReason: string;
   Processes: GPUProcess[] | null;
+  StableID?: string;
+  StableIDSource?: string;
+  PCIBusID?: string;
+  note?: string;
+  monitored?: boolean;
+  process_filter?: GPUProcessFilter;
+  managed_instances?: ManagedGPUInstance[];
+}
+export interface GPUPreference {
+  note: string;
+  monitored: boolean;
+  process_filter: GPUProcessFilter;
+}
+export interface GPUPreferencesState {
+  revision: number;
+  changed_at: number;
+  items: Record<string, GPUPreference>;
+}
+export interface UpdateGPUPreferenceRequest {
+  stable_id: string;
+  note?: string;
+  monitored?: boolean;
+  process_filter?: GPUProcessFilter;
 }
 export interface CPUInfo {
   Model: string;
@@ -213,8 +269,31 @@ export interface HostSnapshot {
   HasAvailableNVIDIA: boolean;
   GPUStatusNote: string;
   System: SystemInfo;
+  live_updated_at?: number;
+  live_stale?: boolean;
+  prefs_revision?: number;
+  gpu_scope?: GPUScope;
 }
 
+export type FrameworkID = 'llama.cpp' | 'sglang' | 'ktransformers' | 'vllm';
+export type FrameworkInstallKind = 'binary' | 'venv';
+export interface FrameworkProvider {
+  id: FrameworkID;
+  name: string;
+  install_kind: FrameworkInstallKind;
+  supports_instances: boolean;
+  uv_available: boolean;
+  uv_path: string;
+  python_available: boolean;
+  python_version: string;
+  unavailable_reason: string;
+}
+export interface RegisterFrameworkRequest {
+  framework?: string;
+  binary_path?: string;
+  lib_paths?: string[];
+  install_root?: string;
+}
 export interface ParamDef {
   canonical: string;
   aliases: string[] | null;
@@ -230,8 +309,11 @@ export interface ParamDef {
   conflicts: string[] | null;
   hardware_req: string[] | null;
   description: string;
+  arity?: number;
+  ordered?: boolean;
+  deprecated?: boolean;
 }
-export interface UnknownFlag { flag: string; remote_editable: boolean; description: string }
+export interface UnknownFlag { flag: string; remote_editable: boolean; description: string; takes_value?: boolean }
 export interface FrameworkVersion {
   id: string;
   framework: string;
@@ -246,6 +328,13 @@ export interface FrameworkVersion {
   probe_error: string;
   created_at: number;
   updated_at: number;
+  install_kind?: FrameworkInstallKind;
+  install_root?: string;
+  digest_version?: number;
+  components?: Record<string, string>;
+  source?: Record<string, unknown>;
+  known_count?: number;
+  removed_env_vars?: Record<string, string>;
 }
 export interface RefreshDiff {
   changed: boolean;
@@ -272,6 +361,8 @@ export interface ReleaseAsset extends CompanionAsset {
   installable: boolean;
   unavailable_reason: string;
 }
+export type IndexPresetID = 'official' | 'tuna' | 'custom';
+export interface IndexPreset { id: string; name: string; url: string }
 export interface FrameworkRelease {
   tag: string;
   name: string;
@@ -279,15 +370,45 @@ export interface FrameworkRelease {
   published_at: string;
   html_url: string;
   assets: ReleaseAsset[];
+  installable?: boolean;
+  unavailable_reason?: string;
+  recommended?: boolean;
+  components?: Record<string, string>;
+  wheel_summary?: string;
 }
+export type DownloadFrameworkRequest =
+  | { framework?: 'llama.cpp'; tag: string; asset_id: number }
+  | {
+      framework: Exclude<FrameworkID, 'llama.cpp'>;
+      version: string;
+      index_preset: IndexPresetID;
+      custom_index_url?: string;
+      confirm_custom_index?: boolean;
+    };
+export type DownloadJobState =
+  | 'queued'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'installing'
+  | 'registering'
+  | 'done'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 export interface DownloadJob {
   id: string;
+  framework?: string;
   tag: string;
   asset_id: number;
   asset_name: string;
   companion_asset_name: string;
   target_dir: string;
-  state: 'queued' | 'downloading' | 'verifying' | 'extracting' | 'registering' | 'done' | 'failed' | 'cancelled';
+  repair_version_id?: string;
+  stage_marker?: string;
+  cleanup_pending?: boolean;
+  source_summary?: string;
+  state: DownloadJobState;
   stage_detail: string;
   downloaded_bytes: number;
   total_bytes: number;
@@ -300,6 +421,11 @@ export interface DownloadJob {
   finished_at: number | null;
 }
 export interface DiscoveredFramework {
+  framework?: string;
+  install_kind?: FrameworkInstallKind;
+  install_root?: string;
+  version?: string;
+  components?: Record<string, string>;
   binary_path: string;
   real_path: string;
   sources: ('framework_dir' | 'path' | 'common_dir' | 'running')[];
