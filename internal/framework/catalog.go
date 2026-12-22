@@ -56,6 +56,30 @@ type ParamCatalog struct {
 	byFlag map[string]*ParamDef
 }
 
+// CatalogFor 返回共享的只读参数目录。探测帮助时要添加版本别名，仍单独加载。
+func (r *Registry) CatalogFor(framework string) (*ParamCatalog, error) {
+	if framework == "" {
+		framework = FrameworkLlamaCpp
+	}
+	if framework == FrameworkLlamaCpp && r.catalog != nil {
+		return r.catalog, nil
+	}
+	r.catalogMu.Lock()
+	defer r.catalogMu.Unlock()
+	if c := r.catalogs[framework]; c != nil {
+		return c, nil
+	}
+	c, err := LoadParamCatalog(framework)
+	if err != nil {
+		return nil, err
+	}
+	if r.catalogs == nil {
+		r.catalogs = make(map[string]*ParamCatalog)
+	}
+	r.catalogs[framework] = c
+	return c, nil
+}
+
 func LoadParamCatalog(framework string) (*ParamCatalog, error) {
 	data, ok := catalogs[framework]
 	if !ok {

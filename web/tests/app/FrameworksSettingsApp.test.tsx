@@ -1,11 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { FrameworkProvider, FrameworkVersion, HostSnapshot, RefreshDiff, RemoteStatus } from '../../src/api/types';
 import { login, logout, session } from '../../src/auth/session';
 import { hiddenCharts, saveChartPreferences } from '../../src/charts/preferences';
 import { App } from '../../src/App';
 import { FrameworksPage } from '../../src/pages/frameworks/FrameworksPage';
-import { SettingsPage } from '../../src/pages/settings/SettingsPage';
+import { applyGpuPrefsToHost, SettingsPage } from '../../src/pages/settings/SettingsPage';
 
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
@@ -190,7 +190,7 @@ const defaultProviders: FrameworkProvider[] = [
     id: 'sglang',
     name: 'SGLang',
     install_kind: 'venv',
-    supports_instances: false,
+    supports_instances: true,
     uv_available: true,
     uv_path: '/usr/bin/uv',
     python_available: true,
@@ -201,7 +201,7 @@ const defaultProviders: FrameworkProvider[] = [
     id: 'ktransformers',
     name: 'KTransformers',
     install_kind: 'venv',
-    supports_instances: false,
+    supports_instances: true,
     uv_available: true,
     uv_path: '/usr/bin/uv',
     python_available: true,
@@ -212,7 +212,7 @@ const defaultProviders: FrameworkProvider[] = [
     id: 'vllm',
     name: 'vLLM',
     install_kind: 'venv',
-    supports_instances: false,
+    supports_instances: true,
     uv_available: true,
     uv_path: '/usr/bin/uv',
     python_available: true,
@@ -273,6 +273,32 @@ afterEach(async () => {
   history.replaceState(null, '', '/');
 });
 
+afterAll(() => new Promise(resolve => setTimeout(resolve, 120)));
+
+const versionRow = (name: string) => screen.findByRole('group', { name });
+/** 从某个版本的更多菜单里选一项。 */
+async function pick(name: string, item: RegExp) {
+  const button = within(await versionRow(name)).getByRole('button', { name: `${name} 的更多操作` });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(button);
+  fireEvent.click(screen.getByRole('menuitem', { name: item }));
+}
+/** 打开「获取新版本」面板并换到某个标签。 */
+function acquire(tab?: string) {
+  const open = screen.queryByRole('button', { name: '获取新版本' });
+  if (open) fireEvent.click(open);
+  if (tab) fireEvent.click(screen.getByRole('tab', { name: tab }));
+  return within(screen.getByRole('region', { name: '获取新版本' }));
+}
+
+const openSection = (name: string) => fireEvent.click(within(screen.getByRole('navigation', { name: '设置分区' })).getByRole('link', { name }));
+/** 展开一张显卡的详情，返回这一行。 */
+async function openGpu(label: string) {
+  const row = await screen.findByRole('group', { name: label });
+  fireEvent.click(within(row).getByRole('button', { name: /^展开/ }));
+  return row;
+}
+
 it('manages framework registration errors, unknown flags, refresh diff with affected instances, and in-use delete rejection', async () => {
   await login('local-token');
   let registerAttempt = 0;
@@ -306,26 +332,25 @@ it('manages framework registration errors, unknown flags, refresh diff with affe
   });
 
   render(<FrameworksPage />);
-  await screen.findByText('llama.cpp b12977');
-
-  fireEvent.click(screen.getByRole('button', { name: '查看参数' }));
+  await pick('llama.cpp b12977', /查看参数目录/);
   expect(screen.getByText('上下文长度')).toBeTruthy();
   expect(screen.queryByText('--experimental-foo')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '展开未知参数（1）' }));
   expect(screen.getByText('--experimental-foo')).toBeTruthy();
   expect(screen.getByText('未知参数')).toBeTruthy();
-  expect(screen.getByText('Experimental option from help')).toBeTruthy();
+  expect(screen.getByText(/Experimental option from help/)).toBeTruthy();
 
   // First register fails due to missing shared library -> shows stderr + lib path hint.
-  fireEvent.input(screen.getByLabelText('程序路径（llama-server）'), { target: { value: '/opt/llama-b13000/llama-server' } });
-  fireEvent.click(screen.getByRole('button', { name: '登记框架版本' }));
+  const panel = acquire('手工登记');
+  fireEvent.input(panel.getByLabelText('程序路径'), { target: { value: '/opt/llama-b13000/llama-server' } });
+  fireEvent.click(panel.getByRole('button', { name: '登记' }));
   await screen.findByText(/libcuda\.so\.1/);
-  expect(screen.getByText(/补充对应目录后重试/)).toBeTruthy();
+  expect(screen.getByText(/附加动态库目录」再试/)).toBeTruthy();
 
   // Retry with lib_paths succeeds.
-  fireEvent.input(screen.getByLabelText(/运行库目录路径/), { target: { value: '/usr/local/cuda/lib64, /opt/lib' } });
-  fireEvent.click(screen.getByRole('button', { name: '登记框架版本' }));
-  await screen.findByText('框架版本已登记：llama.cpp b13000');
+  fireEvent.input(panel.getByLabelText(/附加动态库目录/), { target: { value: '/usr/local/cuda/lib64, /opt/lib' } });
+  fireEvent.click(panel.getByRole('button', { name: '登记' }));
+  await screen.findByText('已登记 llama.cpp b13000。');
   const regCalls = requests.filter(r => r.method === 'POST' && r.path === '/api/frameworks');
   expect(regCalls[1].body).toEqual({
     binary_path: '/opt/llama-b13000/llama-server',
@@ -333,15 +358,20 @@ it('manages framework registration errors, unknown flags, refresh diff with affe
   });
 
   // Refresh probe displays added/removed flags and affected instances warning.
-  fireEvent.click(await screen.findByRole('button', { name: '刷新探测' }));
+  await waitFor(() => expect(requests.filter(r => r.method === 'GET' && r.path === '/api/frameworks').length).toBeGreaterThan(1));
+  await pick('llama.cpp b12977', /刷新探测/);
   await screen.findByText('--new-fit');
   expect(screen.getByText('--old-cache')).toBeTruthy();
   expect(fetchMock.mock.calls.some(([path]) => path === '/api/frameworks/fw-1/refresh?force=1')).toBe(true);
   expect(screen.getByText('chatbot')).toBeTruthy();
-  expect(screen.getByText(/以下生产实例的配置与新框架版本不兼容，下次启动前需要先更新配置[\s\S]*正在运行的进程不受影响/)).toBeTruthy();
+  expect(screen.getByText(/下次启动前要先改，正在运行的不受影响/)).toBeTruthy();
 
-  // Delete in-use framework displays backend rejection listing instances.
-  fireEvent.click(await screen.findByRole('button', { name: '删除登记' }));
+  // Deleting asks once more; an in-use framework displays the backend rejection listing instances.
+  await pick('llama.cpp b12977', /删除登记/);
+  expect(screen.getByText('只移除登记，本机文件保留')).toBeTruthy();
+  expect(document.activeElement?.textContent).toBe('取消');
+  expect(requests.some(r => r.method === 'DELETE')).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '确认删除登记' }));
   await screen.findByText('框架版本仍被实例使用，不能删除：chatbot');
 });
 
@@ -349,11 +379,11 @@ it('reloads a failed probe and clears its previous diff without losing the error
   await login('local-token');
   handlers['POST /api/frameworks/fw-1/refresh'] = () => ({ version: sampleFramework, changed: true, added_flags: ['--added'] });
   render(<FrameworksPage />);
-  fireEvent.click(await screen.findByRole('button', { name: '刷新探测' }));
+  await pick('llama.cpp b12977', /刷新探测/);
   await screen.findByText('--added');
   handlers['POST /api/frameworks/fw-1/refresh'] = () => ({ status: 400, body: { code: 'probe_failed', error: '无法读取帮助信息' } });
   handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, probe_status: 'failed', probe_error: '程序不可用' }] });
-  fireEvent.click(await screen.findByRole('button', { name: '刷新探测' }));
+  await pick('llama.cpp b12977', /刷新探测/);
   await screen.findByText('探测失败');
   expect(screen.getByText('程序不可用')).toBeTruthy();
   expect(screen.getByRole('alert').textContent).toContain('无法读取帮助信息');
@@ -367,13 +397,12 @@ it('keeps framework actions available remotely and searches hidden parameter gro
     '--port': { ...sampleFramework.capabilities!['--ctx-size'], canonical: '--port', common: false, protected: true, description: '监听端口' },
   } }] });
   render(<FrameworksPage />);
-  await screen.findByText('llama.cpp b12977');
+  const row = await versionRow('llama.cpp b12977');
   expect(screen.queryByText(/仅限本机操作|仅本机可改/)).toBeNull();
-  expect((screen.getByLabelText('程序路径（llama-server）') as HTMLInputElement).disabled).toBe(false);
-  for (const name of ['登记框架版本', '刷新探测', '删除登记']) {
-    expect(screen.getByRole('button', { name }).hasAttribute('disabled')).toBe(false);
-  }
-  fireEvent.click(screen.getByRole('button', { name: '查看参数' }));
+  expect((acquire('手工登记').getByLabelText('程序路径') as HTMLInputElement).disabled).toBe(false);
+  fireEvent.click(within(row).getByRole('button', { name: /更多操作/ }));
+  expect(screen.getAllByRole('menuitem').map(item => item.hasAttribute('disabled'))).toEqual([false, false, false]);
+  fireEvent.click(screen.getByRole('menuitem', { name: /查看参数目录/ }));
   expect(screen.queryByText('--port')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '展开其他已知参数（1）' }));
   expect(screen.getByText('受保护专用字段')).toBeTruthy();
@@ -383,7 +412,7 @@ it('keeps framework actions available remotely and searches hidden parameter gro
   expect(screen.getByText('--port')).toBeTruthy();
   expect(screen.queryByText('--ctx-size')).toBeNull();
   fireEvent.input(search, { target: { value: 'EXPERIMENTAL' } });
-  expect(screen.getByText('Experimental option from help')).toBeTruthy();
+  expect(screen.getByText(/Experimental option from help/)).toBeTruthy();
   fireEvent.input(search, { target: { value: '' } });
   expect(screen.queryByText('--port')).toBeNull();
   expect(screen.queryByText('--experimental-foo')).toBeNull();
@@ -394,23 +423,19 @@ it('displays CPU, memory, NVIDIA processes, and updates on reprobe to no-NVIDIA,
   handlers['POST /api/host/reprobe'] = () => degradedHost;
 
   render(<SettingsPage />);
-  await screen.findByText('Intel Core i9-13900H');
-  expect(screen.getByText('14 核 / 20 线程')).toBeTruthy();
+  await screen.findByText(/Intel Core i9-13900H · 14 核 20 线程/);
+  fireEvent.click(screen.getByRole('button', { name: '详情' }));
   expect(screen.getByText('6 性能核 / 8 能效核')).toBeTruthy();
-  expect(screen.getByText('AVX2: 支持')).toBeTruthy();
-  expect(screen.getByText('AVX-512: 不支持')).toBeTruthy();
+  expect(screen.getByText(/AVX2 支持 · AVX-512 不支持/)).toBeTruthy();
   expect(screen.getByText(/不含 swap/)).toBeTruthy();
-  expect(screen.getByText('RTX 4080 Laptop')).toBeTruthy();
-  // Real-time GPU processes live inside the GPU card's HoverSurface dialog.
-  fireEvent.click(screen.getByRole('button', { name: 'RTX 4080 Laptop 设置与进程' }));
-  const gpuDialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
-  expect(within(gpuDialog).getByText('llama-server')).toBeTruthy();
-  expect(within(gpuDialog).getByText('gnome-shell')).toBeTruthy();
-  expect(within(gpuDialog).getByText('计算 (C)')).toBeTruthy();
-  expect(within(gpuDialog).getByText('图形 (G)')).toBeTruthy();
+  const gpu = await openGpu('GPU 0 RTX 4080 Laptop');
+  expect(within(gpu).getByText('llama-server')).toBeTruthy();
+  expect(within(gpu).getByText('gnome-shell')).toBeTruthy();
+  expect(within(gpu).getByText('计算进程')).toBeTruthy();
+  expect(within(gpu).getByText('图形进程')).toBeTruthy();
 
   // Trigger manual reprobe -> degraded host snapshot.
-  fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
+  fireEvent.click(screen.getByRole('button', { name: '重新探测' }));
   await screen.findByText(/没有检测到可用的 NVIDIA 显卡/);
   expect(screen.getByText(/其他功能照常使用/)).toBeTruthy();
   expect(screen.getByText('Radeon RX 7900 XTX')).toBeTruthy();
@@ -437,36 +462,35 @@ it('handles remote access config errors and local token reset without displaying
   expect(screen.queryByText(/当前会话身份/)).toBeNull();
   expect(screen.queryByRole('region', { name: '会话身份与权限边界' })).toBeNull();
 
-  // Static gray CLI hints are removed inline and moved into accessible ? HelpTip dialogs.
+  // 恢复命令收在「断开后怎么恢复」里，不铺在页面上。
   expect(container.textContent).not.toContain('local-llm-monitor remote enable');
-  const remoteHelpBtn = screen.getByRole('button', { name: '远程访问加密与本机恢复说明' });
-  fireEvent.click(remoteHelpBtn);
-  const remoteHelpDialog = await screen.findByRole('dialog', { name: '远程访问加密与本机恢复说明' });
-  expect(remoteHelpDialog.textContent).toContain('local-llm-monitor open');
-  expect(remoteHelpDialog.textContent).toContain('local-llm-monitor remote enable');
-  expect(remoteHelpDialog.textContent).not.toContain('密钥文件');
-  fireEvent.click(remoteHelpBtn);
-
-  const tokenHelpBtn = screen.getByRole('button', { name: '访问令牌重置说明与本机命令' });
-  fireEvent.click(tokenHelpBtn);
-  const tokenHelpDialog = await screen.findByRole('dialog', { name: '访问令牌重置说明与本机命令' });
-  expect(tokenHelpDialog.textContent).not.toContain('local-llm-monitor token');
-  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor open');
-  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor local reset-token');
-  expect(tokenHelpDialog.textContent).toContain('local-llm-monitor remote reset-token');
-  expect(tokenHelpDialog.textContent).not.toContain('密钥文件');
-  fireEvent.click(tokenHelpBtn);
+  openSection('远程访问');
+  const helpBtn = screen.getByRole('button', { name: '断开后怎么恢复' });
+  fireEvent.click(helpBtn);
+  const help = await screen.findByRole('dialog', { name: '断开后怎么恢复' });
+  expect(help.textContent).toContain('local-llm-monitor open');
+  expect(help.textContent).toContain('local-llm-monitor remote enable');
+  expect(help.textContent).not.toContain('密钥文件');
+  fireEvent.click(helpBtn);
+  const tokens = screen.getByRole('region', { name: '访问令牌' });
+  expect(tokens.textContent).toContain('local-llm-monitor open');
+  expect(tokens.textContent).toContain('local-llm-monitor remote reset-token');
+  expect(tokens.textContent).not.toContain('密钥文件');
+  // 没有改动时没有保存按钮。
+  expect(screen.queryByRole('button', { name: '应用配置' })).toBeNull();
 
   // Enable LAN listen without TLS -> shows tls_required error.
-  fireEvent.click(screen.getByLabelText('启用远程访问'));
-  fireEvent.input(screen.getByLabelText('监听地址与端口'), { target: { value: '192.168.1.10:8765' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  fireEvent.click(screen.getByLabelText('允许从其他设备打开'));
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '192.168.1.10:8765' } });
+  expect(screen.getByRole('region', { name: '未保存的远程访问配置' }).textContent).toContain('开关、监听地址');
+  fireEvent.click(screen.getByRole('button', { name: '应用配置' }));
   await screen.findByText('这个地址的流量不加密，需要先配 TLS 证书');
 
   // Switch to Tailscale address -> saves cleanly.
-  fireEvent.input(screen.getByLabelText('监听地址与端口'), { target: { value: '100.64.0.10:8765' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存' }));
-  await screen.findByText('远程访问配置已保存');
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '100.64.0.10:8765' } });
+  fireEvent.click(screen.getByRole('button', { name: '应用配置' }));
+  await screen.findByText('远程访问配置已保存。');
+  expect(screen.queryByRole('button', { name: '应用配置' })).toBeNull();
   expect(screen.getByText(/监听中/)).toBeTruthy();
 
   // Reset remote token with confirmation and verify CLI guidance & no token secret displayed.
@@ -475,7 +499,7 @@ it('handles remote access config errors and local token reset without displaying
   expect(dialog.textContent).toContain('新令牌不会在网页中展示');
   expect(dialog.textContent).toContain('local-llm-monitor remote reset-token');
   expect(dialog.textContent).not.toContain('密钥文件');
-  fireEvent.click(within(dialog).getByRole('button', { name: '确认' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: '确认重置' }));
   await screen.findByText(/远程访问令牌已重置/);
   expect(requests.some(r => r.method === 'POST' && r.path === '/api/settings/tokens/remote/reset')).toBe(true);
   expect(container.textContent).not.toContain('local-token');
@@ -491,28 +515,29 @@ it('confirms remote listener changes or disabling access, and never repeats a di
   expect(screen.queryByText(/当前会话身份/)).toBeNull();
   expect(screen.queryByRole('region', { name: '会话身份与权限边界' })).toBeNull();
   expect(screen.queryByText(/仅限本机/)).toBeNull();
-  for (const name of ['保存', '重置本机访问令牌', '重置远程访问令牌']) {
+  openSection('远程访问');
+  for (const name of ['重置本机访问令牌', '重置远程访问令牌']) {
     expect(screen.getByRole('button', { name }).hasAttribute('disabled')).toBe(false);
   }
   const writes = () => requests.filter(r => r.method === 'POST' && r.path === '/api/settings/remote');
-  const save = screen.getByRole('button', { name: '保存' });
-  const enabled = screen.getByLabelText('启用远程访问') as HTMLInputElement;
-  const listen = screen.getByLabelText('监听地址与端口') as HTMLInputElement;
+  const save = () => fireEvent.click(screen.getByRole('button', { name: '应用配置' }));
+  const enabled = screen.getByLabelText('允许从其他设备打开') as HTMLInputElement;
+  const listen = screen.getByLabelText('监听地址') as HTMLInputElement;
   expect(enabled.disabled || listen.disabled).toBe(false);
   fireEvent.click(enabled);
-  fireEvent.click(save);
+  save();
   const dialog = await screen.findByRole('dialog');
   expect(dialog.textContent).toContain('关闭远程访问');
   expect(dialog.textContent).toContain('local-llm-monitor remote enable');
   fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
   fireEvent.click(enabled);
   fireEvent.input(listen, { target: { value: '100.64.0.10:8766' } });
-  fireEvent.click(save);
+  save();
   const changed = await screen.findByRole('dialog');
   expect(changed.textContent).toContain('当前远程连接可能断开');
   expect(changed.textContent).toContain('100.64.0.10:8766');
   expect(writes()).toHaveLength(0);
-  fireEvent.click(within(changed).getByRole('button', { name: '确认' }));
+  fireEvent.click(within(changed).getByRole('button', { name: '应用配置' }));
   await screen.findByText(/配置可能已生效，连接已断开，请按新地址重新连接核实/);
   expect(screen.getByRole('alert').textContent).toContain('local-llm-monitor open');
   expect(screen.getByRole('alert').textContent).toContain('--allowed-host <主机名>');
@@ -527,23 +552,24 @@ it('skips unchanged remote settings including reordered, mixed-case or repeated 
   } });
   render(<SettingsPage />);
   await screen.findByDisplayValue(baseRemote.config.listen);
-  const save = screen.getByRole('button', { name: '保存' });
-  fireEvent.click(save);
-  expect(screen.getByText('配置未发生变化')).toBeTruthy();
-  fireEvent.input(screen.getByLabelText(/允许访问的主机名/), { target: { value: ' A.example , z.example\n  \n a.example ' } });
-  await act(async () => { fireEvent.click(save); });
-  expect(screen.getByText('配置未发生变化')).toBeTruthy();
+  openSection('远程访问');
+  const hosts = screen.getByLabelText(/允许的 Host/);
+  fireEvent.input(hosts, { target: { value: 'a.example' } });
+  expect(screen.getByRole('button', { name: '应用配置' })).toBeTruthy();
+  fireEvent.input(hosts, { target: { value: ' A.example , z.example\n  \n a.example ' } });
+  expect(screen.queryByRole('button', { name: '应用配置' })).toBeNull();
+  await act(async () => { fireEvent.submit(hosts.closest('form')!); });
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(requests.filter(r => r.method === 'POST' && r.path === '/api/settings/remote')).toHaveLength(0);
 });
 
 it('never opens the remote settings and token confirmations together', async () => {
   await login('remote-token');
-  render(<SettingsPage />);
+  render(<SettingsPage section="remote" />);
   await screen.findByDisplayValue(baseRemote.config.listen);
-  fireEvent.click(screen.getByLabelText('启用远程访问'));
-  const reset = screen.getByRole('button', { name: '重置远程访问令牌' });
-  const save = screen.getByRole('button', { name: '保存' });
+  fireEvent.click(screen.getByLabelText('允许从其他设备打开'));
+  const reset = screen.getByRole('button', { name: '重置远程访问令牌', hidden: true });
+  const save = screen.getByRole('button', { name: '应用配置', hidden: true });
   fireEvent.click(save);
   fireEvent.click(reset);
   expect(screen.getByRole('dialog').getAttribute('aria-label')).toBe('确认修改远程访问配置');
@@ -558,10 +584,10 @@ it.each(['allowed-hosts', 'tls-cert', 'tls-key'])('confirms remote %s changes ev
   handlers['GET /api/settings/remote'] = () => ({ status: 'listening', config: {
     ...baseRemote.config, enabled: true, tls_cert: '/tls/cert', tls_key: '/tls/key',
   } });
-  const { container } = render(<SettingsPage />);
+  const { container } = render(<SettingsPage section="remote" />);
   await screen.findByText(/监听中/);
   fireEvent.input(container.querySelector(`#remote-${field}`)!, { target: { value: field === 'allowed-hosts' ? 'new.example' : '/tls/new' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  fireEvent.click(screen.getByRole('button', { name: '应用配置' }));
   const dialog = screen.getByRole('dialog');
   expect(dialog.textContent).toContain('local-llm-monitor open');
   expect(dialog.textContent).toContain('local-llm-monitor remote enable --listen <IP:端口>');
@@ -572,14 +598,14 @@ it.each(['allowed-hosts', 'tls-cert', 'tls-key'])('confirms remote %s changes ev
 
 it('focuses cancel, cycles Tab inside the confirmation, and returns focus on Escape or cancel', async () => {
   await login('remote-token');
-  render(<SettingsPage />);
+  render(<SettingsPage section="remote" />);
   await screen.findByDisplayValue(baseRemote.config.listen);
   const reset = screen.getByRole('button', { name: '重置远程访问令牌' });
   reset.focus();
   fireEvent.click(reset);
   const dialog = within(screen.getByRole('dialog'));
   const cancel = dialog.getByRole('button', { name: '取消' });
-  const confirm = dialog.getByRole('button', { name: '确认' });
+  const confirm = dialog.getByRole('button', { name: '确认重置' });
   expect(document.activeElement).toBe(cancel);
   fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true });
   expect(document.activeElement).toBe(confirm);
@@ -598,33 +624,35 @@ it('focuses cancel, cycles Tab inside the confirmation, and returns focus on Esc
 
 it('makes the closing confirmation inert and ignores clicks on the cancelled action', async () => {
   await login('remote-token');
-  render(<SettingsPage />);
+  render(<SettingsPage section="remote" />);
   await screen.findByDisplayValue(baseRemote.config.listen);
-  fireEvent.input(screen.getByLabelText('监听地址与端口'), { target: { value: '100.64.0.10:8766' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '100.64.0.10:8766' } });
+  fireEvent.click(screen.getByRole('button', { name: '应用配置' }));
   const dialog = screen.getByRole('dialog');
   const backdrop = dialog.parentElement!;
-  vi.spyOn(backdrop, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 600));
-  const confirm = within(dialog).getByRole('button', { name: '确认' });
+  // jsdom 没有动画接口，补一个才会走收起的过程。
+  Object.defineProperty(Element.prototype, 'animate', { configurable: true, value: () => ({ cancel() {}, finish() {}, finished: Promise.resolve() }) });
+  const confirm = within(dialog).getByRole('button', { name: '应用配置' });
   fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
   expect(confirm.isConnected).toBe(true);
   expect(backdrop.getAttribute('aria-hidden')).toBe('true');
   expect(backdrop.hasAttribute('inert')).toBe(true);
   expect(backdrop.inert).toBe(true);
   await act(async () => { fireEvent.click(confirm); });
+  delete (Element.prototype as Partial<Element>).animate;
   expect(requests.some(r => r.method === 'POST' && r.path === '/api/settings/remote')).toBe(false);
 });
 
 it('warns a remote user before resetting their own token, then clears the session without displaying a replacement', async () => {
   await login('remote-token');
   handlers['POST /api/settings/tokens/remote/reset'] = () => ({ ok: true });
-  render(<SettingsPage />);
+  render(<SettingsPage section="tokens" />);
   fireEvent.click(screen.getByRole('button', { name: '重置远程访问令牌' }));
   const modal = await screen.findByRole('dialog');
   expect(modal.textContent).toContain('立即断开当前远程会话');
   expect(modal.textContent).toContain('local-llm-monitor remote reset-token');
   expect(requests.some(r => r.path.endsWith('/reset'))).toBe(false);
-  fireEvent.click(within(modal).getByRole('button', { name: '确认' }));
+  fireEvent.click(within(modal).getByRole('button', { name: '确认重置' }));
   await waitFor(() => expect(session.value).toBeNull());
   expect(requests.filter(r => r.path.endsWith('/reset'))).toHaveLength(1);
   expect(localStorage.length).toBe(0);
@@ -635,19 +663,23 @@ it('saves the grouped chart selection and restores the default by sending an emp
   handlers['GET /api/settings/dashboard-charts'] = () => ({ hidden: ['ttft'] });
   handlers['PUT /api/settings/dashboard-charts'] = ({ body }) => body;
   render(<SettingsPage />);
-  const card = within(screen.getByRole('region', { name: '首页图表显示' }));
+  openSection('看板显示');
+  const card = within(screen.getByRole('region', { name: '看板显示' }));
   const latency = await card.findByRole('group', { name: '延迟' });
   expect(card.getAllByRole('group')).toHaveLength(4);
-  expect(card.getAllByRole('checkbox')).toHaveLength(13);
-  expect((within(latency).getByLabelText('首 token 延迟') as HTMLInputElement).checked).toBe(false);
-  fireEvent.click(within(latency).getByLabelText('token 间隔'));
-  fireEvent.click(card.getByRole('button', { name: '保存图表设置' }));
-  await card.findByText('图表设置已保存');
-  fireEvent.click(card.getByRole('button', { name: '全选 / 恢复默认' }));
-  expect(card.getAllByRole('checkbox', { checked: true })).toHaveLength(13);
-  fireEvent.click(card.getByRole('button', { name: '保存图表设置' }));
-  await card.findByText('图表设置已保存');
-  expect(requests.filter(r => r.method === 'PUT').map(r => r.body)).toEqual([{ hidden: ['ttft', 'itl'] }, { hidden: [] }]);
+  expect(card.getAllByRole('switch')).toHaveLength(13);
+  expect(within(latency).getByRole('switch', { name: '显示首 token 延迟' }).getAttribute('aria-checked')).toBe('false');
+  // 拨动即生效，提示条可以撤销。
+  fireEvent.click(within(latency).getByRole('switch', { name: '显示token 间隔' }));
+  await screen.findByText('看板不再显示token 间隔。');
+  fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+  await screen.findByText('图表设置已保存');
+  expect(within(latency).getByRole('switch', { name: '显示token 间隔' }).getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(card.getByRole('button', { name: '全部显示' }));
+  await screen.findByText('全部图表都会显示。');
+  expect(card.getAllByRole('switch', { checked: true })).toHaveLength(13);
+  expect(card.queryByRole('button', { name: '全部显示' })).toBeNull();
+  expect(requests.filter(r => r.method === 'PUT').map(r => r.body)).toEqual([{ hidden: ['ttft', 'itl'] }, { hidden: ['ttft'] }, { hidden: [] }]);
 });
 
 it('reads chart settings once after a lost save response without retrying the write', async () => {
@@ -681,19 +713,22 @@ it('keeps the chart selection when returning to the dashboard before the save fi
     return { hidden: [] };
   };
   handlers['PUT /api/settings/dashboard-charts'] = async ({ body }) => { await saving; return body; };
+  handlers['GET /api/instances'] = () => ({ instances: [{ instance: { ID: 'i1', Config: { Name: 'chatbot', FrameworkVersionID: 'fw-1', ModelPath: '/models/q.gguf' } }, status: { State: 'stopped' } }] });
   render(<App />);
-  await screen.findByRole('region', { name: '生成吞吐' });
+  const speed = () => document.querySelector('.small-wrap[data-key="generation_speed"]');
+  await waitFor(() => expect(speed()).toBeTruthy());
   fireEvent.click(screen.getByRole('link', { name: '本机与设置' }));
-  fireEvent.click(await screen.findByLabelText('生成吞吐'));
-  fireEvent.click(screen.getByRole('button', { name: '保存图表设置' }));
+  await screen.findByRole('heading', { name: '本机与设置' });
+  openSection('看板显示');
+  fireEvent.click(await screen.findByRole('switch', { name: '显示生成吞吐' }));
   fireEvent.click(screen.getByRole('link', { name: '看板' }));
-  await screen.findByRole('region', { name: '提示处理吞吐' });
+  await waitFor(() => expect(document.querySelector('.small-wrap[data-key="prompt_throughput"]')).toBeTruthy());
   vi.useFakeTimers();
   await act(async () => { resolveOld(); await vi.advanceTimersByTimeAsync(0); });
-  expect(screen.queryByRole('region', { name: '生成吞吐' })).toBeNull();
+  expect(speed()).toBeNull();
   await act(async () => { finishSave(); await vi.advanceTimersByTimeAsync(0); });
   expect(requests.filter(r => r.method === 'PUT').map(r => r.body)).toEqual([{ hidden: ['generation_throughput'] }]);
-  expect(screen.queryByRole('region', { name: '生成吞吐' })).toBeNull();
+  expect(speed()).toBeNull();
   expect(reads).toBe(2);
 });
 
@@ -716,33 +751,45 @@ it('handles App login, top-bar navigation, theme selection, logout, and never to
   fireEvent.click(screen.getByRole('button', { name: '登录' }));
   const nav = await screen.findByRole('navigation', { name: '主导航' });
   expect(container.textContent).toContain('local-llm-monitor');
-  expect(screen.getByText('本机')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '本机会话菜单' })).toBeTruthy();
+  const route = () => container.querySelector('.route-content')?.getAttribute('data-route');
+  expect(route()).toBe('dashboard');
+  expect([...within(nav).getAllByRole('link')].map(el => el.getAttribute('href'))).toEqual([
+    '/', '/launch', '/takeover', '/frameworks', '/settings',
+  ]);
+  fireEvent.click(within(nav).getByRole('link', { name: '开启生产' }));
+  await screen.findByRole('heading', { name: '开启生产' });
+  expect(window.location.pathname).toBe('/launch');
+  expect(route()).toBe('launch');
+  expect(within(nav).getByRole('link', { name: '开启生产' }).getAttribute('aria-current')).toBe('page');
 
-  const transition = () => container.querySelector('.view-pane')?.getAttribute('data-transition');
-  expect(transition()).toBe('fade');
   fireEvent.click(within(nav).getByRole('link', { name: '接管' }));
-  await screen.findByRole('heading', { name: '接管本机服务' });
+  await screen.findByRole('heading', { name: '接管' });
   expect(window.location.pathname).toBe('/takeover');
-  expect(transition()).toBe('slide-left');
+  expect(route()).toBe('takeover');
 
   fireEvent.click(within(nav).getByRole('link', { name: '框架版本' }));
-  await screen.findByRole('heading', { name: '框架版本管理' });
+  await screen.findByRole('heading', { name: '框架版本' });
   expect(window.location.pathname).toBe('/frameworks');
 
   fireEvent.click(within(nav).getByRole('link', { name: '本机与设置' }));
-  await screen.findByRole('heading', { name: '本机硬件与远程访问设置' });
+  await screen.findByRole('heading', { name: '本机与设置' });
   expect(window.location.pathname).toBe('/settings');
 
   fireEvent.click(within(nav).getByRole('link', { name: '看板' }));
-  expect(transition()).toBe('slide-right');
+  expect(route()).toBe('dashboard');
   history.pushState(null, '', '/instances/inst-1');
   fireEvent(window, new PopStateEvent('popstate'));
-  expect(transition()).toBe('drill-in');
+  expect(route()).toBe('detail');
+  // 详情属于看板，但不算停在看板上。
+  expect(within(nav).queryByRole('link', { current: 'page' })).toBeNull();
+  expect(within(nav).getByRole('link', { name: '看板' }).getAttribute('data-section-active')).toBe('true');
   fireEvent.click(within(nav).getByRole('link', { name: '看板' }));
-  expect(transition()).toBe('drill-out');
+  expect(route()).toBe('dashboard');
 
   // Logout returns to login screen.
-  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  fireEvent.click(screen.getByRole('button', { name: '本机会话菜单' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '退出登录' }));
   await screen.findByText('登录管理界面');
   expect(requests.some(r => r.method === 'POST' && r.path === '/api/auth/logout')).toBe(true);
 
@@ -756,34 +803,35 @@ it('shows the registered-list failure instead of an empty list, and retries inde
   render(<FrameworksPage />);
   const registered = within(screen.getByRole('region', { name: '已登记的框架版本' }));
   expect(registered.getByText('正在加载数据')).toBeTruthy();
-  expect(registered.queryByText('尚未登记任何框架版本')).toBeNull();
+  expect(screen.queryByText(/本机还没有登记框架版本/)).toBeNull();
   const alert = await registered.findByRole('alert');
   expect(alert.textContent).toContain('无法连接服务端');
   expect(alert.textContent).toContain('Failed to fetch');
-  expect(registered.queryByText('尚未登记任何框架版本')).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: '登记框架版本' }));
-  expect(screen.getByText('请填写程序路径')).toBeTruthy();
+  expect(screen.queryByText(/本机还没有登记框架版本/)).toBeNull();
+  const panel = acquire('手工登记');
+  fireEvent.input(panel.getByLabelText('程序路径'), { target: { value: '/opt/llama-server' } });
   handlers['GET /api/frameworks'] = () => ({ frameworks: [] });
   fireEvent.click(registered.getByRole('button', { name: '重试' }));
-  await registered.findByText('尚未登记任何框架版本');
+  await screen.findByText(/本机还没有登记框架版本/);
   expect(registered.queryByRole('alert')).toBeNull();
-  expect(screen.getByText('请填写程序路径')).toBeTruthy();
+  // 一个版本都没有时面板保持打开，填到一半的内容还在。
+  expect((panel.getByLabelText('程序路径') as HTMLInputElement).value).toBe('/opt/llama-server');
 });
 
 it('refreshes the framework list on scan and matches different symlinks by real path', async () => {
   await login('local-token');
   handlers['GET /api/frameworks'] = () => ({ frameworks: [] });
   render(<FrameworksPage />);
-  await screen.findByText('尚未登记任何框架版本');
+  await screen.findByText(/本机还没有登记框架版本/);
   const real_path = '/data/llama-server';
   handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, real_path }] });
   handlers['GET /api/frameworks/discover'] = () => ({ candidates: [
     { binary_path: '/usr/bin/llama-server', real_path, sources: ['path'], registered: false },
   ] });
-  fireEvent.click(screen.getByRole('button', { name: '扫描本机已有框架' }));
+  fireEvent.click(acquire('扫描本机').getByRole('button', { name: /扫描$/ }));
   await screen.findByText('/usr/bin/llama-server');
   expect(screen.getByText('已登记 b12977')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: '一键登记' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '登记' })).toBeNull();
 });
 
 it('keeps the scan registration when the registered framework list is unavailable', async () => {
@@ -795,10 +843,10 @@ it('keeps the scan registration when the registered framework list is unavailabl
   ] });
   render(<FrameworksPage />);
   await screen.findByText(/List unavailable/);
-  fireEvent.click(screen.getByRole('button', { name: '扫描本机已有框架' }));
+  fireEvent.click(acquire('扫描本机').getByRole('button', { name: /扫描$/ }));
   await screen.findByText('/usr/bin/llama-server');
   expect(screen.getByText('已登记 b12977')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: '一键登记' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '登记' })).toBeNull();
 });
 
 it('changes and resets the framework directory, scans without registering, then retries just the failed candidate', async () => {
@@ -815,36 +863,39 @@ it('changes and resets the framework directory, scans without registering, then 
   ] });
   handlers['POST /api/frameworks'] = () => ({ status: 400, body: { code: 'probe_failed', error: '找不到 libcuda.so' } });
   render(<FrameworksPage />);
-  const input = await screen.findByLabelText('当前框架目录') as HTMLInputElement;
+  acquire();
+  fireEvent.click(await screen.findByRole('button', { name: /安装到.*\/data\/frameworks/ }));
+  const input = screen.getByLabelText('框架目录') as HTMLInputElement;
   expect(input.value).toBe('/data/frameworks');
+  expect(screen.getByRole('button', { name: '保存目录' }).hasAttribute('disabled')).toBe(true);
   fireEvent.input(input, { target: { value: '/opt/new' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存框架目录' }));
-  await screen.findByText('自定义目录');
+  fireEvent.click(screen.getByRole('button', { name: '保存目录' }));
+  fireEvent.click(await screen.findByRole('button', { name: /安装到.*\/opt\/new/ }));
   fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
-  await waitFor(() => expect(input.value).toBe('/data/frameworks'));
+  await screen.findByRole('button', { name: /安装到.*\/data\/frameworks/ });
   expect(requests.filter(r => r.method === 'PUT').map(r => r.body)).toEqual([{ dir: '/opt/new' }, { dir: '' }]);
-  fireEvent.click(screen.getByRole('button', { name: '扫描本机已有框架' }));
-  await screen.findByText(/仅展示部分结果/);
-  expect(screen.getByText('运行中进程')).toBeTruthy();
-  expect(screen.getByText('PATH')).toBeTruthy();
+  fireEvent.click(acquire('扫描本机').getByRole('button', { name: /扫描$/ }));
+  await screen.findByText(/下面只是一部分/);
+  expect(screen.getByText('运行中进程、PATH')).toBeTruthy();
   expect(screen.getByText('已登记 b12977')).toBeTruthy();
   const registerCalls = () => requests.filter(r => r.method === 'POST' && r.path === '/api/frameworks');
   expect(registerCalls()).toHaveLength(0);
-  fireEvent.click(screen.getByRole('button', { name: '一键登记' }));
+  fireEvent.click(screen.getByRole('button', { name: '登记' }));
   await screen.findByText('找不到 libcuda.so');
   expect(registerCalls()[0].body).toEqual({ binary_path: '/opt/test/llama-server', lib_paths: ['/opt/test/lib'] });
   const added = { ...sampleFramework, id: 'fw-2', binary_path: '/opt/test/llama-server', version: 'b13001' };
   handlers['POST /api/frameworks'] = () => added;
   handlers['GET /api/frameworks'] = () => ({ frameworks: [sampleFramework, added] });
-  fireEvent.input(screen.getByLabelText(/补填运行库路径/), { target: { value: '/opt/test/lib\n/usr/lib/cuda' } });
+  fireEvent.input(screen.getByLabelText(/补上动态库目录/), { target: { value: '/opt/test/lib\n/usr/lib/cuda' } });
   fireEvent.click(screen.getByRole('button', { name: '重试登记' }));
   await screen.findByText('已登记 b13001');
   expect(registerCalls()[1].body).toEqual({ binary_path: '/opt/test/llama-server', lib_paths: ['/opt/test/lib', '/usr/lib/cuda'] });
   expect(requests.filter(r => r.method === 'GET' && r.path === '/api/frameworks')).toHaveLength(3);
   handlers['DELETE /api/frameworks/fw-1'] = () => ({ ok: true });
   handlers['GET /api/frameworks'] = () => ({ frameworks: [added] });
-  fireEvent.click(within(screen.getByText('llama.cpp b12977').closest('tr')!).getByRole('button', { name: '删除登记' }));
-  await screen.findByRole('button', { name: '一键登记' });
+  await pick('llama.cpp b12977', /删除登记/);
+  fireEvent.click(screen.getByRole('button', { name: '确认删除登记' }));
+  await screen.findByRole('button', { name: '登记' });
   expect(screen.queryByText('已登记 b12977')).toBeNull();
   expect(screen.getByText('已登记 b13001')).toBeTruthy();
 });
@@ -862,19 +913,23 @@ it('reconciles a download completed on entry after the first framework list arri
   const firstList = new Promise(resolve => { finishList = resolve; });
   let reads = 0;
   handlers['GET /api/frameworks'] = () => ++reads === 1 ? firstList : { frameworks: [sampleFramework, added] };
-  handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [
-    { ...download, state: 'done', framework_version_id: added.id, finished_at: Date.now() },
-    { ...download, id: 'old', state: 'done', framework_version_id: 'deleted', finished_at: 1 },
-    { ...download, id: 'known', state: 'done', framework_version_id: sampleFramework.id, finished_at: Date.now() },
-  ] });
+  handlers['GET /api/frameworks/downloads'] = () => ({
+    jobs: [
+      { ...download, state: 'done', framework_version_id: added.id, finished_at: Date.now() },
+      { ...download, id: 'old', state: 'done', framework_version_id: 'deleted', finished_at: 1 },
+      { ...download, id: 'known', state: 'done', framework_version_id: sampleFramework.id, finished_at: Date.now() },
+    ],
+    removed_version_ids: ['deleted'],
+  });
   render(<FrameworksPage />);
-  await screen.findAllByText('已完成登记');
+  // 打开页面前就结束的任务收成一行。
+  await screen.findByRole('button', { name: /以前的安装任务.*3 个/ });
   expect(reads).toBe(1);
   finishList({ frameworks: [sampleFramework] });
-  await screen.findByText('llama.cpp b13001');
-  const refresh = screen.getByRole('button', { name: '刷新任务' });
-  fireEvent.click(refresh);
-  await waitFor(() => expect(refresh.hasAttribute('disabled')).toBe(false));
+  await versionRow('llama.cpp b13001');
+  const polls = () => requests.filter(r => r.path === '/api/frameworks/downloads').length;
+  fireEvent(document, new Event('visibilitychange'));
+  await waitFor(() => expect(polls()).toBe(2));
   expect(reads).toBe(2);
 });
 
@@ -892,15 +947,15 @@ it('ignores a pending poll when cancellation also returns done for the same job'
   });
   await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: '取消下载' }));
+    fireEvent.click(screen.getByRole('button', { name: '取消 llama.cpp b13001' }));
     finishPoll();
     await vi.advanceTimersByTimeAsync(0);
   });
-  expect(screen.getByText('取消前已登记')).toBeTruthy();
-  expect(screen.queryByText('旧轮询结果')).toBeNull();
+  expect(screen.getByText(/取消前已登记/)).toBeTruthy();
+  expect(screen.queryByText(/旧轮询结果/)).toBeNull();
   handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [done] });
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: '刷新任务' }));
+    fireEvent(document, new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(0);
   });
   expect(requests.filter(r => r.path === '/api/frameworks')).toHaveLength(2);
@@ -920,40 +975,40 @@ it('selects a recommended pair, blocks unavailable downloads and polls every 1.5
   ] });
   handlers['POST /api/frameworks/downloads'] = () => download;
   render(<FrameworksPage />);
-  await screen.findByText('llama.cpp b12977');
-  fireEvent.click(screen.getByRole('button', { name: '拉取可用版本' }));
-  await screen.findByText('匹配本机显卡');
-  expect(screen.getByText('预发布')).toBeTruthy();
+  await versionRow('llama.cpp b12977');
+  expect(fetchMock.mock.calls.some(([path]) => path === '/api/frameworks/releases')).toBe(false);
+  // 面板一打开就读取可用版本，默认选好推荐的那个。
+  acquire();
+  const hint = await screen.findByText(/匹配本机显卡/);
+  expect(screen.getByRole('option', { name: 'b13001 · 预发布' })).toBeTruthy();
   const select = screen.getByLabelText('下载包') as HTMLSelectElement;
   expect(select.value).toBe('32');
-  expect(screen.getByText('linux-cuda.zip').parentElement?.textContent).toContain('2 MiB');
-  expect(screen.getByText('cudart.zip').parentElement?.textContent).toContain('3 MiB');
-  expect(screen.getByText('合计下载大小：5 MiB')).toBeTruthy();
+  expect(hint.textContent).toBe('匹配本机显卡，linux-cuda.zip 2 MiB，配套 cudart.zip 3 MiB，合计 5 MiB');
+  const submit = screen.getByRole('button', { name: '安装 b13001' });
   fireEvent.change(select, { target: { value: '14' } });
-  expect(screen.getByText('缺少官方摘要')).toBeTruthy();
-  const submit = screen.getByRole('button', { name: '下载并校验登记' });
+  await screen.findByText('缺少官方摘要');
   expect(submit.hasAttribute('disabled')).toBe(true);
   fireEvent.change(select, { target: { value: '32' } });
-  fireEvent.click(screen.getByRole('button', { name: '刷新版本列表' }));
+  fireEvent.click(screen.getByRole('button', { name: '重新读取版本' }));
   await waitFor(() => expect(submit.hasAttribute('disabled')).toBe(false));
   expect(fetchMock.mock.calls.some(([path]) => path === '/api/frameworks/releases?refresh=1')).toBe(true);
   vi.useFakeTimers();
   await act(async () => { fireEvent.click(submit); await vi.advanceTimersByTimeAsync(0); });
   expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks/downloads')?.body).toEqual({ tag: 'b13001', asset_id: 32 });
-  expect(screen.getByText('正在下载配套运行库')).toBeTruthy();
-  expect(screen.getByText('主包 SHA-256 已通过')).toBeTruthy();
-  expect(screen.getByText('配套 cudart 包 SHA-256 待校验')).toBeTruthy();
-  expect((screen.getByRole('progressbar') as HTMLProgressElement).position).toBeCloseTo(.6);
+  const task = screen.getByRole('group', { name: 'llama.cpp b13001' });
+  expect(task.textContent).toContain('3 MiB / 5 MiB，正在下载配套运行库');
+  expect(within(task).getByRole('progressbar').getAttribute('aria-valuenow')).toBe('60');
   const polls = () => requests.filter(r => r.method === 'GET' && r.path === '/api/frameworks/downloads');
   handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [{ ...download, state: 'done', stage_detail: '',
     downloaded_bytes: 5 * MiB, companion_sha256_ok: true }] });
-  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, version: 'b13001' }] });
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, id: 'fw-9', version: 'b13002' }] });
   await act(async () => { await vi.advanceTimersByTimeAsync(1499); });
   expect(polls()).toHaveLength(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-  expect(screen.getByText('llama.cpp b13001')).toBeTruthy();
-  expect(screen.getByText('配套 cudart 包 SHA-256 已通过')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: '取消下载' })).toBeNull();
+  expect(screen.getByRole('group', { name: 'llama.cpp b13002' })).toBeTruthy();
+  expect(task.textContent).toContain('已装好并登记，SHA-256 校验通过');
+  expect(within(task).queryByRole('progressbar')).toBeNull();
+  expect(screen.queryByRole('button', { name: '取消 llama.cpp b13001' })).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(4500); });
   expect(polls()).toHaveLength(2);
 });
@@ -965,10 +1020,10 @@ it('resumes recent downloads on entry, shows job errors, and cancels by escaped 
   }] });
   handlers['DELETE /api/frameworks/downloads/job%2F1'] = () => ({ ...download, state: 'cancelled', stage_detail: '' });
   render(<FrameworksPage />);
-  await screen.findByText('配套包摘要不符');
-  fireEvent.click(screen.getByRole('button', { name: '取消下载' }));
+  await screen.findByText('安装失败：配套包摘要不符');
+  fireEvent.click(screen.getByRole('button', { name: '取消 llama.cpp b13001' }));
   await screen.findByText('已取消');
-  expect(screen.queryByRole('button', { name: '取消下载' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '取消 llama.cpp b13001' })).toBeNull();
   expect(requests.filter(r => r.method === 'DELETE').map(r => r.path)).toEqual(['/api/frameworks/downloads/job%2F1']);
 });
 
@@ -982,16 +1037,16 @@ it('reads back a lost download response without resubmitting and finds newly reg
     throw new TypeError('Failed to fetch');
   };
   render(<FrameworksPage />);
-  await screen.findByText('llama.cpp b12977');
-  fireEvent.click(screen.getByRole('button', { name: '拉取可用版本' }));
-  fireEvent.click(await screen.findByRole('button', { name: '下载并校验登记' }));
-  await screen.findByText('正在下载配套运行库');
-  expect(screen.getByRole('button', { name: '取消下载' })).toBeTruthy();
+  await versionRow('llama.cpp b12977');
+  acquire();
+  fireEvent.click(await screen.findByRole('button', { name: '安装 b13001' }));
+  await screen.findByText(/正在下载配套运行库/);
+  expect(screen.getByRole('button', { name: '取消 llama.cpp b13001' })).toBeTruthy();
   expect(requests.filter(r => r.path === '/api/frameworks/downloads').map(r => r.method)).toEqual(['GET', 'POST', 'GET']);
   handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [{ ...download, id: 'new', state: 'done' }] });
-  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, version: download.tag }] });
-  fireEvent.click(screen.getByRole('button', { name: '刷新任务' }));
-  await screen.findByText('llama.cpp b13001');
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...sampleFramework, id: 'fw-9', version: 'b13002' }] });
+  fireEvent(document, new Event('visibilitychange'));
+  await versionRow('llama.cpp b13002');
 });
 
 it('shows known flags first and replaces obsolete remote restrictions in legacy framework records', async () => {
@@ -1001,50 +1056,47 @@ it('shows known flags first and replaces obsolete remote restrictions in legacy 
     unknown_flags: [{ flag: '--legacy', description: '工具不了解此参数的含义，禁止远程修改' }],
   }] });
   render(<FrameworksPage />);
-  fireEvent.click(await screen.findByRole('button', { name: '查看参数' }));
+  await pick('llama.cpp b12977', /查看参数目录/);
   expect(screen.getByText('--ctx-size')).toBeTruthy();
   expect(screen.getByText(/刷新探测.*更新参数分类/)).toBeTruthy();
   expect(screen.queryByText('--legacy')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '展开未知参数（1）' }));
-  expect(screen.getByText('暂未获取参数说明，请点击刷新探测获取')).toBeTruthy();
+  expect(screen.getByText(/暂未获取参数说明，请点击刷新探测获取/)).toBeTruthy();
   expect(screen.queryByText(/禁止远程修改/)).toBeNull();
 });
 
 it('rebinds the navigation glider and recomputes its position after logout and login', async () => {
   let left = 20;
-  vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(() => left);
-  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(60);
-  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(30);
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 40));
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    return this.matches('a[aria-current="page"]') ? new DOMRect(left, 4, 60, 30) : new DOMRect(0, 0, 500, 40);
+  });
   const observers = new Map<Element, () => void>();
   vi.stubGlobal('ResizeObserver', class {
     constructor(private sync: () => void) {}
     observe(el: Element) { observers.set(el, this.sync); }
     disconnect() { for (const [el, sync] of observers) if (sync === this.sync) observers.delete(el); }
   });
-  history.replaceState(null, '', '/settings');
+  history.replaceState(null, '', '/takeover');
   render(<App />);
   async function signIn() {
     fireEvent.input(await screen.findByLabelText('访问令牌'), { target: { value: 'local-token' } });
     fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    const nav = await screen.findByRole('navigation');
-    await new Promise<number>(resolve => window.requestAnimationFrame(resolve));
-    expect(nav.querySelector('.nav-glider.is-ready')).toBeTruthy();
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    expect(nav.querySelector<HTMLElement>('.flow-glider')!.style.transform).toBe(`translateX(${left.toFixed(2)}px)`);
     expect(observers.has(nav)).toBe(true);
     return nav;
   }
   const first = await signIn();
-  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  fireEvent.click(screen.getByRole('button', { name: '本机会话菜单' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '退出登录' }));
   await screen.findByText('登录管理界面');
   expect(observers.has(first)).toBe(false);
   const nav = await signIn();
-  const glider = nav.querySelector<HTMLElement>('.nav-glider')!;
+  const glider = nav.querySelector<HTMLElement>('.flow-glider')!;
   left = 85;
   observers.get(nav)!();
-  expect(glider.style.getPropertyValue('--glider-x')).toBe('85px');
-  left = 125;
-  fireEvent(window, new Event('resize'));
-  expect(glider.style.getPropertyValue('--glider-x')).toBe('125px');
+  expect(glider.style.transform).toBe('translateX(85.00px)');
+  expect(glider.style.width).toBe('60px');
 });
 
 it('manages per-GPU cards, process filtering without altering VRAM, single-card note/monitor saves, managed actions, and live_stale disabling', async () => {
@@ -1116,48 +1168,59 @@ it('manages per-GPU cards, process filtering without altering VRAM, single-card 
   handlers['POST /api/instances/inst-1/restart'] = () => ({ State: 'running' });
 
   render(<SettingsPage onNavigate={navigate} />);
-  const card0 = await screen.findByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
-  const card1 = screen.getByRole('button', { name: 'RTX 4090 Secondary 设置与进程' });
+  const gpu = await openGpu('GPU 0 RTX 4080 Laptop');
+  const other = screen.getByRole('group', { name: 'GPU 1 RTX 4090 Secondary' });
 
-  // Unmonitored card stays visible with explicit unmonitored badge and note.
-  expect(card1.textContent).toContain('未监控');
-  expect(card1.textContent).toContain('备用卡');
+  // 关掉监控的显卡照样列出，备注代替型号显示。
+  expect(within(other).getByRole('switch', { name: '监控 GPU 1' }).getAttribute('aria-checked')).toBe('false');
+  expect(other.textContent).toContain('备用卡');
+  expect(screen.getByText('正在监控 1 / 2 张')).toBeTruthy();
 
-  // Open GPU 0 editable hover dialog.
-  fireEvent.click(card0);
-  const dialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
-  expect(within(dialog).getByText('8.0 GiB / 12.0 GiB')).toBeTruthy();
-  expect(within(dialog).getByText('gnome-shell')).toBeTruthy();
-  expect(within(dialog).getAllByRole('button', { name: '重启' })).toHaveLength(1); // deduplicated managed_instances
+  expect(within(gpu).getByText('8.0 / 12.0 GiB')).toBeTruthy();
+  expect(within(gpu).getByText('gnome-shell')).toBeTruthy();
+  expect(within(gpu).getAllByRole('button', { name: '重启 chatbot' })).toHaveLength(1); // deduplicated managed_instances
 
   // Filter out graphics processes -> gnome-shell hidden, VRAM unchanged, persisted via PUT /api/settings/gpus.
-  fireEvent.click(within(dialog).getByRole('button', { name: '隐藏图形进程' }));
-  await waitFor(() => expect(within(dialog).queryByText('gnome-shell')).toBeNull());
-  expect(within(dialog).getByText('llama-server')).toBeTruthy();
-  expect(within(dialog).getByText('8.0 GiB / 12.0 GiB')).toBeTruthy();
+  fireEvent.change(within(gpu).getByLabelText('占用显存的进程'), { target: { value: 'hide_graphics' } });
+  await waitFor(() => expect(within(gpu).queryByText('gnome-shell')).toBeNull());
+  expect(within(gpu).getByText('llama-server')).toBeTruthy();
+  expect(within(gpu).getByText('8.0 / 12.0 GiB')).toBeTruthy();
   expect(requests.find(r => r.method === 'PUT' && r.path === '/api/settings/gpus')?.body).toEqual({
     stable_id: 'GPU-uuid-0',
     process_filter: 'hide_graphics',
   });
 
-  // Save single-card note.
-  fireEvent.input(within(dialog).getByLabelText('显卡备注'), { target: { value: '主推理卡' } });
-  fireEvent.click(within(dialog).getByRole('button', { name: '保存备注' }));
-  await within(dialog).findByText('备注已保存');
-  expect(card0.textContent).toContain('主推理卡');
+  // Save single-card note. The button only exists while there is a change.
+  expect(within(gpu).queryByRole('button', { name: '保存备注' })).toBeNull();
+  fireEvent.input(within(gpu).getByLabelText('备注'), { target: { value: '主推理卡' } });
+  fireEvent.click(within(gpu).getByRole('button', { name: '保存备注' }));
+  await screen.findByText('GPU 0 的备注已保存。');
+  expect(gpu.querySelector('.gpu-id')!.textContent).toContain('主推理卡');
   expect(requests.filter(r => r.method === 'PUT' && r.path === '/api/settings/gpus').at(-1)?.body).toEqual({
     stable_id: 'GPU-uuid-0',
     note: '主推理卡',
   });
 
-  // Toggle monitoring off -> calls PUT /api/settings/gpus and updates card badge while keeping card visible.
-  fireEvent.click(within(dialog).getByLabelText('纳入监控显卡'));
-  await waitFor(() => expect(card0.textContent).toContain('未监控'));
+  // Toggle monitoring off -> takes effect at once, stays undoable and keeps the row visible.
+  fireEvent.click(within(gpu).getByRole('switch', { name: '监控 GPU 0' }));
+  await screen.findByText('已停止监控 GPU 0，不影响推理框架使用它。');
+  expect(within(gpu).getByRole('switch').getAttribute('aria-checked')).toBe('false');
+  expect(requests.filter(r => r.method === 'PUT').at(-1)?.body).toEqual({ stable_id: 'GPU-uuid-0', monitored: false });
+  fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+  await waitFor(() => expect(requests.filter(r => r.method === 'PUT').at(-1)?.body).toEqual({ stable_id: 'GPU-uuid-0', monitored: true }));
 
   // Managed instance restart & details navigation.
-  fireEvent.click(within(dialog).getByRole('button', { name: '重启' }));
+  // 重启会中断推理请求，先问一句。取消后焦点回到原来的按钮，确认后才真的发出去。
+  fireEvent.click(within(gpu).getByRole('button', { name: '重启 chatbot' }));
+  expect(document.activeElement?.textContent).toBe('取消');
+  expect(gpu.textContent).toContain('会中断正在进行的推理请求');
+  fireEvent.click(within(gpu).getByRole('button', { name: '取消' }));
+  await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('重启 chatbot'));
+  expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(false);
+  fireEvent.click(within(gpu).getByRole('button', { name: '重启 chatbot' }));
+  fireEvent.click(within(gpu).getByRole('button', { name: '确认重启' }));
   await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(true));
-  fireEvent.click(within(dialog).getByRole('link', { name: '详情' }));
+  fireEvent.click(within(gpu).getAllByRole('link', { name: 'chatbot' })[0]);
   expect(navigate).toHaveBeenCalledWith('/instances/inst-1');
 
   // When host.live_stale is true, VRAM shows unavailable instead of fake 0.0 GiB, process list shows stale notice, and quick actions are disabled.
@@ -1166,29 +1229,67 @@ it('manages per-GPU cards, process filtering without altering VRAM, single-card 
     live_stale: true,
     GPUs: hostState.GPUs!.map(g => ({ ...g, UsedVRAMBytes: 0, Processes: null })),
   };
-  fireEvent.click(within(dialog).getByRole('button', { name: '刷新实时状态' }));
-  await within(dialog).findByText(/实时进程快照已过期，已禁用快捷实例操作/);
-  expect(within(dialog).getByText('实时进程快照已过期，暂不可用')).toBeTruthy();
-  expect(within(dialog).queryByText('当前无显存占用进程')).toBeNull();
-  expect(dialog.textContent).toContain('暂不可用 / 12.0 GiB');
-  expect(dialog.textContent).not.toContain('0.0 GiB');
-  expect(card0.textContent).toContain('暂不可用 / 12.0 GiB');
-  expect(card0.textContent).not.toContain('0.0 GiB');
-  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(true);
-  expect(within(dialog).getByRole('button', { name: '重启' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.change(within(gpu).getByLabelText('占用显存的进程'), { target: { value: 'all' } });
+  await screen.findByText(/显卡超过 6 秒没有新数据/);
+  expect(within(gpu).getByText('显卡数据过期了，先不显示进程。')).toBeTruthy();
+  expect(within(gpu).queryByText('没有进程占用这张卡。')).toBeNull();
+  expect(gpu.textContent).toContain('暂不可用 / 12.0 GiB');
+  expect(gpu.textContent).not.toContain('0.0 /');
+  expect(within(gpu).getByRole('button', { name: '停止 chatbot' }).hasAttribute('disabled')).toBe(true);
+  expect(within(gpu).getByRole('button', { name: '重启 chatbot' }).hasAttribute('disabled')).toBe(true);
 });
 
-it('opens topbar identity capsule dialog with session scope, expiry, theme switcher, and logout', async () => {
+it('keeps the session menu short and offers a local-only sign-out when the request fails', async () => {
   await login('local-token');
   render(<App />);
-  const identityBtn = await screen.findByRole('button', { name: '本机' });
-  fireEvent.click(identityBtn);
-  const dialog = await screen.findByRole('dialog', { name: '当前会话' });
-  expect(dialog.textContent).toContain('会话身份');
-  expect(dialog.textContent).toContain('会话到期时间');
-  expect(within(dialog).getByLabelText('当前会话 主题')).toBeTruthy();
-  fireEvent.click(within(dialog).getByRole('button', { name: '退出登录' }));
+  const button = await screen.findByRole('button', { name: '本机会话菜单' });
+  fireEvent.click(button);
+  const menu = await screen.findByRole('menu', { name: '本机会话菜单' });
+  expect(menu.textContent).toContain('只在本机访问');
+  expect(within(menu).getAllByRole('menuitem').map(item => item.textContent)).toEqual(['远程访问设置', '退出登录']);
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(document.activeElement).toBe(button);
+
+  handlers['POST /api/auth/logout'] = () => { throw new TypeError('Failed to fetch'); };
+  fireEvent.click(button);
+  fireEvent.click(screen.getByRole('menuitem', { name: '退出登录' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('旧会话可能仍然有效');
+  expect(session.value).not.toBeNull();
+  fireEvent.click(within(alert).getByRole('menuitem', { name: '只清除这个浏览器' }));
   await screen.findByText('登录管理界面');
+  expect(session.value).toBeNull();
+  expect(localStorage.length).toBe(0);
+});
+
+it('cycles the appearance button through the visible opposite, the match, and back to following the system', async () => {
+  render(<App />);
+  await screen.findByText('登录管理界面');
+  const button = () => screen.getByRole('button', { name: /^外观/ });
+  expect(button().getAttribute('aria-label')).toBe('外观：跟随系统，点按换成深色');
+  fireEvent.click(button());
+  expect(document.documentElement.dataset.theme).toBe('dark');
+  fireEvent.click(button());
+  expect(document.documentElement.dataset.theme).toBe('light');
+  fireEvent.click(button());
+  expect(button().getAttribute('aria-label')).toBe('外观：跟随系统，点按换成深色');
+});
+
+it('asks before leaving a page with unsaved changes and stays put on cancel', async () => {
+  await login('local-token');
+  history.replaceState(null, '', '/settings#remote');
+  render(<App />);
+  await screen.findByDisplayValue(baseRemote.config.listen);
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '100.64.0.10:9000' } });
+  fireEvent.click(screen.getByRole('link', { name: '看板' }));
+  const dialog = await screen.findByRole('dialog', { name: '离开当前页面？' });
+  fireEvent.click(within(dialog).getByRole('button', { name: '继续编辑' }));
+  expect(location.pathname).toBe('/settings');
+  expect((screen.getByLabelText('监听地址') as HTMLInputElement).value).toBe('100.64.0.10:9000');
+  fireEvent.click(screen.getByRole('link', { name: '看板' }));
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '离开当前页面？' })).getByRole('button', { name: '放弃修改并离开' }));
+  await waitFor(() => expect(location.pathname).toBe('/'));
 });
 
 it('supports four-framework downloads, missing uv blocking, custom HTTPS index risk confirmation, and hides empty recent downloads', async () => {
@@ -1252,56 +1353,57 @@ it('supports four-framework downloads, missing uv blocking, custom HTTPS index r
   });
 
   render(<FrameworksPage />);
-  await screen.findByText('llama.cpp b12977');
+  await versionRow('llama.cpp b12977');
 
-  // Empty recent downloads section is hidden when jobs is empty and no pollError.
-  expect(screen.queryByText('进行中与近期下载任务')).toBeNull();
+  // Empty task list takes no space; the scan notes only show inside the scan tab.
+  expect(screen.queryByRole('region', { name: '安装任务' })).toBeNull();
+  const panel = acquire();
+  const region = screen.getByRole('region', { name: '获取新版本' });
 
-  // Static decorative subtitle & scanHint are removed inline; scanHint lives inside HelpTip.
-  expect(screen.queryByText(/查看已登记的框架版本及支持的参数/)).toBeNull();
-  expect(screen.queryByText(/扫描不会运行程序/)).toBeNull();
-  const scanHelp = screen.getByRole('button', { name: '静态扫描说明' });
-  fireEvent.click(scanHelp);
-  expect(screen.getByRole('dialog', { name: '静态扫描说明' }).textContent).toContain('扫描不会运行程序');
-  fireEvent.click(scanHelp);
-
-  // Switch download framework to SGLang (uv_available: false) -> shows uv guide without mentioning pip and disables install submit.
-  const dlFrameworkSelect = screen.getByLabelText('推理框架') as HTMLSelectElement;
+  // Switch download framework to SGLang (uv_available: false) -> shows uv guide without mentioning pip or obsolete hosting restriction.
+  const dlFrameworkSelect = region.querySelector<HTMLSelectElement>('#fw-download-framework')!;
   fireEvent.change(dlFrameworkSelect, { target: { value: 'sglang' } });
-  const dlSection = screen.getByRole('region', { name: '下载或安装框架版本' });
-  expect(dlSection.textContent).toContain('仅版本管理，暂不支持托管生产实例');
-  expect(dlSection.textContent).toContain('本机未检测到可用 uv');
-  expect(dlSection.textContent).not.toMatch(/\bpip\b/i);
-  fireEvent.click(within(dlSection).getByRole('button', { name: '拉取可用版本' }));
-  await within(dlSection).findByText(/匹配 cp312/);
-  expect(within(dlSection).getByRole('button', { name: '安装并探测登记' }).hasAttribute('disabled')).toBe(true);
+  expect(region.textContent).not.toContain('仅版本管理，暂不支持托管生产实例');
+  expect(region.textContent).toContain('本机没有可用的 uv');
+  expect(region.textContent).not.toMatch(/\bpip\b/i);
+  await panel.findByText(/匹配 cp312/);
+  expect(panel.getByRole('button', { name: '安装 0.7.2' }).hasAttribute('disabled')).toBe(true);
 
-  // Switch to KTransformers (uv_available: true) and fetch releases.
+  // Switch to KTransformers (uv_available: true): its own releases are read right away.
   fireEvent.change(dlFrameworkSelect, { target: { value: 'ktransformers' } });
-  fireEvent.click(within(dlSection).getByRole('button', { name: '拉取可用版本' }));
-  await within(dlSection).findByText(/sglang-kt 0\.7\.2/);
-  expect(dlSection.textContent).toContain('匹配 cp312 + CUDA 12.8');
+  await panel.findByText(/sglang-kt 0\.7\.2/);
+  expect(fetchMock.mock.calls.some(([path]) => path === '/api/frameworks/releases?framework=ktransformers')).toBe(true);
+  expect(region.textContent).toContain('匹配 cp312 + CUDA 12.8');
 
   // Selecting incompatible release 0.8.0 shows reason and disables submit.
-  fireEvent.change(within(dlSection).getByLabelText(/可用版本/), { target: { value: '0.8.0' } });
-  expect(dlSection.textContent).toContain('CUDA 12.8 不兼容');
-  expect(within(dlSection).getByRole('button', { name: '安装并探测登记' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.change(panel.getByLabelText('版本'), { target: { value: '0.8.0' } });
+  expect(region.textContent).toContain('CUDA 12.8 不兼容');
+  expect(panel.getByRole('button', { name: '安装 0.8.0' }).hasAttribute('disabled')).toBe(true);
 
   // Switch back to 0.7.2 and select custom HTTPS index -> persistent risk warning + checkbox required.
-  fireEvent.change(within(dlSection).getByLabelText(/可用版本/), { target: { value: '0.7.2' } });
-  fireEvent.change(within(dlSection).getByLabelText('包索引来源'), { target: { value: 'custom' } });
-  expect(dlSection.textContent).toContain('自定义 HTTPS 索引的软件包完整性与可信度需由操作者自行确认');
-  const installBtn = within(dlSection).getByRole('button', { name: '安装并探测登记' });
+  fireEvent.change(panel.getByLabelText('版本'), { target: { value: '0.7.2' } });
+  fireEvent.change(panel.getByLabelText('Python 包来源'), { target: { value: 'custom' } });
+  expect(region.textContent).toContain('自定义地址没有官方校验');
+  const installBtn = panel.getByRole('button', { name: '安装 0.7.2' });
+  const confirm = panel.getByLabelText(/我已核对这个地址/) as HTMLInputElement;
   expect(installBtn.hasAttribute('disabled')).toBe(true);
-  fireEvent.input(within(dlSection).getByLabelText('自定义 HTTPS 索引地址'), { target: { value: 'https://mirror.example/simple' } });
+  fireEvent.input(panel.getByLabelText('自定义 HTTPS 索引地址'), { target: { value: 'https://user:pass@mirror.example/simple' } });
+  fireEvent.click(confirm);
   expect(installBtn.hasAttribute('disabled')).toBe(true);
-  fireEvent.click(within(dlSection).getByLabelText('我已了解并确认自定义包源风险'));
+  // 地址一改就要重新确认。
+  fireEvent.input(panel.getByLabelText('自定义 HTTPS 索引地址'), { target: { value: 'https://mirror.example/simple' } });
+  expect(confirm.checked).toBe(false);
+  expect(installBtn.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(confirm);
   expect(installBtn.hasAttribute('disabled')).toBe(false);
 
   fireEvent.click(installBtn);
-  await within(dlSection).findByText('安装依赖中');
-  expect(dlSection.textContent).toContain('残留目录清理待重试');
-  expect(dlSection.textContent).toContain('自定义索引 https://mirror.example/simple');
+  const task = await screen.findByRole('group', { name: 'KTransformers 0.7.2' });
+  expect(task.textContent).toContain('正在使用 uv 安装 sglang-kt 与 kt-kernel');
+  expect(task.textContent).toContain('残留目录还没清理完');
+  expect(task.textContent).toContain('自定义索引 https://mirror.example/simple');
+  // 不知道总量时不画进度条。
+  expect(within(task).queryByRole('progressbar')).toBeNull();
   expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks/downloads')?.body).toEqual({
     framework: 'ktransformers',
     version: '0.7.2',
@@ -1310,10 +1412,10 @@ it('supports four-framework downloads, missing uv blocking, custom HTTPS index r
     confirm_custom_index: true,
   });
 
-  // Manual registration switches to install_root for Python frameworks.
-  const regForm = screen.getByRole('form', { name: '登记框架版本' });
-  fireEvent.change(within(regForm).getByLabelText('登记框架版本 推理框架'), { target: { value: 'vllm' } });
-  expect(regForm.textContent).toContain('仅版本管理，暂不支持托管生产实例');
+  // Manual registration switches to install_root for Python frameworks without obsolete hosting restriction.
+  acquire('手工登记');
+  const regForm = within(screen.getByRole('form', { name: '手工登记框架版本' }));
+  fireEvent.change(regForm.getByLabelText('推理框架'), { target: { value: 'vllm' } });
   handlers['POST /api/frameworks'] = ({ body }) => ({
     ...sampleFramework,
     id: 'fw-vllm-1',
@@ -1325,9 +1427,9 @@ it('supports four-framework downloads, missing uv blocking, custom HTTPS index r
     components: { vllm: '0.8.2' },
     known_count: 142,
   });
-  fireEvent.input(within(regForm).getByLabelText('虚拟环境路径'), { target: { value: '/opt/vllm-venv' } });
-  fireEvent.click(within(regForm).getByRole('button', { name: '登记框架版本' }));
-  await screen.findByText('框架版本已登记：vllm 0.8.2');
+  fireEvent.input(regForm.getByLabelText('虚拟环境目录'), { target: { value: '/opt/vllm-venv' } });
+  fireEvent.click(regForm.getByRole('button', { name: '登记' }));
+  await screen.findByText('已登记 vLLM 0.8.2。');
   expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks')?.body).toEqual({
     framework: 'vllm',
     install_root: '/opt/vllm-venv',
@@ -1371,39 +1473,32 @@ it('merges scanned registration locally when post-register list reload fails, re
 
   render(<FrameworksPage />);
   // Clock-independent reconciliation refreshes list once -> probe status becomes ready!
-  await screen.findByText('就绪');
-  expect(listCalls).toBe(2);
+  const row = await versionRow('llama.cpp b12977');
+  await waitFor(() => expect(listCalls).toBe(2));
+  await waitFor(() => expect(within(row).queryByText('探测失败')).toBeNull());
 
-  // Parameter count badge displays known_count (88) and opens HoverSurface quick-peek dialog.
-  const countBtn = screen.getByRole('button', { name: '88 项参数' });
-  fireEvent.click(countBtn);
-  const peekDialog = await screen.findByRole('dialog', { name: 'llama.cpp b12977 已知参数速览' });
-  expect(peekDialog.textContent).toContain('--ctx-size');
-  expect(peekDialog.textContent).toContain('上下文长度');
-  fireEvent.click(countBtn);
+  // The menu names how many parameters are known; the badge opens the directory with the unknown ones already listed.
+  fireEvent.click(within(row).getByRole('button', { name: /更多操作/ }));
+  expect(screen.getByRole('menuitem', { name: /查看参数目录/ }).textContent).toContain('88 项');
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  fireEvent.click(within(row).getByRole('button', { name: '1 项未知参数' }));
+  expect(within(row).getByText('--experimental-foo')).toBeTruthy();
+  expect(within(row).getByText('--ctx-size')).toBeTruthy();
+  expect(within(row).getByRole('searchbox')).toBeTruthy();
 
-  // Unknown flags count badge also opens quick-peek dialog and jumps to full param table.
-  const unknownBtn = screen.getByRole('button', { name: '1 项未知' });
-  fireEvent.click(unknownBtn);
-  const unknownDialog = await screen.findByRole('dialog', { name: 'llama.cpp b12977 未知参数速览' });
-  expect(unknownDialog.textContent).toContain('--experimental-foo');
-  fireEvent.click(within(unknownDialog).getByRole('button', { name: '查看完整参数表' }));
-  expect(screen.getByRole('searchbox')).toBeTruthy();
-
-  // When download jobs endpoint fails even with empty list, recent downloads section stays visible with error + refresh button.
+  // When download jobs endpoint fails, the task section shows the error and a retry.
   handlers['GET /api/frameworks/downloads'] = () => { throw new TypeError('Downloads unavailable'); };
-  const dlRefresh = screen.getByRole('button', { name: '刷新任务' });
-  fireEvent.click(dlRefresh);
+  fireEvent(document, new Event('visibilitychange'));
   await screen.findByText(/Downloads unavailable/);
-  expect(screen.getByText('进行中与近期下载任务')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: '安装任务' })).getByRole('button', { name: '重新读取' })).toBeTruthy();
 
   // Scan and register candidate -> POST succeeds, subsequent GET /api/frameworks fails -> candidate still shows 已登记 b13302 + error banner!
-  const discoverSection = screen.getByRole('region', { name: '本机已有框架' });
-  fireEvent.click(within(discoverSection).getByRole('button', { name: '扫描本机已有框架' }));
-  await within(discoverSection).findByText('/opt/new/llama-server');
-  fireEvent.click(within(discoverSection).getByRole('button', { name: '一键登记' }));
-  await within(discoverSection).findByText('已登记 b13302');
-  expect(screen.getByText('llama.cpp b13302')).toBeTruthy();
+  const panel = acquire('扫描本机');
+  fireEvent.click(panel.getByRole('button', { name: '开始扫描' }));
+  await panel.findByText('/opt/new/llama-server');
+  fireEvent.click(panel.getByRole('button', { name: '登记' }));
+  await panel.findByText('已登记 b13302');
+  expect(await versionRow('llama.cpp b13302')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: '已登记的框架版本' })).getByRole('alert').textContent).toContain('Reload list failed');
 });
 
@@ -1436,8 +1531,7 @@ it('polls host every 4s while visible, pauses when hidden, marks GPU controls st
   handlers['PUT /api/settings/gpus'] = ({ body }) => {
     const req = body as { stable_id: string; note?: string; monitored?: boolean; process_filter?: 'all' | 'compute_managed' | 'hide_graphics' };
     return {
-      // Even when revision matches current host prefs_revision, updated note must be merged locally.
-      revision: 3,
+      revision: 4,
       changed_at: 1800000009000,
       items: {
         [req.stable_id]: {
@@ -1452,18 +1546,17 @@ it('polls host every 4s while visible, pauses when hidden, marks GPU controls st
   vi.useFakeTimers();
   const { unmount } = render(<SettingsPage />);
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-  const card0 = screen.getByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
+  const gpu = screen.getByRole('group', { name: 'GPU 0 RTX 4080 Laptop' });
   expect(hostCalls).toBe(1);
 
-  fireEvent.click(card0);
-  const dialog = screen.getByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
-  expect(within(dialog).getByText('8.0 GiB / 24.0 GiB')).toBeTruthy();
-  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+  fireEvent.click(within(gpu).getByRole('button', { name: '展开 GPU 0 的详情' }));
+  expect(within(gpu).getByText('8.0 / 24.0 GiB')).toBeTruthy();
+  expect(within(gpu).getByRole('button', { name: '停止 chatbot' }).hasAttribute('disabled')).toBe(false);
 
   // 4s visible poll runs silently and keeps controls fresh.
   await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
   expect(hostCalls).toBe(2);
-  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+  expect(within(gpu).getByRole('button', { name: '停止 chatbot' }).hasAttribute('disabled')).toBe(false);
 
   // Hiding the tab stops background polling.
   visibilityState = 'hidden';
@@ -1478,35 +1571,35 @@ it('polls host every 4s while visible, pauses when hidden, marks GPU controls st
     await vi.advanceTimersByTimeAsync(0);
   });
   expect(hostCalls).toBe(3);
-  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+  expect(within(gpu).getByRole('button', { name: '停止 chatbot' }).hasAttribute('disabled')).toBe(false);
 
   // Subsequent host polls fail -> static CPU info stays visible, and after 6s without a fresh snapshot GPU live controls expire.
   hostFail = true;
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-  expect(screen.getByText('Intel Core i9-13900H')).toBeTruthy();
-  expect(within(dialog).getByText(/实时进程快照已过期，已禁用快捷实例操作/)).toBeTruthy();
-  expect(within(dialog).getByText('实时进程快照已过期，暂不可用')).toBeTruthy();
-  expect(within(dialog).queryByText('当前无显存占用进程')).toBeNull();
-  expect(dialog.textContent).toContain('暂不可用 / 24.0 GiB');
-  expect(dialog.textContent).not.toContain('0.0 GiB');
-  expect(within(dialog).getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(true);
-  expect(within(dialog).getByRole('button', { name: '重启' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByText(/Intel Core i9-13900H/)).toBeTruthy();
+  expect(screen.getByText(/显卡超过 6 秒没有新数据/)).toBeTruthy();
+  expect(within(gpu).getByText('显卡数据过期了，先不显示进程。')).toBeTruthy();
+  expect(within(gpu).queryByText('没有进程占用这张卡。')).toBeNull();
+  expect(gpu.textContent).toContain('暂不可用 / 24.0 GiB');
+  expect(gpu.textContent).not.toContain('0.0 /');
+  expect(within(gpu).getByRole('button', { name: '停止 chatbot' }).hasAttribute('disabled')).toBe(true);
+  expect(within(gpu).getByRole('button', { name: '重启 chatbot' }).hasAttribute('disabled')).toBe(true);
 
   // Saving a note while follow-up GET /api/host fails still retains the new note without reverting to the old note.
-  const noteInput = within(dialog).getByLabelText('显卡备注') as HTMLInputElement;
+  const noteInput = within(gpu).getByLabelText('备注') as HTMLInputElement;
   fireEvent.input(noteInput, { target: { value: '主推理卡' } });
   await act(async () => {
-    fireEvent.click(within(dialog).getByRole('button', { name: '保存备注' }));
+    fireEvent.click(within(gpu).getByRole('button', { name: '保存备注' }));
     await vi.advanceTimersByTimeAsync(0);
   });
-  expect(card0.textContent).toContain('主推理卡');
+  expect(gpu.querySelector('.gpu-id')!.textContent).toContain('主推理卡');
   expect(noteInput.value).toBe('主推理卡');
 
   unmount();
   delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
 });
 
-it('lets keyboard users Tab from first GPU card directly into its note input in dual-GPU settings without closing', async () => {
+it('keeps each GPU row open on its own and its note input next in tab order', async () => {
   await login('local-token');
   // Compile-time check for FrameworkVersion.removed_env_vars map contract.
   const fwWithRemovedEnv: FrameworkVersion = { ...sampleFramework, removed_env_vars: { LD_PRELOAD: '/tmp/hook.so' } };
@@ -1533,22 +1626,323 @@ it('lets keyboard users Tab from first GPU card directly into its note input in 
   handlers['GET /api/host'] = () => ({ ...nvidiaHost, GPUs: [gpu0, gpu1], live_stale: false, prefs_revision: 1 });
 
   render(<SettingsPage />);
-  const card0 = await screen.findByRole('button', { name: 'RTX 4080 Laptop 设置与进程' });
-  const card1 = screen.getByRole('button', { name: 'RTX 4090 Secondary 设置与进程' });
+  const gpu = await openGpu('GPU 0 RTX 4080 Laptop');
+  await openGpu('GPU 1 RTX 4090 Secondary');
+  // 展开第二张不会收起第一张，备注输入框排在本行的开关后面，不用跨过另一张卡。
+  expect(within(gpu).getByRole('button', { name: '收起 GPU 0 的详情' }).getAttribute('aria-expanded')).toBe('true');
+  const stops = [...document.querySelectorAll<HTMLElement>('.gpu-list button, .gpu-list input, .gpu-list select')];
+  const note = within(gpu).getByLabelText('备注');
+  expect(stops.indexOf(note)).toBe(stops.indexOf(within(gpu).getByRole('switch')) + 1);
+});
 
-  card0.focus();
-  fireEvent.focus(card0);
-  const dialog = await screen.findByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' });
+it('skips redundant initial framework reload via removed_version_ids and reconciles newly completed jobs regardless of browser clock skew', async () => {
+  await login('local-token');
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(2_000_000_000_000);
+  try {
+    let frameworkReads = 0;
+    handlers['GET /api/frameworks'] = () => {
+      frameworkReads++;
+      return { frameworks: [sampleFramework] };
+    };
+    // Completed historical job whose ID is confirmed removed by server skips reload even if finished_at is ahead of browser clock.
+    handlers['GET /api/frameworks/downloads'] = () => ({
+      jobs: [
+        { ...download, id: 'deleted-hist', state: 'done', framework_version_id: 'fw-deleted', finished_at: 2_000_000_060_000 },
+      ],
+      removed_version_ids: ['fw-deleted'],
+    });
 
-  // Pressing Tab on card 0 moves focus inside GPU 0 dialog instead of jumping to card 1.
-  fireEvent.keyDown(card0, { key: 'Tab' });
-  expect(dialog.contains(document.activeElement)).toBe(true);
-  expect(document.activeElement).not.toBe(card1);
+    const first = render(<FrameworksPage />);
+    await versionRow('llama.cpp b12977');
+    await screen.findByRole('button', { name: /以前的安装任务/ });
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(requests.filter(r => r.path === '/api/frameworks/downloads')).toHaveLength(2));
+    expect(frameworkReads).toBe(1);
+    first.unmount();
 
-  // Focusing the note input inside GPU 0 dialog keeps the dialog open and editable.
-  const noteInput = within(dialog).getByLabelText('显卡备注') as HTMLInputElement;
-  noteInput.focus();
-  fireEvent.focus(noteInput);
-  expect(document.activeElement).toBe(noteInput);
-  expect(screen.getByRole('dialog', { name: 'RTX 4080 Laptop 设置与进程' })).toBe(dialog);
+    // Newly completed job missing from initial list and NOT in removed_version_ids reconciles once even when browser clock is far ahead of server finished_at.
+    let freshReads = 0;
+    const freshFw: FrameworkVersion = { ...sampleFramework, id: 'fw-fresh', version: 'b13123', updated_at: 1_700_000_000_000 };
+    handlers['GET /api/frameworks'] = () => {
+      freshReads++;
+      return { frameworks: freshReads === 1 ? [sampleFramework] : [sampleFramework, freshFw] };
+    };
+    handlers['GET /api/frameworks/downloads'] = () => ({
+      jobs: [
+        { ...download, id: 'fresh-skew', state: 'done', framework_version_id: freshFw.id, finished_at: 1_700_000_000_000 },
+      ],
+      removed_version_ids: ['fw-deleted'],
+    });
+
+    const second = render(<FrameworksPage />);
+    await versionRow('llama.cpp b13123');
+    expect(freshReads).toBe(2);
+    second.unmount();
+
+    // Existing ready framework whose updated_at lags behind a completed job still triggers reconciliation once.
+    let staleReads = 0;
+    const staleFw: FrameworkVersion = { ...sampleFramework, probe_status: 'ready', updated_at: 1000 };
+    handlers['GET /api/frameworks'] = () => {
+      staleReads++;
+      return {
+        frameworks: [staleReads === 1 ? staleFw : { ...staleFw, version: 'b13001', updated_at: 2000 }],
+      };
+    };
+    handlers['GET /api/frameworks/downloads'] = () => ({
+      jobs: [
+        { ...download, id: 'stale-existing', state: 'completed', framework_version_id: staleFw.id, finished_at: 2000 },
+      ],
+      removed_version_ids: [],
+    });
+
+    render(<FrameworksPage />);
+    await versionRow('llama.cpp b13001');
+    expect(staleReads).toBe(2);
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+it('distinguishes invalid per-process VRAM (UsedVRAMValid=false) from genuine 0 MiB in HardwareSection', async () => {
+  await login('local-token');
+  const gpu0 = {
+    ...nvidiaHost.GPUs![0],
+    StableID: 'GPU-uuid-0',
+    StableIDSource: 'uuid',
+    monitored: true,
+    Processes: [
+      { PID: 2001, Name: 'wsl-worker', Type: 'C', UsedVRAMBytes: 0, UsedVRAMValid: false },
+      { PID: 2002, Name: 'idle-ctx', Type: 'C', UsedVRAMBytes: 0, UsedVRAMValid: true },
+      { PID: 2003, Name: 'normal-worker', Type: 'C', UsedVRAMBytes: 512 * MiB },
+    ],
+  };
+  handlers['GET /api/host'] = () => ({ ...nvidiaHost, GPUs: [gpu0], live_stale: false, prefs_revision: 1 });
+
+  render(<SettingsPage />);
+  const gpu = await openGpu('GPU 0 RTX 4080 Laptop');
+
+  const rowOf = (name: string) => within(gpu).getByText(name).closest<HTMLElement>('.proc-row')!;
+  expect(rowOf('wsl-worker').lastElementChild!.textContent).toBe('不可用');
+  expect(rowOf('wsl-worker').textContent).not.toContain('0 MiB');
+  expect(rowOf('idle-ctx').lastElementChild!.textContent).toBe('0 MiB');
+  expect(rowOf('normal-worker').lastElementChild!.textContent).toBe('512 MiB');
+});
+
+it('renders disconnected managed instance status with warning badge and disables instance controls in HardwareSection', async () => {
+  await login('local-token');
+  const gpu0 = {
+    ...nvidiaHost.GPUs![0],
+    StableID: 'GPU-uuid-0',
+    StableIDSource: 'uuid',
+    monitored: true,
+    managed_instances: [{ id: 'inst-1', name: 'chatbot', state: 'disconnected' }],
+  };
+  handlers['GET /api/host'] = () => ({ ...nvidiaHost, GPUs: [gpu0], live_stale: false, prefs_revision: 1 });
+
+  render(<SettingsPage />);
+  const gpu = await openGpu('GPU 0 RTX 4080 Laptop');
+  expect(within(gpu).getByText('连接断开').querySelector('.status-dot.warn')).toBeTruthy();
+  expect(within(gpu).getByRole('button', { name: '启动 chatbot' }).hasAttribute('disabled')).toBe(true);
+  expect(within(gpu).getByRole('button', { name: '重启 chatbot' }).hasAttribute('disabled')).toBe(true);
+});
+
+it('runs initial removed_version_ids batch reconciliation on manual refresh after initial downloads fetch fails', async () => {
+  await login('local-token');
+  let frameworkReads = 0;
+  let downloadsCalls = 0;
+  const freshFw: FrameworkVersion = { ...sampleFramework, id: 'fw-after-fail', version: 'b13400', updated_at: 1800000005000 };
+
+  handlers['GET /api/frameworks'] = () => {
+    frameworkReads++;
+    return { frameworks: frameworkReads === 1 ? [sampleFramework] : [sampleFramework, freshFw] };
+  };
+  handlers['GET /api/frameworks/downloads'] = () => {
+    downloadsCalls++;
+    if (downloadsCalls === 1) {
+      throw new TypeError('Downloads endpoint temporarily unavailable');
+    }
+    return {
+      jobs: [
+        { ...download, id: 'removed-only', state: 'done', framework_version_id: 'fw-deleted', finished_at: 1800000001000 },
+        { ...download, id: 'fresh-1', state: 'done', framework_version_id: freshFw.id, finished_at: 1800000005000 },
+        { ...download, id: 'fresh-2', state: 'done', framework_version_id: freshFw.id, finished_at: 1800000006000 },
+      ],
+      removed_version_ids: ['fw-deleted'],
+    };
+  };
+
+  const first = render(<FrameworksPage />);
+  await screen.findByText(/Downloads endpoint temporarily unavailable/);
+  expect(frameworkReads).toBe(1);
+
+  // Manual refresh after initial failure executes batch reconciliation once (not once per done job).
+  fireEvent(document, new Event('visibilitychange'));
+  await versionRow('llama.cpp b13400');
+  expect(frameworkReads).toBe(2);
+  first.unmount();
+
+  // Case 2: initial fetch fails, manual refresh returns ONLY a job in removed_version_ids -> skips redundant reload.
+  let removedOnlyFrameworkReads = 0;
+  let removedOnlyDownloadsCalls = 0;
+  handlers['GET /api/frameworks'] = () => {
+    removedOnlyFrameworkReads++;
+    return { frameworks: [sampleFramework] };
+  };
+  handlers['GET /api/frameworks/downloads'] = () => {
+    removedOnlyDownloadsCalls++;
+    if (removedOnlyDownloadsCalls === 1) {
+      throw new TypeError('Initial failure');
+    }
+    return {
+      jobs: [
+        { ...download, id: 'removed-only-2', state: 'done', framework_version_id: 'fw-removed', finished_at: 1800000001000 },
+      ],
+      removed_version_ids: ['fw-removed'],
+    };
+  };
+
+  render(<FrameworksPage />);
+  await screen.findByText(/Initial failure/);
+  fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+  await screen.findByRole('button', { name: /以前的安装任务/ });
+  expect(screen.queryByText(/Initial failure/)).toBeNull();
+  expect(removedOnlyFrameworkReads).toBe(1);
+});
+
+it('resets LaunchPage form state when switching /launch query parameters on the same route in App', async () => {
+  await login('local-token');
+  const vllmFw: FrameworkVersion = {
+    ...sampleFramework,
+    id: 'fw-vllm',
+    framework: 'vllm',
+    version: '0.29.0',
+    install_kind: 'venv',
+    install_root: '/data/frameworks/vllm',
+    binary_path: '/data/frameworks/vllm/bin/vllm',
+    capabilities: {
+      '--max-model-len': { ...sampleFramework.capabilities!['--ctx-size'], canonical: '--max-model-len', description: '最大上下文' },
+    },
+    unknown_flags: null,
+  };
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [sampleFramework, vllmFw] });
+  handlers['GET /api/models/scan'] = () => ({ dirs: [], models: [], truncated: false });
+
+  history.replaceState(null, '', '/launch?framework=llama.cpp&version=fw-1');
+  render(<App />);
+  /** 等框架版本读完，再把收起的几行点开。 */
+  const openFolds = async (version: string) => {
+    await waitFor(() => expect(document.querySelector('.fw-card[aria-pressed="true"]')?.textContent).toContain(version));
+    for (const button of document.querySelectorAll('.launch .fold-btn[aria-expanded="false"]')) fireEvent.click(button);
+  };
+  await openFolds(sampleFramework.version);
+
+  fireEvent.input(screen.getByLabelText('多模态投影文件（--mmproj）'), { target: { value: '/models/mmproj.gguf' } });
+  fireEvent.change(screen.getByLabelText('参数名'), { target: { value: '--ctx-size' } });
+  fireEvent.input(screen.getByLabelText('参数值'), { target: { value: '16384' } });
+  fireEvent.click(screen.getByRole('button', { name: '添加参数' }));
+  expect(screen.getByText('--ctx-size', { selector: 'code' })).toBeTruthy();
+
+  // Navigate to same /launch route with different framework/version query params via popstate.
+  history.pushState(null, '', '/launch?framework=vllm&version=fw-vllm');
+  fireEvent(window, new PopStateEvent('popstate'));
+
+  await openFolds('0.29.0');
+  expect(screen.queryByText('--ctx-size', { selector: 'code' })).toBeNull();
+  expect(screen.queryByLabelText('多模态投影文件（--mmproj）')).toBeNull();
+});
+
+it('applyGpuPrefsToHost only patches strictly lagging host revisions, preserves scope_changed_at, and maintains prefs_changed_at and supported_monitored_count', () => {
+  const baseHost: HostSnapshot = {
+    ...nvidiaHost,
+    prefs_revision: 3,
+    GPUs: [
+      {
+        ...nvidiaHost.GPUs![0],
+        StableID: 'GPU-nv-0',
+        TotalVRAMBytes: 24 * GiB,
+        Vendor: 'NVIDIA',
+        TelemetrySupported: true,
+        note: '旧备注',
+        monitored: true,
+        process_filter: 'all',
+      },
+      {
+        ...nvidiaHost.GPUs![0],
+        Index: 1,
+        StableID: 'GPU-amd-1',
+        Name: 'Radeon RX 7900 XTX',
+        Vendor: 'AMD',
+        TotalVRAMBytes: 24 * GiB,
+        TelemetrySupported: false,
+        note: '',
+        monitored: true,
+        process_filter: 'all',
+      },
+    ],
+    gpu_scope: {
+      state: 'ok',
+      monitored_count: 2,
+      supported_monitored_count: 1,
+      total_count: 2,
+      monitored_vram_bytes: 24 * GiB,
+      prefs_changed_at: 1800000001000,
+      scope_changed_at: 1800000000500,
+    },
+  };
+
+  // Equal or newer backend prefs_revision must NOT be overwritten by local prefs patch.
+  const equalPrefs = {
+    revision: 3,
+    changed_at: 1800000009999,
+    items: {
+      'GPU-nv-0': { note: '本地旧补丁', monitored: false, process_filter: 'hide_graphics' as const },
+    },
+  };
+  expect(applyGpuPrefsToHost(baseHost, equalPrefs)).toBe(baseHost);
+
+  const olderPrefs = { ...equalPrefs, revision: 2 };
+  expect(applyGpuPrefsToHost(baseHost, olderPrefs)).toBe(baseHost);
+
+  // Strictly lagging backend prefs_revision (< prefs.revision) applies patch while keeping original scope_changed_at,
+  // writing prefs_changed_at, and computing supported_monitored_count accurately across mixed NVIDIA + AMD GPUs.
+  const newerPrefs = {
+    revision: 4,
+    changed_at: 1800000008000,
+    items: {
+      'GPU-nv-0': { note: '主推理卡', monitored: true, process_filter: 'compute_managed' as const },
+      'GPU-amd-1': { note: '集显', monitored: false, process_filter: 'all' as const },
+    },
+  };
+  const merged = applyGpuPrefsToHost(baseHost, newerPrefs);
+  expect(merged.prefs_revision).toBe(4);
+  expect(merged.GPUs?.[0].note).toBe('主推理卡');
+  expect(merged.GPUs?.[1].monitored).toBe(false);
+  expect(merged.gpu_scope).toEqual({
+    state: 'ok',
+    monitored_count: 1,
+    supported_monitored_count: 1,
+    total_count: 2,
+    monitored_vram_bytes: 24 * GiB,
+    prefs_changed_at: 1800000008000,
+    scope_changed_at: 1800000000500,
+  });
+
+  // Turning off all GPUs switches state to all_unmonitored with supported_monitored_count=0 while still keeping original scope_changed_at.
+  const allOff = applyGpuPrefsToHost(baseHost, {
+    revision: 5,
+    changed_at: 1800000009000,
+    items: {
+      'GPU-nv-0': { note: '关闭监控', monitored: false, process_filter: 'all' },
+      'GPU-amd-1': { note: '', monitored: false, process_filter: 'all' },
+    },
+  });
+  expect(allOff.gpu_scope).toEqual({
+    state: 'all_unmonitored',
+    monitored_count: 0,
+    supported_monitored_count: 0,
+    total_count: 2,
+    monitored_vram_bytes: 0,
+    prefs_changed_at: 1800000009000,
+    scope_changed_at: 1800000000500,
+  });
 });

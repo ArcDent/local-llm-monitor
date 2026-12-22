@@ -79,7 +79,7 @@ type Request struct {
 	Remote     httpapi.RemoteConfig
 }
 
-func Handler(a *httpapi.Server, port int) http.Handler {
+func Handler(a *httpapi.Server, port int, version string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in Request
 		if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in) != nil {
@@ -109,7 +109,7 @@ func Handler(a *httpapi.Server, port int) http.Handler {
 		case "/remote-status":
 			v = a.RemoteStatus()
 		case "/status":
-			v = map[string]any{"local_port": port, "remote": a.RemoteStatus()}
+			v = map[string]any{"version": version, "local_port": port, "remote": a.RemoteStatus()}
 		case "/framework-add":
 			v, err = a.Registry.Register(ctx, in.Binary, in.LibPaths)
 		case "/framework-list":

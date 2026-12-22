@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="local-llm-monitor">
+  <rect width="64" height="64" rx="15" fill="#1B1632"/>
+  <path d="M11.28 28.6C15 26.2 19.5 24.8 24.5 24.8S36.5 29.6 42.5 29.6S49.5 28.8 52.53 27.6A21 21 0 1 1 11.28 28.6Z" fill="#A79CFF"/>
+  <path d="M11.47 36.4C15 34 19.5 32.6 24.5 32.6S36.5 37.4 42.5 37.4S49.5 36.4 52.78 35A21 21 0 0 1 11.47 36.4Z" fill="#5B67F0"/>
+  <path d="M49.73 18.15A22.5 22.5 0 1 1 38.95 10.6" fill="none" stroke="#F2F4F8" stroke-width="6.25" stroke-linecap="round"/>
+</svg>

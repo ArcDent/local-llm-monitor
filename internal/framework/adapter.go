@@ -42,10 +42,35 @@ func LookupAdapter(framework string) (Adapter, bool) {
 }
 
 func (v FrameworkVersion) CheckInstanceSupport() error {
-	if v.Framework != FrameworkLlamaCpp {
-		return fmt.Errorf("当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 %s", v.Framework)
+	if _, ok := LookupAdapter(v.Framework); !ok {
+		return fmt.Errorf("不支持的推理框架 %q", v.Framework)
 	}
 	return nil
+}
+
+type DefaultPolicy struct {
+	RestartSec            int
+	StartLimitBurst       int
+	StartLimitIntervalSec int
+	TimeoutStopSec        int
+	HealthTimeoutSec      int
+	UMask                 string
+}
+
+func ComputeStartLimitInterval(burst, healthTimeoutSec, timeoutStopSec, restartSec int) int {
+	return burst * (healthTimeoutSec + timeoutStopSec + restartSec + 60)
+}
+
+func DefaultRestartPolicy(framework string) DefaultPolicy {
+	p := DefaultPolicy{RestartSec: 15, StartLimitBurst: 3, TimeoutStopSec: 60, HealthTimeoutSec: 180, UMask: "0077"}
+	switch framework {
+	case FrameworkSGLang, FrameworkVLLM:
+		p.HealthTimeoutSec = 600
+	case FrameworkKTransformers:
+		p.HealthTimeoutSec = 1200
+	}
+	p.StartLimitIntervalSec = ComputeStartLimitInterval(p.StartLimitBurst, p.HealthTimeoutSec, p.TimeoutStopSec, p.RestartSec)
+	return p
 }
 
 type ProviderInfo struct {
@@ -73,7 +98,7 @@ func DetectProviders(ctx context.Context) []ProviderInfo {
 	}
 	providers := make([]ProviderInfo, 0, len(adapters))
 	for _, a := range adapters {
-		p := ProviderInfo{ID: a.ID, Name: a.Name, InstallKind: a.InstallKind, SupportsInstances: a.ID == FrameworkLlamaCpp,
+		p := ProviderInfo{ID: a.ID, Name: a.Name, InstallKind: a.InstallKind, SupportsInstances: true,
 			UVAvailable: uv != "", UVPath: uv, PythonAvailable: version != "", PythonVersion: version}
 		if a.InstallKind == "venv" && len(missing) > 0 {
 			p.UnavailableReason = "本机未检测到" + strings.Join(missing, "、") + "，暂不能在线安装"

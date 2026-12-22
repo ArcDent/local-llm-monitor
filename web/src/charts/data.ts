@@ -4,21 +4,31 @@ import type { Sample, Series } from './geometry';
 
 export const isLive = (range: TimeRange) => range === '15m' || range === '1h';
 
+const MINUTE_MS = 60000;
+
 export function latencySeries(data: RangeResponse, range: TimeRange, metric: 'TTFT' | 'ITL', names: Map<string, string>) {
   const result: Series[] = [];
+  const live = isLive(range);
   for (const [id, name] of names) {
-    const requests = isLive(range) && data.Requests?.filter(r => r.InstanceID === id);
-    if (requests && requests.length) {
-      const points = requests.map(r => ({ ts: r.FinishedTS, value: r[`${metric}Ms`],
-        noQueue: metric === 'TTFT' && r.TTFTNoQueue }));
+    const requests = live ? (data.Requests?.filter(r => r.InstanceID === id) ?? []) : [];
+    if (requests.length) {
+      const points = requests.map(r => ({
+        ts: r.FinishedTS,
+        value: r[`${metric}Ms`],
+        noQueue: metric === 'TTFT' && r.TTFTNoQueue,
+      }));
       result.push({ id, name, points, kind: 'scatter', step: 2000 });
-      continue;
     }
-    const distribution = data.Latency?.filter(p => p.InstanceID === id);
-    if (distribution?.length) for (const kind of ['P50', 'P95'] as const) {
-      const points = distribution.map(p => ({ ts: p.TS, value: p[`${metric}${kind}`],
-        noQueue: metric === 'TTFT' && p.TTFTNoQueue }));
-      result.push({ id, name, kind, points, step: Math.max(60000, data.StepMs) });
+    const distribution = data.Latency?.filter(p => p.InstanceID === id) ?? [];
+    if (distribution.length) for (const kind of ['P50', 'P95'] as const) {
+      const lowerBoundKey = `${metric}${kind}LowerBound` as const;
+      const points = distribution.map(p => ({
+        ts: p.TS,
+        value: p[`${metric}${kind}`],
+        noQueue: metric === 'TTFT' && p.TTFTNoQueue,
+        ...(p[lowerBoundKey] ? { lowerBound: true } : {}),
+      }));
+      result.push({ id, name, kind, points, step: Math.max(MINUTE_MS, data.StepMs) });
     }
   }
   return result;
@@ -59,7 +69,8 @@ export function readAt(series: Series, ts: number, tolerance = series.kind ? 0 :
 export function formatSample(p?: Omit<Sample, 'ts'>) {
   if (p?.value == null) return t('unavailable');
   const number = +p.value.toFixed(2);
-  return `${p.estimated ? '≈' : ''}${number}${p.noQueue ? ` ${t('noQueue')}` : ''}`;
+  const prefix = `${p.estimated ? '≈' : ''}${p.lowerBound ? '≥' : ''}`;
+  return `${prefix}${number}${p.noQueue ? ` ${t('noQueue')}` : ''}`;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -69,8 +80,7 @@ export function timeLabel(ts: number, range: TimeRange, tick = false) {
   const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   if (tick) return range === '7d' || range === '30d' ? day : clock;
   if (!isLive(range)) return `${day} ${clock}`;
-  const ms = d.getMilliseconds();
-  return `${clock}:${pad(d.getSeconds())}${ms ? '.' + String(ms).padStart(3, '0') : ''}`;
+  return `${clock}:${pad(d.getSeconds())}`;
 }
 
 export function timeTicks(start: number, end: number, range: TimeRange) {

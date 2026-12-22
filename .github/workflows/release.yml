@@ -1,0 +1,66 @@
+# 推送 v1.2.3 这种 tag 时：测试、构建，全部通过后建 GitHub Release
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+jobs:
+  # 依赖包的代码只在这一段运行，这一段没有发布权限
+  build:
+    name: 测试和构建
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.x"
+
+      - run: npm --prefix web ci
+      - run: npm --prefix web test
+
+      # 前端要先构建，Go 才能把它打进程序，下面的 Go 测试也要用到。前端类型检查包含在构建里
+      - name: 构建
+        run: make dist VERSION="$GITHUB_REF_NAME" REPO="$GITHUB_REPOSITORY"
+
+      - run: go test -race ./...
+
+      - name: 集成测试只检查能否编译
+        run: |
+          for p in ./internal/systemd ./internal/unitgen ./internal/instance ./internal/takeover ./internal/telemetry ./cmd/local-llm-monitor; do
+            GOOS=linux go test -tags linux_integration -c -o /dev/null "$p" || exit 1
+          done
+
+      - name: 核对程序里的版本号
+        run: ./dist/local-llm-monitor-linux-amd64 --version | grep -Fx "local-llm-monitor $GITHUB_REF_NAME"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: 建 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

@@ -1,8 +1,8 @@
 import type { ComponentChildren } from 'preact';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { canAnimateInBrowser } from './motion';
+import { still } from '../motion/core';
 
-const CLOSE_MS = 160;
+const CLOSE_MS = 150;
 
 interface Props {
   open: boolean;
@@ -62,7 +62,7 @@ export function ModalFrame({ open, label, className = '', children }: Props) {
       return;
     }
     if (!rendered) return;
-    if (!canAnimateInBrowser(backdropRef.current)) {
+    if (still()) {
       setRendered(false);
       return;
     }
@@ -93,7 +93,7 @@ export function ModalFrame({ open, label, className = '', children }: Props) {
     <div
       ref={dialogRef}
       tabIndex={-1}
-      class={`modal ${className}`.trim()}
+      class={`modal-card ${className}`.trim()}
       role={open ? 'dialog' : undefined}
       aria-modal={open ? 'true' : undefined}
       aria-label={open ? label : undefined}

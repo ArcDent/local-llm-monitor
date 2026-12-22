@@ -8,6 +8,23 @@ import (
 	"local-llm-monitor/internal/framework"
 )
 
+func TestFileSHA256(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "llama-fit-params")
+	if err := os.WriteFile(path, []byte("abc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := framework.FileSHA256(path)
+	if err != nil || got != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Fatal(got, err)
+	}
+	for _, invalid := range []string{dir, path + ".missing"} {
+		if _, err := framework.FileSHA256(invalid); err == nil {
+			t.Errorf("不应计算 %s 的摘要", invalid)
+		}
+	}
+}
+
 func TestDigestTracksBinaryAndSiblingSharedLibraries(t *testing.T) {
 	dir := t.TempDir()
 	binary := writeBinary(t, filepath.Join(dir, "llama-server"), scriptOutput("12977", fixtureHelp(t)))

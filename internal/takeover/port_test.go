@@ -97,6 +97,31 @@ func TestAddressOverlap(t *testing.T) {
 	}
 }
 
+func TestCheckPortFreeExcludingCgroup(t *testing.T) {
+	d := fixture(t)
+	listener(t, d, "/mine", 11)
+	free := func(host, group string, want bool) {
+		t.Helper()
+		got, err := CheckPortFreeExcludingCgroup(d.ProcRoot, d.CgroupRoot, host, 8200, group)
+		if err != nil || got != want {
+			t.Fatalf("%s 排除 %q 后可用=%v，期望 %v: %v", host, group, got, want, err)
+		}
+	}
+	free("0.0.0.0", "/mine", true)
+	free("0.0.0.0", "", false)
+	free("0.0.0.0", "/missing", false)
+	free("127.0.0.2", "", true)
+	write(t, d.ProcRoot+"/net/tcp", row("00000000", 123))
+	free("127.0.0.1", "/mine", true)
+	write(t, d.ProcRoot+"/net/tcp", row("0100007F", 123)+row("0200007F", 124))
+	free("0.0.0.0", "/mine", false)
+	check(t, os.Symlink("socket:[124]", d.ProcRoot+"/11/fd/6"))
+	free("0.0.0.0", "/mine", true)
+	check(t, os.MkdirAll(d.ProcRoot+"/12/fd", 0700))
+	check(t, os.Symlink("socket:[123]", d.ProcRoot+"/12/fd/5"))
+	free("0.0.0.0", "/mine", false)
+}
+
 func TestLinkLocalPortOwnership(t *testing.T) {
 	const host, addr = "fe80::1%eth0", "000080FE000000000000000001000000"
 	d := fixture(t)

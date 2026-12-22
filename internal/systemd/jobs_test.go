@@ -94,6 +94,64 @@ func (b *reconcileBus) GetAllPropertiesContext(ctx context.Context, name string)
 	return b.fakeBus.GetAllPropertiesContext(ctx, name)
 }
 
+type blockingCancelBus struct {
+	fakeBus
+	entered, release chan struct{}
+}
+
+func (b *blockingCancelBus) CancelJobContext(ctx context.Context, _ uint32) error {
+	close(b.entered)
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestCancelPendingDoesNotBlockProperties(t *testing.T) {
+	const name = "llmmon-test-job.service"
+	b := &blockingCancelBus{entered: make(chan struct{}), release: make(chan struct{})}
+	b.jobs = []sd.JobStatus{{Id: 42, Unit: name, JobType: "start", Status: "running"}}
+	b.properties = map[string]any{"MainPID": uint32(77)}
+	api, err := newManager(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := api.(*manager)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- m.cancelPending(ctx, submittedJob{id: 42, unit: name, action: "start", connGen: m.connGen})
+	}()
+	select {
+	case <-b.entered:
+	case err := <-done:
+		t.Fatal("未等待撤销应答", err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		p, err := m.GetUnitProperties(ctx, "other.service")
+		if err == nil && p.MainPID != 77 {
+			err = errors.New("未读取到其他实例的主进程")
+		}
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("等待撤销应答阻塞了其他实例的查询")
+	}
+	close(b.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancelSubmittedJob(t *testing.T) {
 	const name = "llmmon-test-job.service"
 	for _, tc := range []struct {
@@ -120,7 +178,7 @@ func TestCancelSubmittedJob(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = tc.op(m, ctx, name, time.Millisecond)
-				if !errors.Is(err, cause) || errors.Is(err, ErrJobStateUncertain) || strings.Join(b.calls, ",") != tc.action+",list,cancel,properties" || len(b.canceled) != 1 || b.canceled[0] != 42 {
+				if !errors.Is(err, cause) || errors.Is(err, ErrJobNotSubmitted) || errors.Is(err, ErrJobStateUncertain) || strings.Join(b.calls, ",") != tc.action+",list,cancel,properties" || len(b.canceled) != 1 || b.canceled[0] != 42 {
 					t.Fatalf("作业核对: %v, 撤销 %v, %v", b.calls, b.canceled, err)
 				}
 			})
@@ -259,11 +317,15 @@ func TestLostJobSignal(t *testing.T) {
 					t.Fatal(err)
 				}
 				start := time.Now()
-				if err := tc.op(m, t.Context(), "llmmon-test-job.service", 5*time.Second); err != nil {
+				err = tc.op(m, t.Context(), "llmmon-test-job.service", 5*time.Second)
+				if tc.name == "stop" && err != nil || tc.name != "stop" && !errors.Is(err, ErrJobOutcomeInferred) {
 					t.Fatal(err)
 				}
 				if len(b.polls) != len(tc.states) {
 					t.Fatalf("轮询次数: %d", len(b.polls))
+				}
+				if tc.name != "stop" && time.Since(b.polls[len(b.polls)-1]) != 200*time.Millisecond {
+					t.Fatal("同连接未等待完整的作业信号宽限期")
 				}
 				for i, at := range b.polls {
 					if at.Sub(start) != time.Duration(i+1)*time.Second {
@@ -296,16 +358,164 @@ func TestJobTimeoutAndCancellation(t *testing.T) {
 	})
 }
 
+type pendingStartBus struct {
+	fakeBus
+	jobsSeen []uint32
+}
+
+func (b *pendingStartBus) GetUnitPropertiesContext(context.Context, string) (map[string]any, error) {
+	id := b.jobsSeen[0]
+	b.jobsSeen = b.jobsSeen[1:]
+	return map[string]any{"Job": []any{id}, "ActiveState": "activating", "InvocationID": []byte{1}}, nil
+}
+
+func TestTimedOutStartMatchesPendingInvocation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		secondJob  uint32
+		invocation byte
+		uncertain  bool
+	}{
+		{"same", 42, 1, false},
+		{"replaced-job", 43, 1, true},
+		{"replaced-invocation", 42, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &pendingStartBus{jobsSeen: []uint32{42, tc.secondJob}}
+				b.properties = map[string]any{"ActiveState": "active", "MainPID": uint32(51), "InvocationID": []byte{tc.invocation}}
+				m, err := newManager(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = m.StartUnit(t.Context(), "llmmon-test-job.service", 2500*time.Millisecond)
+				if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrJobStateUncertain) != tc.uncertain {
+					t.Fatal("作业已移除，仍应核对原启动批次", err)
+				}
+			})
+		})
+	}
+}
+
 func TestJobSignalDuringPoll(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := &fakeBus{states: []string{"active"}, resultOnPoll: "canceled"}
+		for _, result := range []string{"done", "canceled"} {
+			b := &fakeBus{states: []string{"active"}, resultOnPoll: result}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.RestartUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
+			if result == "done" && err != nil || result == "canceled" && (err == nil || !strings.Contains(err.Error(), "canceled") || !errors.Is(err, ErrJobStateUncertain)) {
+				t.Fatalf("轮询结果覆盖了原作业信号 %s: %v", result, err)
+			}
+		}
+	})
+}
+
+func TestJobSignalJustAfterPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, result := range []string{"done", "dependency"} {
+			b := &fakeBus{states: []string{"active"}}
+			b.onSubmit = func() {
+				time.AfterFunc(1050*time.Millisecond, func() { b.jobResult <- result })
+			}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.StartUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
+			if len(b.polls) != 1 || result == "done" && err != nil || result != "done" && (err == nil || !strings.Contains(err.Error(), result)) {
+				t.Fatalf("轮询后到达的 %s 信号未生效: %v", result, err)
+			}
+		}
+	})
+}
+
+func TestReplacedJobFailureReturnsUncertain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &pendingStartBus{jobsSeen: []uint32{43}}
+		b.onSubmit = func() {
+			time.AfterFunc(1500*time.Millisecond, func() { b.jobResult <- "failed" })
+		}
 		m, err := newManager(b)
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = m.RestartUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
-		if err == nil || !strings.Contains(err.Error(), "canceled") {
-			t.Fatalf("旧进程仍在运行，但重启作业已取消: %v", err)
+		err = m.StartUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "failed") || !errors.Is(err, ErrJobStateUncertain) {
+			t.Fatalf("作业已被外部替换后收到失败信号仍应标为待核对: %v", err)
 		}
 	})
+}
+
+func TestStopCanceledAndReplacedDoneOrTimeoutUncertain(t *testing.T) {
+	t.Run("stop-canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &fakeBus{states: []string{"inactive"}, resultOnPoll: "canceled"}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.StopUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
+			if err == nil || !strings.Contains(err.Error(), "canceled") || !errors.Is(err, ErrJobStateUncertain) {
+				t.Fatalf("停止作业被取消时应标为待核对: %v", err)
+			}
+		})
+	})
+	t.Run("replaced-done", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &pendingStartBus{jobsSeen: []uint32{43}}
+			b.onSubmit = func() {
+				time.AfterFunc(1500*time.Millisecond, func() { b.jobResult <- "done" })
+			}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.StartUnit(t.Context(), "llmmon-test-job.service", 3*time.Second)
+			if err == nil || !errors.Is(err, ErrJobStateUncertain) {
+				t.Fatalf("作业被替换后收到 done 不得视作成功: %v", err)
+			}
+		})
+	})
+	t.Run("replaced-timeout-inactive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &pendingStartBus{jobsSeen: []uint32{43, 43}}
+			b.properties = map[string]any{"ActiveState": "inactive", "MainPID": uint32(0), "InvocationID": []byte{}}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.StartUnit(t.Context(), "llmmon-test-job.service", 2500*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrJobStateUncertain) {
+				t.Fatalf("作业被替换后超时且单元停止仍应标为待核对: %v", err)
+			}
+		})
+	})
+	t.Run("reconcile-external-canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &cancelDuringReconcileBus{fakeBus: fakeBus{states: []string{"deactivating", "deactivating"}}}
+			b.properties = map[string]any{"ActiveState": "inactive", "MainPID": uint32(0), "InvocationID": []byte{}}
+			m, err := newManager(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = m.StopUnit(t.Context(), "llmmon-test-job.service", 1500*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrJobStateUncertain) {
+				t.Fatalf("超时核对期间收到外部 canceled 信号应标为待核对: %v", err)
+			}
+		})
+	})
+}
+
+type cancelDuringReconcileBus struct {
+	fakeBus
+}
+
+func (b *cancelDuringReconcileBus) ListJobsContext(context.Context) ([]sd.JobStatus, error) {
+	if b.jobResult != nil {
+		b.jobResult <- "canceled"
+	}
+	return nil, nil
 }

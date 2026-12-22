@@ -11,6 +11,7 @@
 # 构建与依赖产物
 /local-llm-monitor
 /bin/
+/dist/
 /node_modules/
 /web/node_modules/
 /web/dist/

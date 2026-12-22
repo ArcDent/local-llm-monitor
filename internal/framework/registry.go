@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,9 +46,20 @@ type RegisterRequest struct {
 	Source      map[string]any `json:"-"`
 }
 
+// 登记请求和刷新前的快照可能仍引用原来的 Source。
+func (v *FrameworkVersion) setSource(key, value string) {
+	v.Source = maps.Clone(v.Source)
+	if v.Source == nil {
+		v.Source = map[string]any{}
+	}
+	v.Source[key] = value
+}
+
 type Registry struct {
 	st         *store.Store
 	catalog    *ParamCatalog
+	catalogMu  sync.Mutex
+	catalogs   map[string]*ParamCatalog
 	pathsMu    sync.RWMutex // 安装和清理期间，手工登记与刷新不能读取半成品。
 	refreshing sync.Map
 }
@@ -91,17 +104,16 @@ func (r *Registry) scanVersion(row interface{ Scan(...any) error }) (FrameworkVe
 			return v, err
 		}
 	}
+	v.LibPaths = splitLibraryPaths(v.LibPaths)
 	v.countKnown()
-	catalog := r.catalog
-	if v.Framework != FrameworkLlamaCpp {
-		catalog, err = LoadParamCatalog(v.Framework)
-		if err != nil {
-			return v, err
-		}
+	catalog, err := r.CatalogFor(v.Framework)
+	if err != nil {
+		return v, err
 	}
 	for flag, def := range v.Capabilities {
 		if current, ok := catalog.Lookup(flag); ok {
 			def.Common = def.Common || current.Common
+			def.Protected = def.Protected || current.Protected
 			if def.Description == "" {
 				def.Description = current.Description
 			}
@@ -135,8 +147,32 @@ func (v FrameworkVersion) installing() bool {
 	return installing(filepath.Dir(realBinaryPath(v.BinaryPath)))
 }
 
+type probeFiles struct {
+	root os.FileInfo
+	libs []os.FileInfo
+}
+
+func (v FrameworkVersion) probeFiles() probeFiles {
+	var files probeFiles
+	files.root, _ = os.Stat(v.probePath())
+	exe := realBinaryPath(v.BinaryPath)
+	for _, entry := range splitLibraryPaths(v.LibPaths) {
+		_, dir, _ := resolveLibraryPath(entry, exe)
+		info, _ := os.Stat(dir)
+		files.libs = append(files.libs, info)
+	}
+	return files
+}
+
+func sameFile(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return os.SameFile(a, b)
+}
+
 // 调用方持有 pathsMu 读锁，复核后再提交登记。
-func (v FrameworkVersion) probeChanged(before os.FileInfo, job *DownloadJob) bool {
+func (v FrameworkVersion) probeChanged(before probeFiles, job *DownloadJob) bool {
 	if job == nil {
 		if v.installing() {
 			return true
@@ -144,11 +180,8 @@ func (v FrameworkVersion) probeChanged(before os.FileInfo, job *DownloadJob) boo
 	} else if _, err := os.Lstat(filepath.Join(job.TargetDir, job.marker())); err != nil {
 		return true
 	}
-	after, _ := os.Stat(v.probePath())
-	if before == nil || after == nil {
-		return before != after
-	}
-	return !os.SameFile(before, after)
+	after := v.probeFiles()
+	return !sameFile(before.root, after.root) || !slices.EqualFunc(before.libs, after.libs, sameFile)
 }
 
 func (r *Registry) RegisterVersion(ctx context.Context, req RegisterRequest) (FrameworkVersion, error) {
@@ -156,6 +189,9 @@ func (r *Registry) RegisterVersion(ctx context.Context, req RegisterRequest) (Fr
 }
 
 func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job *DownloadJob) (FrameworkVersion, error) {
+	if err := validateLibraryPaths(req.LibPaths); err != nil {
+		return FrameworkVersion{}, err
+	}
 	if req.Framework == "" {
 		req.Framework = FrameworkLlamaCpp
 	}
@@ -193,7 +229,7 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 		r.pathsMu.RUnlock()
 		return FrameworkVersion{}, errors.New("框架版本正在安装")
 	}
-	file, _ := os.Stat(v.probePath())
+	file := v.probeFiles()
 	existing, err := r.scanVersion(r.st.DB().QueryRowContext(ctx, query, a.ID, v.probePath()))
 	r.pathsMu.RUnlock()
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -221,7 +257,11 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 			}
 		}
 	} else {
-		v.ProbeResult, err = probeBinary(ctx, v.BinaryPath, req.LibPaths, DefaultProbeTimeout, r.catalog)
+		catalog, err := r.CatalogFor(a.ID)
+		if err != nil {
+			return FrameworkVersion{}, err
+		}
+		v.ProbeResult, err = v.probeLlama(ctx, catalog)
 		if err != nil {
 			return FrameworkVersion{}, err
 		}
@@ -254,7 +294,7 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 	}
 	r.pathsMu.RLock()
 	defer r.pathsMu.RUnlock()
-	if file == nil || v.probeChanged(file, job) {
+	if file.root == nil || v.probeChanged(file, job) {
 		return FrameworkVersion{}, errProbeChanged
 	}
 	err = r.st.Write(ctx, func(tx *sql.Tx) error {

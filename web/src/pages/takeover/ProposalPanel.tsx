@@ -1,57 +1,46 @@
-import { useState } from 'preact/hooks';
-import type { ConfirmRequest, FieldCheck, Proposal } from '../../api/types';
+import { useEffect, useState } from 'preact/hooks';
+import type { ConfirmRequest, Proposal } from '../../api/types';
+import { Fold } from '../../components/Disclosure';
+import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 
 interface Props {
   proposal: Proposal;
-  unitName: string;
   busy: boolean;
   onConfirm: (req: ConfirmRequest) => void;
-  onCancel: () => void;
+  onRenew: () => void;
 }
 
-function ChecksTable({ rows }: { rows: FieldCheck[] }) {
-  return <div class="table-wrap">
-    <table class="tbl">
-      <thead>
-        <tr>
-          <th>{t('checkFlag')}</th>
-          <th>{t('checkExpected')}</th>
-          <th>{t('checkActual')}</th>
-          <th>{t('checkSource')}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((item, idx) => <tr key={`${item.Flag}-${idx}`}>
-          <td class="mono">{item.Flag}</td>
-          <td class="mono">{item.Expected || t('none')}</td>
-          <td class="mono">{item.Actual || t('none')}</td>
-          <td>{item.Source || t('none')}</td>
-        </tr>)}
-      </tbody>
-    </table>
-  </div>;
-}
-
-export function ProposalPanel({ proposal, unitName, busy, onConfirm, onCancel }: Props) {
+/** 接管方案：先说调用方要不要改，再列不会带过去的和对不上的，原样保留的收成一行。 */
+export function ProposalPanel({ proposal, busy, onConfirm, onRenew }: Props) {
   const [confirmDiffs, setConfirmDiffs] = useState(false);
   const [timeoutInput, setTimeoutInput] = useState('');
+  const [open, setOpen] = useState(false);
+  const [expired, setExpired] = useState(() => proposal.ExpiresAt <= Date.now());
+  useEffect(() => {
+    const left = proposal.ExpiresAt - Date.now();
+    setExpired(left <= 0);
+    if (left <= 0 || left > 2 ** 31 - 1) return;
+    const timer = window.setTimeout(() => setExpired(true), left);
+    return () => window.clearTimeout(timer);
+  }, [proposal.ExpiresAt]);
 
-  const preview = proposal.Preview;
-  const cfg = preview.Config;
-  const blockers = preview.Blockers ?? [];
-  const externalChecks = preview.ExternalFieldChecks ?? [];
-  const modelDiffs = preview.ModelArgDiffs ?? [];
-  const ignored = preview.IgnoredDirectives ?? [];
-  const libPaths = preview.LibPaths ?? [];
-  const env = cfg.Env ?? [];
-  const args = cfg.Args ?? [];
-  const companions = cfg.CompanionPaths ?? [];
-
-  const hasBlockers = blockers.length > 0;
-  const hasDiffs = modelDiffs.length > 0;
-  const isEquivalent = !hasBlockers && !hasDiffs && preview.Equivalent !== false;
-  const canSubmit = !busy && !hasBlockers && (!hasDiffs || confirmDiffs);
+  const preview = proposal.Preview, cfg = preview.Config, policy = cfg.RestartPolicy;
+  const blockers = preview.Blockers ?? [], diffs = preview.ModelArgDiffs ?? [], ignored = preview.IgnoredDirectives ?? [];
+  // 地址、端口、密钥文件这些对外的约定，只要有一项对不上，调用方就可能要跟着改。
+  const moved = (preview.ExternalFieldChecks ?? []).filter(item => item.Expected !== item.Actual);
+  const hasBlockers = blockers.length > 0, hasDiffs = diffs.length > 0;
+  const canSubmit = !busy && !expired && !hasBlockers && (!hasDiffs || confirmDiffs);
+  const kept: [string, string | undefined][] = [
+    [t('address'), `${cfg.ListenHost}:${cfg.ListenPort}`], [t('keyFilePath'), cfg.APIKeyFile], [t('modelWeights'), cfg.ModelPath],
+    [t('companionPaths'), cfg.CompanionPaths?.join('\n')], [t('binaryPath'), preview.BinaryPath], [t('libPaths'), preview.LibPaths?.join('\n')],
+    [t('workingDir'), cfg.WorkingDir], [t('autostart'), t(cfg.Autostart ? 'enabled' : 'disabled')],
+    [t('restartPolicy'), t('restartPolicySummary', { restartSec: policy.RestartSec, burst: policy.StartLimitBurst, interval: policy.StartLimitIntervalSec,
+      stopSec: policy.TimeoutStopSec, healthSec: policy.HealthTimeoutSec, umask: policy.UMask || '-' })],
+    [t('envVars'), cfg.Env?.map(pair => `${pair.Key}=${pair.Value}`).join('\n')],
+    [t('restoredArgs'), cfg.Args?.map(a => [a.flag, ...(a.values?.length ? a.values : a.value ? [a.value] : [])].join(' ')).join('\n')],
+  ];
+  const shown = kept.filter(([, value]) => value);
 
   function submit() {
     if (!canSubmit) return;
@@ -61,110 +50,27 @@ export function ProposalPanel({ proposal, unitName, busy, onConfirm, onCancel }:
     if (Number.isFinite(parsed) && parsed > 0) req.health_timeout_sec = parsed;
     onConfirm(req);
   }
-
-  return <section class="card stack panel-enter" aria-label={t('proposalTitle')}>
-    <div class="section-head">
-      <div class="row">
-        <h2>{t('proposalTitle')}</h2>
-        <span class="muted mono">{t('proposalUnit', { unit: unitName })}</span>
-        {isEquivalent && <span class="badge good">{t('equivalentBadge')}</span>}
-        {!hasBlockers && hasDiffs && <span class="badge warning">{t('hasDiffsBadge')}</span>}
-        {hasBlockers && <span class="badge critical">{t('hasBlockersBadge')}</span>}
-      </div>
-      <button type="button" class="btn sm" onClick={onCancel} disabled={busy}>{t('cancelPreview')}</button>
+  return <section class="proposal-box" aria-label={t('proposalTitle')}>
+    {hasBlockers ? <div class="banner bad" role="alert"><div class="banner-title">{t('blockersTitle')}</div>
+      <ul>{blockers.map((item, i) => <li key={i}>{item}</li>)}</ul></div>
+      : moved.length === 0 && <div class="plan-line good-fg"><Icon name="check" size={16} /><strong>{t('planCallersKeep')}</strong></div>}
+    {moved.map((item, i) => <div key={`moved-${i}`} class="plan-line warn-fg"><Icon name="alert" size={16} /><span>{t('planMoved')}
+      <code class="mono">{item.Flag}</code> {item.Expected || t('none')} → {item.Actual || t('none')}</span></div>)}
+    {ignored.map((item, i) => <div key={`ignored-${i}`} class="plan-line warn-fg"><Icon name="alert" size={16} /><span><code class="mono">{item}</code> {t('planIgnored')}</span></div>)}
+    {hasDiffs && <div class="diff-list" role="group" aria-label={t('modelArgDiffs')}>{diffs.map((item, i) => <div key={i} class="diff-row">
+      <code class="mono">{item.Flag}</code><span>{t('checkActual')} <b class="mono">{item.Actual || t('none')}</b></span>
+      <span>{t('checkExpected')} <b class="mono">{item.Expected || t('none')}</b></span>{item.Source && <span class="soft">{item.Source}</span>}</div>)}</div>}
+    <div class="fold-list"><Fold id="plan-kept" title={t('planKept', { count: shown.length })} summary={t('planKeptSummary')} open={open} onToggle={setOpen}>
+      <dl class="plain-kv fold-body">{shown.map(([label, value]) => <div key={label}><dt>{label}</dt><dd class="mono pre">{value}</dd></div>)}</dl></Fold></div>
+    {hasDiffs && !hasBlockers && <label class="check-row"><input type="checkbox" checked={confirmDiffs} disabled={busy} onChange={e => setConfirmDiffs(e.currentTarget.checked)} />{t('confirmDiffsLabel')}</label>}
+    <div class="plan-foot">
+      <label class="plan-time" for="takeover-health-timeout">{t('planTimeoutBefore')}
+        <input id="takeover-health-timeout" class="input mono" type="number" min="1" value={timeoutInput} disabled={busy} aria-label={t('healthTimeoutLabel')}
+          placeholder={String(policy.HealthTimeoutSec || 180)} onInput={e => setTimeoutInput(e.currentTarget.value)} />{t('planTimeoutAfter')}</label>
+      <span class={expired ? 'warn-fg' : 'soft num'}>{expired ? t('planExpired') : t('planValidUntil', { time: new Date(proposal.ExpiresAt).toLocaleTimeString('zh-CN', { hour12: false }) })}</span>
+      {expired ? <button type="button" class="btn" data-verb="refresh" disabled={busy} onClick={onRenew}>{t('planRenew')}</button>
+        : <button type="button" class="btn primary" disabled={!canSubmit} onClick={submit}>{t(busy ? 'switching' : 'confirmSwitch')}</button>}
     </div>
-
-    {hasBlockers && <div class="banner critical" role="alert">
-      <strong>{t('blockersTitle')}</strong>
-      <ul>{blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
-    </div>}
-
-    <div>
-      <h3>{t('restoredSummary')}</h3>
-      <dl class="kv-grid">
-        <div class="kv-item"><dt>{t('instanceName')}</dt><dd class="mono">{cfg.Name}</dd></div>
-        <div class="kv-item"><dt>{t('address')}</dt><dd class="mono">{cfg.ListenHost}:{cfg.ListenPort}</dd></div>
-        <div class="kv-item"><dt>{t('modelPath')}</dt><dd class="mono">{cfg.ModelPath}</dd></div>
-        <div class="kv-item"><dt>{t('companionPaths')}</dt><dd class="mono">{companions.length ? companions.join(', ') : t('none')}</dd></div>
-        <div class="kv-item"><dt>{t('keyFilePath')}</dt><dd class="mono">{cfg.APIKeyFile || t('none')}</dd></div>
-        <div class="kv-item"><dt>{t('binaryPath')}</dt><dd class="mono">{preview.BinaryPath}</dd></div>
-        <div class="kv-item"><dt>{t('libPaths')}</dt><dd class="mono">{libPaths.length ? libPaths.join(', ') : t('none')}</dd></div>
-        <div class="kv-item"><dt>{t('workingDir')}</dt><dd class="mono">{cfg.WorkingDir || t('none')}</dd></div>
-        <div class="kv-item"><dt>{t('autostart')}</dt><dd>{cfg.Autostart ? t('enabled') : t('disabled')}</dd></div>
-        <div class="kv-item">
-          <dt>{t('restartPolicy')}</dt>
-          <dd>{t('restartPolicySummary', {
-            restartSec: cfg.RestartPolicy.RestartSec,
-            burst: cfg.RestartPolicy.StartLimitBurst,
-            interval: cfg.RestartPolicy.StartLimitIntervalSec,
-            stopSec: cfg.RestartPolicy.TimeoutStopSec,
-            healthSec: cfg.RestartPolicy.HealthTimeoutSec,
-            umask: cfg.RestartPolicy.UMask || '-',
-          })}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>{t('envVars')}</dt>
-          <dd class="mono">{env.length ? env.map(pair => `${pair.Key}=${pair.Value}`).join('; ') : t('none')}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>{t('restoredArgs')}</dt>
-          <dd class="mono">
-            {args.length
-              ? args.map(a => (a.values?.length ? `${a.flag} ${a.values.join(' ')}` : (a.value ? `${a.flag} ${a.value}` : a.flag))).join(' ')
-              : t('none')}
-          </dd>
-        </div>
-      </dl>
-    </div>
-
-    {(externalChecks.length > 0 || modelDiffs.length > 0) && (
-      <div class={externalChecks.length > 0 && modelDiffs.length > 0 ? 'grid c2' : 'stack-sm'}>
-        {externalChecks.length > 0 && <div class="stack-sm">
-          <h3>{t('externalFieldChecks')}</h3>
-          <ChecksTable rows={externalChecks} />
-        </div>}
-        {modelDiffs.length > 0 && <div class="stack-sm">
-          <h3>{t('modelArgDiffs')}</h3>
-          <ChecksTable rows={modelDiffs} />
-        </div>}
-      </div>
-    )}
-
-    {ignored.length > 0 && <div class="banner warning">
-      <strong>{t('ignoredDirectives')}</strong>
-      <ul>{ignored.map((item, idx) => <li key={idx} class="mono">{item}</li>)}</ul>
-    </div>}
-
-    <div class="stack-sm">
-      {!hasBlockers && hasDiffs && <label class="checkbox-row">
-        <input
-          type="checkbox"
-          checked={confirmDiffs}
-          onChange={e => setConfirmDiffs(e.currentTarget.checked)}
-          disabled={busy}
-        />
-        <span>{t('confirmDiffsLabel')}</span>
-      </label>}
-
-      <div class="row">
-        <div class="field" style={{ maxWidth: '240px' }}>
-          <label for="takeover-health-timeout">{t('healthTimeoutLabel')}</label>
-          <input
-            id="takeover-health-timeout"
-            class="input"
-            type="number"
-            min="1"
-            value={timeoutInput}
-            placeholder={String(cfg.RestartPolicy.HealthTimeoutSec || 180)}
-            onInput={e => setTimeoutInput(e.currentTarget.value)}
-            disabled={busy}
-          />
-        </div>
-        <div class="spacer" />
-        <button type="button" class="btn primary" disabled={!canSubmit} onClick={submit}>
-          {busy ? t('switching') : t('confirmSwitch')}
-        </button>
-      </div>
-    </div>
+    <p class="field-hint">{t('planHint')}</p>
   </section>;
 }

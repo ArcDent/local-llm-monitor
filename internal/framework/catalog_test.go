@@ -2,6 +2,8 @@ package framework_test
 
 import (
 	"encoding/hex"
+	"reflect"
+	"slices"
 	"testing"
 
 	"local-llm-monitor/internal/framework"
@@ -54,7 +56,13 @@ func TestCatalogClassifiesLlamaParameters(t *testing.T) {
 }
 
 func TestCatalogSpellingsAndDescriptions(t *testing.T) {
-	catalog, err := framework.LoadParamCatalog("llama.cpp")
+	for _, a := range framework.Adapters() {
+		t.Run(a.ID, func(t *testing.T) { checkCatalogSpellingsAndDescriptions(t, a.ID) })
+	}
+}
+
+func checkCatalogSpellingsAndDescriptions(t *testing.T, id string) {
+	catalog, err := framework.LoadParamCatalog(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +85,71 @@ func TestCatalogSpellingsAndDescriptions(t *testing.T) {
 		}
 		if def.ValueType == "enum" && len(def.EnumValues) == 0 {
 			t.Errorf("missing enum values for %s", def.Canonical)
+		}
+	}
+}
+
+func TestRecommendationParameters(t *testing.T) {
+	for id, flags := range map[string][]struct {
+		flag, kind string
+		common     bool
+		min        *float64
+	}{
+		"vllm": {
+			{"--max-num-seqs", "int", true, new(1.0)},
+			{"--cpu-offload-gb", "float", false, new(0.0)},
+			{"--enforce-eager", "bool", false, nil},
+			{"--enable-prefix-caching", "bool", false, nil},
+		},
+		"sglang": {
+			{"--max-total-tokens", "int", true, new(1.0)},
+			{"--max-running-requests", "int", true, new(1.0)},
+			{"--disable-cuda-graph", "bool", false, nil},
+			{"--enable-paged-experts", "bool", false, nil},
+			{"--paged-experts-host-memory-gb", "float", false, new(0.0)},
+			{"--paged-experts-num-resident", "string", false, nil},
+			{"--paged-experts-enable-disk", "bool", false, nil},
+			{"--attention-backend", "string", false, nil},
+		},
+		"ktransformers": {
+			{"--max-total-tokens", "int", true, new(1.0)},
+			{"--max-running-requests", "int", true, new(1.0)},
+			{"--disable-cuda-graph", "bool", false, nil},
+			{"--kt-gpu-prefill-token-threshold", "int", false, new(0.0)},
+		},
+	} {
+		catalog, err := framework.LoadParamCatalog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range flags {
+			d, ok := catalog.Lookup(want.flag)
+			if !ok || d.Canonical != want.flag || d.ValueType != want.kind || d.Common != want.common || d.Protected || !reflect.DeepEqual(d.Min, want.min) {
+				t.Errorf("%s %s: %+v", id, want.flag, d)
+			}
+		}
+		if id == "vllm" {
+			const negated = "--no-enable-prefix-caching"
+			if d, ok := catalog.Lookup(negated); !ok || d.Canonical != "--enable-prefix-caching" || !slices.Contains(d.Negated, negated) {
+				t.Errorf("%s: %+v", negated, d)
+			}
+		}
+	}
+}
+
+func TestCatalogMemoryFractions(t *testing.T) {
+	for _, tc := range []struct{ id, flag, description string }{
+		{"vllm", "--gpu-memory-utilization", "每张显卡物理总显存中可供推理使用的比例（含模型权重、KV 缓存与运行开销）"},
+		{"sglang", "--mem-fraction-static", "按加载前可用显存计算的静态显存池比例（用于模型权重与 KV 缓存）"},
+		{"ktransformers", "--mem-fraction-static", "按加载前可用显存计算的静态显存池比例（用于模型权重与 KV 缓存）"},
+	} {
+		catalog, err := framework.LoadParamCatalog(tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, ok := catalog.Lookup(tc.flag)
+		if !ok || d.Description != tc.description || d.Min == nil || *d.Min != 0.05 || d.Max == nil || *d.Max != 1 {
+			t.Errorf("%s %s: %+v", tc.id, tc.flag, d)
 		}
 	}
 }

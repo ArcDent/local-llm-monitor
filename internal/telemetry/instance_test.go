@@ -143,9 +143,9 @@ func TestPortOwnershipAndResourceIsolation(t *testing.T) {
 	put(t, root, "memory.current", "4096\n")
 	put(t, root, "cpu.stat", "usage_usec 100\n")
 	put(t, root, "cgroup.procs", "1\n2\n")
-	gpu := []hostprobe.GPUInfo{{Processes: []hostprobe.GPUProcess{{PID: 1, UsedVRAMBytes: 10}, {PID: 2, UsedVRAMBytes: 20}, {PID: 3, Type: "G", UsedVRAMBytes: 40}}}}
+	gpu := []hostprobe.GPUInfo{{Processes: []hostprobe.GPUProcess{{PID: 1, UsedVRAMValid: true, UsedVRAMBytes: 10}, {PID: 2, UsedVRAMValid: true, UsedVRAMBytes: 20}, {PID: 3, Type: "G", UsedVRAMValid: true, UsedVRAMBytes: 40}}}}
 	inst := testInstance()
-	inst.Config.APIKeyFile = put(t, root, "test-input", "synthetic\n")
+	inst.Config.APIKeyFile = put(t, root, "test-input", " \n  # 注释\r\n\n# 注释\r\t synthetic  \r\nsecond\n")
 	p := systemd.UnitProperties{InvocationID: "a", ControlGroup: "/"}
 	checks := 0
 	allow := true
@@ -188,10 +188,39 @@ func TestPortOwnershipAndResourceIsolation(t *testing.T) {
 	tick(3, true)
 	l.status = 403
 	tick(4, true)
-	inst.Config.APIKeyFile += ".absent"
+	put(t, root, "test-input", "  # 注释\n\n\t# 注释\n")
 	tick(5, true)
+	inst.Config.APIKeyFile += ".absent"
+	tick(6, true)
 	if len(l.calls) != 6 {
 		t.Fatal(l.calls)
+	}
+}
+
+func TestSchedulerMemoryAnonBytes(t *testing.T) {
+	s, _ := gpuScheduler(t)
+	root := s.Instances.d.CgroupRoot
+	put(t, root, "memory.current", "4096\n")
+	for i, tc := range []struct {
+		stat string
+		want int
+	}{
+		{"", -1}, {"anon 1200\nfile 2896\nunevictable 400\n", 1200},
+		{"unevictable 1600\nanon 1000\n", 1600}, {"anon 5000\n", 4096},
+		{"anon 0\nfile 4096\n", 0}, {"anon_thp 300\nfile 4096\n", -1},
+	} {
+		if tc.stat != "" {
+			put(t, root, "memory.stat", tc.stat)
+		}
+		now := time.Unix(2*int64(i+1), 0)
+		check(t, s.CollectOnce(t.Context(), now))
+		var current, anon int
+		check(t, s.Store.DB().QueryRow(`SELECT max(CASE WHEN metric='memory_bytes' THEN value END),
+ max(CASE WHEN metric='memory_anon_bytes' THEN CASE WHEN missing THEN -1 ELSE value END END)
+ FROM samples_2s JOIN series ON id=series_id WHERE ts=? AND object_type='instance' AND object_id='i'`, now.UnixMilli()).Scan(&current, &anon))
+		if current != 4096 || anon != tc.want {
+			t.Fatal(tc, current, anon)
+		}
 	}
 }
 

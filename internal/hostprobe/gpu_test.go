@@ -46,9 +46,9 @@ func TestProbeGPUsHomeLinux(t *testing.T) {
 		t.Fatalf("GPU telemetry = %+v", gpu)
 	}
 	want := []hostprobe.GPUProcess{
-		{PID: 4101, Name: "/opt/fixtures/llama-server", Type: "C", UsedVRAMBytes: 3221225472},
-		{PID: 4102, Name: "/opt/fixtures/desktop", Type: "G", UsedVRAMBytes: 536870912},
-		{PID: 4103, Name: "/opt/fixtures/viewer", Type: "C+G", UsedVRAMBytes: 268435456},
+		{PID: 4101, Name: "/opt/fixtures/llama-server", Type: "C", UsedVRAMValid: true, UsedVRAMBytes: 3221225472},
+		{PID: 4102, Name: "/opt/fixtures/desktop", Type: "G", UsedVRAMValid: true, UsedVRAMBytes: 536870912},
+		{PID: 4103, Name: "/opt/fixtures/viewer", Type: "C+G", UsedVRAMValid: true, UsedVRAMBytes: 268435456},
 	}
 	if !reflect.DeepEqual(gpu.Processes, want) {
 		t.Fatalf("processes = %+v, want %+v", gpu.Processes, want)

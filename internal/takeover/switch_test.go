@@ -37,6 +37,7 @@ type machine struct {
 	uncertain                                 string
 	failText, steal, changeSource, skipEnable bool
 	wrongCmd, removeFramework, breakPortTable bool
+	cmdlineErr                                error
 	onVerify                                  func(string)
 	lastTimeout                               time.Duration
 }
@@ -212,6 +213,9 @@ func setup(t *testing.T, vision bool) (*machine, ConfirmRequest) {
 	d.Instances = instance.NewService(instance.Deps{ReadCmdline: func(pid uint32) ([]string, error) {
 		if pid != 20 {
 			t.Fatal("不应按托管模板检查原服务", pid)
+		}
+		if m.cmdlineErr != nil {
+			return nil, m.cmdlineErr
 		}
 		if m.wrongCmd {
 			return []string{"wrong"}, nil
@@ -522,6 +526,10 @@ func (m slowSwitch) StopUnit(ctx context.Context, name string, timeout time.Dura
 }
 
 func (m slowSwitch) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) != 40*time.Second || timeout != 40*time.Second {
+		m.t.Errorf("%s 启动作业应有 10 秒健康检查和 30 秒收尾时间，实际为 %v，参数为 %v", name, time.Until(deadline), timeout)
+	}
 	time.Sleep(8 * time.Second)
 	return m.machine.StartUnit(ctx, name, timeout)
 }
@@ -992,6 +1000,159 @@ func TestSwitchUncertainJobDoesNotRollback(t *testing.T) {
 	}
 }
 
+type interruptedStart struct {
+	*machine
+	mode string
+}
+
+func (m interruptedStart) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	failed := errors.New("目标服务启动作业 40: failed")
+	if name == newUnit && m.mode == "failed" {
+		m.event("start", name)
+		p := m.units[name]
+		p.ActiveState, p.InvocationID = "failed", "current"
+		m.units[name] = p
+		return failed
+	}
+	if err := m.machine.StartUnit(ctx, name, timeout); err != nil || name != newUnit {
+		return err
+	}
+	p := m.units[name]
+	p.InvocationID = "current"
+	switch m.mode {
+	case "activating", "replaced", "external-job", "uncertain":
+		p.ActiveState = "activating"
+	case "missing-id":
+		p.InvocationID = ""
+	case "same-id":
+		p.InvocationID = "previous"
+	case "source-restarted":
+		source := m.units[oldUnit]
+		source.InvocationID = "external"
+		m.units[oldUnit] = source
+	case "query-error":
+		delete(m.units, name)
+		return failed
+	}
+	m.units[name] = p
+	switch m.mode {
+	case "uncertain", "uncertain-active":
+		return errors.Join(context.DeadlineExceeded, systemd.ErrJobStateUncertain)
+	case "inferred":
+		return errors.Join(errors.New("作业 40"), systemd.ErrJobOutcomeInferred)
+	case "not-submitted":
+		// 进程由外部启动，本次请求没有提交给 systemd。
+		return systemd.ErrJobNotSubmitted
+	}
+	return failed
+}
+
+func (m interruptedStart) ListUnitJobs(_ context.Context, name string) ([]systemd.ActiveJob, error) {
+	if name == newUnit && m.mode == "replaced" {
+		p := m.units[name]
+		p.InvocationID = "external"
+		m.units[name] = p
+	}
+	if name == newUnit && m.mode == "external-job" {
+		return []systemd.ActiveJob{{Unit: name, Type: "start", State: "running", ID: 41}}, nil
+	}
+	return nil, nil
+}
+
+func TestSwitchRechecksInterruptedStart(t *testing.T) {
+	for _, mode := range []string{
+		"activating", "failed", "active", "uncertain", "uncertain-active", "inferred", "external-job",
+		"missing-id", "same-id", "source-restarted", "query-error", "replaced", "not-submitted",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			m, req := setup(t, false)
+			m.units[newUnit] = systemd.UnitProperties{Name: newUnit, ActiveState: "inactive", ControlGroup: "/user.slice/" + newUnit, InvocationID: "previous"}
+			m.d.Manager = interruptedStart{m, mode}
+			j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+			if err == nil || j.FinishedAt == nil || slices.Contains(m.events, "health:llm-old") {
+				t.Fatal(j, err, m.events)
+			}
+			stopped := slices.Contains(m.events, "stop:llm-old")
+			switch mode {
+			case "activating", "failed", "active":
+				if j.State != "rolled_back" || !stopped || m.active != oldUnit || !slices.Contains(m.events, "text:old") {
+					t.Fatal(j, err, m.events)
+				}
+				return
+			case "uncertain", "uncertain-active":
+				if !errors.Is(err, systemd.ErrJobStateUncertain) {
+					t.Fatal(err)
+				}
+			case "inferred":
+				if !errors.Is(err, systemd.ErrJobOutcomeInferred) {
+					t.Fatal(err)
+				}
+			case "external-job":
+				if !strings.Contains(j.ErrorMessage, "41 start running") {
+					t.Fatal(j, err, m.events)
+				}
+			}
+			if j.State != "failed" || !strings.Contains(j.ErrorMessage, "核对") || stopped || slices.Contains(m.events, "start:old") {
+				t.Fatal(j, err, m.events)
+			}
+		})
+	}
+}
+
+type lateStart struct{ *machine }
+
+func (m lateStart) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	if name == newUnit {
+		time.Sleep(11 * time.Second)
+	}
+	return m.machine.StartUnit(ctx, name, timeout)
+}
+
+func (m lateStart) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	if name == newUnit && m.active == newUnit {
+		time.Sleep(300 * time.Millisecond)
+		if err := ctx.Err(); err != nil {
+			return systemd.UnitProperties{}, err
+		}
+	}
+	return m.machine.GetUnitProperties(ctx, name)
+}
+
+func TestSwitchLateStartProbesOnce(t *testing.T) {
+	for _, code := range []int{200, 503} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, req := setup(t, false)
+				req.HealthTimeoutSec = 10
+				m.d.Manager = lateStart{m}
+				probes := 0
+				m.d.Transport = transport(func(r *http.Request) (*http.Response, error) {
+					if m.active == newUnit && r.URL.Path == "/health" {
+						probes++
+						deadline, ok := r.Context().Deadline()
+						if !ok || time.Until(deadline) != 2*time.Second {
+							t.Errorf("收尾探活期限为 %v", time.Until(deadline))
+						}
+						return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+					}
+					return m.RoundTrip(r)
+				})
+				j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+				if probes != 1 {
+					t.Fatalf("收尾探活 %d 次: %v %v", probes, j, m.events)
+				}
+				if code == 200 {
+					if err != nil || j.State != "completed" || !slices.Contains(m.events, "text:llm-old") {
+						t.Fatal(j, err, m.events)
+					}
+				} else if err == nil || j.State != "rolled_back" || m.active != oldUnit {
+					t.Fatal(j, err, m.events)
+				}
+			})
+		})
+	}
+}
+
 func TestSwitchRechecksSourcePortBeforeStop(t *testing.T) {
 	m, req := setup(t, false)
 	m.onVerify = func(string) {
@@ -1013,5 +1174,282 @@ func TestRestoreRejectsChangedPortOwner(t *testing.T) {
 	j, err = s.StartRestore(t.Context(), j.InstanceID)
 	if err == nil || j.State != "failed" || m.active != newUnit || len(m.events) != 0 {
 		t.Fatal(j, err, m.events)
+	}
+}
+
+func (m *machine) ListUnitJobs(context.Context, string) ([]systemd.ActiveJob, error) { return nil, nil }
+
+type recoveryMachine struct{ *machine }
+
+func (m recoveryMachine) ListUnitJobs(_ context.Context, name string) ([]systemd.ActiveJob, error) {
+	if name == newUnit {
+		return []systemd.ActiveJob{{Unit: name, Type: "start", State: "running", ID: 41}}, nil
+	}
+	return nil, nil
+}
+func TestRecoveryLeavesPendingStartAlone(t *testing.T) {
+	m, req := setup(t, false)
+	m.crash = "start" + newUnit
+	func() {
+		defer func() {
+			if recover() != "crash" {
+				t.Fatal("未中断")
+			}
+		}()
+		NewSwitcher(m.d).StartSwitch(t.Context(), req)
+	}()
+	p := m.units[newUnit]
+	p.ActiveState = "activating"
+	m.units[newUnit] = p
+	m.events = nil
+	m.d.Manager = recoveryMachine{m}
+	jobs, err := NewSwitcher(m.d).RecoverPendingJobs(t.Context())
+	check(t, err)
+	if len(jobs) != 1 || jobs[0].State != "failed" || !strings.Contains(jobs[0].ErrorMessage, "activating") || !strings.Contains(jobs[0].ErrorMessage, "41") || len(m.events) != 0 {
+		t.Fatal(jobs, m.events)
+	}
+}
+
+type recoveryChecks struct {
+	*machine
+	mode                     string
+	sourceReads, targetReads int
+	sourceLists, targetLists int
+}
+
+func (m *recoveryChecks) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	if name == newUnit {
+		m.targetReads++
+	} else {
+		m.sourceReads++
+	}
+	if m.mode == "target" && m.targetReads == 2 || m.mode == "probe" && m.targetReads == 3 ||
+		m.mode == "source" && m.sourceReads == 2 || m.mode == "autostart" && slices.Contains(m.events, "text:llm-old") {
+		m.mode = ""
+		return systemd.UnitProperties{}, errors.New("临时查询失败")
+	}
+	p, err := m.machine.GetUnitProperties(ctx, name)
+	if name == newUnit && m.targetLists == 2 {
+		switch m.mode {
+		case "transition":
+			p.ActiveState = "activating"
+		case "replaced-pid":
+			p.MainPID++
+		case "replaced-invocation":
+			p.InvocationID = "external"
+		case "external-start":
+			p.ActiveState, p.MainPID, p.InvocationID = "active", 23, "external"
+		}
+	}
+	if name == oldUnit && m.sourceLists == 2 && m.mode == "source-replaced" {
+		p.InvocationID = "external"
+	}
+	return p, err
+}
+
+func (m *recoveryChecks) ListUnitJobs(_ context.Context, name string) ([]systemd.ActiveJob, error) {
+	if name == newUnit {
+		m.targetLists++
+		if m.mode == "late-job" && m.targetLists == 2 {
+			return []systemd.ActiveJob{{Unit: name, ID: 52, Type: "start", State: "waiting"}}, nil
+		}
+	} else {
+		m.sourceLists++
+	}
+	return nil, nil
+}
+
+func TestRecoveryRechecksBeforeRollback(t *testing.T) {
+	for _, mode := range []string{"target", "probe", "source", "autostart", "cgroup", "late-job", "transition", "replaced-pid", "replaced-invocation", "source-replaced", "external-start", "cmdline", "registry"} {
+		t.Run(mode, func(t *testing.T) {
+			m, req := setup(t, false)
+			m.crash = "enable" + newUnit
+			func() {
+				defer func() {
+					if recover() != "crash" {
+						t.Fatal("未在目标服务就绪后中断")
+					}
+				}()
+				NewSwitcher(m.d).StartSwitch(t.Context(), req)
+			}()
+			m.events = nil
+			switch mode {
+			case "cgroup":
+				check(t, os.Remove(m.d.CgroupRoot+m.units[newUnit].ControlGroup+"/cgroup.procs"))
+			case "cmdline":
+				m.cmdlineErr = os.ErrPermission
+			case "registry":
+				check(t, m.d.Store.Write(t.Context(), func(tx *sql.Tx) error {
+					_, err := tx.Exec("UPDATE framework_versions SET probe_status='removed'")
+					return err
+				}))
+			case "external-start":
+				p := m.units[newUnit]
+				p.ActiveState, p.MainPID = "inactive", 0
+				m.units[newUnit] = p
+			case "source", "late-job", "transition", "replaced-pid", "replaced-invocation", "source-replaced":
+				m.badAuth = newUnit
+			}
+			m.d.Manager = &recoveryChecks{machine: m, mode: mode}
+			jobs, err := NewSwitcher(m.d).RecoverPendingJobs(t.Context())
+			check(t, err)
+			if len(jobs) != 1 || jobs[0].State != "failed" || jobs[0].FinishedAt == nil || !strings.Contains(jobs[0].ErrorMessage, "待人工核对") ||
+				m.active != newUnit || slices.Contains(m.events, "stop:llm-old") || slices.Contains(m.events, "start:old") {
+				t.Fatal(jobs, m.events)
+			}
+		})
+	}
+}
+
+type replacedDuringJournal struct {
+	*machine
+	unit, marker string
+}
+
+func (m replacedDuringJournal) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	if _, err := os.Stat(m.marker); err == nil && name == m.unit {
+		p := m.units[name]
+		p.InvocationID = "external"
+		m.units[name] = p
+	}
+	return m.machine.GetUnitProperties(ctx, name)
+}
+
+func TestSwitchRechecksBeforeRollback(t *testing.T) {
+	for _, unit := range []string{newUnit, oldUnit} {
+		t.Run(unit, func(t *testing.T) {
+			m, req := setup(t, false)
+			m.badAuth = newUnit
+			dir := t.TempDir()
+			write(t, dir+"/journalctl", "#!/bin/sh\n: > \"$0.marker\"\n")
+			check(t, os.Chmod(dir+"/journalctl", 0700))
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			m.d.Manager = replacedDuringJournal{m, unit, dir + "/journalctl.marker"}
+			j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+			if !errors.Is(err, errBeforeRollback) || j.State != "failed" || j.FinishedAt == nil || !strings.Contains(j.ErrorMessage, "待人工核对") ||
+				m.units[unit].InvocationID != "external" || !strings.Contains(j.ErrorMessage, "启动批次") || !slices.Contains(m.events, "auth:llm-old") || m.active != newUnit || slices.Contains(m.events, "stop:llm-old") || slices.Contains(m.events, "start:old") {
+				t.Fatal(j, err, m.events)
+			}
+		})
+	}
+}
+
+func TestRestoreConflictsWithAsyncLaunch(t *testing.T) {
+	ctx := t.Context()
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	j, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	probing := make(chan struct{})
+	s.Instances = instance.NewService(instance.Deps{
+		Manager: m, Locker: s.Locker, Registry: s.Registry, Store: s.Store, UnitDir: s.ProcRoot,
+		LaunchFastFailWindow: 10 * time.Millisecond,
+		HTTPClient: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			close(probing)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})},
+	})
+	st, err := s.Instances.StartAsync(ctx, j.InstanceID)
+	check(t, err)
+	defer func() { check(t, s.Instances.Stop(ctx, j.InstanceID)) }()
+	select {
+	case <-probing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("异步启动未进入健康检查", st)
+	}
+	m.events = nil
+	_, err = s.StartRestore(ctx, j.InstanceID)
+	var conflict *instance.ConflictError
+	if !errors.As(err, &conflict) || conflict.Owner != "实例正在启动加载中" || len(m.events) != 0 || !s.Instances.HasActiveLaunch(j.InstanceID) {
+		t.Fatal("恢复原服务未拒绝并发启动", err, m.events)
+	}
+}
+
+func TestRestoreRejectsOccupiedOriginalPort(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	j, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	i, err := s.Instances.Get(ctx, j.InstanceID)
+	check(t, err)
+	i.Config.ListenPort = 8300
+	_, err = s.Instances.SaveConfig(ctx, i.ID, i.Config, instance.SaveOptions{})
+	check(t, err)
+	check(t, m.StartUnit(ctx, newUnit, time.Second))
+	write(t, m.d.ProcRoot+"/net/tcp", strings.Replace(row("0100007F", 123), ":2008", ":206C", 1)+row("0100007F", 456))
+	m.events = nil
+	j, err = s.StartRestore(ctx, i.ID)
+	if err == nil || j.State != "failed" || m.active != newUnit || len(m.events) != 0 || !strings.Contains(j.ErrorMessage, "8200") {
+		t.Fatal(j, err, m.events)
+	}
+}
+func TestMovePreflightDoesNotRollback(t *testing.T) {
+	for _, mode := range []string{"empty", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			m, _ := setup(t, false)
+			s := NewSwitcher(m.d)
+			p := m.units[oldUnit]
+			p.ControlGroup = ""
+			m.units[oldUnit] = p
+			o := operation{Switcher: s, SwitchJob: SwitchJob{ID: "preflight", SourceUnit: oldUnit, TargetUnit: newUnit, Direction: "switch", ListenHost: "127.0.0.1", ListenPort: 8200}}
+			check(t, o.insert(t.Context()))
+			if mode == "error" {
+				delete(m.units, oldUnit)
+			}
+			if err := o.run(t.Context(), false); err == nil || o.State != "failed" || len(m.events) != 0 {
+				t.Fatal(err, o.SwitchJob, m.events)
+			}
+		})
+	}
+}
+func TestLibPathsUseServiceWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	exe, wd := root+"/bin/llama-server", root+"/model"
+	for _, p := range []string{root + "/bin/lib", wd + "/lib"} {
+		check(t, os.MkdirAll(p, 0700))
+	}
+	match := func(entry, dir string) bool { return equalLibPaths([]string{entry}, []string{dir}, exe, wd) }
+	if match("lib", root+"/bin/lib") || !match("lib", wd+"/lib") || !match("$ORIGIN/lib", root+"/bin/lib") {
+		t.Fatal("运行库路径的基准目录错误")
+	}
+}
+
+type unsubmittedStop struct{ *machine }
+
+func (m unsubmittedStop) StopUnit(_ context.Context, name string, _ time.Duration) error {
+	m.event("unsubmitted", name)
+	return errors.Join(context.DeadlineExceeded, systemd.ErrJobNotSubmitted)
+}
+
+func TestSwitchUnsubmittedStopDoesNotRollback(t *testing.T) {
+	m, req := setup(t, false)
+	m.d.Manager = unsubmittedStop{m}
+	j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+	if !errors.Is(err, errBeforeStop) || !errors.Is(err, systemd.ErrJobNotSubmitted) || j.State != "failed" || j.FinishedAt == nil ||
+		m.active != oldUnit || !slices.Equal(m.events, []string{"verify:llm-old", "unsubmitted:old"}) {
+		t.Fatal(j, err, m.events)
+	}
+}
+
+type uncertainRollbackStart struct{ *machine }
+
+func (m uncertainRollbackStart) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
+	if name == oldUnit {
+		m.event("uncertain-rollback", name)
+		return errors.Join(errors.New("回退启动待核对"), systemd.ErrJobStateUncertain)
+	}
+	return m.machine.StartUnit(ctx, name, timeout)
+}
+
+func TestRollbackPreservesUncertainError(t *testing.T) {
+	m, req := setup(t, false)
+	m.badAuth = newUnit
+	m.d.Manager = uncertainRollbackStart{m}
+	j, err := NewSwitcher(m.d).StartSwitch(t.Context(), req)
+	if !errors.Is(err, systemd.ErrJobStateUncertain) || j.State != "rollback_failed" ||
+		!strings.Contains(j.ErrorMessage, "systemd 作业状态待核对") || strings.Contains(j.ErrorMessage, "systemctl --user disable --now") {
+		t.Fatal(j, err)
 	}
 }

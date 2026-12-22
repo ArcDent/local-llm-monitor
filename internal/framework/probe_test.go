@@ -203,6 +203,46 @@ func TestProbeSkipsRemovedHelpBlocks(t *testing.T) {
 	}
 }
 
+func TestProbeMergesEnumChoices(t *testing.T) {
+	help := `--reasoning-format {FORMAT}  format
+--split-mode {block,shard}  split
+--fit {off,other,on}  fit`
+	bin := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", help))
+	result, err := framework.ProbeBinary(t.Context(), bin, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for flag, want := range map[string][]string{
+		"--reasoning-format": {"auto", "none", "deepseek", "deepseek-legacy"},
+		"--split-mode":       {"block", "shard"},
+		"--fit":              {"on", "off"},
+	} {
+		if got := result.Capabilities[flag].EnumValues; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s 的取值为 %v，期望 %v", flag, got, want)
+		}
+	}
+}
+
+func TestProbeAliasPlaceholderAndChoices(t *testing.T) {
+	for _, tc := range []struct {
+		hint, valueType string
+		values          []string
+	}{
+		{"{NAME}", "string", nil},
+		{"{a,b}", "enum", []string{"a", "b"}},
+	} {
+		bin := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", "--alias "+tc.hint+"  model name"))
+		result, err := framework.ProbeBinary(t.Context(), bin, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		def := result.Capabilities["--alias"]
+		if def.ValueType != tc.valueType || !reflect.DeepEqual(def.EnumValues, tc.values) {
+			t.Errorf("--alias %s 被解析为 %s %v", tc.hint, def.ValueType, def.EnumValues)
+		}
+	}
+}
+
 func TestProbeBuildNumber(t *testing.T) {
 	for _, tc := range []struct{ output, want string }{
 		{"CUDA version: 12.8\nversion: 1.1.1 (build 12977, commit abcdef0)", "b12977"},

@@ -234,3 +234,23 @@ func TestJournalParseFailureThrottleIsPerInstanceAndKeepsStatusWrites(t *testing
 	fail("llm-chatbot.service", "retaken", 4)
 	fail("llm-chatbot.service", "retaken", 4)
 }
+
+func TestJournalSkipsNativeFrameworks(t *testing.T) {
+	for _, kind := range []string{"sglang", "ktransformers", "vllm"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, db := t.Context(), openStore(t)
+			useFramework(t, db, kind)
+			f := NewLogFollower(LogFollowerDeps{Store: db, OnParseFailure: func(_, _ string) { t.Error("不应解析该框架的日志") }})
+			for _, line := range []string{"launch_slot_ task 1", "print_timing task 1 prompt eval time = 5 ms / 1 tokens", "print_timing task 1 eval time = 20 ms / 2 tokens", "release task 1", "launch_slot_ task 2", "print_timing eval time = incompatible"} {
+				check(t, f.FeedEntry(ctx, JournalEntry{Cursor: line, Unit: "llm-chatbot.service", RealtimeTimestamp: "2000000", InvocationID: "run", Message: line}))
+			}
+			var n int
+			check(t, db.DB().QueryRow(`SELECT (SELECT count(*) FROM requests)+(SELECT count(*) FROM settings WHERE key GLOB 'journal_pending:*')`).Scan(&n))
+			cur, err := db.GetSetting(ctx, "journal_cursor")
+			check(t, err)
+			if n != 0 || f.LatencyUnavailable(ctx, "i") || cur != "print_timing eval time = incompatible" {
+				t.Fatal(n, cur)
+			}
+		})
+	}
+}

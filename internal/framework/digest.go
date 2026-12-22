@@ -3,13 +3,16 @@ package framework
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -18,6 +21,9 @@ import (
 )
 
 const digestVersion = 2
+
+// SourceFitParamsSHA256 是登记或刷新时核对过的 llama-fit-params 文件摘要。
+const SourceFitParamsSHA256 = "fit_params_sha256"
 
 type DigestOptions struct {
 	ForceDeep     bool
@@ -41,6 +47,30 @@ type cachedFile struct {
 
 // 每个真实路径只保留最近一次成功读取的内容摘要。
 var fileDigests sync.Map
+
+func identifyDigestFile(path string) (string, fileIdentity, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fileIdentity{}, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(real, &stat); err != nil {
+		return "", fileIdentity{}, err
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", fileIdentity{}, fmt.Errorf("不是普通文件：%s", path)
+	}
+	return real, identity(&stat), nil
+}
+
+// FileSHA256 只计算单个文件的内容摘要，不包含框架版本指纹中的路径和运行库。
+func FileSHA256(path string) (string, error) {
+	real, id, err := identifyDigestFile(path)
+	if err != nil {
+		return "", err
+	}
+	return contentDigest(path, real, id, true)
+}
 
 func contentDigest(path, real string, id fileIdentity, force bool) (string, error) {
 	if !force {
@@ -77,6 +107,35 @@ func ComputeBinaryDigest(binaryPath string) (string, error) {
 	return digest, err
 }
 
+// 只核对旧登记。第 1 版按文件名排序，直接散列同目录 *.so* 和程序的内容。
+func legacyBinaryDigest(binaryPath string) (string, error) {
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(binaryPath), "*.so*"))
+	if err != nil {
+		return "", err
+	}
+	files = append(files, binaryPath)
+	slices.Sort(files)
+	h := sha256.New()
+	for _, path := range slices.Compact(files) {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		info, err := f.Stat()
+		if err == nil && !info.IsDir() {
+			name := filepath.Base(path)
+			binary.Write(h, binary.LittleEndian, uint64(len(name)))
+			io.WriteString(h, name)
+			binary.Write(h, binary.LittleEndian, uint64(info.Size()))
+			_, err = io.Copy(h, f)
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func ComputeVersionDigest(v FrameworkVersion, opts DigestOptions) (string, int, error) {
 	base, deep, err := versionDigests(v, opts)
 	if opts.ForceDeep && deep != "" {
@@ -100,18 +159,10 @@ func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, err
 	h := sha256.New()
 	var deep hash.Hash
 	add := func(path string, content bool) error {
-		real, err := filepath.EvalSymlinks(path)
+		real, id, err := identifyDigestFile(path)
 		if err != nil {
 			return err
 		}
-		var stat unix.Stat_t
-		if err := unix.Stat(real, &stat); err != nil {
-			return err
-		}
-		if stat.Mode&unix.S_IFMT != unix.S_IFREG {
-			return fmt.Errorf("不是普通文件：%s", path)
-		}
-		id := identity(&stat)
 		target, _ := os.Readlink(path)
 		fmt.Fprintf(h, "file %q %q %q\n", path, target, real)
 		if !content {
@@ -146,15 +197,21 @@ func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, err
 		if err := add(v.BinaryPath, true); err != nil {
 			return "", "", err
 		}
+		// 配套工具可单独替换，主程序不变时也要触发刷新。
+		if tool, err := SiblingToolPath(v, "llama-fit-params"); err == nil {
+			if err := add(tool, true); err != nil {
+				return "", "", err
+			}
+		}
 		bin := filepath.Dir(exe)
 		managed := opts.FrameworksDir
 		if managed != "" {
 			managed = realBinaryPath(managed)
 		}
-		for i, entry := range append([]string{bin}, v.LibPaths...) {
-			dir, ok := ResolveRuntimePath(entry, exe, bin)
-			if !ok {
-				return "", "", fmt.Errorf("无法解析运行库路径 %s", entry)
+		for i, entry := range append([]string{bin}, splitLibraryPaths(v.LibPaths)...) {
+			_, dir, err := resolveLibraryPath(entry, exe)
+			if err != nil {
+				return "", "", err
 			}
 			if i > 0 && dir == bin {
 				continue

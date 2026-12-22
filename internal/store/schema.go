@@ -55,6 +55,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_source ON switch_jobs(sourc
 CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_target ON switch_jobs(target_unit) WHERE finished_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_listen ON switch_jobs(listen_host, listen_port) WHERE finished_at IS NULL;
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS unit_publish_intents (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gpu_scope_changes (ts INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sessions (
  id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, scope TEXT, token_gen INTEGER,
  created_at INTEGER, last_seen_at INTEGER, expires_at INTEGER
@@ -90,4 +92,25 @@ CREATE TABLE IF NOT EXISTS latency_1m (
  ttft_buckets_json TEXT, itl_buckets_json TEXT, ttft_no_queue INTEGER, count INTEGER,
  PRIMARY KEY(instance_id, ts_min)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS recommendation_calibrations (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ hardware_key TEXT NOT NULL,
+ framework TEXT NOT NULL,
+ framework_digest TEXT NOT NULL,
+ model_fingerprint TEXT NOT NULL,
+ quant_key TEXT NOT NULL,
+ params_key TEXT NOT NULL,
+ instance_id TEXT NOT NULL,
+ invocation_id TEXT NOT NULL,
+ predicted_vram_bytes INTEGER NOT NULL,
+ measured_vram_bytes INTEGER NOT NULL,
+ vram_delta_bytes INTEGER NOT NULL,
+ predicted_ram_bytes INTEGER NOT NULL,
+ measured_ram_bytes INTEGER NOT NULL,
+ ram_delta_bytes INTEGER NOT NULL,
+ created_at INTEGER NOT NULL,
+ UNIQUE(instance_id, invocation_id)
+);
+CREATE INDEX IF NOT EXISTS recommendation_calibrations_lookup
+ ON recommendation_calibrations(hardware_key, framework, framework_digest, model_fingerprint, created_at);
 `

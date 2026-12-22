@@ -1,7 +1,7 @@
 import { useSignal } from '@preact/signals';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
-import type { GPUScope, HostSnapshot, MetricKey, MetricSeries, RangeResponse, TelemetryEvent, TimeRange } from '../../api/types';
+import type { GPUScope, HostSnapshot, InstanceInfo, LatencyPoint, MetricKey, MetricSeries, RangeResponse, TelemetryEvent, TimeRange } from '../../api/types';
 import { connectTelemetryStream, requestKey, sessionReady, type StreamStatus } from '../../auth/session';
 import { isLive } from '../../charts';
 import { hiddenCharts, loadChartPreferences } from '../../charts/preferences';
@@ -10,20 +10,135 @@ import { historyIDs, type DashboardData } from './model';
 const key = (m: MetricKey) => `${m.ObjectType}/${m.ObjectID}/${m.Metric}`;
 const MAX_HOST_RETRIES = 5;
 const HOST_RETRY_MS = 1500;
+const UNAVAILABLE_REFRESH_THROTTLE_MS = 1000;
+
+type UnavailableKind = 'disconnected' | 'unavailable';
+
+function unavailableKind(reason: string): UnavailableKind {
+  return /连接断开|disconnect/i.test(reason) ? 'disconnected' : 'unavailable';
+}
+
+function unavailableFromInstances(instances: InstanceInfo[]): Map<string, UnavailableKind> {
+  const map = new Map<string, UnavailableKind>();
+  for (const { instance, status } of instances) {
+    if (status.State === 'disconnected' || status.State === 'unavailable') {
+      map.set(instance.ID, status.State);
+    }
+  }
+  return map;
+}
+
+function hasUnavailableSnapshot(event: TelemetryEvent): boolean {
+  return event.Unavailable != null
+    || event.Metrics != null
+    || event.Requests != null
+    || (event.GPUScope == null && event.GPUScopeChangedAt == null && event.Latency == null);
+}
+
+function unavailableFromEvent(event: TelemetryEvent): Map<string, UnavailableKind> {
+  const map = new Map<string, UnavailableKind>();
+  for (const [id, reason] of Object.entries(event.Unavailable ?? {})) {
+    if (reason) map.set(id, unavailableKind(reason));
+  }
+  return map;
+}
+
+function unavailableMapsEqual(a: Map<string, UnavailableKind>, b: Map<string, UnavailableKind>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, kind] of a) {
+    if (b.get(id) !== kind) return false;
+  }
+  return true;
+}
+
+const MINUTE_MS = 60000;
+const minuteStart = (ts: number) => Math.floor(ts / MINUTE_MS) * MINUTE_MS;
+
+function eventScopeCut(event: TelemetryEvent): number {
+  if (event.GPUScopeChangedAt && event.GPUScopeChangedAt > 0) return event.GPUScopeChangedAt;
+  if (event.GPUScope?.scope_changed_at && event.GPUScope.scope_changed_at > 0) return event.GPUScope.scope_changed_at;
+  return 0;
+}
+
+function mergeGPUScope(prev?: GPUScope, incoming?: GPUScope, eventChangedAt?: number): GPUScope | undefined {
+  const cutAt = (incoming?.scope_changed_at && incoming.scope_changed_at > 0 ? incoming.scope_changed_at : 0)
+    || (eventChangedAt && eventChangedAt > 0 ? eventChangedAt : 0);
+  if (incoming) {
+    if (incoming.state) {
+      return cutAt > 0 && !incoming.scope_changed_at ? { ...incoming, scope_changed_at: cutAt } : incoming;
+    }
+    if (!prev?.state) return undefined;
+    return cutAt > 0 ? { ...prev, scope_changed_at: cutAt } : prev;
+  }
+  if (cutAt > 0 && prev?.state) {
+    return { ...prev, scope_changed_at: cutAt };
+  }
+  return prev?.state ? prev : undefined;
+}
+
+function mergeScopeChanges(history: RangeResponse, event: TelemetryEvent, start: number, end: number): number[] | undefined {
+  const cutAt = eventScopeCut(event);
+  const hasHistoryList = Array.isArray(history.GPUScopeChanges);
+  const hasAny =
+    hasHistoryList ||
+    Boolean(history.GPUScopeChangedAt) ||
+    Boolean(cutAt);
+  if (!hasAny) return undefined;
+  const seen = new Set<number>();
+  const add = (ts?: number) => {
+    if (ts && ts >= start && ts < end) seen.add(ts);
+  };
+  if (hasHistoryList) {
+    for (const ts of history.GPUScopeChanges!) add(ts);
+  } else {
+    add(history.GPUScopeChangedAt);
+  }
+  add(cutAt);
+  return [...seen].sort((a, b) => a - b);
+}
 
 function isHostUnready(host: HostSnapshot): boolean {
   return host.Ready === false || !host.ProbedAt || host.ProbedAt.startsWith('0001-');
 }
 
-function gpuScopeChanged(prev?: GPUScope, next?: GPUScope): boolean {
-  if (!next) return false;
-  if (!prev) return true;
+function gpuScopeChanged(prev?: GPUScope, next?: GPUScope, eventChangedAt?: number): boolean {
+  if (!next) {
+    return Boolean(eventChangedAt && eventChangedAt > 0 && eventChangedAt !== (prev?.scope_changed_at ?? 0));
+  }
+  if (!next.state) {
+    const cutAt = (next.scope_changed_at && next.scope_changed_at > 0 ? next.scope_changed_at : 0)
+      || (eventChangedAt && eventChangedAt > 0 ? eventChangedAt : 0);
+    return cutAt > 0 && cutAt !== (prev?.scope_changed_at ?? 0);
+  }
+  if (!prev || !prev.state) return true;
   return (
     prev.state !== next.state ||
     prev.monitored_count !== next.monitored_count ||
+    (prev.supported_monitored_count ?? 0) !== (next.supported_monitored_count ?? 0) ||
     prev.monitored_vram_bytes !== next.monitored_vram_bytes ||
+    (prev.prefs_changed_at ?? 0) !== (next.prefs_changed_at ?? 0) ||
     (prev.scope_changed_at ?? 0) !== (next.scope_changed_at ?? 0)
   );
+}
+
+function mergeLatency(
+  existing: LatencyPoint[] | null | undefined,
+  incoming: LatencyPoint[] | null | undefined,
+  start: number,
+): LatencyPoint[] | null {
+  if (!existing && !incoming?.length) return null;
+  const byKey = new Map<string, LatencyPoint>();
+  const upsert = (p: LatencyPoint) => {
+    if (p.TS < start) return;
+    const alignedTS = minuteStart(p.TS);
+    const point = alignedTS >= start && alignedTS !== p.TS ? { ...p, TS: alignedTS } : p;
+    byKey.set(`${p.InstanceID}\0${alignedTS}`, point);
+  };
+  for (const p of existing ?? []) upsert(p);
+  for (const p of incoming ?? []) upsert(p);
+  const merged = [...byKey.values()];
+  merged.sort((a, b) => (a.InstanceID < b.InstanceID ? -1 : a.InstanceID > b.InstanceID ? 1 : a.TS - b.TS));
+  return merged;
 }
 
 function append(history: RangeResponse, event: TelemetryEvent): RangeResponse {
@@ -52,13 +167,27 @@ function append(history: RangeResponse, event: TelemetryEvent): RangeResponse {
   }
   // The scheduler sends the full set, including an empty object after recovery.
   const latencyUnavailable = event.LatencyUnavailable == null ? history.LatencyUnavailable : { ...event.LatencyUnavailable };
-  const gpuScope = event.GPUScope ?? history.GPUScope;
-  const gpuScopeChangedAt = event.GPUScope?.scope_changed_at || history.GPUScopeChangedAt;
-  return { ...history, StartTS: start, EndTS: end, Series: series, Requests: requests,
-    Latency: history.Latency?.filter(p => p.TS >= start) ?? null,
+  const gpuScope = mergeGPUScope(history.GPUScope, event.GPUScope, event.GPUScopeChangedAt);
+  const gpuScopeChanges = mergeScopeChanges(history, event, start, end);
+  const cutAt = eventScopeCut(event);
+  const gpuScopeChangedAt = gpuScopeChanges
+    ? gpuScopeChanges.at(-1)
+    : (cutAt || history.GPUScopeChangedAt);
+  const next: RangeResponse = {
+    ...history,
+    StartTS: start,
+    EndTS: end,
+    Series: series,
+    Requests: requests,
+    Latency: mergeLatency(history.Latency, event.Latency, start),
     LatencyUnavailable: latencyUnavailable,
-    ...(gpuScope !== undefined ? { GPUScope: gpuScope } : {}),
-    ...(gpuScopeChangedAt !== undefined ? { GPUScopeChangedAt: gpuScopeChangedAt } : {}) };
+  };
+  if (gpuScope !== undefined) next.GPUScope = gpuScope;
+  else delete next.GPUScope;
+  if (gpuScopeChanges !== undefined) next.GPUScopeChanges = gpuScopeChanges;
+  if (gpuScopeChangedAt !== undefined) next.GPUScopeChangedAt = gpuScopeChangedAt;
+  else delete next.GPUScopeChangedAt;
+  return next;
 }
 
 export function useDashboard(range: TimeRange) {
@@ -113,6 +242,7 @@ export function useDashboard(range: TimeRange) {
     const stale = () => gen !== rangeGen.current;
     let disconnect: (() => void) | undefined;
     let hostTimer: number | undefined;
+    let refreshTimer: number | undefined;
     function scheduleHostRetry(attempt: number) {
       if (stale() || attempt >= MAX_HOST_RETRIES) return;
       hostTimer = window.setTimeout(async () => {
@@ -163,8 +293,54 @@ export function useDashboard(range: TimeRange) {
       if (isHostUnready(host)) scheduleHostRetry(0);
       let lastRefresh = history.EndTS;
       let refreshing = false;
+      let refreshPending = false;
+      let lastUnavailableRefreshTS = -Infinity;
+      let prevUnavailable = unavailableFromInstances(nextInstances);
       let hostRefreshing = false;
       let hostRefreshPending = false;
+      function startInstancesRefresh(eventTS: number, fromUnavailable = false) {
+        if (stale()) return;
+        if (refreshTimer !== undefined) {
+          window.clearTimeout(refreshTimer);
+          refreshTimer = undefined;
+        }
+        if (fromUnavailable) lastUnavailableRefreshTS = eventTS;
+        refreshing = true;
+        void runInstancesRefresh(true).finally(() => {
+          if (!stale()) {
+            lastRefresh = data.peek()?.history.EndTS ?? eventTS;
+          }
+          refreshing = false;
+          if (!stale() && refreshPending) {
+            refreshPending = false;
+            startInstancesRefresh(data.peek()?.history.EndTS ?? eventTS, true);
+          }
+        });
+      }
+      function scheduleUnavailableRefresh(eventTS: number) {
+        if (stale()) return;
+        if (refreshing) {
+          refreshPending = true;
+          return;
+        }
+        const elapsed = eventTS - lastUnavailableRefreshTS;
+        if (elapsed >= UNAVAILABLE_REFRESH_THROTTLE_MS) {
+          startInstancesRefresh(eventTS, true);
+          return;
+        }
+        if (refreshTimer === undefined) {
+          const delay = Math.max(100, UNAVAILABLE_REFRESH_THROTTLE_MS - Math.max(0, elapsed));
+          refreshTimer = window.setTimeout(() => {
+            refreshTimer = undefined;
+            if (stale()) return;
+            if (refreshing) {
+              refreshPending = true;
+              return;
+            }
+            startInstancesRefresh(data.peek()?.history.EndTS ?? eventTS, true);
+          }, delay);
+        }
+      }
       function refreshHostForScope() {
         if (stale()) return;
         if (hostRefreshing) {
@@ -192,23 +368,32 @@ export function useDashboard(range: TimeRange) {
         event => {
           const current = data.peek();
           if (stale() || !current) return;
-          const scopeChanged = gpuScopeChanged(current.history.GPUScope ?? current.host.gpu_scope, event.GPUScope);
+          const currentScope = current.history.GPUScope?.state
+            ? current.history.GPUScope
+            : current.host.gpu_scope?.state
+              ? current.host.gpu_scope
+              : undefined;
+          const scopeChanged = gpuScopeChanged(currentScope, event.GPUScope, event.GPUScopeChangedAt);
+          let unavailableChanged = false;
+          if (hasUnavailableSnapshot(event)) {
+            const nextUnavailable = unavailableFromEvent(event);
+            if (!unavailableMapsEqual(prevUnavailable, nextUnavailable)) {
+              unavailableChanged = true;
+              prevUnavailable = nextUnavailable;
+            }
+          }
           data.value = { ...current, history: append(current.history, event) };
           if (scopeChanged) refreshHostForScope();
-          // Status is not in the stream. Coalesce bursts of backfilled events.
-          if (!refreshing && event.TS - lastRefresh >= 15000) {
-            refreshing = true;
-            void runInstancesRefresh(true).finally(() => {
-              if (!stale()) {
-                lastRefresh = data.peek()?.history.EndTS ?? event.TS;
-              }
-              refreshing = false;
-            });
+          // Status is not in the stream. Refresh promptly (throttled) on disconnect/recovery transitions.
+          if (unavailableChanged) {
+            scheduleUnavailableRefresh(event.TS);
+          } else if (!refreshing && event.TS - lastRefresh >= 15000) {
+            startInstancesRefresh(event.TS);
           }
         }, state => { if (!stale()) status.value = state; });
     }
     load().catch(() => { if (!stale()) setFailed(true); });
-    return () => { rangeGen.current++; window.clearTimeout(hostTimer); disconnect?.(); };
+    return () => { rangeGen.current++; window.clearTimeout(hostTimer); window.clearTimeout(refreshTimer); disconnect?.(); };
   }, [range, retry]);
   function refreshInstances() {
     return runInstancesRefresh(false);

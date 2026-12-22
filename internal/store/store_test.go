@@ -31,13 +31,13 @@ func openStore(t *testing.T) *store.Store {
 
 func TestOpenCreatesWALSchemaAndConnectionPragmas(t *testing.T) {
 	s := openStore(t)
-	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1"} {
+	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1", "synchronous": "2"} {
 		var got string
 		if err := s.DB().QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
 			t.Fatalf("%s = %q, %v", pragma, got, err)
 		}
 	}
-	for _, table := range []string{"framework_versions", "instances", "revisions", "takeover_proposals", "switch_jobs", "settings", "sessions", "series", "samples_2s", "samples_1m", "requests", "latency_1m"} {
+	for _, table := range []string{"framework_versions", "instances", "revisions", "takeover_proposals", "switch_jobs", "settings", "sessions", "series", "samples_2s", "samples_1m", "requests", "latency_1m", "unit_publish_intents", "gpu_scope_changes"} {
 		var schema string
 		if err := s.DB().QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&schema); err != nil {
 			t.Fatalf("table %s: %v", table, err)
@@ -359,5 +359,47 @@ INSERT INTO instances(id,name,unit_name) VALUES('legacy','demo','llm-demo.servic
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCalibrationSchemaReopenAndUniqueInvocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data", "monitor.db")
+	open := func() *store.Store {
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	insert := func(s *store.Store, instance, invocation string) error {
+		return s.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(`INSERT INTO recommendation_calibrations
+			 (hardware_key,framework,framework_digest,model_fingerprint,quant_key,params_key,instance_id,invocation_id,
+			 predicted_vram_bytes,measured_vram_bytes,vram_delta_bytes,predicted_ram_bytes,measured_ram_bytes,ram_delta_bytes,created_at)
+			 VALUES('gpu','llama.cpp','digest','model','q4','params',?,?,100,80,-20,30,40,10,123)`, instance, invocation)
+			return err
+		})
+	}
+	s := open()
+	if err := insert(s, "a", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	defer s.Close()
+	if err := insert(s, "a", "one"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if err := insert(s, "b", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(s, "a", "two"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM recommendation_calibrations INDEXED BY recommendation_calibrations_lookup`).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("calibrations = %d, %v", n, err)
 	}
 }

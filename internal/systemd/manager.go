@@ -3,13 +3,19 @@ package systemd
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"os/exec"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"syscall"
 	"time"
 
 	sd "github.com/coreos/go-systemd/v22/dbus"
+	"github.com/godbus/dbus/v5"
 )
 
 type UnitProperties struct {
@@ -58,46 +64,158 @@ type bus interface {
 	Close()
 }
 
+var ErrDisconnected = errors.New("systemd 连接已断开")
+
 type manager struct {
-	connGen uint64
-	conn    bus
+	mu         sync.Mutex
+	conn       bus
+	connGen    uint64
+	parent     context.Context
+	open       func(context.Context) (Manager, error) // 握手包含 Subscribe，受握手时限约束。
+	now        func() time.Time
+	retryAt    time.Time
+	retryDelay func(time.Duration) time.Duration
+	backoff    time.Duration
+	connecting chan struct{}
 }
 
-var nextConnGen atomic.Uint64
-
 func newManager(conn bus) (Manager, error) {
-	// 先让管理器开始发送信号，再开放作业调用。
 	if err := conn.Subscribe(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("订阅 systemd 作业: %w", err)
 	}
-	return &manager{conn: conn, connGen: nextConnGen.Add(1)}, nil
+	return &manager{conn: conn, connGen: 1, now: time.Now, retryDelay: func(previous time.Duration) time.Duration {
+		return min(max(time.Second, 2*previous), 30*time.Second)
+	}}, nil
+}
+
+func connected(b bus) bool {
+	c, ok := b.(interface{ Connected() bool })
+	return b != nil && (!ok || c.Connected())
+}
+
+func disconnected(b bus, err error) bool {
+	var transport *net.OpError
+	return !connected(b) || errors.Is(err, dbus.ErrClosed) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ENOTCONN) || errors.As(err, &transport)
+}
+
+func (m *manager) dropLocked(gen uint64) {
+	if m.connGen == gen && m.conn != nil && gen != 0 {
+		slog.Warn("systemd 连接断开，正在重连")
+		m.conn.Close()
+		m.conn = nil
+	}
+}
+
+func (m *manager) connection(ctx context.Context) (bus, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for {
+		if m.connGen == 0 {
+			return nil, 0, fmt.Errorf("%w：管理器已关闭", ErrDisconnected)
+		}
+		if connected(m.conn) {
+			return m.conn, m.connGen, nil
+		}
+		m.dropLocked(m.connGen)
+		if m.open == nil || m.parent.Err() != nil || m.now().Before(m.retryAt) {
+			return nil, 0, fmt.Errorf("%w：等待重连", ErrDisconnected)
+		}
+		if m.connecting == nil {
+			m.connecting = make(chan struct{})
+			go m.reconnect()
+		}
+		done := m.connecting
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		m.mu.Lock()
+		if ctx.Err() != nil {
+			return nil, 0, fmt.Errorf("%w：%w", ErrDisconnected, ctx.Err())
+		}
+		if m.conn == nil {
+			return nil, 0, fmt.Errorf("%w：重连失败", ErrDisconnected)
+		}
+
+	}
+}
+
+func (m *manager) reconnect() {
+	next, err := m.open(m.parent)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	close(m.connecting)
+	m.connecting = nil
+	if m.connGen == 0 || m.parent.Err() != nil {
+		if next != nil {
+			next.Close()
+		}
+		return
+	}
+	if err != nil {
+		m.backoff = m.retryDelay(m.backoff)
+		m.retryAt = m.now().Add(m.backoff)
+		return
+	}
+	m.conn = next.(*manager).conn
+	m.connGen++
+	m.backoff = 0
+	m.retryAt = time.Time{}
+	slog.Info("systemd 连接已恢复")
+}
+
+func (m *manager) call(ctx context.Context, fn func(bus) error) error {
+	for attempt := 0; ; attempt++ {
+		b, gen, err := m.connection(ctx)
+		if err != nil {
+			return err
+		}
+		err = fn(b)
+		if err == nil || !disconnected(b, err) {
+			return err
+		}
+		m.mu.Lock()
+		m.dropLocked(gen)
+		m.mu.Unlock()
+		if attempt == 1 {
+			return fmt.Errorf("%w：%w", ErrDisconnected, err)
+		}
+	}
 }
 
 func (m *manager) Close() error {
-	atomic.StoreUint64(&m.connGen, 0)
-	m.conn.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.connGen != 0 && m.conn != nil {
+		m.conn.Close()
+	}
+	m.connGen = 0
 	return nil
 }
 
 func (m *manager) EnableUnit(ctx context.Context, name string) error {
 	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
 	defer cancel()
-	_, _, err := m.conn.EnableUnitFilesContext(ctx, []string{name}, false, false)
-	return err
+	return m.call(ctx, func(b bus) error {
+		_, _, err := b.EnableUnitFilesContext(ctx, []string{name}, false, false)
+		return err
+	})
 }
 
 func (m *manager) DisableUnit(ctx context.Context, name string) error {
 	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
 	defer cancel()
-	_, err := m.conn.DisableUnitFilesContext(ctx, []string{name}, false)
-	return err
+	return m.call(ctx, func(b bus) error { _, err := b.DisableUnitFilesContext(ctx, []string{name}, false); return err })
 }
 
 func (m *manager) DaemonReload(ctx context.Context) error {
 	ctx, cancel := withDefaultTimeout(ctx, defaultReloadTimeout)
 	defer cancel()
-	return m.conn.ReloadContext(ctx)
+	return m.call(ctx, func(b bus) error { return b.ReloadContext(ctx) })
 }
 
 func (m *manager) VerifyUnit(ctx context.Context, unitPath string) error {
@@ -113,7 +231,8 @@ func (m *manager) VerifyUnit(ctx context.Context, unitPath string) error {
 func (m *manager) GetUnitProperties(ctx context.Context, name string) (UnitProperties, error) {
 	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
 	defer cancel()
-	values, err := m.conn.GetAllPropertiesContext(ctx, name)
+	var values map[string]any
+	err := m.call(ctx, func(b bus) error { var e error; values, e = b.GetAllPropertiesContext(ctx, name); return e })
 	if err != nil {
 		return UnitProperties{}, err
 	}

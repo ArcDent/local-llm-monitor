@@ -61,6 +61,7 @@ type operation struct {
 	i               instance.Instance
 	original        instance.InstanceConfig
 	originalEnabled bool
+	recovering      bool
 	lease           *instance.OpLease
 }
 

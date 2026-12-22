@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,22 +34,59 @@ func ReadProcEnviron(procRoot string, pid int) (ProcEnviron, error) {
 }
 
 func ResolveRuntimePath(entry, exeRealPath, cwd string) (string, bool) {
+	_, real, ok := resolveRuntimePath(entry, exeRealPath, cwd)
+	return real, ok
+}
+
+func validateLibraryPaths(entries []string) error {
+	for _, entry := range entries {
+		if strings.ContainsRune(entry, os.PathListSeparator) {
+			return fmt.Errorf("单条运行库路径不能包含 %q，请分成多条填写", os.PathListSeparator)
+		}
+	}
+	return nil
+}
+
+// 旧登记可能把多条路径放在同一项中，按实际传给 LD_LIBRARY_PATH 的顺序拆开。
+func splitLibraryPaths(entries []string) []string {
+	for _, entry := range entries {
+		if strings.ContainsRune(entry, os.PathListSeparator) {
+			return filepath.SplitList(strings.Join(entries, string(os.PathListSeparator)))
+		}
+	}
+	return entries
+}
+
+func expandOrigin(entry, exe string) string {
+	origin := filepath.Dir(exe)
+	return strings.NewReplacer("$ORIGIN", origin, "${ORIGIN}", origin).Replace(entry)
+}
+
+// 清理时既要保护运行库的真实目录，也要保护搜索路径中的符号链接。
+func resolveRuntimePath(entry, exeRealPath, cwd string) (string, string, bool) {
 	if strings.Contains(entry, "$ORIGIN") || strings.Contains(entry, "${ORIGIN}") {
 		if exeRealPath == "" {
-			return "", false
+			return "", "", false
 		}
-		origin := filepath.Dir(exeRealPath)
-		entry = strings.NewReplacer("$ORIGIN", origin, "${ORIGIN}", origin).Replace(entry)
+		entry = expandOrigin(entry, exeRealPath)
 	}
 	if !filepath.IsAbs(entry) {
 		if cwd == "" {
-			return "", false
+			return "", "", false
 		}
 		// Join 会在展开符号链接之前消掉上级目录。
 		entry = cwd + "/" + entry
 	}
 	path, err := resolvedRegistration(entry)
-	return path, err == nil
+	return entry, path, err == nil
+}
+
+func resolveLibraryPath(entry, exe string) (string, string, error) {
+	path, real, ok := resolveRuntimePath(entry, exe, filepath.Dir(exe))
+	if !ok {
+		return "", "", fmt.Errorf("无法解析运行库路径 %s", entry)
+	}
+	return path, real, nil
 }
 
 func ParseLDLibraryPath(raw, cwd string) ([]string, bool) {

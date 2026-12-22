@@ -131,13 +131,18 @@ func (f *LogFollower) FeedEntry(ctx context.Context, entry JournalEntry) error {
 		if err := set("journal_cursor", entry.Cursor); err != nil || !ok && e.Kind == "" {
 			return err
 		}
-		var id string
-		err := tx.QueryRowContext(ctx, "SELECT id FROM instances WHERE unit_name=? AND deleted_at IS NULL", entry.Unit).Scan(&id)
+		var id, kind string
+		err := tx.QueryRowContext(ctx, `SELECT instances.id,coalesce(fv.framework,'') FROM instances
+ LEFT JOIN framework_versions fv ON fv.id=instances.framework_version_id
+ WHERE instances.unit_name=? AND instances.deleted_at IS NULL`, entry.Unit).Scan(&id, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if kind != "" && kind != "llama.cpp" {
+			return nil
 		}
 		status := "latency_unavailable:" + id
 		if !ok && e.Kind == "invalid" {
@@ -189,6 +194,9 @@ func (f *LogFollower) FeedEntry(ctx context.Context, entry JournalEntry) error {
 			_, err = tx.ExecContext(ctx, `INSERT INTO requests(instance_id,invocation_id,task_id,finished_ts,ttft_ms,ttft_no_queue,itl_ms,prompt_tokens,predicted_tokens,eval_ms)
  VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,invocation_id,task_id,finished_ts) DO NOTHING`, r.InstanceID, r.InvocationID, r.TaskID, e.TS.UnixMilli(), r.TTFTMs, r.TTFTNoQueue, r.ITLMs, r.PromptTokens, r.PredictedTokens, r.EvalMs)
 			if err != nil {
+				return err
+			}
+			if err := set(pendingRequestMinute(e.TS.UnixMilli(), r.InstanceID), "1"); err != nil {
 				return err
 			}
 			return set(pendingMinute(e.TS.UnixMilli()), "1")

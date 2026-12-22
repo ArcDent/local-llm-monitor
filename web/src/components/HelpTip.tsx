@@ -1,58 +1,16 @@
 import type { ComponentChildren } from 'preact';
-import {
-  HoverSurface,
-  useHoverPopover,
-  type HoverPlacement,
-  type HoverSurfaceMode,
-} from './HoverSurface';
+import { useRef, useState } from 'preact/hooks';
+import { MenuSurface } from './Menu';
 
-export interface HelpTipProps {
-  /** Accessible button label (and dialog aria-label when mode='dialog'). */
-  label: string;
-  /** Optional heading displayed inside the help surface. */
-  title?: string;
-  /** Tooltip hint text or rich interactive/copyable content. */
-  children: ComponentChildren;
-  /** 'tooltip' for plain read-only hints (default); 'dialog' when containing commands or interactive controls. */
-  mode?: HoverSurfaceMode;
-  /** Preferred 8-direction placement (default 'bottom-start'). */
-  placement?: HoverPlacement;
-  /** Extra CSS class name on the trigger button. */
-  className?: string;
-  /** Extra CSS class name on the floating surface. */
-  surfaceClassName?: string;
-}
-
-export function HelpTip({
-  label,
-  title,
-  children,
-  mode = 'tooltip',
-  placement = 'bottom-start',
-  className = '',
-  surfaceClassName = '',
-}: HelpTipProps) {
-  const pop = useHoverPopover({ mode });
-
-  return <span class="help-tip">
-    <button
-      type="button"
-      class={`help-tip-trigger${pop.open ? ' is-open' : ''}${className ? ` ${className}` : ''}`}
-      aria-label={label}
-      {...pop.getTriggerProps()}
-    >
-      <span aria-hidden="true">?</span>
-    </button>
-    <HoverSurface
-      controller={pop}
-      mode={mode}
-      label={label}
-      placement={placement}
-      className={`help-tip-surface${surfaceClassName ? ` ${surfaceClassName}` : ''}`}
-      freezeSampling={false}
-    >
-      {title && <strong class="help-tip-title">{title}</strong>}
-      <div class="help-tip-body">{children}</div>
-    </HoverSurface>
-  </span>;
+/** 点开才看的说明，可以放能复制的命令。 */
+export function HelpTip({ label, children }: { label: string; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false), button = useRef<HTMLButtonElement>(null);
+  const close = (back: boolean) => {
+    setOpen(false);
+    if (back) button.current?.focus({ preventScroll: true });
+  };
+  return <>
+    <button ref={button} type="button" class="btn ghost sm" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(now => !now)}>{label}</button>
+    <MenuSurface open={open} anchor={button} onClose={close} label={label} role="dialog" class="is-help">{children}</MenuSurface>
+  </>;
 }

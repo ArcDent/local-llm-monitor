@@ -20,6 +20,8 @@ import (
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
+	"local-llm-monitor/internal/modelmeta"
+	"local-llm-monitor/internal/recommend"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/telemetry"
@@ -27,27 +29,57 @@ import (
 )
 
 type Deps struct {
-	Auth          *auth.Manager
-	Store         *store.Store
-	Broker        *telemetry.EventBroker
-	LiveGPU       *telemetry.LiveGPUStore
-	Host          *hostprobe.Prober
-	Registry      *framework.Registry
-	FrameworksDir *framework.FrameworkDirManager
-	Downloader    *framework.Downloader
-	Discoverer    *framework.Discoverer
-	Instances     *instance.Service
-	Switcher      *takeover.Switcher
+	Auth              *auth.Manager
+	Store             *store.Store
+	Broker            *telemetry.EventBroker
+	LiveGPU           *telemetry.LiveGPUStore
+	Host              *hostprobe.Prober
+	ProbeMemory       func() (hostprobe.MemoryInfo, error)
+	Registry          *framework.Registry
+	ModelDirs         *modelmeta.DirManager
+	ModelParser       *modelmeta.Parser
+	Recommend         *recommend.Service
+	ReadCgroupOOMKill func(controlGroup string) (uint64, error)
+	FrameworksDir     *framework.FrameworkDirManager
+	Downloader        *framework.Downloader
+	Discoverer        *framework.Discoverer
+	Instances         *instance.Service
+	Switcher          *takeover.Switcher
 }
 type Server struct {
 	Deps
-	listeners DualListener
-	mu        sync.Mutex
-	remote    RemoteConfig // 与监听状态一起由 listeners.mu 保护。
+	listeners       DualListener
+	mu              sync.Mutex
+	launchCheckMu   sync.Mutex // 同时保护显存和系统内存预留，不跨模型估算或启动持有。
+	pendingLaunches []*pendingLaunch
+	remote          RemoteConfig // 与监听状态一起由 listeners.mu 保护。
 }
 type object = map[string]any
 
-func NewServer(d Deps) *Server { return &Server{Deps: d} }
+func NewServer(d Deps) *Server {
+	if d.ProbeMemory == nil {
+		d.ProbeMemory = func() (hostprobe.MemoryInfo, error) { return hostprobe.ProbeMemory("/proc/meminfo") }
+	}
+	if d.Store != nil {
+		if d.ModelDirs == nil {
+			d.ModelDirs = &modelmeta.DirManager{Store: d.Store}
+		}
+		if d.ModelParser == nil {
+			d.ModelParser = &modelmeta.Parser{}
+		}
+		if d.Recommend == nil {
+			d.Recommend = &recommend.Service{Store: d.Store, Parser: d.ModelParser}
+		}
+	}
+	if dirs := d.FrameworksDir; dirs != nil && d.Recommend != nil && d.Recommend.FrameworksDir == nil {
+		d.Recommend.FrameworksDir = func(ctx context.Context) (string, error) {
+			info, err := dirs.Get(ctx)
+			return info.Dir, err
+		}
+	}
+	return &Server{Deps: d}
+}
+
 func (a *Server) Start(ctx context.Context, port int) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

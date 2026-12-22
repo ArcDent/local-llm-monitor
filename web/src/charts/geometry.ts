@@ -3,6 +3,7 @@ export interface Sample {
   value: number | null;
   noQueue?: boolean;
   estimated?: boolean;
+  lowerBound?: boolean;
 }
 export interface Series {
   id: string;
@@ -12,6 +13,7 @@ export interface Series {
   color?: string;
   machine?: boolean;
   step?: number;
+  scopeTag?: string;
 }
 export type Scale = (value: number) => number;
 
@@ -22,7 +24,7 @@ function preferredSlot(id: string) {
   return ((hash ^ (hash >>> 12)) >>> 0) % slotCount;
 }
 
-const slotColor = (slot: number) => `var(--s${slot + 1})`;
+const slotColor = (slot: number) => `var(--c${slot + 1})`;
 export function instanceColor(id: string) {
   return slotColor(preferredSlot(id));
 }
@@ -52,29 +54,12 @@ export function assignInstanceColors(ids: Iterable<string>, previous?: ReadonlyM
     }
     while (used.has(color)) {
       const hue = (++overflow * 137.50776405) % 360;
-      color = `hsl(${hue.toFixed(5)} 70% var(--series-lightness))`;
+      color = `light-dark(hsl(${hue.toFixed(5)} 70% 34%), hsl(${hue.toFixed(5)} 70% 72%))`;
     }
     used.add(color);
     colors.set(id, color);
   }
   return colors;
-}
-
-export function placeLabels(ys: number[], min: number, max: number, gap = 14) {
-  if ((ys.length - 1) * gap > max - min) return [];
-  const order = ys.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y);
-  const output: number[] = [];
-  let next = min;
-  for (const { y, i } of order) {
-    output[i] = Math.max(y, next);
-    next = output[i] + gap;
-  }
-  next = max;
-  for (const { i } of order.reverse()) {
-    output[i] = Math.min(output[i], next);
-    next = output[i] - gap;
-  }
-  return output;
 }
 
 export function stackLayers(layers: Sample[][]) {
@@ -113,6 +98,13 @@ export function areaPath(points: (Sample & { base: number })[], x: Scale, y: Sca
   return d;
 }
 
+/** 从 0 到不小于 max 的整齐刻度。 */
+export function niceTicks(max: number, count = 4) {
+  const raw = max / count, unit = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].find(v => v * unit >= raw)! * unit;
+  return Array.from({ length: Math.ceil(max / step) + 1 }, (_, n) => n * step);
+}
+
 export function axisScale(layers: Sample[][], top: number, bottom: number, log = false, limit = 0) {
   let lo = Infinity, hi = limit;
   for (const layer of layers) for (const { value } of layer) {
@@ -130,10 +122,7 @@ export function axisScale(layers: Sample[][], top: number, bottom: number, log =
     }
     return { y, ticks };
   }
-  const raw = Math.max(1, hi * (limit ? 1 : 1.06)) / 4;
-  const unit = 10 ** Math.floor(Math.log10(raw));
-  const step = [1, 2, 2.5, 5, 10].find(v => v * unit >= raw)! * unit;
-  const max = Math.ceil(raw * 4 / step) * step;
-  for (let n = 0; n * step <= max; n++) ticks.push(n * step);
+  ticks.push(...niceTicks(Math.max(1, hi * (limit ? 1 : 1.06))));
+  const max = ticks.at(-1)!;
   return { y: (v: number) => bottom - v / max * (bottom - top), ticks };
 }

@@ -60,7 +60,7 @@ func (a *Server) events(w http.ResponseWriter, r *http.Request, scope string) {
 			}
 		}
 		ev.Requests = fresh
-		if len(ev.Metrics)+len(fresh)+len(ev.Unavailable)+len(ev.LatencyUnavailable) == 0 && ev.GPUScope == nil {
+		if len(ev.Metrics)+len(fresh)+len(ev.Unavailable)+len(ev.LatencyUnavailable)+len(ev.Latency) == 0 && ev.GPUScope == nil && ev.GPUScopeChangedAt == 0 {
 			return true
 		}
 		data, err := json.Marshal(ev)

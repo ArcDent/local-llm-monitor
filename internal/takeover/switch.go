@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -28,14 +29,8 @@ func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJ
 		return SwitchJob{}, err
 	}
 	c := p.Preview.Config
-	if c.FrameworkVersionID != "" {
-		v, err := s.Registry.Get(ctx, c.FrameworkVersionID)
-		if err != nil {
-			return SwitchJob{}, err
-		}
-		if err := v.CheckInstanceSupport(); err != nil {
-			return SwitchJob{}, err
-		}
+	if _, err := takeoverVersion(ctx, s.Registry, c.FrameworkVersionID, p.Preview.BinaryPath); err != nil {
+		return SwitchJob{}, err
 	}
 	i, err := s.Instances.GetByName(ctx, c.Name)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -71,6 +66,10 @@ func (o *operation) lock() error {
 	}
 	var err error
 	o.lease, err = o.Locker.Acquire(keys, o.ID)
+	if err == nil && o.i.ID != "" && o.Instances.HasActiveLaunch(o.i.ID) {
+		o.lease.Release()
+		return &instance.ConflictError{Owner: "实例正在启动加载中"}
+	}
 	return err
 }
 
@@ -98,13 +97,6 @@ func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRe
 		current, err := s.Instances.Get(ctx, i.ID)
 		if err != nil || current.DeletedAt != nil || current.CurrentRevisionID != i.CurrentRevisionID {
 			return SwitchJob{}, errors.New("实例已变更")
-		}
-	}
-	if direction == "restore" {
-		for _, config := range []instance.InstanceConfig{o.original, i.Config} {
-			if _, err := CheckPortFree(o.proc(), config.ListenHost, config.ListenPort); err != nil {
-				return SwitchJob{}, err
-			}
 		}
 	}
 	if err := o.insert(ctx); err != nil {
@@ -164,6 +156,7 @@ const (
 	maxPhaseTimeout      = 24 * time.Hour
 	portWaitTimeout      = 30 * time.Second
 	checkTimeout         = 15 * time.Second
+	finalHealthTimeout   = 2 * time.Second
 	smokeTimeout         = 60 * time.Second
 )
 
@@ -183,41 +176,113 @@ func stopBudget(micros uint64) time.Duration {
 	return min(maxPhaseTimeout, max(75*time.Second, timeoutBudget(stop, 15*time.Second)))
 }
 
-var errSourcePort = errors.New("来源服务端口归属未确认，未停止来源服务")
+var errBeforeStop = errors.New("未停止来源服务")
+var errBeforeRollback = errors.New("回退前复核失败")
 
-func (o *operation) move(ctx context.Context, rollback bool) error {
+func (o *operation) checkPorts(group string) error {
+	src, dst := o.config(o.SourceUnit), o.config(o.TargetUnit)
+	if err := o.checkSourcePort(src.ListenHost, src.ListenPort, group); err != nil {
+		return err
+	}
+	if src.ListenPort == dst.ListenPort && src.ListenHost == dst.ListenHost {
+		return nil
+	}
+	parse := func(host string) (netip.Addr, error) {
+		if host == "localhost" {
+			host = "127.0.0.1"
+		}
+		return netip.ParseAddr(host)
+	}
+	a, err := parse(src.ListenHost)
+	if err != nil {
+		return err
+	}
+	b, err := parse(dst.ListenHost)
+	if err != nil {
+		return err
+	}
+	free, err := CheckPortFree(o.proc(), dst.ListenHost, dst.ListenPort)
+	if err != nil || free {
+		return err
+	}
+	if src.ListenPort == dst.ListenPort && addrsOverlap(a, b) {
+		return o.checkSourcePort(dst.ListenHost, dst.ListenPort, group)
+	}
+	return fmt.Errorf("目标地址 %s:%d 已被占用", dst.ListenHost, dst.ListenPort)
+}
+
+type recoverySnapshot map[string]systemd.UnitProperties
+
+func (o *operation) readStartUnits(ctx context.Context, snapshot recoverySnapshot) error {
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, name := range []string{o.TargetUnit, o.SourceUnit} {
+		p, err := o.unitProperties(check, name)
+		if err != nil {
+			return fmt.Errorf("%w：%w", errBeforeRollback, err)
+		}
+		snapshot[name] = p
+	}
+	return nil
+}
+
+func unitStopped(p systemd.UnitProperties) bool {
+	return p.MainPID == 0 && (p.ActiveState == "inactive" || p.ActiveState == "failed")
+}
+
+func (o *operation) move(ctx context.Context, rollback bool, before recoverySnapshot) error {
 	from, to, prefix := o.SourceUnit, o.TargetUnit, ""
 	if rollback {
 		from, to, prefix = to, from, "rollback_"
 	}
 	prep, done := context.WithTimeout(ctx, checkTimeout)
 	defer done()
-	if err := o.step(prep, prefix+"stop"); err != nil {
-		return err
-	}
-	p, err := o.Manager.GetUnitProperties(prep, from)
-	if err != nil {
-		return err
-	}
-	if !rollback && p.ControlGroup != "" {
-		c := o.config(from)
-		if err := VerifyPortOwnedByCgroup(o.proc(), o.groups(), c.ListenHost, c.ListenPort, p.ControlGroup); err != nil {
-			return fmt.Errorf("%w: %w", errSourcePort, err)
+	err := o.step(prep, prefix+"stop")
+	var p systemd.UnitProperties
+	if err == nil && rollback {
+		// 日志读取和步骤落库期间，两端都可能出现新作业。
+		current, err := o.checkRecovery(prep, before)
+		if err != nil {
+			return fmt.Errorf("%w：%w", errBeforeRollback, err)
 		}
+		p = current[from]
+		// 反向作业启动的服务仍需等待端口就绪。
+		o.recovering = false
+	} else if err == nil {
+		p, err = o.Manager.GetUnitProperties(prep, from)
+	}
+	if err == nil && !rollback {
+		err = o.checkPorts(p.ControlGroup)
+	}
+	if err != nil {
+		if !rollback {
+			return fmt.Errorf("%w：%w", errBeforeStop, err)
+		}
+		return err
 	}
 	stopTimeout := stopBudget(p.TimeoutStopUSec)
+	jobBudget := timeoutBudget(o.timeout(), 30*time.Second)
 	if rollback {
 		// 回退还要核对原服务归属和命令行，并分别给鉴权、文本冒烟留足时间。
-		total := timeoutBudget(stopTimeout, portWaitTimeout, o.timeout(), 2*checkTimeout, 2*smokeTimeout)
+		total := timeoutBudget(stopTimeout, portWaitTimeout, jobBudget, 2*checkTimeout, finalHealthTimeout, 2*smokeTimeout)
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, total)
 		defer cancel()
 	}
 	if err = o.Manager.StopUnit(ctx, from, stopTimeout); err != nil {
+		if !rollback && errors.Is(err, systemd.ErrJobNotSubmitted) {
+			return fmt.Errorf("%w：%w", errBeforeStop, err)
+		}
 		return err
 	}
-	if rollback && o.owns(ctx, to) {
-		return o.probe(ctx, to, true)
+	if rollback {
+		owned, err := o.owns(ctx, to)
+		if err != nil {
+			return err
+		}
+		if owned {
+			return o.probe(ctx, to, true)
+		}
 	}
 	if err = o.step(ctx, prefix+"wait_port"); err != nil {
 		return err
@@ -231,11 +296,39 @@ func (o *operation) move(ctx context.Context, rollback bool) error {
 	if err = o.step(ctx, prefix+"start"); err != nil {
 		return err
 	}
-	// StartUnit 会等待 ExecStartPost 的 wait-ready，后续健康检查只用剩余时间。
-	ready, cancel := context.WithTimeout(ctx, o.timeout())
-	defer cancel()
-	if err = o.Manager.StartUnit(ready, to, timeoutBudget(o.timeout(), 30*time.Second)); err != nil {
+	preStart := recoverySnapshot{}
+	if err := o.readStartUnits(ctx, preStart); err != nil {
 		return err
+	}
+	if !unitStopped(preStart[from]) || !unitStopped(preStart[to]) {
+		return fmt.Errorf("%w：启动前未确认两端服务均已停止", errBeforeRollback)
+	}
+	// wait-ready 与健康检查共用期限，只有 systemd 作业能使用收尾余量。
+	ready, cancelReady := context.WithTimeout(ctx, o.timeout())
+	defer cancelReady()
+	jobCtx, cancelJob := context.WithTimeout(ctx, jobBudget)
+	startErr := o.Manager.StartUnit(jobCtx, to, jobBudget)
+	cancelJob()
+	// 仅凭新的启动批次，不能认定外部作业启动的进程属于本次切换。
+	if startErr != nil && (rollback || errors.Is(startErr, systemd.ErrJobNotSubmitted) ||
+		errors.Is(startErr, systemd.ErrJobStateUncertain) || errors.Is(startErr, systemd.ErrJobOutcomeInferred)) {
+		return startErr
+	}
+	if !rollback {
+		if err := o.readStartUnits(context.WithoutCancel(ctx), before); err != nil {
+			return errors.Join(startErr, err)
+		}
+		curTo, curFrom := before[to], before[from]
+		if !unitStopped(curFrom) || curFrom.InvocationID != preStart[from].InvocationID {
+			return errors.Join(startErr, fmt.Errorf("%w：来源服务已启动或启动批次已变化", errBeforeRollback))
+		}
+		newInvocation := strings.Trim(curTo.InvocationID, "0") != "" && curTo.InvocationID != preStart[to].InvocationID
+		if !newInvocation && !unitStopped(curTo) && (startErr != nil || curTo.ActiveState == "activating") {
+			return errors.Join(startErr, fmt.Errorf("%w：无法核实目标服务的启动批次", errBeforeRollback))
+		}
+		if startErr != nil {
+			return startErr
+		}
 	}
 	return o.probeUntil(ctx, ready, to, rollback)
 }
@@ -254,7 +347,7 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 	} else if o.Direction == "restore" {
 		enable = o.originalEnabled && o.SourceWasEnabled
 	}
-	target, err := o.Manager.GetUnitProperties(ctx, to)
+	target, err := o.unitProperties(ctx, to)
 	if err != nil {
 		return err
 	}
@@ -265,7 +358,7 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 		if err := o.Manager.DaemonReload(ctx); err != nil {
 			return err
 		}
-		target, err = o.Manager.GetUnitProperties(ctx, to)
+		target, err = o.unitProperties(ctx, to)
 		if err != nil {
 			return err
 		}
@@ -273,13 +366,17 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 			return errors.New("目标自启未确认")
 		}
 	}
-	if !o.owns(ctx, to) {
+	owned, err := o.owns(ctx, to)
+	if err != nil {
+		return err
+	}
+	if !owned {
 		return errors.New("目标端口归属未确认")
 	}
 	if err := o.step(ctx, prefix+"disable"); err != nil {
 		return err
 	}
-	source, err := o.Manager.GetUnitProperties(ctx, from)
+	source, err := o.unitProperties(ctx, from)
 	if err != nil {
 		return err
 	}
@@ -290,7 +387,7 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 		if err := o.Manager.DaemonReload(ctx); err != nil {
 			return err
 		}
-		source, err = o.Manager.GetUnitProperties(ctx, from)
+		source, err = o.unitProperties(ctx, from)
 		if err != nil {
 			return err
 		}
@@ -301,17 +398,40 @@ func (o *operation) autostart(ctx context.Context, rollback bool) error {
 	return nil
 }
 
+func (o *operation) failRecovery(ctx context.Context, err error) error {
+	o.ErrorMessage = "systemd 作业状态待人工核对，未自动回退：" + auth.ScrubText(err.Error())
+	return o.finish(ctx, "failed")
+}
+
+func (o *operation) probeExisting(ctx context.Context, name string, rollback bool) error {
+	owned, err := o.owns(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return errors.New("服务未就绪")
+	}
+	return o.probe(ctx, name, rollback)
+}
+
 func (o *operation) run(ctx context.Context, recovering bool) error {
+	o.recovering = recovering
 	var err error
+	before := recoverySnapshot{}
 	if !recovering {
-		err = o.move(ctx, false)
+		err = o.move(ctx, false, before)
 	} else {
-		err = errors.New("目标服务未就绪")
-		if o.owns(ctx, o.TargetUnit) {
-			err = o.probe(ctx, o.TargetUnit, false)
+		before, err = o.checkRecovery(ctx, nil)
+		if err != nil {
+			return o.failRecovery(ctx, err)
 		}
-		if err != nil && o.owns(ctx, o.SourceUnit) && o.probe(ctx, o.SourceUnit, true) == nil {
-			return o.finish(ctx, "external_restored")
+		err = o.probeExisting(ctx, o.TargetUnit, false)
+		if err != nil && !errors.Is(err, errUnitQuery) {
+			if sourceErr := o.probeExisting(ctx, o.SourceUnit, true); sourceErr == nil {
+				return o.finish(ctx, "external_restored")
+			} else if errors.Is(sourceErr, errUnitQuery) {
+				return o.failRecovery(ctx, sourceErr)
+			}
 		}
 	}
 	if err == nil {
@@ -319,12 +439,16 @@ func (o *operation) run(ctx context.Context, recovering bool) error {
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, systemd.ErrJobStateUncertain):
+		case recovering && errors.Is(err, errUnitQuery):
+			return o.failRecovery(ctx, err)
+		case errors.Is(err, errBeforeRollback):
+			return errors.Join(err, o.failRecovery(ctx, err))
+		case errors.Is(err, systemd.ErrJobStateUncertain), errors.Is(err, systemd.ErrJobOutcomeInferred):
 			o.ErrorMessage = "systemd 作业状态待核对，未自动回退，请核对来源和目标服务状态。失败步骤: " + o.Step
-		case errors.Is(err, errSourcePort):
-			o.ErrorMessage = errSourcePort.Error()
+		case errors.Is(err, errBeforeStop):
+			o.ErrorMessage = auth.ScrubText(err.Error())
 		default:
-			return o.rollback(context.WithoutCancel(ctx))
+			return o.rollback(context.WithoutCancel(ctx), before)
 		}
 		return errors.Join(err, o.finish(ctx, "failed"))
 	}
@@ -399,10 +523,24 @@ func (o *operation) refreshAfterFinish(ctx context.Context) error {
 	return o.step(ctx, o.Step)
 }
 
-func (o *operation) rollback(ctx context.Context) error {
+func (o *operation) rollback(ctx context.Context, before recoverySnapshot) error {
 	o.ErrorMessage = "切换失败步骤: " + o.Step
+	if len(before) == 0 {
+		// 目标尚未确认启动，不能认领此时才发现的运行中进程。
+		var err error
+		before, err = o.checkRecovery(ctx, nil)
+		if err == nil && !unitStopped(before[o.TargetUnit]) {
+			err = errors.New("未确认目标服务启动成功，无法核实当前进程归属")
+		}
+		if err != nil {
+			return errors.Join(err, o.failRecovery(ctx, err))
+		}
+	}
 	o.TailLogs = journal(ctx, o.TargetUnit)
-	err := o.move(ctx, true)
+	err := o.move(ctx, true, before)
+	if errors.Is(err, errBeforeRollback) {
+		return errors.Join(err, o.failRecovery(ctx, err))
+	}
 	if err == nil {
 		auto, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
@@ -421,7 +559,11 @@ func (o *operation) rollback(ctx context.Context) error {
 			}
 			o.ErrorMessage += "；" + unit + " " + status
 		}
-		o.ErrorMessage += fmt.Sprintf("\nsystemctl --user disable --now '%s'\nsystemctl --user enable --now '%s'", o.TargetUnit, o.SourceUnit)
+		if errors.Is(err, systemd.ErrJobStateUncertain) || errors.Is(err, systemd.ErrJobOutcomeInferred) {
+			o.ErrorMessage += "；systemd 作业状态待核对，请先核对来源和目标服务及活跃作业状态，确认归属后再手动启停"
+		} else {
+			o.ErrorMessage += fmt.Sprintf("\nsystemctl --user disable --now '%s'\nsystemctl --user enable --now '%s'", o.TargetUnit, o.SourceUnit)
+		}
 	} else if o.Direction == "restore" && o.i.Config.Autostart != o.SourceWasEnabled {
 		chainCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -431,7 +573,7 @@ func (o *operation) rollback(ctx context.Context) error {
 		}
 		o.refreshSuccessors(chainCtx)
 	}
-	return errors.Join(errors.New(o.ErrorMessage), o.finish(ctx, state))
+	return errors.Join(err, errors.New(o.ErrorMessage), o.finish(ctx, state))
 }
 
 func journal(ctx context.Context, unit string) string {
@@ -508,6 +650,7 @@ func (o *operation) recover(ctx context.Context) error {
 	}
 	if o.InstanceID == "" {
 		// 新修订未落库，切换任务还没有停止来源服务。
+		o.recovering = true
 		var data string
 		var v TakeoverPreview
 		if err = o.Store.DB().QueryRowContext(ctx, "SELECT snapshot_json FROM takeover_proposals WHERE id=?", o.ProposalID).Scan(&data); err != nil {
@@ -522,8 +665,10 @@ func (o *operation) recover(ctx context.Context) error {
 				o.ErrorMessage = "请检查未提交的托管服务文件: " + e.Error()
 			}
 		}
-		if o.owns(ctx, o.SourceUnit) && o.probe(ctx, o.SourceUnit, true) == nil {
+		if err := o.probeExisting(ctx, o.SourceUnit, true); err == nil {
 			return o.finish(ctx, "external_restored")
+		} else if errors.Is(err, errUnitQuery) {
+			return o.failRecovery(ctx, err)
 		}
 		o.ErrorMessage += "准备中断，未确认来源服务可用"
 		return o.finish(ctx, "failed")
@@ -541,4 +686,45 @@ func (o *operation) recover(ctx context.Context) error {
 	}
 	o.i = current
 	return o.run(ctx, true)
+}
+
+func (o *operation) checkRecovery(ctx context.Context, before recoverySnapshot) (recoverySnapshot, error) {
+	inspector, ok := o.Manager.(systemd.JobInspector)
+	if !ok {
+		return nil, errors.New("无法查询 systemd 作业")
+	}
+	snapshot := recoverySnapshot{}
+	var problems []string
+	for _, name := range []string{o.SourceUnit, o.TargetUnit} {
+		jobs, jobErr := inspector.ListUnitJobs(ctx, name)
+		p, propErr := o.Manager.GetUnitProperties(ctx, name)
+		snapshot[name] = p
+		if err := errors.Join(jobErr, propErr); err != nil {
+			problems = append(problems, name+" 查询失败："+err.Error())
+			continue
+		}
+		if before != nil {
+			prev := before[name]
+			if prev.ActiveState != p.ActiveState || prev.MainPID != p.MainPID || prev.InvocationID != p.InvocationID {
+				problems = append(problems, name+" 的运行状态、主进程或启动批次已变化")
+				continue
+			}
+			// 本次作业已经结束，只能清理没有其他作业的同批次残留进程。
+			if len(jobs) == 0 && !o.recovering && name == o.TargetUnit && p.ActiveState == "activating" && strings.Trim(p.InvocationID, "0") != "" {
+				continue
+			}
+		}
+		if len(jobs) > 0 {
+			problems = append(problems, fmt.Sprintf("%s 仍有作业 %d %s %s", name, jobs[0].ID, jobs[0].Type, jobs[0].State))
+		}
+		switch p.ActiveState {
+		case "active", "inactive", "failed":
+		default:
+			problems = append(problems, name+" 状态未稳定："+p.ActiveState)
+		}
+	}
+	if len(problems) > 0 {
+		return nil, errors.New(strings.Join(problems, "；"))
+	}
+	return snapshot, nil
 }

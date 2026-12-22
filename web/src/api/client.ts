@@ -34,7 +34,7 @@ export const api = {
     'POST',
     typeof input === 'string' ? { tag: input, asset_id } : input,
   ),
-  frameworkDownloads: (framework?: string) => get<{ jobs: T.DownloadJob[] }>(
+  frameworkDownloads: (framework?: string) => get<{ jobs: T.DownloadJob[]; removed_version_ids?: string[] }>(
     `frameworks/downloads${framework ? `?framework=${id(framework)}` : ''}`),
   cancelFrameworkDownload: (key: string) => write<T.DownloadJob>(`frameworks/downloads/${id(key)}`, 'DELETE'),
   discoverFrameworks: (framework?: string) => get<{ truncated: boolean; candidates: T.DiscoveredFramework[] }>(
@@ -44,13 +44,27 @@ export const api = {
   revisions: (key: string) => get<T.Revisions>(`${instance(key)}/revisions`),
   commandPreview: (key: string) => get<{ command: string }>(`${instance(key)}/command-preview`),
   instances: () => get<{ instances: T.InstanceInfo[] }>('instances'),
-  start: (key: string) => write<T.RuntimeStatus>(`${instance(key)}/start`),
+  createInstance: (body: T.CreateInstanceRequest) => write<T.InstanceInfo>('instances', 'POST', body),
+  previewLaunchCommand: (config: T.InstanceConfig) => write<T.CommandPreviewResponse>('instances/preview', 'POST', { config }),
+  start: (key: string, opts?: { async?: boolean }) =>
+    write<T.RuntimeStatus>(`${instance(key)}/start${opts?.async ? '?async=1' : ''}`),
   restart: (key: string) => write<T.RuntimeStatus>(`${instance(key)}/restart`),
   stop: (key: string) => write<T.OK>(`${instance(key)}/stop`),
   rollback: (key: string, body: T.Rollback) => write<T.Instance>(`${instance(key)}/rollback`, 'POST', body),
   saveInstance: (key: string, body: T.SaveConfig) => write<T.Instance>(instance(key), 'PUT', body),
   setAutostartOrder: (items: T.AutostartOrderItem[]) => write<T.OK>('instances/autostart-order', 'PUT', { items }),
   deleteInstance: (key: string) => write<T.OK>(instance(key), 'DELETE'),
+  oomDiagnosis: (key: string) => get<T.OOMDiagnosis>(`${instance(key)}/oom-diagnosis`),
+
+  modelDirs: () => get<T.ModelDirsResponse>('models/dirs'),
+  setModelDirs: (dirs: string[], baseRevision?: string) => write<T.ModelDirsResponse>(
+    'models/dirs',
+    'PUT',
+    baseRevision !== undefined && baseRevision !== '' ? { dirs, base_revision: baseRevision } : { dirs },
+  ),
+  scanModels: () => get<T.ModelScanResponse>('models/scan'),
+  recommend: (body: T.RecommendationRequest) => write<T.RecommendationResponse>('recommendations', 'POST', body),
+  estimate: (body: T.EstimateRequest) => write<T.EstimateResponse>('recommendations/estimate', 'POST', body),
 
   services: () => get<{ services: T.DiscoveredService[] | null }>('takeover/services'),
   createProposal: (unit_name: string) => write<T.Proposal>('takeover/proposals', 'POST', { unit_name }),

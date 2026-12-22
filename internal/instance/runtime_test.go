@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"local-llm-monitor/internal/systemd"
@@ -38,6 +39,47 @@ type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestStartWithRevision(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	d.ReadCmdline = func(uint32) ([]string, error) {
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8201", "--metrics"}, nil
+	}
+	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	s := NewService(d)
+	old, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	next := old.Config
+	next.ListenPort = 8201
+	current, err := s.SaveConfig(ctx, old.ID, next, SaveOptions{})
+	check(t, err)
+	for _, tc := range []struct {
+		name, job string
+		run       func(context.Context, string, string) (RuntimeStatus, error)
+	}{
+		{"start", "start", s.StartWithRevision},
+		{"async", "start", s.StartAsyncWithRevision},
+		{"restart", "restart", s.RestartWithRevision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.props[current.UnitName] = systemd.UnitProperties{ActiveState: "inactive"}
+			m.calls = nil
+			st, err := tc.run(ctx, current.ID, old.CurrentRevisionID)
+			if !errors.Is(err, ErrRevisionConflict) || st.State != "" || len(m.calls) != 0 || s.HasActiveLaunch(current.ID) {
+				t.Fatal("过期修订不应进入启动检查或提交作业", st, err, m.calls)
+			}
+			st, err = tc.run(ctx, current.ID, current.CurrentRevisionID)
+			if err != nil || st.State != "running" || !slices.Contains(m.calls, tc.job) {
+				t.Fatal(st, err, m.calls)
+			}
+		})
+	}
+}
+
 func TestStartAndRollback(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
@@ -46,7 +88,7 @@ func TestStartAndRollback(t *testing.T) {
 	cfg.Args = []ArgEntry{{Flag: "--alias", Value: "$model"}}
 	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
 	check(t, err)
-	raw := []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--alias", "$model"}
+	raw := []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--alias", "$model", "--metrics"}
 	d.ReadCmdline = func(pid uint32) ([]string, error) {
 		if pid != 42 {
 			t.Fatalf("读取了错误的 PID %d", pid)
@@ -97,7 +139,7 @@ func TestStartAndRollback(t *testing.T) {
 		t.Fatal("参数不符进程未停止")
 	}
 	fail = true
-	raw[len(raw)-1] = "broken"
+	raw[len(raw)-2] = "broken"
 	status, err = s.Restart(ctx, a.ID)
 	if !errors.Is(err, context.DeadlineExceeded) || status.State != "failed" || status.TailLogs != "load error" || status.Reason == "" {
 		t.Fatalf("健康失败: %+v %v", status, err)
@@ -113,7 +155,7 @@ func TestStartAndRollback(t *testing.T) {
 		t.Fatal(revs)
 	}
 	fail = false
-	raw[len(raw)-1] = "$model"
+	raw[len(raw)-2] = "$model"
 	m.calls = nil
 	restored, err := s.RollbackToLastHealthy(ctx, a.ID, SaveOptions{})
 	check(t, err)
@@ -163,7 +205,7 @@ func TestStartRejectsChangedProcess(t *testing.T) {
 	check(t, err)
 	d.TailLogs = func(context.Context, string) (string, error) { return "restarted", nil }
 	d.ReadCmdline = func(uint32) ([]string, error) {
-		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200"}, nil
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
 	}
 	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
 		m.props["llm-test-1.service"] = systemd.UnitProperties{ActiveState: "active", MainPID: 43}
@@ -174,6 +216,9 @@ func TestStartRejectsChangedProcess(t *testing.T) {
 	check(t, err)
 	if _, err = s.Start(ctx, i.ID); err == nil {
 		t.Fatal("把另一个进程的健康结果记给了原启动批次")
+	}
+	if slices.Contains(m.calls, "stop") || m.props[i.UnitName].MainPID != 43 || m.props[i.UnitName].ActiveState != "active" {
+		t.Fatalf("替换后的进程被启动清理停止: calls=%v status=%+v", m.calls, m.props[i.UnitName])
 	}
 }
 
@@ -277,16 +322,17 @@ func TestInterruptedStopDoesNotSubmitAnotherJob(t *testing.T) {
 
 type timeoutManager struct {
 	*manager
-	t *testing.T
+	t        *testing.T
+	startErr error
 }
 
 func (m timeoutManager) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
 	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) > time.Second || timeout != time.Second {
-		m.t.Fatal("启动作业没有使用就绪截止时间", timeout)
+	if !ok || time.Until(deadline) > 16*time.Second || timeout != 16*time.Second {
+		m.t.Fatal("启动作业没有给 wait-ready 预留收尾时间", timeout)
 	}
 	m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 33, InvocationID: "new"}
-	return context.DeadlineExceeded
+	return m.startErr
 }
 
 func (m timeoutManager) StopUnit(ctx context.Context, name string, timeout time.Duration) error {
@@ -300,7 +346,7 @@ func (m timeoutManager) StopUnit(ctx context.Context, name string, timeout time.
 func TestRestartTimeoutKeepsRunningProcess(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
-	d.Manager = timeoutManager{m, t}
+	d.Manager = timeoutManager{m, t, context.DeadlineExceeded}
 	s := NewService(d)
 	i, err := s.Create(ctx, cfg, "initial")
 	check(t, err)
@@ -340,7 +386,7 @@ func TestRestartSeparatesStopAndReadiness(t *testing.T) {
 	cfg.RestartPolicy.TimeoutStopSec = 5 // 实际生效的 systemd 停止时限为 60 秒。
 	cfg.RestartPolicy.HealthTimeoutSec = 1
 	d.ReadCmdline = func(uint32) ([]string, error) {
-		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200"}, nil
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
 	}
 	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) || time.Until(deadline) > 400*time.Millisecond {
@@ -366,21 +412,33 @@ type slowStartManager struct {
 }
 
 func (m *slowStartManager) StartUnit(ctx context.Context, name string, timeout time.Duration) error {
-	m.deadline, _ = ctx.Deadline()
+	jobDeadline, _ := ctx.Deadline()
+	m.deadline = jobDeadline.Add(-15 * time.Second)
 	time.Sleep(650 * time.Millisecond)
 	return m.manager.StartUnit(ctx, name, timeout)
 }
 
-func TestStartAndHealthShareDeadline(t *testing.T) {
+func TestStartJobMarginDoesNotExtendHealthDeadline(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
 	slow := &slowStartManager{manager: m}
 	d.Manager = slow
 	cfg.RestartPolicy.HealthTimeoutSec = 1
-	d.TailLogs = func(context.Context, string) (string, error) { return "", nil }
-	probed := false
+	d.TailLogs = func(context.Context, string) (string, error) {
+		if slices.Contains(m.calls, "stop") {
+			t.Fatal("停服前未抓取日志")
+		}
+		return "startup error", nil
+	}
+	probes := 0
 	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		probed = true
+		probes++
+		if probes == 2 {
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 200*time.Millisecond || time.Now().Before(slow.deadline) {
+				t.Fatal("超时收尾只能短暂复查一次就绪状态", deadline)
+			}
+			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+		}
 		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) {
 			t.Fatalf("健康检查另起了等待时间: %v, 作业截止时间 %v", deadline, slow.deadline)
 		}
@@ -390,34 +448,50 @@ func TestStartAndHealthShareDeadline(t *testing.T) {
 	s := NewService(d)
 	i, err := s.Create(ctx, cfg, "initial")
 	check(t, err)
-	_, err = s.Start(ctx, i.ID)
-	if !errors.Is(err, context.DeadlineExceeded) || !probed || time.Since(slow.deadline) > 400*time.Millisecond {
+	st, err := s.Start(ctx, i.ID)
+	if !errors.Is(err, context.DeadlineExceeded) || probes != 2 || time.Since(slow.deadline) > 400*time.Millisecond {
 		t.Fatal("启动和健康检查未共用一秒超时", err, time.Since(slow.deadline))
+	}
+	got, err := s.Status(ctx, i.ID)
+	check(t, err)
+	if st.MainPID != 42 || !slices.Contains(m.calls, "stop") || got.State != "failed" || got.TailLogs != "startup error" {
+		t.Fatal(st, got, m.calls)
 	}
 }
 
-func TestStartTimeoutKeepsFailure(t *testing.T) {
-	ctx := t.Context()
-	d, m, cfg := setup(t)
-	d.Manager = timeoutManager{m, t}
-	cfg.RestartPolicy.HealthTimeoutSec = 1
-	d.TailLogs = func(context.Context, string) (string, error) {
-		if slices.Contains(m.calls, "stop") {
-			t.Fatal("停服前未抓取日志")
+func TestStartTimeoutLeavesUnconfirmedProcessRunning(t *testing.T) {
+	for _, cause := range []error{
+		errors.Join(systemd.ErrJobNotSubmitted, systemd.ErrDisconnected, context.DeadlineExceeded),
+		context.DeadlineExceeded,
+	} {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		d.Manager = timeoutManager{m, t, cause}
+		cfg.RestartPolicy.HealthTimeoutSec = 1
+		d.TailLogs = func(context.Context, string) (string, error) { return "", nil }
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "start")
+		check(t, err)
+		m.calls = nil
+		st, err := s.Start(ctx, i.ID)
+		if !errors.Is(err, cause) || st.MainPID != 0 || st.InvocationID != "" || slices.Contains(m.calls, "stop") {
+			t.Fatal(st, err, m.calls)
 		}
-		return "startup error", nil
-	}
-	s := NewService(d)
-	i, e := s.Create(ctx, cfg, "start")
-	check(t, e)
-	st, e := s.Start(ctx, i.ID)
-	if !errors.Is(e, context.DeadlineExceeded) || st.MainPID != 33 || st.InvocationID != "new" || !slices.Contains(m.calls, "stop") {
-		t.Fatal(st, e)
-	}
-	got, e := s.Status(ctx, i.ID)
-	check(t, e)
-	if got.State != "failed" || got.TailLogs != "startup error" {
-		t.Fatal(got)
+		if errors.Is(cause, systemd.ErrJobNotSubmitted) && !slices.Equal(m.calls, []string{"read"}) {
+			t.Fatal("未提交的作业不应进入中断复查", m.calls)
+		}
+		got, err := s.Status(ctx, i.ID)
+		check(t, err)
+		if got.MainPID != 33 {
+			t.Fatal(got)
+		}
+		if errors.Is(cause, systemd.ErrJobNotSubmitted) {
+			if got.State != "running" || got.InvocationID != "new" {
+				t.Fatal(got)
+			}
+		} else if got.State != "failed" || !got.NeedsReview || got.InvocationID != "" || !strings.Contains(got.Reason, "待人工核对") {
+			t.Fatal("提交后超时不能确认新进程的归属", got)
+		}
 	}
 }
 
@@ -429,7 +503,7 @@ func TestRestartPersistsHealthAfterDisconnect(t *testing.T) {
 	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
 	check(t, err)
 	d.ReadCmdline = func(uint32) ([]string, error) {
-		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200"}, nil
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
 	}
 	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
@@ -464,12 +538,12 @@ func TestStartKeepsExistingProcessOnHealthFailure(t *testing.T) {
 	check(t, err)
 	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
 	st, err := s.Start(ctx, i.ID)
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "/health") || slices.Contains(m.calls, "stop") || st.State != "running" {
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "/health") || slices.Contains(m.calls, "stop") || st.State != "failed" || !st.NeedsReview {
 		t.Fatal(st, err, m.calls)
 	}
 	st, err = s.Status(t.Context(), i.ID)
 	check(t, err)
-	if st.State != "running" || st.InvocationID != "old" {
+	if st.State != "failed" || !st.NeedsReview || st.InvocationID != "old" || st.ActiveState != "active" {
 		t.Fatal(st)
 	}
 }
@@ -484,12 +558,94 @@ func TestStartKeepsExistingProcessOnCmdlineMismatch(t *testing.T) {
 	i, err := s.Create(t.Context(), cfg, "initial")
 	check(t, err)
 	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
-	if _, err := s.Start(t.Context(), i.ID); err == nil || !strings.Contains(err.Error(), "cmdline") {
-		t.Fatal(err)
+	started, err := s.StartAsync(t.Context(), i.ID)
+	check(t, err)
+	if started.State != "failed" || !started.NeedsReview || !strings.Contains(started.Reason, "cmdline") {
+		t.Fatal(started)
 	}
 	st, err := s.Status(t.Context(), i.ID)
 	check(t, err)
-	if st.State != "running" || st.InvocationID != "old" || slices.Contains(m.calls, "stop") {
+	if st.State != "failed" || !st.NeedsReview || st.InvocationID != "old" || st.ActiveState != "active" || slices.Contains(m.calls, "stop") {
 		t.Fatal(st, m.calls)
+	}
+}
+
+func TestStartWaitReadyTimeoutRechecksBeforeCleanup(t *testing.T) {
+	for _, mode := range []string{"late-success", "late-ready", "job-timeout", "ready", "replaced", "pending", "uncertain", "inferred"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d, m, cfg := setup(t)
+				cfg.RestartPolicy.HealthTimeoutSec = 1
+				d.LaunchFastFailWindow = 20 * time.Second
+				v, err := d.Registry.Get(t.Context(), cfg.FrameworkVersionID)
+				check(t, err)
+				d.ReadCmdline = func(uint32) ([]string, error) {
+					return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
+				}
+				d.Manager = launchManager{m, func(ctx context.Context, name string, timeout time.Duration) error {
+					// 主进程启动后，wait-ready 才开始自己的 1 秒倒计时。
+					time.Sleep(100 * time.Millisecond)
+					m.props[name] = systemd.UnitProperties{ActiveState: "activating", MainPID: 42, InvocationID: "started"}
+					time.Sleep(time.Second)
+					if ctx.Err() != nil || timeout != 16*time.Second {
+						t.Error("wait-ready 返回前启动作业就已过期", ctx.Err(), timeout)
+					}
+					m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "started"}
+					switch mode {
+					case "late-success", "late-ready":
+						return nil
+					case "inferred":
+						return systemd.ErrJobOutcomeInferred
+					}
+					<-ctx.Done()
+					if mode == "uncertain" {
+						return errors.Join(ctx.Err(), systemd.ErrJobStateUncertain)
+					}
+					return ctx.Err()
+				}}
+				m.listJobs = func(_ context.Context, name string) ([]systemd.ActiveJob, error) {
+					if mode == "pending" {
+						return []systemd.ActiveJob{{ID: 91, Unit: name, Type: "restart", State: "waiting"}}, nil
+					}
+					return nil, nil
+				}
+				d.TailInvocationLogs = func(_ context.Context, name, id string) (string, error) {
+					if mode == "replaced" {
+						m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "replacement"}
+					}
+					return id, nil
+				}
+				d.TailLogs = func(context.Context, string) (string, error) { return "history", nil }
+				d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+					if r.Context().Err() != nil {
+						t.Error("收尾复查沿用了过期的就绪时限")
+					}
+					code := 503
+					if mode == "ready" || mode == "late-ready" {
+						code = 200
+					}
+					return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+				})}
+				s := NewService(d)
+				i, st, err := s.CreateAndLaunch(t.Context(), cfg, "")
+				check(t, err)
+				got, err := s.Status(t.Context(), i.ID)
+				check(t, err)
+				if mode == "late-ready" {
+					if st.State != "running" || got.State != "running" || slices.Contains(m.calls, "stop") {
+						t.Fatal("作业在余量内成功且健康检查通过，不应停服或报错", st, got, m.calls)
+					}
+					return
+				}
+				cleanup := mode == "late-success" || mode == "job-timeout"
+				if st.State != "failed" || got.State != "failed" || st.NeedsReview == cleanup || got.NeedsReview != st.NeedsReview ||
+					slices.Contains(m.calls, "stop") != cleanup || unitStopped(m.props[i.UnitName]) != cleanup {
+					t.Fatal(st, got, m.calls)
+				}
+				if mode == "replaced" && (got.InvocationID != "started" || got.FailedInvocationID != "started" || !got.TailLogsFromInvocation || got.TailLogs != "started") {
+					t.Fatal("失败诊断混入了替换批次", got)
+				}
+			})
+		})
 	}
 }

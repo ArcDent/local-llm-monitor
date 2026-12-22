@@ -2,8 +2,8 @@ package telemetry
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -24,6 +24,7 @@ type RangeResponse struct {
 	LastRequestSpeed       map[string]SpeedSummary `json:"LastRequestSpeed,omitempty"`
 	GPUScope               *GPUScope
 	GPUScopeChangedAt      int64
+	GPUScopeChanges        []int64
 	LatencyUnavailable     map[string]bool
 	StartTS, EndTS, StepMs int64
 	Series                 []MetricSeries
@@ -50,6 +51,10 @@ type LatencyPoint struct {
 	TS                               int64
 	TTFTP50, TTFTP95, ITLP50, ITLP95 *float64
 	TTFTNoQueue                      bool
+	TTFTP50LowerBound                bool `json:"TTFTP50LowerBound,omitempty"`
+	TTFTP95LowerBound                bool `json:"TTFTP95LowerBound,omitempty"`
+	ITLP50LowerBound                 bool `json:"ITLP50LowerBound,omitempty"`
+	ITLP95LowerBound                 bool `json:"ITLP95LowerBound,omitempty"`
 }
 
 func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeResponse, error) {
@@ -67,15 +72,20 @@ func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeRes
 	if err != nil {
 		return r, err
 	}
-	r.GPUScopeChangedAt = prefs.ChangedAt
-	r.GPUScope = &GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}
-	if live, stale := q.LiveGPU.read(time.Now()); !stale {
-		r.GPUScope = new(scopeWithPrefs(live.Cards, prefs))
+	if err := q.scopeChanges(ctx, &r); err != nil {
+		return r, err
 	}
+	r.GPUScope = &GPUScope{State: "unavailable", PrefsChangedAt: prefs.ChangedAt}
+	if live, stale := q.LiveGPU.read(time.Now()); !stale {
+		r.GPUScope = new(scopeWithPrefs(live, prefs))
+	}
+	r.GPUScope.ScopeChangedAt = r.GPUScopeChangedAt
 	short := span <= 60*minuteMS
 	base := int64(minuteMS)
 	// 速率合并分子和分母，瞬时值只给有数据的采样计权。
-	source := `SELECT series_id,ts_min t,sum d,dt_ms dt,avg*count v,count n,max peak FROM series CROSS JOIN samples_1m ON series_id=series.id WHERE ts_min>=? AND ts_min<?`
+	// 分钟值已排除该分钟末次切换前的读数，按该切点归入长窗口的时间格。
+	source := `SELECT series_id,CASE WHEN ` + scopeMetric + ` THEN coalesce((SELECT max(ts) FROM gpu_scope_changes WHERE ts>=ts_min AND ts<ts_min+60000),ts_min) ELSE ts_min END t,
+ sum d,dt_ms dt,avg*count v,count n,max peak FROM series CROSS JOIN samples_1m ON series_id=series.id WHERE ts_min>=?1-59999 AND ts_min<?2`
 	if short {
 		base = 2000
 		source = `SELECT series_id,ts t,CASE WHEN NOT missing THEN delta END d,
@@ -85,10 +95,13 @@ func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeRes
 	}
 	r.StepMs = ((span/base-1)/int64(req.MaxPoints) + 1) * base
 	size := (span + r.StepMs - 1) / r.StepMs
-	rows, err := q.Store.DB().QueryContext(ctx, `WITH raw AS (`+source+`)
- SELECT series_id,object_type,object_id,metric,(t-?)/? bucket,
+	rows, err := q.Store.DB().QueryContext(ctx, `WITH raw AS (`+source+`),
+ cuts AS (SELECT (ts-?1)/?3 bucket,max(ts) cut FROM gpu_scope_changes WHERE ts>=?1 AND ts<?2 GROUP BY bucket)
+ SELECT series_id,object_type,object_id,metric,(t-?1)/?3 bucket,
  coalesce(sum(d)*1000.0/nullif(sum(dt),0),sum(v)*1.0/nullif(sum(n),0)),max(peak)
- FROM raw JOIN series ON series.id=series_id GROUP BY series_id,bucket ORDER BY series_id,bucket`, r.StartTS, r.EndTS, r.StartTS, r.StepMs)
+ FROM raw JOIN series ON series.id=series_id LEFT JOIN cuts ON cuts.bucket=(t-?1)/?3
+ WHERE t>=?1 AND t<?2 AND (cut IS NULL OR t>=cut OR NOT `+scopeMetric+`)
+ GROUP BY series_id,5 ORDER BY series_id,5`, r.StartTS, r.EndTS, r.StepMs)
 	if err != nil {
 		return r, err
 	}
@@ -200,65 +213,87 @@ func readRequests(ctx context.Context, db *store.Store, start, end int64, lastID
 	}
 	return result, rows.Err()
 }
-func mergeCounts(dst []int64, raw string) error {
-	var src []int64
-	if err := json.Unmarshal([]byte(raw), &src); err != nil {
-		return err
-	}
-	if len(src) != len(dst) {
-		return errors.New("延迟直方图桶数量不匹配")
-	}
-	for i, n := range src {
-		dst[i] += n
-	}
-	return nil
-}
 func (q *QueryService) latency(ctx context.Context, r *RangeResponse) error {
-	rows, err := q.Store.DB().QueryContext(ctx, `SELECT instance_id,ts_min,ttft_buckets_json,itl_buckets_json,ttft_no_queue FROM latency_1m WHERE ts_min>=? AND ts_min<? ORDER BY instance_id,ts_min`, r.StartTS, r.EndTS)
+	// 实时补查用 MaxInt64 表示没有右端限制，和短窗口一样另带逐请求散点。
+	short := r.EndTS == math.MaxInt64 || r.EndTS-r.StartTS <= 60*minuteMS
+	rows, err := q.Store.DB().QueryContext(ctx, `SELECT instance_id,ts_min,`+latencyColumns+`
+ FROM instances CROSS JOIN latency_1m ON instance_id=instances.id
+ WHERE ts_min>=? AND ts_min<? ORDER BY instances.id,ts_min`, r.StartTS, r.EndTS)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	scatter := map[string]bool{}
-	for _, req := range r.Requests {
-		scatter[req.InstanceID] = true
+	type minuteKey struct {
+		id string
+		ts int64
 	}
-	var h *distribution
-	var p LatencyPoint
+	scatter := map[minuteKey]bool{}
+	for _, req := range r.Requests {
+		scatter[minuteKey{req.InstanceID, minuteTS(req.FinishedTS)}] = true
+	}
+	var h *latencyHistograms
+	var currentID string
+	var currentTS int64
 	flush := func() {
-		if h == nil {
-			return
+		if h != nil {
+			r.Latency = append(r.Latency, h.point(currentID, currentTS))
 		}
-		p.TTFTP50 = HistogramPercentile(TTFTBucketsMs, h.ttft, .5)
-		p.TTFTP95 = HistogramPercentile(TTFTBucketsMs, h.ttft, .95)
-		p.ITLP50 = HistogramPercentile(ITLBucketsMs, h.itl, .5)
-		p.ITLP95 = HistogramPercentile(ITLBucketsMs, h.itl, .95)
-		r.Latency = append(r.Latency, p)
 	}
 	for rows.Next() {
 		var id, a, b string
-		var ts int64
+		var ts, count int64
 		var nq bool
-		if err := rows.Scan(&id, &ts, &a, &b, &nq); err != nil {
+		if err := rows.Scan(&id, &ts, &a, &b, &nq, &count); err != nil {
 			return err
 		}
-		if scatter[id] {
-			continue
+		row, err := decodeLatency(a, b, nq, count)
+		if err != nil {
+			return err
 		}
-		ts = r.StartTS + (ts-r.StartTS)/r.StepMs*r.StepMs
-		if h == nil || id != p.InstanceID || ts != p.TS {
+		if !short && r.StepMs >= minuteMS {
+			ts = r.StartTS + (ts-r.StartTS)/r.StepMs*r.StepMs
+		} else {
+			ts = minuteTS(ts)
+		}
+		if short {
+			// 仅当该分钟既没有原生桶也没有散点时，才回显已清理明细的请求摘要。
+			if row.ttft.total() > 0 || row.itl.total() > 0 {
+				row.requests = distribution{}
+			} else if scatter[minuteKey{id, ts}] {
+				continue
+			}
+		}
+		if h == nil || id != currentID || ts != currentTS {
 			flush()
-			h = newDistribution()
-			p = LatencyPoint{InstanceID: id, TS: ts}
-		}
-		p.TTFTNoQueue = p.TTFTNoQueue || nq
-		if err := mergeCounts(h.ttft, a); err != nil {
-			return err
-		}
-		if err := mergeCounts(h.itl, b); err != nil {
-			return err
+			h = &row
+			currentID, currentTS = id, ts
+		} else {
+			h.add(row)
 		}
 	}
 	flush()
 	return rows.Err()
+}
+
+func (q *QueryService) scopeChanges(ctx context.Context, r *RangeResponse) error {
+	rows, err := q.Store.DB().QueryContext(ctx, `SELECT ts FROM gpu_scope_changes WHERE ts >= ? AND ts < ? ORDER BY ts`, r.StartTS, r.EndTS)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return err
+		}
+		r.GPUScopeChanges = append(r.GPUScopeChanges, ts)
+		r.GPUScopeChangedAt = ts
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(r.GPUScopeChanges) == 0 {
+		return q.Store.DB().QueryRowContext(ctx, `SELECT coalesce(max(ts),0) FROM gpu_scope_changes WHERE ts<?`, r.StartTS).Scan(&r.GPUScopeChangedAt)
+	}
+	return nil
 }

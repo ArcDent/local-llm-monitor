@@ -33,7 +33,7 @@ func venvPackages(ctx context.Context, root string, names ...string) (map[string
 	if short.Err() != nil || errors.Is(err, errProbeLimit) {
 		return nil, err
 	}
-	// 有些环境只提供入口脚本，直接读安装包的元数据。
+	// Python 未能读取版本号时，直接读安装包的元数据。
 	files, err := fs.Glob(os.DirFS(root), "lib/python*/site-packages/*.dist-info/METADATA")
 	if err != nil {
 		return nil, err
@@ -52,6 +52,20 @@ func venvPackages(ctx context.Context, root string, names ...string) (map[string
 	return packages, nil
 }
 
+func (a Adapter) venvBinary(root string) (string, error) {
+	entry := a.ID
+	if a.ID == FrameworkKTransformers {
+		entry = FrameworkSGLang
+	}
+	for _, name := range []string{entry, "python"} {
+		bin := filepath.Join(root, "bin", name)
+		if st, err := os.Stat(bin); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+			return bin, nil
+		}
+	}
+	return "", fmt.Errorf("%s 虚拟环境找不到可执行的 bin/python 或 bin/%s", a.Name, entry)
+}
+
 func (a Adapter) probeVenv(ctx context.Context, root string, v *FrameworkVersion) error {
 	budget := map[string]time.Duration{FrameworkSGLang: 60 * time.Second, FrameworkKTransformers: 90 * time.Second, FrameworkVLLM: 120 * time.Second}
 	ctx, cancel := context.WithTimeout(ctx, budget[a.ID])
@@ -59,20 +73,18 @@ func (a Adapter) probeVenv(ctx context.Context, root string, v *FrameworkVersion
 	if st, err := os.Stat(filepath.Join(root, "pyvenv.cfg")); err != nil || !st.Mode().IsRegular() {
 		return fmt.Errorf("%s 虚拟环境缺少 pyvenv.cfg", a.Name)
 	}
-	entry, pkg := a.ID, a.ID
+	python := filepath.Join(root, "bin/python")
+	if st, err := os.Stat(python); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("%s 虚拟环境找不到可执行的 bin/python", a.Name)
+	}
+	var err error
+	v.BinaryPath, err = a.venvBinary(root)
+	if err != nil {
+		return err
+	}
+	pkg := a.ID
 	if a.ID == FrameworkKTransformers {
-		entry, pkg = "sglang", "sglang-kt"
-	}
-	v.BinaryPath = ""
-	for _, name := range []string{entry, "python"} {
-		bin := filepath.Join(root, "bin", name)
-		if st, err := os.Stat(bin); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
-			v.BinaryPath = bin
-			break
-		}
-	}
-	if v.BinaryPath == "" {
-		return fmt.Errorf("%s 虚拟环境找不到可执行的 bin/python 或 bin/%s", a.Name, entry)
+		pkg = "sglang-kt"
 	}
 	names := []string{pkg}
 	if a.ID == FrameworkKTransformers {
@@ -101,13 +113,18 @@ func (a Adapter) probeVenv(ctx context.Context, root string, v *FrameworkVersion
 		return fmt.Errorf("%s 虚拟环境缺少必需包：%s", a.Name, strings.Join(missing, "、"))
 	}
 
-	var help string
+	mode := "script"
+	entry, helpFlag := "sglang", "--help"
 	if a.ID == FrameworkVLLM {
-		help, err = runProbe(ctx, filepath.Join(root, "bin/vllm"), nil, "serve", "--help=all")
-	} else {
-		help, err = runProbe(ctx, filepath.Join(root, "bin/sglang"), nil, "serve", "--help")
-		if err != nil && ctx.Err() == nil && !errors.Is(err, errProbeLimit) {
-			help, err = runProbe(ctx, filepath.Join(root, "bin/python"), nil, "-I", "-m", "sglang.launch_server", "--help")
+		entry, helpFlag = "vllm", "--help=all"
+	}
+	script := filepath.Join(root, "bin", entry)
+	// 与生产实例使用同一解释器，不能依赖入口脚本首行指定的路径。
+	help, err := runProbe(ctx, python, nil, script, "serve", helpFlag)
+	if err != nil && a.ID == FrameworkSGLang && ctx.Err() == nil && !errors.Is(err, errProbeLimit) {
+		if _, statErr := os.Stat(script); os.IsNotExist(statErr) || missingServe.MatchString(err.Error()) {
+			mode = "module"
+			help, err = runProbe(ctx, python, nil, "-I", "-m", "sglang.launch_server", "--help")
 		}
 	}
 	if err != nil {
@@ -130,14 +147,16 @@ func (a Adapter) probeVenv(ctx context.Context, root string, v *FrameworkVersion
 		}
 	}
 	v.ProbeResult = mergeHelp(packages[pkg], catalog, entries)
+	v.setSource("launch_mode", mode)
 	return nil
 }
 
+var missingServe = regexp.MustCompile(`(?i)\b(?:invalid choice:|unrecognized arguments:|(?:no such|unknown|unrecognized|invalid|unsupported) (?:sub)?command:?)\s*['"]?serve\b`)
 var argparseAlias = regexp.MustCompile(`,\s+(-{1,2}[A-Za-z])`)
 
 func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 	entries := map[string]helpEntry{}
-	var flags, parts []string
+	var flags, parts, choices []string
 	var takesValue bool
 	indent := -1
 	finish := func() {
@@ -153,9 +172,9 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 			if known != nil {
 				catalog.byFlag[flag] = known
 			}
-			entries[flag] = helpEntry{desc, takesValue}
+			entries[flag] = helpEntry{desc, takesValue, choices}
 		}
-		flags, parts = nil, nil
+		flags, parts, choices = nil, nil, nil
 	}
 	for line := range strings.SplitSeq(help, "\n") {
 		text := strings.TrimLeft(line, " \t")
@@ -179,6 +198,9 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 			if name := flagPattern.FindString(item); name != "" && strings.HasPrefix(item, name) {
 				flags = append(flags, name)
 				takesValue = takesValue || len(item) > len(name)
+				if len(choices) == 0 {
+					choices = helpChoices(item[len(name):])
+				}
 			}
 		}
 	}

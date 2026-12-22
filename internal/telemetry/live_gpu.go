@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"maps"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -9,11 +10,13 @@ import (
 )
 
 type GPUScope struct {
-	State              string `json:"state"`
-	MonitoredCount     int    `json:"monitored_count"`
-	TotalCount         int    `json:"total_count"`
-	MonitoredVRAMBytes uint64 `json:"monitored_vram_bytes"`
-	ScopeChangedAt     int64  `json:"scope_changed_at,omitempty"`
+	State                   string `json:"state"`
+	MonitoredCount          int    `json:"monitored_count"`
+	SupportedMonitoredCount int    `json:"supported_monitored_count,omitempty"`
+	TotalCount              int    `json:"total_count"`
+	MonitoredVRAMBytes      uint64 `json:"monitored_vram_bytes"`
+	PrefsChangedAt          int64  `json:"prefs_changed_at,omitempty"`
+	ScopeChangedAt          int64  `json:"scope_changed_at,omitempty"`
 }
 
 type ManagedGPUInstance struct {
@@ -30,6 +33,7 @@ type LiveGPUProcess struct {
 	InstanceID    string `json:"instance_id,omitempty"`
 	InstanceName  string `json:"instance_name,omitempty"`
 	InstanceState string `json:"instance_state,omitempty"`
+	VRAMMissing   bool   `json:"vram_missing,omitempty"`
 }
 
 type LiveGPUCard struct {
@@ -52,17 +56,20 @@ type LiveGPUCard struct {
 }
 
 type LiveGPUSnapshot struct {
-	UpdatedAt     int64         `json:"updated_at"`
-	PrefsRevision int64         `json:"prefs_revision"`
-	GPUScope      GPUScope      `json:"gpu_scope"`
-	Cards         []LiveGPUCard `json:"cards"`
+	UpdatedAt           int64             `json:"updated_at"`
+	PrefsRevision       int64             `json:"prefs_revision"`
+	OwnershipIncomplete bool              `json:"ownership_incomplete,omitempty"`
+	InstanceStates      map[string]string `json:"instance_states,omitempty"`
+	GPUScope            GPUScope          `json:"gpu_scope"`
+	Cards               []LiveGPUCard     `json:"cards"`
 }
 
 type LiveGPUStore struct {
 	latest atomic.Pointer[LiveGPUSnapshot]
 }
 
-func (live LiveGPUSnapshot) clone() LiveGPUSnapshot {
+func (live LiveGPUSnapshot) Clone() LiveGPUSnapshot {
+	live.InstanceStates = maps.Clone(live.InstanceStates)
 	live.Cards = slices.Clone(live.Cards)
 	for i := range live.Cards {
 		c := &live.Cards[i]
@@ -78,7 +85,7 @@ func (live LiveGPUSnapshot) clone() LiveGPUSnapshot {
 }
 
 func (s *LiveGPUStore) Update(live LiveGPUSnapshot) {
-	s.latest.Store(new(live.clone()))
+	s.latest.Store(new(live.Clone()))
 }
 
 // 包内查询只读原子快照，避免每次查曲线都复制所有进程。
@@ -95,38 +102,62 @@ func (s *LiveGPUStore) Latest(now time.Time) (LiveGPUSnapshot, bool) {
 	if live == nil {
 		return LiveGPUSnapshot{}, true
 	}
-	return live.clone(), stale
+	return live.Clone(), stale
 }
 
-func (scope *GPUScope) include(c LiveGPUCard) bool {
-	if !c.TelemetrySupported {
-		return false
-	}
+func (scope *GPUScope) include(c LiveGPUCard) {
 	scope.TotalCount++
 	if !c.Monitored {
-		if scope.MonitoredCount == 0 {
-			scope.State = "all_unmonitored"
-		}
-		return false
+		return
 	}
-	scope.State = "ok"
 	scope.MonitoredCount++
-	scope.MonitoredVRAMBytes += c.TotalVRAMBytes
-	return true
+	if c.TelemetrySupported {
+		scope.SupportedMonitoredCount++
+		scope.MonitoredVRAMBytes += c.TotalVRAMBytes
+	}
 }
 
-func scopeWithPrefs(cards []LiveGPUCard, prefs GPUPreferencesState) GPUScope {
-	scope := GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}
-	for _, card := range cards {
+func scopeWithPrefs(live *LiveGPUSnapshot, prefs GPUPreferencesState) GPUScope {
+	scope := GPUScope{State: "unavailable", PrefsChangedAt: prefs.ChangedAt, ScopeChangedAt: live.GPUScope.ScopeChangedAt}
+	incomplete := false
+	for _, card := range live.Cards {
 		card.Monitored = prefs.preference(card.StableID).Monitored
 		scope.include(card)
+		// AMD 只参与设备探测，不能把它当作本轮采集失败的监控显卡。
+		if card.Monitored && !card.TelemetrySupported && card.Vendor != "AMD" {
+			incomplete = true
+		}
+	}
+	switch {
+	case incomplete:
+		scope.MonitoredVRAMBytes = 0
+	case scope.SupportedMonitoredCount > 0:
+		scope.State = "ok"
+	case scope.TotalCount > 0 && scope.MonitoredCount == 0:
+		scope.State = "all_unmonitored"
 	}
 	return scope
 }
 
+// 漏报的卡只补设备信息，不能把静态探测时的读数和进程当作本轮采样。
+func (live LiveGPUSnapshot) withKnownGPUs(known []hostprobe.GPUInfo, prefs GPUPreferencesState) LiveGPUSnapshot {
+	live.InstanceStates = maps.Clone(live.InstanceStates)
+	live.Cards = slices.Clip(live.Cards)
+	for _, g := range known {
+		if g.StableID == "" || slices.ContainsFunc(live.Cards, func(c LiveGPUCard) bool { return c.StableID == g.StableID }) {
+			continue
+		}
+		live.Cards = append(live.Cards, LiveGPUCard{
+			StableID: g.StableID, StableIDSource: g.StableIDSource, Index: g.Index, Vendor: g.Vendor, Name: g.Name,
+			TotalVRAMBytes: g.TotalVRAMBytes, UnsupportedReason: g.UnsupportedReason, Monitored: prefs.preference(g.StableID).Monitored,
+		})
+	}
+	live.GPUScope = scopeWithPrefs(&live, prefs)
+	return live
+}
+
 func liveSnapshot(host HostSample, prefs GPUPreferencesState, owners map[int]ManagedGPUInstance) (LiveGPUSnapshot, []hostprobe.GPUInfo) {
-	live := LiveGPUSnapshot{UpdatedAt: host.TS, PrefsRevision: prefs.Revision, Cards: make([]LiveGPUCard, 0, len(host.GPUs)),
-		GPUScope: GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}}
+	live := LiveGPUSnapshot{UpdatedAt: host.TS, PrefsRevision: prefs.Revision, Cards: make([]LiveGPUCard, 0, len(host.GPUs))}
 	var monitored []hostprobe.GPUInfo
 	for _, g := range host.GPUs {
 		card := LiveGPUCard{
@@ -139,17 +170,18 @@ func liveSnapshot(host HostSample, prefs GPUPreferencesState, owners map[int]Man
 		seen := map[string]bool{}
 		for _, p := range g.Processes {
 			owner := owners[p.PID]
-			card.Processes = append(card.Processes, LiveGPUProcess{p.PID, p.Name, p.Type, p.UsedVRAMBytes, owner.ID, owner.Name, owner.State})
+			card.Processes = append(card.Processes, LiveGPUProcess{p.PID, p.Name, p.Type, p.UsedVRAMBytes, owner.ID, owner.Name, owner.State, !p.UsedVRAMValid})
 			if owner.ID != "" && !seen[owner.ID] {
 				card.ManagedInstances = append(card.ManagedInstances, owner)
 				seen[owner.ID] = true
 			}
 		}
 		live.Cards = append(live.Cards, card)
-		if live.GPUScope.include(card) {
+		if card.Monitored && card.TelemetrySupported {
 			monitored = append(monitored, g)
 		}
 	}
+	live.GPUScope = scopeWithPrefs(&live, prefs)
 	return live, monitored
 }
 
@@ -178,21 +210,24 @@ type HostWithLiveGPU struct {
 }
 
 func MergeHostLiveSnapshot(base hostprobe.HostSnapshot, live LiveGPUSnapshot, stale bool, prefs GPUPreferencesState) HostWithLiveGPU {
-	r := HostWithLiveGPU{HostSnapshot: base, LiveUpdatedAt: live.UpdatedAt, LiveStale: stale, PrefsRevision: max(live.PrefsRevision, prefs.Revision),
-		GPUScope: GPUScope{State: "unavailable", ScopeChangedAt: prefs.ChangedAt}}
-	if !stale && !base.System.IsWSL2 {
-		r.GPUScope = scopeWithPrefs(live.Cards, prefs)
-	}
+	r := HostWithLiveGPU{HostSnapshot: base, LiveUpdatedAt: live.UpdatedAt, LiveStale: stale, PrefsRevision: prefs.Revision,
+		GPUScope: GPUScope{State: "unavailable", PrefsChangedAt: prefs.ChangedAt, ScopeChangedAt: live.GPUScope.ScopeChangedAt}}
 	r.HostSnapshot.GPUs = nil
 	byID := map[string]int{}
 	for _, g := range base.GPUs {
-		if base.System.IsWSL2 && g.Vendor == "NVIDIA" {
-			g.TelemetrySupported = false
+		g.TelemetrySupported = false
+		if stale && (g.UnsupportedReason == "" || g.Vendor != "AMD" && !base.System.IsWSL2) {
+			g.UnsupportedReason = "显卡实时快照已过期"
+		} else if g.UnsupportedReason == "" {
+			g.UnsupportedReason = "本轮未采集到该显卡实时读数"
 		}
 		g.Processes, g.UtilizationPct, g.PowerWatts, g.TempC = nil, nil, nil, nil
 		g.UsedVRAMBytes, g.FreeVRAMBytes = 0, 0
 		byID[g.StableID] = len(r.GPUs)
 		r.GPUs = append(r.GPUs, HostGPUCard{GPUInfo: g, GPUPreference: prefs.preference(g.StableID)})
+	}
+	if stale {
+		return r
 	}
 	for _, c := range live.Cards {
 		i, ok := byID[c.StableID]
@@ -210,13 +245,22 @@ func MergeHostLiveSnapshot(base hostprobe.HostSnapshot, live LiveGPUSnapshot, st
 		}
 		g.Name, g.Vendor, g.TelemetrySupported = c.Name, c.Vendor, c.TelemetrySupported
 		g.UnsupportedReason = c.UnsupportedReason
-		g.TotalVRAMBytes, g.UsedVRAMBytes, g.FreeVRAMBytes = c.TotalVRAMBytes, c.UsedVRAMBytes, c.FreeVRAMBytes
+		if !c.TelemetrySupported && g.UnsupportedReason == "" {
+			g.UnsupportedReason = "本轮未采集到该显卡实时读数"
+		}
+		if c.TotalVRAMBytes != 0 {
+			g.TotalVRAMBytes = c.TotalVRAMBytes
+		}
+		g.UsedVRAMBytes, g.FreeVRAMBytes = c.UsedVRAMBytes, c.FreeVRAMBytes
 		g.UtilizationPct, g.PowerWatts, g.TempC = c.UtilizationPct, c.PowerWatts, c.TempC
 		g.ManagedInstances = c.ManagedInstances
 		for _, p := range c.Processes {
-			proc := hostprobe.GPUProcess{PID: p.PID, Name: p.Name, Type: p.Type, UsedVRAMBytes: p.UsedVRAMBytes}
+			proc := hostprobe.GPUProcess{PID: p.PID, Name: p.Name, Type: p.Type, UsedVRAMBytes: p.UsedVRAMBytes, UsedVRAMValid: !p.VRAMMissing}
 			g.Processes = append(g.Processes, HostGPUProcess{proc, p.InstanceID, p.InstanceName, p.InstanceState})
 		}
+	}
+	if !base.System.IsWSL2 {
+		r.GPUScope = live.withKnownGPUs(base.GPUs, prefs).GPUScope
 	}
 	return r
 }

@@ -117,6 +117,33 @@ func setup(t *testing.T) (Deps, *manager, InstanceConfig) {
 	return Deps{Store: st, Registry: registry, Catalog: c, Manager: m, Locker: NewOpLocker(), UnitDir: m.dir, ToolBinaryPath: "/bin/tool"}, m, cfg
 }
 
+func TestPreviewCreateCommandInitialMetrics(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	cfg.Args = []ArgEntry{{Flag: "--alias", Value: "demo"}}
+	cmd, _, err := s.PreviewCreateCommand(ctx, cfg)
+	check(t, err)
+	i, err := s.Create(ctx, cfg, "")
+	check(t, err)
+	if !strings.Contains(cmd, `"--metrics"`) || !strings.Contains(read(t, filepath.Join(m.dir, i.UnitName)), "\nExecStart="+cmd+"\n") {
+		t.Fatal("新建预览与首次创建的启动命令不符", cmd)
+	}
+	saved, _, err := s.PreviewCommand(ctx, cfg)
+	check(t, err)
+	if strings.Contains(saved, `"--metrics"`) {
+		t.Fatal("已有配置不应补充指标参数", saved)
+	}
+	for _, flag := range []string{"--no-metrics", "--no-slots"} {
+		cfg.Args = []ArgEntry{{Flag: flag}}
+		cmd, _, err := s.PreviewCreateCommand(ctx, cfg)
+		check(t, err)
+		if !strings.Contains(cmd, flag) || strings.Contains(cmd, `"--metrics"`) {
+			t.Fatal("新建预览未保留用户的显式选择", flag, cmd)
+		}
+	}
+}
+
 func TestSaveRevision(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
@@ -343,7 +370,7 @@ func TestSaveRejectsFrameworkRefreshDuringValidation(t *testing.T) {
 	}
 }
 
-func TestInstanceRejectsPythonFramework(t *testing.T) {
+func TestInstanceRejectsUnknownFramework(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
 	s := NewService(d)
@@ -353,17 +380,16 @@ func TestInstanceRejectsPythonFramework(t *testing.T) {
 	before := read(t, path)
 	m.calls = nil
 	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE framework_versions SET framework='vllm',binary_path='/missing' WHERE id=?`, cfg.FrameworkVersionID); err != nil {
+		if _, err := tx.Exec(`UPDATE framework_versions SET framework='unknown',binary_path='/missing' WHERE id=?`, cfg.FrameworkVersionID); err != nil {
 			return err
 		}
 		_, err := tx.Exec(`UPDATE instances SET last_healthy_revision_id=current_revision_id WHERE id=?`, i.ID)
 		return err
 	}))
-	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
-	check(t, err)
+	v := framework.FrameworkVersion{ID: cfg.FrameworkVersionID, Framework: "unknown", ProbeStatus: "ready"}
 	reject := func(op string, err error) {
 		t.Helper()
-		if err == nil || err.Error() != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 vllm" {
+		if err == nil || !strings.Contains(err.Error(), "unknown") {
 			t.Fatalf("%s: %v", op, err)
 		}
 	}
@@ -372,6 +398,7 @@ func TestInstanceRejectsPythonFramework(t *testing.T) {
 	reject("命令预览", err)
 	other := cfg
 	other.Name = "other"
+	other.ListenPort++
 	_, err = s.Create(ctx, other, "新建")
 	reject("新建", err)
 	_, err = s.SaveConfig(ctx, i.ID, cfg, SaveOptions{})

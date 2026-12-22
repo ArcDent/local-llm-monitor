@@ -181,7 +181,7 @@ func waitReady(parent context.Context, args []string, tr http.RoundTripper) erro
 		if syscall.Kill(*pid, 0) != nil {
 			return errors.New("生产实例主进程已退出")
 		}
-		probe, stop := context.WithTimeout(ctx, 2*time.Second)
+		probe, stop := context.WithTimeout(ctx, 10*time.Second)
 		req, err := http.NewRequestWithContext(probe, "GET", url, nil)
 		if err != nil {
 			stop()

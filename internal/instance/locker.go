@@ -40,6 +40,10 @@ func listenKey(addr string) string {
 	if err != nil {
 		return "listen:" + addr
 	}
+	return "listen:" + port + ":" + listenHostKey(host)
+}
+
+func listenHostKey(host string) string {
 	host = strings.ToLower(host)
 	if host == "localhost" {
 		host = "127.0.0.1"
@@ -47,10 +51,22 @@ func listenKey(addr string) string {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		host = ip.Unmap().String()
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
+	if host == "" || host == "::" {
 		host = "*"
 	}
-	return "listen:" + port + ":" + host
+	return host
+}
+
+// 两个地址都已由 listenHostKey 规范化。只有 IPv6 通配按双栈处理。
+func listenHostsOverlap(a, b string) bool {
+	if a == b || a == "*" || b == "*" {
+		return true
+	}
+	if b == "0.0.0.0" {
+		a, b = b, a
+	}
+	ip, _ := netip.ParseAddr(b)
+	return a == "0.0.0.0" && ip.Is4()
 }
 
 func (l *OpLocker) Acquire(keys ResourceKeys, owner string) (*OpLease, error) {
@@ -81,7 +97,7 @@ func (l *OpLocker) Acquire(keys ResourceKeys, owner string) (*OpLease, error) {
 			port, host, _ := strings.Cut(portHost, ":")
 			prefix := "listen:" + port + ":"
 			for other, held := range l.held {
-				if strings.HasPrefix(other, prefix) && (host == "*" || other == prefix+"*") {
+				if otherHost, ok := strings.CutPrefix(other, prefix); ok && listenHostsOverlap(host, otherHost) {
 					return nil, &ConflictError{other, held.owner}
 				}
 			}

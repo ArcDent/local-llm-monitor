@@ -1,0 +1,12 @@
+/* 新旧配色各自完整绘制，分界由 theme.js 控制，不对两份文字做交叉淡化。 */
+html[data-theme-sweep][data-live-theme] { view-transition-name: none; }
+::view-transition { pointer-events: none; }
+html[data-theme-sweep]::view-transition-group(root),
+html[data-theme-sweep]::view-transition-image-pair(root),
+html[data-theme-sweep]::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  pointer-events: none;
+}
+html[data-theme-sweep] *:not(.theme-ico *) { transition-property: none !important; }
+html[data-theme-sweep] svg[data-ink="theme"] { visibility: hidden; }

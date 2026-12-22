@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"local-llm-monitor/internal/instance"
+	"local-llm-monitor/internal/systemd"
 )
 
 func poll(ctx context.Context, f func() (bool, error)) error {
@@ -29,6 +31,17 @@ func poll(ctx context.Context, f func() (bool, error)) error {
 	return ctx.Err()
 }
 
+func probeOnce(ctx context.Context, f func() (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ready, err := f()
+	if err == nil && !ready {
+		return errors.New("服务未就绪")
+	}
+	return err
+}
+
 func (o *operation) config(name string) instance.InstanceConfig {
 	if o.Direction == "restore" && name == o.TargetUnit {
 		return o.original
@@ -36,13 +49,31 @@ func (o *operation) config(name string) instance.InstanceConfig {
 	return o.i.Config
 }
 
-func (o *operation) owns(ctx context.Context, name string) bool {
+var errUnitQuery = errors.New("无法核对服务状态")
+
+func (o *operation) unitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	p, err := o.Manager.GetUnitProperties(ctx, name)
+	if err != nil {
+		return p, fmt.Errorf("%w %s：%w", errUnitQuery, name, err)
+	}
+	return p, nil
+}
+
+func (o *operation) owns(ctx context.Context, name string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	c := o.config(name)
-	p, err := o.Manager.GetUnitProperties(ctx, name)
-	return err == nil && p.ActiveState == "active" && p.MainPID != 0 && p.SubState != "dead" &&
-		VerifyPortOwnedByCgroup(o.proc(), o.groups(), c.ListenHost, c.ListenPort, p.ControlGroup) == nil
+	p, err := o.unitProperties(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	if p.ActiveState != "active" || p.MainPID == 0 || p.SubState == "dead" {
+		return false, nil
+	}
+	if err := VerifyPortOwnedByCgroup(o.proc(), o.groups(), c.ListenHost, c.ListenPort, p.ControlGroup); err != nil {
+		return false, fmt.Errorf("%w %s：%w", errUnitQuery, name, err)
+	}
+	return true, nil
 }
 
 func (o *operation) timeout() time.Duration {
@@ -62,17 +93,38 @@ func (o *operation) probeUntil(ctx, ready context.Context, name string, rollback
 	if rollback {
 		prefix = "rollback_"
 	}
+	// 启动作业在收尾期成功时，归属核对与探活各做一次，不重开轮询窗口。
+	singleShot := ready.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	runCheck := poll
+	if singleShot {
+		runCheck = probeOnce
+		var cancel context.CancelFunc
+		ready, cancel = context.WithTimeout(ctx, checkTimeout)
+		defer cancel()
+	}
 	if err := o.step(ready, prefix+"ownership"); err != nil {
 		return err
 	}
-	if err := poll(ready, func() (bool, error) { return o.owns(ready, name), nil }); err != nil {
+	if err := runCheck(ready, func() (bool, error) {
+		owned, err := o.owns(ready, name)
+		if o.recovering || singleShot {
+			return owned, err
+		}
+		return owned, nil
+	}); err != nil {
 		return err
 	}
 	if err := o.step(ready, prefix+"health"); err != nil {
 		return err
 	}
-	if err := poll(ready, func() (bool, error) {
-		r, e := o.request(ready, c.ListenHost, c.ListenPort, "/health", "", nil)
+	health := ready
+	if singleShot {
+		var cancel context.CancelFunc
+		health, cancel = context.WithTimeout(ctx, finalHealthTimeout)
+		defer cancel()
+	}
+	if err := runCheck(health, func() (bool, error) {
+		r, e := o.request(health, c.ListenHost, c.ListenPort, "/health", "", nil)
 		if e != nil {
 			return false, nil
 		}
@@ -87,11 +139,14 @@ func (o *operation) probeUntil(ctx, ready context.Context, name string, rollback
 		if err := o.step(check, prefix+"cmdline"); err != nil {
 			return err
 		}
-		p, err := o.Manager.GetUnitProperties(check, name)
+		p, err := o.unitProperties(check, name)
 		if err != nil {
 			return err
 		}
 		if err = o.Instances.CompareRuntimeCmdline(check, o.i, p.MainPID); err != nil {
+			if o.recovering && errors.Is(err, instance.ErrCmdlineVerifyUnavailable) {
+				return fmt.Errorf("%w %s：%w", errUnitQuery, name, err)
+			}
 			return err
 		}
 	}
@@ -142,7 +197,11 @@ func (o *operation) smoke(ctx context.Context, name, step string) error {
 			return err
 		}
 	}
-	if !o.owns(ctx, name) {
+	owned, err := o.owns(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !owned {
 		return errors.New("监听归属已变化")
 	}
 	r, err := o.request(ctx, c.ListenHost, c.ListenPort, "/v1/chat/completions", key, bytes.NewBufferString(body))

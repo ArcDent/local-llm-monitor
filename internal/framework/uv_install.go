@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -117,6 +118,56 @@ func (in DownloadRequest) index() (string, string, error) {
 	return "", "", errors.New("包索引预设或自定义索引参数无效")
 }
 
+func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
+	done := make(chan error, 1)
+	go func() {
+		// Linux 的 Pdeathsig 绑定启动子进程的线程，回收前不能让该线程退出。
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		cmd.SysProcAttr = uvProcAttr()
+		if err := cmd.Start(); err != nil {
+			done <- err
+			return
+		}
+		pid := cmd.Process.Pid
+		err := waitUVGroup(ctx, pid, func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+		done <- errors.Join(err, cmd.Wait())
+	}()
+	err := <-done
+	if cmd.Process == nil {
+		return err
+	}
+	// 回收后只查询进程组是否存在，不再向可能复用的组号发送终止信号。
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(-cmd.Process.Pid, 0) == nil {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s 子进程未能在 5 秒内退出", filepath.Base(cmd.Path))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func waitUVGroup(ctx context.Context, pid int, killGroup func()) error {
+	killed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		killGroup()
+		close(killed)
+	})
+	err := waitUVExit(pid)
+	if !stop() {
+		<-killed
+	}
+	// 取消时可能还有新进程加入。组长退出后、Wait 回收组号前再清理一次。
+	if err != syscall.ECHILD {
+		killGroup()
+	}
+	return err
+}
+
 func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUpdate, uv, python, index, preset string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(d.installTimeout, time.Hour))
 	defer cancel()
@@ -162,29 +213,12 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 		}
 		cmd := exec.Command(uv, args...)
 		cmd.Dir = home
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "UV_CACHE_DIR=" + cache, "TMPDIR=" + tmp, "LC_ALL=C"}
 		// 保持输出为空，避免子进程继承管道后阻塞 Wait。
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		group := -cmd.Process.Pid
-		stop := context.AfterFunc(ctx, func() { _ = syscall.Kill(group, syscall.SIGKILL) })
-		defer stop()
-		err := cmd.Wait()
-		_ = syscall.Kill(group, syscall.SIGKILL)
-		deadline := time.Now().Add(5 * time.Second)
-		for syscall.Kill(group, 0) == nil {
-			if time.Now().After(deadline) {
-				return errors.New("uv 子进程未能在 5 秒内退出")
-			}
-			_ = syscall.Kill(group, syscall.SIGKILL)
-			time.Sleep(20 * time.Millisecond)
-		}
-		if err != nil {
+		if err := runProcessGroup(ctx, cmd); err != nil {
 			return fmt.Errorf("uv %s 执行失败：%w", args[0], err)
 		}
-		return ctx.Err()
+		return nil
 	}
 	root := filepath.Join(j.TargetDir, "venv")
 	if err = update("installing", "正在创建虚拟环境"); err != nil {

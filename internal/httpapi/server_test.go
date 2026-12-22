@@ -346,8 +346,13 @@ func (snapshotRunner) Run(_ context.Context, name string, _ ...string) ([]byte, 
 
 func gpuTestProber(t *testing.T) *hostprobe.Prober {
 	t.Helper()
+	return gpuTestProberWithVersion(t, "Linux version test")
+}
+
+func gpuTestProberWithVersion(t *testing.T, version string) *hostprobe.Prober {
+	t.Helper()
 	dir := t.TempDir()
-	for name, data := range map[string]string{"version": "Linux version test", "os-release": "NAME=Linux"} {
+	for name, data := range map[string]string{"version": version, "os-release": "NAME=Linux"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}

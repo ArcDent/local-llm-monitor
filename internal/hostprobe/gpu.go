@@ -25,6 +25,7 @@ type GPUProcess struct {
 	PID           int
 	Name, Type    string
 	UsedVRAMBytes uint64
+	UsedVRAMValid bool
 }
 
 type GPUInfo struct {
@@ -132,8 +133,8 @@ func probeNVIDIA(ctx context.Context, runner CommandRunner) (gpus []GPUInfo, has
 			gpu.StableID, gpu.StableIDSource = "nvidia:index:"+strconv.Itoa(index), "index"
 		}
 		for _, proc := range card.Processes {
-			memory, _ := parseMiBBytes(proc.Memory)
-			gpu.Processes = append(gpu.Processes, GPUProcess{PID: proc.PID, Name: proc.Name, Type: proc.Type, UsedVRAMBytes: memory})
+			memory, valid := parseMiBBytes(proc.Memory)
+			gpu.Processes = append(gpu.Processes, GPUProcess{PID: proc.PID, Name: proc.Name, Type: proc.Type, UsedVRAMBytes: memory, UsedVRAMValid: valid})
 		}
 		gpus = append(gpus, gpu)
 	}

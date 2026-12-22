@@ -1,6 +1,5 @@
 import { render } from 'preact';
 import './styles/theme.css';
-import './styles/motion.css';
 import { App } from './App';
 
 export { App };
