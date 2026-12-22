@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>看板 · local-llm-monitor</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main></main>
+  <template id="layout">
+    <header>
+      <div class="logo" aria-hidden="true"></div>
+      <button class="menu" aria-expanded="false" aria-controls="nav">看板</button>
+      <nav id="nav" aria-label="导航"></nav>
+      <span class="connection" tabindex="0" role="status"></span>
+      <button class="theme" aria-label="切换明暗主题"></button>
+    </header>
+    <section class="totals" aria-label="本机实时数据"></section>
+    <section class="rulers" aria-label="显存"></section>
+    <section class="instances" aria-label="生产实例"></section>
+    <section class="history" aria-label="指标历史">
+      <div class="tools">
+        <div class="ranges"></div><div class="presets"></div>
+        <div class="frozen" role="status"></div><div class="controls"></div>
+      </div>
+      <div class="plots"><div class="mains"></div><div class="cursor" hidden><time></time></div></div>
+      <div class="timeline"></div>
+      <div class="smalls"></div>
+    </section>
+  </template>
+  <script src="../shared/sim.js"></script>
+  <script src="../shared/kit.js"></script>
+  <script src="../shared/board.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

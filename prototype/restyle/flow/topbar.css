@@ -1,0 +1,36 @@
+/* 外观按钮和「远程」菜单，看板与其他页面共用。 */
+.theme-btn { border-radius: 50%; }
+.theme-btn:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.theme-ico { display: block; overflow: visible; }
+.theme-ico .core, .theme-ico .bite, .theme-ico .half, .theme-ico .rays {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  transition: transform calc(380ms * var(--motion-mul, 1)) cubic-bezier(.32, .16, .24, 1), opacity calc(380ms * var(--motion-mul, 1)) cubic-bezier(.32, .16, .24, 1);
+}
+/* 跟随系统：空心圆，右半边实心 */
+.theme-ico .core { transform: none; }
+.theme-ico .bite { transform: translate(15px, -12px); }
+.theme-ico .half { transform: none; }
+.theme-ico .rays { transform: rotate(-45deg) scale(.55); opacity: 0; }
+/* 浅色：小圆加八道光 */
+:root[data-theme="light"] .theme-ico .core { transform: scale(.52); }
+:root[data-theme="light"] .theme-ico .half { transform: scale(0); }
+:root[data-theme="light"] .theme-ico .rays { transform: none; opacity: 1; }
+/* 深色：右上咬掉一块，剩下月牙 */
+:root[data-theme="dark"] .theme-ico .bite { transform: translate(4.6px, -3.6px); }
+:root[data-theme="dark"] .theme-ico .half { transform: scale(0); }
+:root[data-theme="dark"] .theme-ico .rays { transform: rotate(45deg) scale(.55); }
+:root[data-theme-snap] .theme-ico * { transition: none !important; }
+
+.session-menu { width: 224px; padding: 6px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 12px; background: light-dark(#fff, #252042); color: var(--ink); box-shadow: light-dark(0 12px 32px rgba(21, 27, 43, .12), 0 16px 40px rgba(7, 5, 16, .52)); font-size: 14px; line-height: 20px; }
+.session-state { display: flex; align-items: center; gap: 10px; padding: 7px 10px 9px; margin-bottom: 5px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--soft); }
+.session-item { width: 100%; min-height: 38px; padding: 8px 10px; box-sizing: border-box; display: flex; align-items: center; gap: 10px; border-radius: 7px; color: var(--ink); font-weight: 500; text-align: left; transition: background-color calc(120ms * var(--motion-mul, 1)); }
+.session-item svg { color: var(--soft); }
+.session-item:hover, .session-item:focus-visible { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.session-item:focus-visible { outline-offset: -2px; }
+.session-item.is-leave, .session-item.is-leave svg { color: var(--bad); }
+.session-item.is-leave:hover, .session-item.is-leave:focus-visible { background: color-mix(in srgb, var(--bad) 9%, transparent); }
+.session-menu svg { flex: none; }
+.session-fail { padding: 6px 10px 10px; font-size: 13px; color: var(--bad); }
+.session-fail button { display: block; margin-top: 4px; padding: 0; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; color: var(--ink); }
+@media (max-width: 860px) { .session-menu { width: 240px; } .session-item { min-height: 46px; } }
