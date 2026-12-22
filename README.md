@@ -1,82 +1,147 @@
 # local-llm-monitor
 
-装在推理机器上的网页工具：选推理框架和模型权重，一键开启生产，实时查看每个生产实例的吞吐、延迟和显存。
+在自己的机器上跑大模型，用网页就能开启、监控和管理。
 
-- 支持 llama.cpp、SGLang、KTransformers、vLLM。
-- 每个生产实例是一个独立的 systemd 用户服务，重启或升级本工具不会停掉它们。
-- 只有一个可执行文件，网页也打包在里面，机器上不用装 Node 或 Python。
+选好模型，它会先算出显存够不够，给出可以直接用的启动参数，点一下就能跑起来。
 
-## 环境要求
+每个模型跑得多快、有没有排队、占了多少显存，都在同一个看板上。
 
-- 带 systemd 的 Linux，或开启了 systemd 的 WSL2，x86_64 或 arm64。
-- 显卡支持 NVIDIA 和 AMD，没有显卡时可以跑 llama.cpp 纯 CPU 版。
-- 用平时运行推理服务的普通用户安装，不要加 `sudo`。
+支持 llama.cpp、SGLang、KTransformers 和 vLLM 四种推理框架。
 
-## 安装和升级
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp">
+  <img alt="看板：总生成吞吐、每个模型的速度和延迟、显存和内存占用" src="docs/images/dashboard-light.webp">
+</picture>
 
-安装和升级是同一条命令：
+<sub>本页截图用的是演示数据。</sub>
+
+## 它能帮你做什么
+
+### 开启之前，先知道放不放得下
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launch-dark.webp">
+  <img alt="开启生产页：选模型和推理框架，三套推荐配置各自标明放得下还是放不下" src="docs/images/launch-light.webp">
+</picture>
+
+- 选好模型后，自动给出速度优先、长上下文、多并发三套配置，写明各要多少显存和内存。
+- 显存不够时，告诉你停掉哪个正在运行的模型可以腾出多少。
+- 参数可以自己改，预计占用会跟着重新计算。
+- 同一个模型多启动几次后，会按你这台机器的实际占用修正估算。
+
+### 随时看清每个模型的状态
+
+- 生成速度、首 token 延迟、排队请求、显存、内存、GPU 利用率、功耗和温度，每 2 秒更新一次，可以回看最近 30 天。
+- 觉得回答慢时，点「等得久」「生成慢」或「显存紧」，直接看相关的图表。
+- 启动失败、反复崩溃、排队或延迟变慢时，看板上会有提示。显存不足导致的启动失败，还会给出建议改哪些参数。
+
+### 让模型稳定地一直运行
+
+- 可以设成开机自启，多个模型按你排的顺序依次启动。
+- 模型意外退出后会自动重启。
+- 每次改配置都有记录，改坏了可以退回上次能正常启动的配置。
+- 重启、升级或卸载本工具，都不会停掉正在运行的模型。
+
+### 在网页里安装推理框架
+
+- 选好版本就能下载安装，同一种框架可以同时装几个版本，互不影响。
+- 机器上已经装过的，扫描出来登记一下就能用。
+
+### 接管已经在跑的 llama.cpp
+
+- 之前自己用 systemd 用户服务跑着的 llama.cpp，可以转到这里管理
+- 访问地址和 API key 不变
+- 切换时会短暂中断
+- 新的没有正常启动，就自动换回原来的服务
+
+### 在手机或其他电脑上查看和操作
+
+- 通过 Tailscale 或 TLS 证书加密后，可以从其他设备打开网页
+
+## 开始使用
+
+**1. 安装。** 用平时运行模型的普通用户执行，不要加 `sudo`：
 
 ```sh
 curl -fsSL https://github.com/ArcDent/local-llm-monitor/releases/latest/download/install.sh | sh
 ```
 
-装好后运行下面的命令，用它给出的地址在浏览器里登录：
+**2. 打开网页。** 执行下面的命令，它会给出一个登录链接，一分钟内在这台机器的浏览器里打开：
 
 ```sh
 local-llm-monitor open
 ```
 
-程序默认放在 `~/.local/bin`。以前装在别处的，会在原来的位置更新。
+**3. 准备推理框架。** 在「框架版本」页安装一个，或者登记已经装好的。
 
-升级时会发生什么：
+**4. 添加模型目录。** 在「本机与设置」页填上存放模型的文件夹。模型要自己提前下载好，本工具不负责下载。
 
-- 只重启本工具，生产实例继续运行，配置、密钥和数据都保留。
-- 正在下载的框架会中断，要重新下载。进行到一半的接管切换会在重启后继续处理，最好等它完成再升级。
-- 新版本 60 秒内没有正常运行，会自动换回旧程序和升级前的数据库。
-- 已经是最新版本时直接结束，不会重启。
+**5. 开启生产。** 在「开启生产」页选模型和一套推荐配置，填个名称，点「开启生产」。
 
-安装指定版本，把地址里的 `latest/download` 换成 `download/版本号`：
+启动成功后，把它的访问地址填到支持 OpenAI 接口的应用里，就可以用了。网页里把这样一个运行着的模型叫「生产实例」。
+
+## 对机器的要求
+
+要有带 systemd 的 Linux，或开启了 systemd 的 WSL2，处理器是 x86_64 或 arm64。
+
+显卡不同，能用的功能也不同：
+
+| 你的机器             | 能用什么                                                                    |
+| -------------------- | --------------------------------------------------------------------------- |
+| Linux 加 NVIDIA 显卡 | 全部功能                                                                    |
+| Linux 加 AMD 显卡    | 可以装 Vulkan 版 llama.cpp。目前读不到显存和 GPU 数据，放不放得下要自己判断 |
+| 没有显卡             | 可以跑 llama.cpp 的纯 CPU 版，内存够不够要自己判断                          |
+| WSL2                 | 模型可以正常运行和管理，但看不到显存占用和 GPU 数据，放不放得下要自己判断   |
+
+不同推理框架还有各自的要求：
+
+- **llama.cpp**：用 GGUF 格式的模型。
+- **SGLang、vLLM**：用 Hugging Face 格式的模型，在网页里安装前要先装好 [uv](https://docs.astral.sh/uv/)。
+- **KTransformers**：同样用 Hugging Face 格式并需要 uv。推荐配置只支持 MoE 模型，需要 RTX 30 系列或更新的 NVIDIA 显卡，处理器要支持 AVX2。
+
+## 从其他设备打开
+
+默认只能在本机打开。用 Tailscale 的话，在本机执行下面的命令，把地址换成这台机器的 Tailscale 地址：
 
 ```sh
-curl -fsSL https://github.com/ArcDent/local-llm-monitor/releases/download/v0.1.0/install.sh | sh
+local-llm-monitor remote enable --listen 100.x.x.x:8765
 ```
 
-## 查看版本
+第一次开启会显示远程访问令牌，只显示这一次，请保存好。然后在其他设备上打开 `http://100.x.x.x:8765`，用令牌登录。
 
-```sh
-local-llm-monitor --version
-```
+不用 Tailscale 时，必须加上 `--tls-cert <证书路径> --tls-key <私钥路径>`，再用 `https://` 打开。
 
-这是磁盘上的程序版本。`local-llm-monitor status` 显示正在运行的版本。
+## 升级
+
+再执行一次安装命令就是升级。正在运行的模型不会停，配置和数据都保留。新版本启动不起来时，会自动换回旧版本。
+
+升级前最好等框架下载和接管切换完成，正在进行的下载会中断。
+
+需要指定版本时，把安装地址里的 `latest/download` 换成 `download/v0.1.1` 这样的版本号。
 
 ## 卸载
 
 ```sh
 local-llm-monitor uninstall
+rm ~/.local/bin/local-llm-monitor
 ```
 
-默认保留生产实例、配置和数据。加 `--delete-instances` 会列出全部生产实例，确认后停止并删除；加 `--purge-data` 会清掉登录令牌和数据库。模型权重都会保留。最后删掉程序文件 `~/.local/bin/local-llm-monitor`。
+默认只移除本工具，正在运行的模型继续运行，配置和数据也保留。想清理得更干净，可以在 `uninstall` 后面加上：
 
-## 从源码构建
+- `--delete-instances`：列出全部生产实例，确认后停止并删除。
+- `--purge-data`：删除登录令牌和数据库，包括历史监控数据。
 
-需要 Go 1.26 以上和 Node 22 以上：
+无论加不加，模型权重都不会被删。
 
-```sh
-npm --prefix web ci
-make build
-```
+## 常见问题
 
-## 发版
+**退出登录后，模型也跟着停了。** 执行 `loginctl enable-linger $USER`，之后退出登录也会继续运行。
 
-1. 把要发布的改动合并到 `main` 并推送。
-2. 打 tag 并推送，版本号写成 `v1.2.3` 这种格式：
+**提示找不到 `local-llm-monitor` 命令。** 换成完整路径 `~/.local/bin/local-llm-monitor`。
 
-   ```sh
-   git tag v1.2.3
-   git push origin v1.2.3
-   ```
+**登录链接打不开。** 链接只能用一次，一分钟后过期。重新执行 `local-llm-monitor open` 拿一个新的。
 
-3. GitHub Actions 会跑测试、构建，全部通过后建 Release。失败时不会发布，修好后换一个新版本号重新打 tag。
+**忘了远程访问令牌。** 在本机执行 `local-llm-monitor remote reset-token` 拿新令牌，其他设备要重新登录。
 
 ## 许可证
 
