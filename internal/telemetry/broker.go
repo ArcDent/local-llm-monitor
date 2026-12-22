@@ -17,10 +17,12 @@ type Metric struct {
 }
 type Event struct {
 	GPUScope           *GPUScope `json:"GPUScope,omitempty"`
+	GPUScopeChangedAt  int64     `json:"GPUScopeChangedAt,omitempty"`
 	LatencyUnavailable map[string]bool
 	TS                 int64
 	Metrics            []Metric
 	Requests           []store.Request
+	Latency            []LatencyPoint `json:"Latency,omitempty"`
 	Unavailable        map[string]string
 }
 type subscription struct {
@@ -82,7 +84,7 @@ func (b *EventBroker) DisconnectGeneration(scope string, minValidGen int64) {
 func (b *EventBroker) Backfill(ctx context.Context, sinceTS int64) ([]Event, error) {
 	floor := time.Now().Add(-time.Hour).UnixMilli()
 	sinceTS = max(floor, sinceTS)
-	rows, err := b.db.DB().QueryContext(ctx, `SELECT ts,object_type,object_id,metric,CASE WHEN NOT missing THEN coalesce(delta*1000.0/nullif(dt_ms,0),value) END
+	rows, err := b.db.DB().QueryContext(ctx, `SELECT ts,object_type,object_id,metric,CASE WHEN NOT missing THEN `+sampleValue+` END
  FROM series CROSS JOIN samples_2s ON series_id=series.id WHERE ts>? ORDER BY ts,series_id`, sinceTS)
 	if err != nil {
 		return nil, err
@@ -110,6 +112,29 @@ func (b *EventBroker) Backfill(ctx context.Context, sinceTS int64) ([]Event, err
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	// 分钟内的直方图会继续累加，把最新分布附在该分钟最后一条采样事件上。
+	lastSample := map[int64]int64{}
+	var latest int64
+	for _, ts := range times {
+		lastSample[minuteTS(ts)] = ts
+		latest = ts
+	}
+	cuts, err := b.db.DB().QueryContext(ctx, `SELECT ts FROM gpu_scope_changes WHERE ts > ? ORDER BY ts`, sinceTS)
+	if err != nil {
+		return nil, err
+	}
+	defer cuts.Close()
+	for cuts.Next() {
+		var ts int64
+		if err := cuts.Scan(&ts); err != nil {
+			return nil, err
+		}
+		// 历史切点没有保存当时的完整监控范围，不能覆盖看板的实时范围。
+		at(ts).GPUScopeChangedAt = ts
+	}
+	if err := cuts.Err(); err != nil {
+		return nil, err
+	}
 	requests, err := readRequests(ctx, b.db, max(floor, sinceTS-60000), math.MaxInt64, nil)
 	if err != nil {
 		return nil, err
@@ -117,6 +142,18 @@ func (b *EventBroker) Backfill(ctx context.Context, sinceTS int64) ([]Event, err
 	for _, r := range requests {
 		e := at(r.FinishedTS)
 		e.Requests = append(e.Requests, r)
+	}
+	r := RangeResponse{StartTS: minuteTS(sinceTS), EndTS: math.MaxInt64, StepMs: minuteMS, Requests: requests}
+	if err := (&QueryService{Store: b.db}).latency(ctx, &r); err != nil {
+		return nil, err
+	}
+	for _, p := range r.Latency {
+		ts := lastSample[p.TS]
+		if ts == 0 {
+			ts = max(latest, p.TS)
+		}
+		e := at(ts)
+		e.Latency = append(e.Latency, p)
 	}
 	slices.Sort(times)
 	events := make([]Event, 0, len(times))

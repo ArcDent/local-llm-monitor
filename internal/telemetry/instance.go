@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/systemd"
@@ -25,9 +26,10 @@ import (
 type PortOwnerChecker func(ctx context.Context, host string, port int, controlGroup string) error
 
 type InstanceCollectorDeps struct {
-	CgroupRoot     string
-	Transport      http.RoundTripper
-	CheckPortOwner PortOwnerChecker
+	CgroupRoot       string
+	Transport        http.RoundTripper
+	CheckPortOwner   PortOwnerChecker
+	ResolveFramework func(ctx context.Context, versionID string) (string, error)
 }
 type InstanceCollector struct {
 	d      InstanceCollectorDeps
@@ -55,8 +57,9 @@ type InstanceSample struct {
 	InstanceID                                              string
 	TS                                                      int64
 	GenerationThroughput, PromptThroughput, GenerationSpeed *Rate
-	Processing, Queued, KVRatio                             *float64 // KVRatio 取 0 到 1，包含空闲槽的提示缓存。
-	MemoryBytes, VRAMBytes                                  *uint64
+	Processing, Queued, KVRatio                             *float64 // KVRatio 取 0 到 1，仅 llama.cpp 包含空闲槽的提示缓存。
+	TTFTDelta, ITLDelta                                     *NativeHistogram
+	MemoryBytes, MemoryAnonBytes, VRAMBytes                 *uint64
 	CPUPct                                                  *float64 // 一个逻辑核占满为 100%。
 	Missing                                                 bool     // 框架指标不可用时，控制组数据仍可用。
 	Reason                                                  string
@@ -70,11 +73,16 @@ type instanceState struct {
 	cpuTS, ts                                    int64
 	cpuValid                                     bool
 	prev                                         *counters
+	native                                       *nativeCounters
 	effective                                    float64
 	kv                                           *float64
 }
 
 func (c *InstanceCollector) CollectOnce(ctx context.Context, inst instance.Instance, p systemd.UnitProperties, gpus []hostprobe.GPUInfo, now time.Time) (InstanceSample, error) {
+	return c.collectOnce(ctx, inst, p, gpus, now, c.d.ResolveFramework)
+}
+
+func (c *InstanceCollector) collectOnce(ctx context.Context, inst instance.Instance, p systemd.UnitProperties, gpus []hostprobe.GPUInfo, now time.Time, resolve func(context.Context, string) (string, error)) (InstanceSample, error) {
 	val, _ := c.states.LoadOrStore(inst.ID, &instanceState{})
 	st := val.(*instanceState)
 	st.mu.Lock()
@@ -89,13 +97,22 @@ func (c *InstanceCollector) CollectOnce(ctx context.Context, inst instance.Insta
 		st.resources(filepath.Join(c.d.CgroupRoot, p.ControlGroup), &s)
 		s.VRAMBytes = processVRAM(gpus, s.pids, true)
 	}
-	if err := c.framework(ctx, inst.Config, p, st, &s); err != nil {
+	kind := framework.FrameworkLlamaCpp
+	if versionID := inst.Config.FrameworkVersionID; resolve != nil && versionID != "" {
+		var err error
+		kind, err = resolve(ctx, versionID)
+		if err != nil {
+			s.Missing, s.Reason = true, "无法读取生产实例的框架版本"
+			return s, ctx.Err()
+		}
+	}
+	if err := c.framework(ctx, kind, inst.Config, p, st, &s); err != nil {
 		s.Missing = true
 		s.Reason = err.Error()
 	}
 	return s, ctx.Err()
 }
-func (c *InstanceCollector) framework(ctx context.Context, cfg instance.InstanceConfig, p systemd.UnitProperties, st *instanceState, s *InstanceSample) error {
+func (c *InstanceCollector) framework(ctx context.Context, kind string, cfg instance.InstanceConfig, p systemd.UnitProperties, st *instanceState, s *InstanceSample) error {
 	addr := net.JoinHostPort(instance.ProbeHost(cfg.ListenHost), strconv.Itoa(cfg.ListenPort))
 	var key string
 	if cfg.APIKeyFile != "" {
@@ -106,10 +123,18 @@ func (c *InstanceCollector) framework(ctx context.Context, cfg instance.Instance
 			st.verifiedAddr = addr
 		}
 		data, err := os.ReadFile(cfg.APIKeyFile)
-		if err != nil || len(strings.TrimSpace(string(data))) == 0 {
-			return errors.New("无法读取 API key 文件或文件为空")
+		if err != nil {
+			return errors.New("无法读取 API 密钥文件")
 		}
-		key, _, _ = strings.Cut(strings.TrimSpace(string(data)), "\n")
+		for line := range strings.SplitSeq(strings.ReplaceAll(string(data), "\r", "\n"), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+				key = line
+				break
+			}
+		}
+		if key == "" {
+			return errors.New("API 密钥文件没有有效内容")
+		}
 	}
 	get := func(path string) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+path, nil)
@@ -117,7 +142,7 @@ func (c *InstanceCollector) framework(ctx context.Context, cfg instance.Instance
 			return nil, errors.New("实例地址无效")
 		}
 		if key != "" {
-			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		// 不跟随重定向，也不把响应正文或传输错误中的敏感内容写进样本。
 		resp, err := c.d.Transport.RoundTrip(req)
@@ -137,6 +162,17 @@ func (c *InstanceCollector) framework(ctx context.Context, cfg instance.Instance
 			return nil, fmt.Errorf("读取 %s 响应失败", path)
 		}
 		return b, nil
+	}
+	switch kind {
+	case framework.FrameworkSGLang, framework.FrameworkKTransformers, framework.FrameworkVLLM:
+		body, err := get("/metrics")
+		if err != nil {
+			return err
+		}
+		return st.collectNative(body, kind, p.InvocationID, s)
+	case framework.FrameworkLlamaCpp:
+	default:
+		return errors.New("不支持该推理框架的指标采集")
 	}
 	m, err := readCounters(get)
 	if err != nil {
@@ -194,6 +230,7 @@ func (c *InstanceCollector) framework(ctx context.Context, cfg instance.Instance
 		}
 	}
 	s.Processing, s.Queued, s.KVRatio = &m.processing, &m.queued, kv
+	st.native = nil
 	st.prev, st.effective, st.ts, st.kv, st.baselineInvocation = &m, effective, s.TS, kv, p.InvocationID
 	return nil
 }
@@ -271,6 +308,7 @@ func (st *instanceState) resources(dir string, s *InstanceSample) {
 	if b, err := os.ReadFile(filepath.Join(dir, "memory.current")); err == nil {
 		if v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); err == nil {
 			s.MemoryBytes = &v
+			s.MemoryAnonBytes = memoryAnonBytes(dir, v)
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "cpu.stat")); err == nil {
@@ -300,6 +338,36 @@ func (st *instanceState) resources(dir string, s *InstanceSample) {
 		}
 	}
 }
+
+func memoryAnonBytes(dir string, current uint64) *uint64 {
+	b, err := os.ReadFile(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return nil
+	}
+	var anon *uint64
+	var unevictable uint64
+	for line := range strings.SplitSeq(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "anon" && fields[0] != "unevictable" {
+			continue
+		}
+		n, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return nil
+		}
+		if fields[0] == "anon" {
+			anon = &n
+		} else {
+			unevictable = n
+		}
+	}
+	if anon == nil {
+		return nil
+	}
+	// 锁定的匿名页同时计入两项，直接相加会重复计算。
+	return new(min(current, max(*anon, unevictable)))
+}
+
 func processVRAM(gpus []hostprobe.GPUInfo, pids map[int]bool, owned bool) *uint64 {
 	if len(gpus) == 0 || pids == nil {
 		return nil
@@ -308,6 +376,9 @@ func processVRAM(gpus []hostprobe.GPUInfo, pids map[int]bool, owned bool) *uint6
 	for _, gpu := range gpus {
 		for _, p := range gpu.Processes {
 			if pids[p.PID] == owned {
+				if !p.UsedVRAMValid {
+					return nil
+				}
 				total += p.UsedVRAMBytes
 			}
 		}

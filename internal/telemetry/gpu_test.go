@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -66,20 +67,39 @@ func TestMergeHostLiveSnapshot(t *testing.T) {
 	}}
 	prefs := GPUPreferencesState{Items: map[string]GPUPreference{"B": {Note: "副卡", Monitored: false}}}
 	live := LiveGPUSnapshot{UpdatedAt: 123, Cards: []LiveGPUCard{{StableID: "A"}, {StableID: "B", Index: 1, UsedVRAMBytes: 8, Processes: []LiveGPUProcess{{PID: 2, InstanceID: "i"}}}}}
-	r := MergeHostLiveSnapshot(base, live, true, prefs)
+	r := MergeHostLiveSnapshot(base, live, false, prefs)
 	data, err := json.Marshal(r)
 	check(t, err)
-	for _, field := range []string{`"GPUs":`, `"Processes":[`, `"PID":2`, `"instance_id":"i"`, `"live_updated_at":123`, `"live_stale":true`, `"gpu_scope":`, `"state":"unavailable"`} {
+	for _, field := range []string{`"GPUs":`, `"Processes":[`, `"PID":2`, `"instance_id":"i"`, `"live_updated_at":123`, `"live_stale":false`, `"gpu_scope":`, `"state":"unavailable"`} {
 		if !strings.Contains(string(data), field) {
 			t.Fatal(field, string(data))
 		}
 	}
-	if r.LiveUpdatedAt != 123 || !r.LiveStale || len(r.GPUs) != 3 || len(base.GPUs[1].Processes) != 1 {
+	if r.LiveUpdatedAt != 123 || r.LiveStale || len(r.GPUs) != 3 || len(base.GPUs[1].Processes) != 1 {
 		t.Fatal(r)
 	}
 	b, old := r.GPUs[0], r.GPUs[1]
 	if b.Index != 1 || b.DriverVersion != "560" || b.Note != "副卡" || b.Monitored || b.UsedVRAMBytes != 8 || len(b.Processes) != 1 || b.Processes[0].InstanceID != "i" || len(old.Processes) != 0 || old.UsedVRAMBytes != 0 || !r.GPUs[2].Monitored {
 		t.Fatal(r.GPUs)
+	}
+}
+
+func TestMergeHostLiveSnapshotIgnoresStaleReadings(t *testing.T) {
+	base := hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{
+		{StableID: "A", TelemetrySupported: true, TotalVRAMBytes: 20, UsedVRAMBytes: 9, Processes: []hostprobe.GPUProcess{{PID: 1}}},
+		{StableID: "B", Vendor: "AMD", UnsupportedReason: "不支持采集"},
+	}}
+	live := LiveGPUSnapshot{UpdatedAt: 123, Cards: []LiveGPUCard{{
+		StableID: "A", TelemetrySupported: true, UsedVRAMBytes: 12, FreeVRAMBytes: 8,
+		UtilizationPct: new(24.0), PowerWatts: new(80.0), TempC: new(42.0),
+		Processes: []LiveGPUProcess{{PID: 2}}, ManagedInstances: []ManagedGPUInstance{{ID: "i"}},
+	}}}
+	r := MergeHostLiveSnapshot(base, live, true, GPUPreferencesState{})
+	g := r.GPUs[0]
+	if !r.LiveStale || r.LiveUpdatedAt != 123 || r.GPUScope.State != "unavailable" || g.TelemetrySupported ||
+		g.TotalVRAMBytes != 20 || g.UsedVRAMBytes != 0 || g.FreeVRAMBytes != 0 || g.UtilizationPct != nil || g.PowerWatts != nil || g.TempC != nil ||
+		len(g.Processes) != 0 || len(g.ManagedInstances) != 0 || g.UnsupportedReason != "显卡实时快照已过期" || r.GPUs[1].UnsupportedReason != "不支持采集" {
+		t.Fatal(r)
 	}
 }
 
@@ -149,7 +169,7 @@ func TestSchedulerMonitoredGPUs(t *testing.T) {
 	check(t, err)
 	check(t, s.CollectOnce(ctx, now.Add(2*time.Second)))
 	live, _ := s.LatestGPUSnapshot(now.Add(2 * time.Second))
-	want := GPUScope{"ok", 1, 2, 30 << 20, prefs.ChangedAt}
+	want := GPUScope{State: "ok", MonitoredCount: 1, SupportedMonitoredCount: 1, TotalCount: 2, MonitoredVRAMBytes: 30 << 20, PrefsChangedAt: prefs.ChangedAt, ScopeChangedAt: now.Add(2 * time.Second).UnixMilli()}
 	ev := <-events
 	if ev.GPUScope == nil || *ev.GPUScope != want || live.GPUScope != want {
 		t.Fatal(ev.GPUScope, live.GPUScope)
@@ -157,10 +177,10 @@ func TestSchedulerMonitoredGPUs(t *testing.T) {
 	q := QueryService{Store: s.Store, LiveGPU: s.LiveGPU}
 	r, err := q.QueryRange(ctx, RangeQuery{Range: "15m", EndTS: now.Add(4 * time.Second).UnixMilli(), MaxPoints: 450})
 	check(t, err)
-	if r.GPUScope == nil || *r.GPUScope != want || r.GPUScopeChangedAt != prefs.ChangedAt {
+	if r.GPUScope == nil || *r.GPUScope != want || r.GPUScopeChangedAt != want.ScopeChangedAt || len(r.GPUScopeChanges) != 1 || r.GPUScopeChanges[0] != want.ScopeChangedAt {
 		t.Fatal(r.GPUScope, r.GPUScopeChangedAt)
 	}
-	values := map[string][2]int{"0/vram_used_bytes": {16, -1}, "1/vram_used_bytes": {20, 20}, "i/vram_bytes": {24, 12}, "host/other_vram_bytes": {12, 8}}
+	values := map[string][2]int{"A/vram_used_bytes": {16, -1}, "B/vram_used_bytes": {20, 20}, "i/vram_bytes": {24, 12}, "host/other_vram_bytes": {12, 8}}
 	for _, series := range r.Series {
 		key := series.ObjectID + "/" + series.Metric
 		if expected, ok := values[key]; ok {
@@ -235,9 +255,39 @@ func TestGPUScopeUsesNewPrefsBetweenTicks(t *testing.T) {
 	check(t, err)
 	breakdown, err := q.ComputeResourceBreakdown(ctx, hostprobe.HostSnapshot{}, nil)
 	check(t, err)
-	want := GPUScope{"ok", 1, 2, 30 << 20, prefs.ChangedAt}
-	if host.PrefsRevision != prefs.Revision || host.GPUScope != want || r.GPUScope == nil || *r.GPUScope != want || breakdown.GPUScope != want || !live.Cards[0].Monitored {
+	want := GPUScope{State: "ok", MonitoredCount: 1, SupportedMonitoredCount: 1, TotalCount: 2, MonitoredVRAMBytes: 30 << 20, PrefsChangedAt: prefs.ChangedAt}
+	if r.GPUScopeChangedAt != 0 || len(r.GPUScopeChanges) != 0 || host.PrefsRevision != prefs.Revision || host.GPUScope != want || r.GPUScope == nil || *r.GPUScope != want || breakdown.GPUScope != want || !live.Cards[0].Monitored {
 		t.Fatal(host.PrefsRevision, host.GPUScope, r.GPUScope, breakdown.GPUScope)
+	}
+	cut := now.Add(2 * time.Second)
+	check(t, s.CollectOnce(ctx, cut))
+	prefs, err = PatchGPUPreference(ctx, s.Store, "A", GPUPreferencePatch{Monitored: new(true)})
+	check(t, err)
+	r, err = q.QueryRange(ctx, RangeQuery{Range: "15m", EndTS: cut.UnixMilli() + 1, MaxPoints: 10})
+	check(t, err)
+	if r.GPUScopeChangedAt != cut.UnixMilli() || r.GPUScope.ScopeChangedAt != cut.UnixMilli() || r.GPUScope.PrefsChangedAt != prefs.ChangedAt || r.GPUScope.MonitoredCount != 2 {
+		t.Fatal("偏好修改后应保留上次落盘的切点", r.GPUScopeChangedAt, r.GPUScope)
+	}
+}
+
+func TestPartialStaticGPUListKeepsPreviouslySeenCards(t *testing.T) {
+	s, xml := gpuScheduler(t)
+	ctx, now := t.Context(), time.Now()
+	check(t, s.CollectOnce(ctx, now))
+	s.Snapshot = func() hostprobe.HostSnapshot {
+		return hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{{StableID: "B", Index: 1}}}
+	}
+	_, second, _ := strings.Cut(string(*xml), "</gpu>")
+	*xml = cardXML("<log>" + second)
+	check(t, s.CollectOnce(ctx, now.Add(2*time.Second)))
+	live, _ := s.LatestGPUSnapshot(now.Add(2 * time.Second))
+	if len(live.Cards) != 2 || live.Cards[1].StableID != "A" || live.Cards[1].TotalVRAMBytes != 20<<20 || live.GPUScope.State != "unavailable" || live.GPUScope.ScopeChangedAt != 0 {
+		t.Fatal(live)
+	}
+	var n int
+	check(t, s.Store.DB().QueryRow(`SELECT count(*) FROM samples_2s JOIN series ON id=series_id WHERE ts=? AND metric IN ('vram_bytes','other_vram_bytes') AND missing`, live.UpdatedAt).Scan(&n))
+	if n != 2 {
+		t.Fatal("缺少已确认的显卡时不能记录显存合计", n)
 	}
 }
 
@@ -288,5 +338,247 @@ func TestMergeHostLivePreservesWSL2Restriction(t *testing.T) {
 	got := MergeHostLiveSnapshot(base, live, false, GPUPreferencesState{})
 	if got.GPUScope.State != "unavailable" || got.GPUs[0].TelemetrySupported || got.GPUs[0].Processes != nil || got.GPUs[0].UnsupportedReason != "WSL2" {
 		t.Fatal(got)
+	}
+}
+
+func TestSchedulerDisconnectAndRecovery(t *testing.T) {
+	s, _ := gpuScheduler(t)
+	get := s.Properties
+	events, cancel := s.Broker.Subscribe("s", "local", 1)
+	defer cancel()
+	now := time.Now()
+	for n, want := range []string{"", "systemd 连接断开，正在重连", "systemd 连接断开，正在重连", "", "无法读取服务状态"} {
+		s.Properties = get
+		if want != "" {
+			s.Properties = func(context.Context, string) (systemd.UnitProperties, error) {
+				if n == 4 {
+					return systemd.UnitProperties{}, context.Canceled
+				}
+				return systemd.UnitProperties{}, fmt.Errorf("断线: %w", systemd.ErrDisconnected)
+			}
+		}
+		check(t, s.CollectOnce(t.Context(), now.Add(time.Duration(2*n)*time.Second)))
+		ev := <-events
+		if ev.Unavailable["i"] != want {
+			t.Fatal(n, ev.Unavailable)
+		}
+		for _, m := range ev.Metrics {
+			if m.ObjectID == "i" && m.Metric == "vram_bytes" && m.Missing != (want != "") {
+				t.Fatal(n, m)
+			}
+		}
+	}
+}
+
+func TestHostReportsAppliedPreferenceRevision(t *testing.T) {
+	live := LiveGPUSnapshot{PrefsRevision: 8, Cards: []LiveGPUCard{{StableID: "A", TelemetrySupported: true}}}
+	prefs := GPUPreferencesState{Revision: 7, Items: map[string]GPUPreference{"A": {Note: "旧备注", Monitored: false}}}
+	got := MergeHostLiveSnapshot(hostprobe.HostSnapshot{}, live, false, prefs)
+	if got.PrefsRevision != 7 || got.GPUs[0].Note != "旧备注" || got.GPUScope.State != "all_unmonitored" {
+		t.Fatal(got)
+	}
+}
+
+func TestStaticGPUWithoutLiveReading(t *testing.T) {
+	base := hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{{StableID: "missing", TelemetrySupported: true, TotalVRAMBytes: 123, FreeVRAMBytes: 100}}}
+	for _, cards := range [][]LiveGPUCard{nil, {{StableID: "other", TelemetrySupported: true}}} {
+		got := MergeHostLiveSnapshot(base, LiveGPUSnapshot{Cards: cards}, false, GPUPreferencesState{}).GPUs[0]
+		if got.TelemetrySupported || got.UnsupportedReason == "" || got.TotalVRAMBytes != 123 || got.FreeVRAMBytes != 0 {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestMissingProcessVRAM(t *testing.T) {
+	for _, owned := range []bool{true, false} {
+		s, xml := gpuScheduler(t)
+		value := "12"
+		if !owned {
+			value = "4"
+		}
+		*xml = cardXML(strings.Replace(string(*xml), "<used_memory>"+value+"</used_memory>", "<used_memory>N/A</used_memory>", 1))
+		events, stop := s.Broker.Subscribe("s", "local", 1)
+		defer stop()
+		now := time.Now()
+		check(t, s.CollectOnce(t.Context(), now))
+		ev := <-events
+		want := map[string]bool{"vram_bytes": owned, "other_vram_bytes": !owned, "vram_free_bytes": false, "vram_used_bytes": false}
+		for _, m := range ev.Metrics {
+			if missing, ok := want[m.Metric]; ok && m.ObjectID != "B" {
+				if m.Missing != missing || (m.Value == nil) != missing {
+					t.Fatal(m)
+				}
+				delete(want, m.Metric)
+			}
+		}
+		if len(want) > 0 {
+			t.Fatal(want)
+		}
+		q := QueryService{Store: s.Store, LiveGPU: s.LiveGPU}
+		r, err := q.ComputeResourceBreakdown(t.Context(), hostprobe.HostSnapshot{}, nil)
+		check(t, err)
+		if r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != 14<<20 || (r.OtherVRAMBytes == nil) == owned {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestMonitoredInvalidCardIsUnavailable(t *testing.T) {
+	a := LiveGPUCard{StableID: "A"}
+	b := LiveGPUCard{StableID: "B", TelemetrySupported: true}
+	prefs := GPUPreferencesState{Items: map[string]GPUPreference{"B": {Monitored: false}}}
+	for _, cards := range [][]LiveGPUCard{{a, b}, {b, a}} {
+		scope := scopeWithPrefs(&LiveGPUSnapshot{Cards: cards}, prefs)
+		if scope.State != "unavailable" || scope.MonitoredCount != 1 || scope.TotalCount != 2 {
+			t.Fatal(scope)
+		}
+	}
+}
+
+func TestMixedGPUCountsOnlySupportedMonitoredCards(t *testing.T) {
+	base := hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{
+		{StableID: "A", Vendor: "NVIDIA", TelemetrySupported: true, TotalVRAMBytes: 20, FreeVRAMBytes: 8},
+		{StableID: "B", Vendor: "AMD", UnsupportedReason: "不支持采集"},
+	}}
+	prefs := GPUPreferencesState{}
+	live, monitored := liveSnapshot(HostSample{GPUs: base.GPUs}, prefs, nil)
+	host := MergeHostLiveSnapshot(base, live, false, prefs)
+	r, err := (&QueryService{}).ComputeResourceBreakdownWithLive(t.Context(), base, &live, false, prefs, nil)
+	check(t, err)
+	data, err := json.Marshal(host.GPUScope)
+	check(t, err)
+	if !strings.Contains(string(data), `"supported_monitored_count":1`) || host.GPUScope != live.GPUScope || r.GPUScope != live.GPUScope ||
+		live.GPUScope.State != "ok" || live.GPUScope.TotalCount != 2 || live.GPUScope.MonitoredCount != 2 || live.GPUScope.MonitoredVRAMBytes != 20 ||
+		len(monitored) != 1 || monitored[0].StableID != "A" || r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != 8 {
+		t.Fatal(string(data), live, r)
+	}
+}
+
+func TestSchedulerIncompleteGPUOwnership(t *testing.T) {
+	for _, failure := range []string{"list", "disconnected", "properties", "cgroup"} {
+		t.Run(failure, func(t *testing.T) {
+			s, _ := gpuScheduler(t)
+			switch failure {
+			case "list":
+				s.List = func(context.Context, bool) ([]instance.Instance, error) { return nil, context.Canceled }
+			case "cgroup":
+				s.Properties = func(context.Context, string) (systemd.UnitProperties, error) {
+					return systemd.UnitProperties{ActiveState: "active", ControlGroup: "/missing"}, nil
+				}
+			default:
+				s.Properties = func(context.Context, string) (systemd.UnitProperties, error) {
+					if failure == "disconnected" {
+						return systemd.UnitProperties{}, systemd.ErrDisconnected
+					}
+					return systemd.UnitProperties{}, context.Canceled
+				}
+			}
+			now := time.Now()
+			if err := s.CollectOnce(t.Context(), now); (err != nil) != (failure == "list") {
+				t.Fatal(err)
+			}
+			events, err := s.Broker.Backfill(t.Context(), now.UnixMilli()-1)
+			check(t, err)
+			if len(events) != 1 {
+				t.Fatal(events)
+			}
+			found := false
+			for _, m := range events[0].Metrics {
+				if m.Metric == "other_vram_bytes" {
+					found = m.Missing && m.Value == nil
+				}
+			}
+			live, _ := s.LatestGPUSnapshot(now)
+			if !found || !live.OwnershipIncomplete {
+				t.Fatal(events[0].Metrics, live)
+			}
+			q := QueryService{LiveGPU: s.LiveGPU}
+			r, err := q.ComputeResourceBreakdown(t.Context(), hostprobe.HostSnapshot{}, nil)
+			check(t, err)
+			if r.OtherVRAMBytes != nil || r.FreeVRAMBytes == nil || *r.FreeVRAMBytes != 14<<20 || r.GPUScope.MonitoredVRAMBytes != 50<<20 {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestMissingOnlyMonitoredGPUDoesNotChangeScope(t *testing.T) {
+	s, xml := gpuScheduler(t)
+	ctx, now := t.Context(), time.Now()
+	prefs, err := PatchGPUPreference(ctx, s.Store, "B", GPUPreferencePatch{Monitored: new(false)})
+	check(t, err)
+	check(t, s.CollectOnce(ctx, now))
+	both := *xml
+	_, second, _ := strings.Cut(string(both), "</gpu>")
+	*xml = cardXML("<log>" + second)
+	check(t, s.CollectOnce(ctx, now.Add(2*time.Second)))
+	live, _ := s.LatestGPUSnapshot(now.Add(2 * time.Second))
+	base := hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{
+		{StableID: "A", Vendor: "NVIDIA", TelemetrySupported: true},
+		{StableID: "B", Vendor: "NVIDIA", TelemetrySupported: true},
+	}}
+	host := MergeHostLiveSnapshot(base, LiveGPUSnapshot{Cards: []LiveGPUCard{{StableID: "B", TelemetrySupported: true}}}, false, prefs)
+	for _, scope := range []GPUScope{live.GPUScope, host.GPUScope} {
+		if scope.State != "unavailable" || scope.MonitoredCount != 1 || scope.TotalCount != 2 || scope.SupportedMonitoredCount != 0 {
+			t.Fatal(scope)
+		}
+	}
+	*xml = both
+	check(t, s.CollectOnce(ctx, now.Add(4*time.Second)))
+	r, err := (&QueryService{Store: s.Store}).QueryRange(ctx, RangeQuery{Range: "15m", EndTS: now.Add(6 * time.Second).UnixMilli(), MaxPoints: 450})
+	check(t, err)
+	if len(r.GPUScopeChanges) != 1 || r.GPUScopeChanges[0] != now.UnixMilli() || live.GPUScope.ScopeChangedAt != now.UnixMilli() {
+		t.Fatal("只有关闭 B 的首轮样本应记录切换", r.GPUScopeChanges, live.GPUScope)
+	}
+}
+
+func TestPartialMonitoredGPUReadingsOmitVRAMTotals(t *testing.T) {
+	for _, failure := range []string{"invalid", "missing"} {
+		t.Run(failure, func(t *testing.T) {
+			s, xml := gpuScheduler(t)
+			base := hostprobe.HostSnapshot{GPUs: []hostprobe.GPUInfo{
+				{StableID: "A", Vendor: "NVIDIA", TelemetrySupported: true, TotalVRAMBytes: 20 << 20},
+				{StableID: "B", Vendor: "NVIDIA", TelemetrySupported: true, TotalVRAMBytes: 30 << 20},
+			}}
+			s.Snapshot = func() hostprobe.HostSnapshot { return base }
+			if failure == "missing" {
+				// 进程 4 只在漏报的 A 卡上，不能因 B 卡上没找到它就记为零。
+				put(t, s.Instances.d.CgroupRoot, "cgroup.procs", "4\n")
+				_, second, _ := strings.Cut(string(*xml), "</gpu>")
+				*xml = cardXML("<log>" + second)
+			} else {
+				*xml = cardXML(strings.Replace(string(*xml), "<free>4", "<free>N/A", 1))
+			}
+			ctx, now := t.Context(), time.Now()
+			check(t, s.CollectOnce(ctx, now))
+			events, err := s.Broker.Backfill(ctx, now.UnixMilli()-1)
+			check(t, err)
+			if len(events) != 1 {
+				t.Fatal(events)
+			}
+			want := map[string]bool{"A/vram_used_bytes": true, "B/vram_used_bytes": false, "i/vram_bytes": true, "host/other_vram_bytes": true}
+			for _, m := range events[0].Metrics {
+				key := m.ObjectID + "/" + m.Metric
+				if missing, ok := want[key]; ok {
+					if m.Missing != missing || (m.Value == nil) != missing || !missing && *m.Value != 20<<20 {
+						t.Fatal(m)
+					}
+					delete(want, key)
+				}
+			}
+			live, stale := s.LatestGPUSnapshot(now)
+			if len(want) != 0 || live.GPUScope.State != "unavailable" || live.GPUScope.SupportedMonitoredCount != 1 {
+				t.Fatal(want, live.GPUScope)
+			}
+			if failure == "missing" {
+				live.Cards = []LiveGPUCard{{StableID: "B", TelemetrySupported: true, FreeVRAMBytes: 10 << 20}}
+			}
+			metrics := []InstanceResourceSummary{{InstanceID: "i", VRAM: ResourceEstimate{MeasuredBytes: new(uint64(12 << 20))}}}
+			r, err := (&QueryService{}).ComputeResourceBreakdownWithLive(ctx, base, &live, stale, GPUPreferencesState{}, metrics)
+			check(t, err)
+			if r.GPUScope != live.GPUScope || r.FreeVRAMBytes != nil || r.OtherVRAMBytes != nil || r.Instances[0].VRAM.MeasuredBytes != nil {
+				t.Fatal(r)
+			}
+		})
 	}
 }
