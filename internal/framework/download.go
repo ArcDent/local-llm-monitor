@@ -604,43 +604,75 @@ func (j DownloadJob) marker() string {
 
 type cleanupStoreError struct{ error }
 
+type registeredVersion struct {
+	FrameworkVersion
+	workingDirs []string
+}
+
 // 先取完登记路径并关闭查询，再解析符号链接或递归删除，避免占用数据库写锁。
-func (d *Downloader) registeredPaths(ctx context.Context) ([]FrameworkVersion, error) {
-	rows, err := d.Dirs.Store.DB().QueryContext(ctx, `SELECT id,binary_path,lib_paths_json,probe_status FROM framework_versions WHERE probe_status!='removed'`)
+func (d *Downloader) registeredPaths(ctx context.Context) ([]registeredVersion, error) {
+	rows, err := d.Dirs.Store.DB().QueryContext(ctx, `SELECT fv.id,fv.binary_path,fv.lib_paths_json,fv.probe_status,COALESCE(m.install_root,''),
+ CASE WHEN i.framework_version_id IS NOT NULL THEN COALESCE(i.working_dir,'') END
+ FROM framework_versions fv LEFT JOIN framework_version_meta m ON m.version_id=fv.id
+ LEFT JOIN instances i ON i.framework_version_id=fv.id AND i.deleted_at IS NULL
+ WHERE fv.probe_status!='removed' ORDER BY fv.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var versions []FrameworkVersion
+	var versions []registeredVersion
 	for rows.Next() {
-		var v FrameworkVersion
+		var v registeredVersion
 		var raw string
-		if err := rows.Scan(&v.ID, &v.BinaryPath, &raw, &v.ProbeStatus); err != nil {
+		var cwd sql.NullString
+		if err := rows.Scan(&v.ID, &v.BinaryPath, &raw, &v.ProbeStatus, &v.InstallRoot, &cwd); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(raw), &v.LibPaths); err != nil {
-			return nil, err
+		if len(versions) == 0 || versions[len(versions)-1].ID != v.ID {
+			if err := json.Unmarshal([]byte(raw), &v.LibPaths); err != nil {
+				return nil, err
+			}
+			versions = append(versions, v)
 		}
-		versions = append(versions, v)
+		if cwd.Valid {
+			current := &versions[len(versions)-1]
+			current.workingDirs = append(current.workingDirs, cwd.String)
+		}
 	}
 	return versions, rows.Err()
 }
 
-func registeredUnder(dir string, paths ...string) (bool, error) {
-	for _, path := range paths {
-		abs, err := filepath.Abs(path)
+func registeredUnder(dir string, v registeredVersion) (bool, error) {
+	if containsPath(dir, v.BinaryPath) || v.InstallRoot != "" && containsPath(dir, v.InstallRoot) {
+		return true, nil
+	}
+	exe, err := resolvedRegistration(v.BinaryPath)
+	if err != nil {
+		return false, err
+	}
+	if containsPath(dir, exe) {
+		return true, nil
+	}
+	for _, entry := range splitLibraryPaths(v.LibPaths) {
+		path, real, err := resolveLibraryPath(entry, exe)
 		if err != nil {
 			return false, err
 		}
-		if containsPath(dir, abs) {
+		if containsPath(dir, path) || containsPath(dir, real) {
 			return true, nil
 		}
-		real, err := resolvedRegistration(abs)
-		if err != nil {
-			return false, err
+		// 探测以程序目录为准，生产实例则从各自的工作目录查找相对路径。
+		if len(v.workingDirs) == 0 || filepath.IsAbs(entry) || filepath.IsAbs(expandOrigin(entry, exe)) {
+			continue
 		}
-		if containsPath(dir, real) {
-			return true, nil
+		for _, cwd := range v.workingDirs {
+			if !filepath.IsAbs(cwd) {
+				return true, nil
+			}
+			path, real, ok := resolveRuntimePath(entry, exe, cwd)
+			if !ok || containsPath(dir, path) || containsPath(dir, real) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -654,18 +686,13 @@ func (d *Downloader) targetVersion(ctx context.Context, target string) (Framewor
 	}
 	var failed FrameworkVersion
 	for _, v := range versions {
-		match, err := registeredUnder(target, v.BinaryPath)
+		match, err := registeredUnder(target, v)
 		if err != nil {
 			return FrameworkVersion{}, err
 		}
-		if match && v.ProbeStatus == "failed" && failed.ID == "" {
-			failed = v
+		if match && v.ProbeStatus == "failed" && failed.ID == "" && containsPath(target, v.BinaryPath) {
+			failed = v.FrameworkVersion
 			continue
-		}
-		if !match {
-			if match, err = registeredUnder(target, v.LibPaths...); err != nil {
-				return FrameworkVersion{}, err
-			}
 		}
 		if match {
 			return FrameworkVersion{}, fmt.Errorf("框架版本目录 %s 已登记，请先删除旧登记或刷新探测", target)
@@ -709,7 +736,11 @@ func (d *Downloader) cleanup(ctx context.Context, j DownloadJob) error {
 		return err
 	}
 	defer root.Close()
-	for _, n := range []string{j.staging(), name} {
+	names := []string{j.staging()}
+	if !strings.HasPrefix(j.StageDetail, "需人工核对") {
+		names = append(names, name)
+	}
+	for _, n := range names {
 		remove, err := d.detach(ctx, root, n, j)
 		if err != nil {
 			return err
@@ -746,7 +777,7 @@ func (d *Downloader) detach(ctx context.Context, root *os.Root, n string, j Down
 		if target && v.ID == j.RepairVersionID && v.ProbeStatus == "failed" && containsPath(j.TargetDir, v.BinaryPath) {
 			continue
 		}
-		match, err := registeredUnder(filepath.Join(filepath.Dir(j.TargetDir), n), append(v.LibPaths, v.BinaryPath)...)
+		match, err := registeredUnder(filepath.Join(filepath.Dir(j.TargetDir), n), v)
 		if err != nil || match {
 			return false, err
 		}

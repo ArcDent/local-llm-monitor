@@ -1,10 +1,12 @@
 package framework
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -83,6 +85,7 @@ func waitDownload(t *testing.T, d *Downloader, id string) DownloadJob {
 
 const ktInstall = `cat > "$root/bin/python" <<'PY'
 #!/bin/sh
+if [ "$1" != -I ]; then exec /bin/sh "$@"; fi
 echo '{"sglang-kt":"0.7.2","kt-kernel":"0.7.2"}'
 PY
 cat > "$root/bin/sglang" <<'SG'
@@ -156,8 +159,9 @@ func TestDownloadUVInstallation(t *testing.T) {
 }
 
 func TestDownloadUVCancelWaitsAndRetriesCleanup(t *testing.T) {
-	d := uvDownloader(t, `sleep 60 &
-echo $! > "$log.child"
+	d := uvDownloader(t, `echo $$ > "$log.leader.tmp" && mv "$log.leader.tmp" "$log.leader"
+sleep 60 &
+echo $! > "$log.child.tmp" && mv "$log.child.tmp" "$log.child"
 wait
 `)
 	ctx := t.Context()
@@ -173,6 +177,14 @@ wait
 	pid, err := strconv.Atoi(strings.TrimSpace(string(pidFile)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	group, err := syscall.Getpgid(pid)
+	if err != nil || group == syscall.Getpgrp() {
+		t.Fatal("uv 未使用独立进程组", group, err)
+	}
+	leader, err := os.ReadFile(d.UVPath + ".log.leader")
+	if err != nil || strings.TrimSpace(string(leader)) != strconv.Itoa(group) {
+		t.Fatal("uv 不是进程组组长", group, string(leader), err)
 	}
 	var state, marker string
 	if err := d.Dirs.Store.DB().QueryRow(`SELECT state,stage_marker FROM framework_download_jobs WHERE id=?`, j.ID).Scan(&state, &marker); err != nil || marker != ".llmmon-installing-"+j.ID || state != "installing" {
@@ -192,6 +204,9 @@ wait
 	}
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
 		t.Fatal("取消返回时子进程仍然存在", pid, err)
+	}
+	if err := syscall.Kill(-group, 0); err != syscall.ESRCH {
+		t.Fatal("取消后 uv 进程组仍存在", group, err)
 	}
 	if err = os.Chmod(base, 0700); err != nil {
 		t.Fatal(err)
@@ -267,7 +282,8 @@ func TestDownloadUVCommitFailureRollsBackRegistration(t *testing.T) {
 }
 
 func TestDownloadUVReapsChildOnNormalExit(t *testing.T) {
-	d := uvDownloader(t, ktInstall+`sleep 30 &
+	d := uvDownloader(t, ktInstall+`echo $$ > "$log.leader"
+sleep 30 &
 echo $! > "$log.child"
 exit 0
 `)
@@ -283,5 +299,97 @@ exit 0
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil || job.State != "completed" || syscall.Kill(pid, 0) != syscall.ESRCH {
 		t.Fatal(job, pid, err)
+	}
+	data, err = os.ReadFile(d.UVPath + ".log.leader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || syscall.Kill(-group, 0) != syscall.ESRCH {
+		t.Fatal("正常退出后 uv 进程组仍存在", group, err)
+	}
+}
+
+func TestUVExitDoesNotReapLeader(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 23")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	err := waitUVExit(cmd.Process.Pid)
+	if waitErr := cmd.Wait(); err != nil || waitErr == nil || cmd.ProcessState.ExitCode() != 23 {
+		t.Fatal("等待退出通知时提前回收了组长", err, waitErr, cmd.ProcessState)
+	}
+}
+
+func TestUVCancelKillsGroupAgainBeforeWait(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "10")
+	cmd.SysProcAttr = uvProcAttr()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	pid := cmd.Process.Pid
+	calls := 0
+	err := waitUVGroup(ctx, pid, func() {
+		calls++
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	})
+	if waitErr := cmd.Wait(); err != nil || calls != 2 || waitErr == nil || cmd.ProcessState == nil {
+		t.Fatal("取消后未在回收组长前补发整组终止信号", calls, err, waitErr)
+	}
+}
+
+func TestRecoverReadyVenv(t *testing.T) {
+	for _, mode := range []string{"ready", "wrong-entry", "changed"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDownloader(t)
+			ctx := t.Context()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := DownloadJob{ID: "mine", Framework: FrameworkSGLang, Tag: "0.7.2", State: "registering", TargetDir: d.Dirs.Paths.FrameworksDir + "/sglang-0.7.2-mine"}
+			j.StageMarker = j.marker()
+			root, marker := j.TargetDir+"/venv", j.TargetDir+"/"+j.StageMarker
+			must(os.MkdirAll(root+"/bin", 0700))
+			must(os.WriteFile(root+"/pyvenv.cfg", nil, 0600))
+			must(os.WriteFile(root+"/bin/python", []byte(`#!/bin/sh
+if [ "$1" != -I ]; then exec /bin/sh "$@"; fi
+echo '{"sglang":"0.7.2"}'`), 0700))
+			must(os.WriteFile(root+"/bin/sglang", []byte("#!/bin/sh\necho '  --model-path MODEL   model'\n"), 0700))
+			v, err := d.Registry.RegisterVersion(ctx, RegisterRequest{Framework: j.Framework, InstallRoot: root})
+			must(err)
+			must(os.WriteFile(marker, nil, 0600))
+			must(d.persist(ctx, j))
+			switch mode {
+			case "wrong-entry":
+				must(d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE framework_versions SET binary_path='/other' WHERE id=?`, v.ID)
+					return err
+				}))
+			case "changed":
+				must(os.WriteFile(root+"/pyvenv.cfg", []byte("changed"), 0600))
+			}
+			for range 2 {
+				must(d.RecoverOnStart(ctx))
+				got := d.Jobs()[0]
+				_, err := os.Stat(v.BinaryPath)
+				must(err)
+				_, err = os.Stat(marker)
+				if mode == "ready" {
+					if got.State != "completed" || got.FrameworkVersionID != v.ID || got.CleanupPending || !os.IsNotExist(err) {
+						t.Fatal(got, err)
+					}
+					_, err = d.Registry.RefreshIfChanged(ctx, v.ID)
+					must(err)
+				} else if err != nil || got.State != "failed" || !got.CleanupPending || !strings.Contains(got.StageDetail, "需人工核对") {
+					t.Fatal(got, err)
+				}
+			}
+		})
 	}
 }

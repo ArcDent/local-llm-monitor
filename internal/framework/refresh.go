@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,19 +23,54 @@ type RefreshDiff struct {
 }
 
 type refreshCall struct {
-	done   chan struct{}
-	force  bool
-	file   os.FileInfo
-	cancel context.CancelFunc
-	diff   RefreshDiff
-	err    error
+	mu      sync.Mutex
+	waiters int
+	done    chan struct{}
+	force   bool
+	file    os.FileInfo
+	cancel  context.CancelCauseFunc
+	diff    RefreshDiff
+	err     error
+}
+
+func (c *refreshCall) join(entry os.FileInfo) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waiters == 0 {
+		// 最后一个等待方已退出，不能复用正在取消的探测。
+		return false
+	}
+	if c.file != nil && entry != nil && !os.SameFile(c.file, entry) {
+		// 原程序已被替换，等旧探测退出后再读取新程序。
+		c.cancel(errProbeChanged)
+		return false
+	}
+	c.waiters++
+	return true
+}
+
+func (c *refreshCall) stopWaiting(err error) (RefreshDiff, error) {
+	c.mu.Lock()
+	c.waiters--
+	last := c.waiters == 0
+	c.mu.Unlock()
+	if last {
+		c.cancel(err)
+		// 超时仍需在返回前保存失败状态，主动取消则直接返回。
+		if err == context.DeadlineExceeded {
+			<-c.done
+			return c.diff, err
+		}
+	}
+	return RefreshDiff{}, err
 }
 
 func (r *Registry) RefreshIfChanged(ctx context.Context, id string) (RefreshDiff, error) {
 	return r.Refresh(ctx, id, false)
 }
 
-func (r *Registry) Refresh(ctx context.Context, id string, force bool) (out RefreshDiff, retErr error) {
+func (r *Registry) Refresh(ctx context.Context, id string, force bool) (RefreshDiff, error) {
+	changedRetries := 0
 	for {
 		v, err := r.Get(ctx, id)
 		if err != nil {
@@ -43,84 +79,104 @@ func (r *Registry) Refresh(ctx context.Context, id string, force bool) (out Refr
 		r.pathsMu.RLock()
 		if v.installing() {
 			r.pathsMu.RUnlock()
+			if changedRetries > 0 {
+				return newRefreshDiff(v), errProbeChanged
+			}
 			return newRefreshDiff(v), errors.New("框架版本正在安装")
 		}
-		file, _ := os.Stat(v.probePath())
-		entry := file
+		file := v.probeFiles()
+		entry := file.root
 		if v.InstallRoot != "" {
 			entry, _ = os.Stat(v.BinaryPath)
 		}
 		r.pathsMu.RUnlock()
-		probeCtx, cancel := context.WithCancel(ctx)
-		call := &refreshCall{done: make(chan struct{}), force: force, file: entry, cancel: cancel}
-		if pending, loaded := r.refreshing.LoadOrStore(id, call); loaded {
-			cancel()
-			active := pending.(*refreshCall)
-			// 原程序已被替换，先终止旧探测，等它退出后再读取新程序。
-			replaced := active.file != nil && entry != nil && !os.SameFile(active.file, entry)
-			if replaced {
-				active.cancel()
-			}
-			select {
-			case <-ctx.Done():
-				return RefreshDiff{}, ctx.Err()
-			case <-active.done:
-				if replaced || force && !active.force || errors.Is(active.err, errProbeChanged) {
-					continue
-				}
-				return active.diff, active.err
-			}
+		// 共享探测不继承首个生产实例的取消信号和截止时间。
+		probeCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+		pending, loaded := r.refreshing.LoadOrStore(id, &refreshCall{
+			done: make(chan struct{}), force: force, file: entry, cancel: cancel, waiters: 1,
+		})
+		call := pending.(*refreshCall)
+		joined := true
+		if loaded {
+			cancel(nil)
+			joined = call.join(entry)
+		} else {
+			go func() {
+				defer cancel(nil)
+				call.diff, call.err = r.runRefresh(probeCtx, v, file, force)
+				r.refreshing.Delete(id)
+				close(call.done)
+			}()
 		}
-		defer func() {
-			cancel()
-			call.diff, call.err = out, retErr
-			r.refreshing.Delete(id)
-			close(call.done)
-		}()
-		ctx = probeCtx
-		digest, err := r.versionDigest(ctx, v, force)
-		if err != nil {
-			diff := newRefreshDiff(v)
-			diff.Changed = true
-			return r.recordProbeFailure(ctx, diff, "", err, file, nil)
-		}
-		if !force {
-			current, err := r.currentProbe(ctx, v, digest)
-			if err != nil {
-				return newRefreshDiff(v), err
+		select {
+		case <-ctx.Done():
+			if joined {
+				return call.stopWaiting(ctx.Err())
 			}
-			if current {
-				r.pathsMu.RLock()
-				defer r.pathsMu.RUnlock()
-				if v.probeChanged(file, nil) {
-					return newRefreshDiff(v), errProbeChanged
-				}
-				if v.DigestVersion < digestVersion {
-					return r.upgradeDigest(ctx, v, digest)
-				}
-				return newRefreshDiff(v), nil
+			return RefreshDiff{}, ctx.Err()
+		case <-call.done:
+			if err := ctx.Err(); err != nil {
+				return RefreshDiff{}, err
 			}
+			if !joined || force && !call.force {
+				continue
+			}
+			if errors.Is(call.err, errProbeChanged) && changedRetries < 1 {
+				changedRetries++
+				continue
+			}
+			return call.diff, call.err
 		}
-		return r.refresh(ctx, v, digest, v.LibPaths, force, nil)
 	}
+}
+
+func (r *Registry) runRefresh(ctx context.Context, v FrameworkVersion, file probeFiles, force bool) (RefreshDiff, error) {
+	digest, err := r.versionDigest(ctx, v, force)
+	if err != nil {
+		diff := newRefreshDiff(v)
+		diff.Changed = true
+		return r.handleProbeError(ctx, diff, "", err, file, nil)
+	}
+	if !force {
+		current, err := r.currentProbe(ctx, v, digest)
+		if err != nil {
+			return newRefreshDiff(v), err
+		}
+		if current {
+			r.pathsMu.RLock()
+			defer r.pathsMu.RUnlock()
+			if v.probeChanged(file, nil) {
+				return newRefreshDiff(v), errProbeChanged
+			}
+			if v.DigestVersion < digestVersion {
+				return r.upgradeDigest(ctx, v, digest)
+			}
+			return newRefreshDiff(v), nil
+		}
+	}
+	return r.refreshWithFiles(ctx, v, digest, v.LibPaths, force, file, nil)
 }
 
 func (r *Registry) upgradeDigest(ctx context.Context, v FrameworkVersion, digest string) (RefreshDiff, error) {
 	err := r.st.Write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE framework_versions SET binary_digest=? WHERE id=? AND updated_at=? AND binary_digest=? AND probe_status='ready'`, digest, v.ID, v.UpdatedAt, v.BinaryDigest)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errProbeChanged
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version) VALUES(?,?) ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version`, v.ID, digestVersion)
-		return err
+		return upgradeDigestTx(ctx, tx, v, digest)
 	})
 	if err == nil {
 		v.BinaryDigest, v.DigestVersion = digest, digestVersion
 	}
 	return newRefreshDiff(v), err
+}
+
+func upgradeDigestTx(ctx context.Context, tx *sql.Tx, v FrameworkVersion, digest string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE framework_versions SET binary_digest=? WHERE id=? AND updated_at=? AND binary_digest=? AND probe_status='ready'`, digest, v.ID, v.UpdatedAt, v.BinaryDigest)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errProbeChanged
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version) VALUES(?,?) ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version`, v.ID, digestVersion)
+	return err
 }
 
 func newRefreshDiff(v FrameworkVersion) RefreshDiff {
@@ -130,6 +186,13 @@ func newRefreshDiff(v FrameworkVersion) RefreshDiff {
 func (r *Registry) currentProbe(ctx context.Context, v FrameworkVersion, digest string) (bool, error) {
 	if v.ProbeStatus != "ready" || v.DigestVersion >= digestVersion && digest != v.BinaryDigest {
 		return false, nil
+	}
+	if v.Framework == FrameworkLlamaCpp {
+		// 旧登记的来源信息可能被下载任务覆盖，即使程序没变也要补回摘要。
+		_, recorded := v.Source[SourceFitParamsSHA256]
+		if _, err := SiblingToolPath(v, "llama-fit-params"); recorded != (err == nil) {
+			return false, nil
+		}
 	}
 	previousCatalog, err := r.st.GetSetting(ctx, "framework_catalog_digest:"+v.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -158,27 +221,46 @@ func (r *Registry) concurrentProbe(ctx context.Context, id, digest string) (Refr
 }
 
 func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest string, libPaths []string, force bool, job *DownloadJob) (RefreshDiff, error) {
+	target := v
+	target.LibPaths = libPaths
+	r.pathsMu.RLock()
+	file := target.probeFiles()
+	r.pathsMu.RUnlock()
+	return r.refreshWithFiles(ctx, v, digest, libPaths, force, file, job)
+}
+
+func (r *Registry) refreshWithFiles(ctx context.Context, v FrameworkVersion, digest string, libPaths []string, force bool, file probeFiles, job *DownloadJob) (RefreshDiff, error) {
 	diff := newRefreshDiff(v)
+	if err := validateLibraryPaths(libPaths); err != nil {
+		return diff, err
+	}
 	libsChanged := !slices.Equal(v.LibPaths, libPaths)
 	diff.Changed = force || v.DigestVersion >= digestVersion && digest != v.BinaryDigest || libsChanged
 	v.LibPaths = libPaths
-	file, _ := os.Stat(v.probePath())
+	catalog, err := r.CatalogFor(v.Framework)
+	if err != nil {
+		return diff, err
+	}
 	var result ProbeResult
-	var err error
 	if a, ok := LookupAdapter(v.Framework); !ok {
 		return diff, fmt.Errorf("不支持的推理框架 %q", v.Framework)
 	} else if a.InstallKind == "venv" {
 		probed := v
 		err = a.probeVenv(ctx, v.InstallRoot, &probed)
-		result, v.Components = probed.ProbeResult, probed.Components
+		result, v.Components, v.Source = probed.ProbeResult, probed.Components, probed.Source
 		v.BinaryPath, v.RealPath = probed.BinaryPath, realBinaryPath(probed.BinaryPath)
 	} else {
-		result, err = probeBinary(ctx, v.BinaryPath, libPaths, DefaultProbeTimeout, r.catalog)
+		result, err = v.probeLlama(ctx, catalog)
 	}
 	if err != nil {
-		return r.recordProbeFailure(ctx, diff, digest, err, file, job)
+		diff.Version.LibPaths = libPaths
+		return r.handleProbeError(ctx, diff, digest, err, file, job)
 	}
-	diff.Changed = diff.Changed || v.ProbeStatus != "ready" || v.ProbeError != "" || !reflect.DeepEqual(v.ProbeResult, result)
+	if job != nil {
+		v.setSource("source_summary", job.SourceSummary)
+	}
+	diff.Changed = diff.Changed || v.ProbeStatus != "ready" || v.ProbeError != "" ||
+		!reflect.DeepEqual(v.ProbeResult, result) || !reflect.DeepEqual(v.Source, diff.Version.Source)
 	before, after := resultFlags(v.ProbeResult), resultFlags(result)
 	for flag := range after {
 		if !before[flag] {
@@ -223,18 +305,19 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version,components_json) VALUES(?,?,?)
-   ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version,components_json=excluded.components_json`, v.ID, digestVersion, string(components)); err != nil {
+		source, err := json.Marshal(v.Source)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO framework_version_meta(version_id,digest_version,components_json,source_json) VALUES(?,?,?,?)
+   ON CONFLICT(version_id) DO UPDATE SET digest_version=excluded.digest_version,components_json=excluded.components_json,source_json=excluded.source_json`, v.ID, digestVersion, string(components), string(source)); err != nil {
 			return err
 		}
 		if err := saveCatalogDigest(ctx, tx, v); err != nil {
 			return err
 		}
-		diff.AffectedInstances, err = blockAffectedInstances(ctx, tx, v, after, libsChanged)
+		diff.AffectedInstances, err = blockAffectedInstances(ctx, tx, v, catalog, after, libsChanged)
 		if err == nil && job != nil {
-			if _, err = tx.ExecContext(ctx, `UPDATE framework_version_meta SET source_json=json_object('source_summary',?) WHERE version_id=?`, job.SourceSummary, v.ID); err != nil {
-				return err
-			}
 			return job.complete(ctx, tx, v.ID)
 		}
 		return err
@@ -244,7 +327,7 @@ func (r *Registry) refresh(ctx context.Context, v FrameworkVersion, digest strin
 	}
 	r.pathsMu.RLock()
 	defer r.pathsMu.RUnlock()
-	if file == nil || v.probeChanged(file, job) {
+	if file.root == nil || v.probeChanged(file, job) {
 		return diff, errProbeChanged
 	}
 	err = r.st.Write(ctx, save)
@@ -284,8 +367,10 @@ func resultFlags(result ProbeResult) map[string]bool {
 	return flags
 }
 
-func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, supported map[string]bool, libsChanged bool) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,name,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]') FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
+func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, catalog *ParamCatalog, supported map[string]bool, libsChanged bool) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,name,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),
+ COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]'),COALESCE(api_key_file,''),COALESCE(model_path,''),COALESCE(working_dir,'')
+ FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -295,35 +380,27 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 	var blocked []change
 	for rows.Next() {
 		var instanceID, name, data, paths, previous, envJSON string
-		if err := rows.Scan(&instanceID, &name, &data, &paths, &previous, &envJSON); err != nil {
+		var in LaunchInput
+		if err := rows.Scan(&instanceID, &name, &data, &paths, &previous, &envJSON, &in.APIKeyFile, &in.ModelPath, &in.WorkingDir); err != nil {
 			return nil, err
 		}
-		var env []struct{ Key string }
-		if err := json.Unmarshal([]byte(envJSON), &env); err != nil {
-			return nil, fmt.Errorf("读取实例 %s 的环境变量名失败", name)
+		if err := json.Unmarshal([]byte(envJSON), &in.Env); err != nil {
+			return nil, fmt.Errorf("读取生产实例 %s 的环境变量失败", name)
 		}
-		var args []struct {
-			Flag  string `json:"flag"`
-			Value string `json:"value"`
+		if err := json.Unmarshal([]byte(data), &in.Args); err != nil {
+			return nil, fmt.Errorf("读取生产实例 %s 的参数失败: %w", name, err)
 		}
-		if err := json.Unmarshal([]byte(data), &args); err != nil {
-			return nil, fmt.Errorf("读取实例 %s 的参数失败: %w", name, err)
-		}
-		var companions []string
-		if err := json.Unmarshal([]byte(paths), &companions); err != nil {
+		if err := json.Unmarshal([]byte(paths), &in.CompanionPaths); err != nil {
 			return nil, err
 		}
 		used := map[string]bool{}
 		var incompatible []string
-		for _, arg := range args {
+		for _, arg := range in.Args {
 			used[arg.Flag] = true
 			def := v.Capabilities[arg.Flag]
 			if def.ValueType == "bool" && arg.Value != "" || def.ValueType == "enum" && !slices.Contains(def.EnumValues, arg.Value) {
 				incompatible = append(incompatible, arg.Flag)
 			}
-		}
-		if len(companions) > 0 {
-			used["--mmproj"] = true
 		}
 		var missing []string
 		for flag := range used {
@@ -336,19 +413,25 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		// 只替换框架探测写入的原因，不移除其他启动限制。
 		const prefix = "框架升级后缺失参数 "
 		const valuePrefix = "框架升级后参数取值不兼容 "
+		const requiredPrefix = "框架升级后启动校验失败，"
 		const libraryReason = "框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义"
 		var reasons []string
 		for part := range strings.SplitSeq(previous, "；") {
-			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) && !(strings.HasPrefix(part, "实例环境变量 ") && strings.Contains(part, " 对应新版本已移除的参数 ")) {
+			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) && !strings.HasPrefix(part, requiredPrefix) && !(strings.HasPrefix(part, "实例环境变量 ") && strings.Contains(part, " 对应新版本已移除的参数 ")) {
 				reasons = append(reasons, part)
 			}
 		}
 		removedEnv := false
-		for _, e := range env {
+		for _, e := range in.Env {
 			if err := v.CheckRemovedEnv(e.Key); err != nil {
 				reasons = append(reasons, err.Error())
 				removedEnv = true
 			}
+		}
+		// 只校验已保存的修订，不根据新版本是否支持 --metrics 推算旧修订的参数。
+		requiredErr := ValidateRequiredLaunchCapabilities(v, catalog, in)
+		if requiredErr != nil {
+			reasons = append(reasons, requiredPrefix+requiredErr.Error())
 		}
 		if len(missing) > 0 {
 			reasons = append(reasons, prefix+strings.Join(missing, "、")+"，请修改实例参数后再启动")
@@ -359,7 +442,7 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		if libsChanged && !slices.Contains(reasons, libraryReason) {
 			reasons = append(reasons, libraryReason)
 		}
-		if len(missing) > 0 || len(incompatible) > 0 || libsChanged || removedEnv {
+		if len(missing) > 0 || len(incompatible) > 0 || libsChanged || removedEnv || requiredErr != nil {
 			names = append(names, name)
 		}
 		if reason := strings.Join(reasons, "；"); reason != previous {
@@ -378,7 +461,18 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 	return names, nil
 }
 
-func (r *Registry) recordProbeFailure(ctx context.Context, diff RefreshDiff, digest string, probeErr error, file os.FileInfo, job *DownloadJob) (RefreshDiff, error) {
+func (r *Registry) handleProbeError(ctx context.Context, diff RefreshDiff, digest string, probeErr error, file probeFiles, job *DownloadJob) (RefreshDiff, error) {
+	if errors.Is(probeErr, context.Canceled) && ctx.Err() != nil {
+		// WithCancelCause 的 Err 始终是 Canceled，最后一个等待方超时要看 Cause。
+		if cause := context.Cause(ctx); !errors.Is(cause, context.DeadlineExceeded) {
+			return diff, cause
+		}
+		probeErr = fmt.Errorf("探测 %s 超时: %w", diff.Version.BinaryPath, context.DeadlineExceeded)
+	}
+	return r.recordProbeFailure(ctx, diff, digest, probeErr, file, job)
+}
+
+func (r *Registry) recordProbeFailure(ctx context.Context, diff RefreshDiff, digest string, probeErr error, file probeFiles, job *DownloadJob) (RefreshDiff, error) {
 	v := &diff.Version
 	// 即使原请求已超时也要记录失败，但不能把旧程序的失败记到替换后的程序上。
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

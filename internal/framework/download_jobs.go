@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"local-llm-monitor/internal/auth"
@@ -121,12 +122,29 @@ func (d *Downloader) RecoverOnStart(ctx context.Context) error {
 		if j.terminal() && !j.CleanupPending {
 			continue
 		}
-		if j.State == "registering" && j.Framework == FrameworkLlamaCpp {
-			repair := *j
-			if d.recoverRepair(ctx, &repair) == nil {
-				*j = repair
-			} else {
-				j.RepairVersionID = repair.RepairVersionID
+		retryReady := false
+		if j.State == "failed" && j.CleanupPending && j.StageMarker == j.marker() {
+			_, markerErr := os.Lstat(filepath.Join(j.TargetDir, j.StageMarker))
+			retryReady = markerErr == nil
+		}
+		if j.State == "registering" || retryReady {
+			ready, checkErr := d.recoverReady(ctx, j)
+			if !ready && checkErr != nil {
+				return checkErr
+			}
+			if checkErr != nil {
+				j.StageDetail = "需人工核对：" + auth.ScrubText(checkErr.Error())
+				j.Error = "服务重启，下载已中断"
+				j.State = "failed"
+				j.UpdatedAt = time.Now().UnixMilli()
+				j.FinishedAt = j.UpdatedAt
+			} else if !ready && j.State == "registering" && j.Framework == FrameworkLlamaCpp {
+				repair := *j
+				if d.recoverRepair(ctx, &repair) == nil {
+					*j = repair
+				} else {
+					j.RepairVersionID = repair.RepairVersionID
+				}
 			}
 		}
 		if !j.terminal() {
@@ -202,7 +220,7 @@ func (j DownloadJob) save(ctx context.Context, tx *sql.Tx) error {
 
 func (j *DownloadJob) complete(ctx context.Context, tx *sql.Tx, id string) error {
 	j.FrameworkVersionID = id
-	j.State, j.StageDetail = "completed", "已登记框架版本"
+	j.State, j.StageDetail, j.Error = "completed", "已登记框架版本", ""
 	if j.Framework == FrameworkLlamaCpp {
 		j.State = "done"
 	}
@@ -255,4 +273,113 @@ func (d *Downloader) recoverRepair(ctx context.Context, j *DownloadJob) error {
 		return errors.New("原登记已改变")
 	}
 	return d.repair(ctx, j, v, libs)
+}
+
+// 返回 true 表示已有就绪登记，不能再按中断安装删除目录。
+func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, error) {
+	versions, err := d.registeredPaths(ctx)
+	if err != nil {
+		return false, err
+	}
+	var id string
+	refs := 0
+	for _, v := range versions {
+		match, err := registeredUnder(j.TargetDir, v)
+		if err != nil {
+			return true, err
+		}
+		if match {
+			refs++
+			if v.ProbeStatus == "ready" {
+				id = v.ID
+			}
+		}
+	}
+	if id == "" {
+		return false, nil
+	}
+	if refs != 1 || j.RepairVersionID != "" && j.RepairVersionID != id || j.FrameworkVersionID != "" && j.FrameworkVersionID != id {
+		return true, errors.New("框架目录的登记不唯一或版本编号不符")
+	}
+	if err := d.validateJobDir(*j); err != nil {
+		return true, err
+	}
+	info, err := os.Lstat(j.TargetDir)
+	if err != nil || !info.IsDir() {
+		return true, errors.New("框架目录已被替换")
+	}
+	root, err := os.OpenRoot(j.TargetDir)
+	if err != nil {
+		return true, err
+	}
+	defer root.Close()
+	marker, err := root.Lstat(j.StageMarker)
+	if j.StageMarker != j.marker() || err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return true, errors.New("本任务的安装标记无效")
+	}
+	entries, err := os.ReadDir(j.TargetDir)
+	if err != nil {
+		return true, err
+	}
+	for _, e := range entries {
+		if e.Name() != j.StageMarker && (strings.HasPrefix(e.Name(), ".install-") || strings.HasPrefix(e.Name(), ".llmmon-installing-")) {
+			return true, errors.New("目录内还有其他任务的安装标记")
+		}
+	}
+	v, err := d.Registry.Get(ctx, id)
+	if err != nil {
+		return true, err
+	}
+	a, ok := LookupAdapter(j.Framework)
+	if !ok || v.Framework != j.Framework || v.ProbeStatus != "ready" || v.InstallKind != a.InstallKind {
+		return true, errors.New("框架版本的登记与安装任务不符")
+	}
+	if a.InstallKind == "venv" {
+		info, err := root.Lstat("venv")
+		if err != nil || !info.IsDir() || v.InstallRoot != filepath.Join(j.TargetDir, "venv") || v.DigestVersion != digestVersion {
+			return true, errors.New("登记的虚拟环境与安装内容不符")
+		}
+		binary, err := a.venvBinary(v.InstallRoot)
+		if err != nil || v.BinaryPath != binary {
+			return true, errors.New("登记的虚拟环境入口与安装内容不符")
+		}
+	} else {
+		binary, libs, err := installationPaths(root, j.TargetDir)
+		if err != nil {
+			return true, err
+		}
+		if len(v.LibPaths) == 0 && len(libs) == 1 && libs[0] == filepath.Dir(binary) {
+			libs = nil
+		}
+		if v.BinaryPath != binary || !slices.Equal(v.LibPaths, libs) {
+			return true, errors.New("登记的程序或运行库路径与安装内容不符")
+		}
+	}
+	if v.DigestVersion < digestVersion {
+		legacy, err := legacyBinaryDigest(v.BinaryPath)
+		if err != nil {
+			return true, err
+		}
+		if legacy != v.BinaryDigest {
+			return true, errors.New("安装指纹与旧版登记不符")
+		}
+	}
+	digest, err := d.Registry.versionDigest(ctx, v, true)
+	if err != nil {
+		return true, err
+	}
+	if v.DigestVersion >= digestVersion && digest != v.BinaryDigest {
+		return true, errors.New("安装指纹与已登记框架版本不符")
+	}
+	if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+		if v.DigestVersion < digestVersion {
+			if err := upgradeDigestTx(ctx, tx, v, digest); err != nil {
+				return err
+			}
+		}
+		return j.complete(ctx, tx, id)
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }

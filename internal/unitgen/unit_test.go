@@ -1,11 +1,15 @@
 package unitgen
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -97,6 +101,141 @@ func TestPostShellWordsAndDirectiveBoundaries(t *testing.T) {
 			t.Errorf("未拒绝非法字段: %+v", spec)
 		}
 	}
+}
+
+func TestRuntimeDirectoryAndConfigFields(t *testing.T) {
+	spec := instanceSpec()
+	spec.RuntimeDirectory = "llm-monitor-runtime/llm-qwen"
+	text, _, _, err := RenderInstanceUnit(spec)
+	if err != nil || !strings.Contains(text, "\nRuntimeDirectory="+spec.RuntimeDirectory+"\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=no\nExecStart=") || strings.Contains(text, "ExecStartPre=") {
+		t.Fatal(text, err)
+	}
+	for _, dir := range []string{"/abs", "..", "../a", "a/..", "a/../b", "a/", `a\b`, "a b", "a\tb", "a\nb", "%t/dir", "a:b"} {
+		bad := spec
+		bad.RuntimeDirectory = dir
+		if _, _, _, err := RenderInstanceUnit(bad); err == nil {
+			t.Errorf("接受了非法运行时目录 %q", dir)
+		}
+	}
+	spec.RuntimeConfigAPIKeyFile = "/data/key"
+	spec.RuntimeConfigPython = "/venv/bin/python"
+	spec.RuntimeConfigPath = "/run/user/1000/" + spec.RuntimeDirectory + "/config.yaml"
+	for _, set := range []func(*UnitSpec){
+		func(s *UnitSpec) { s.RuntimeDirectory = "" },
+		func(s *UnitSpec) { s.RuntimeConfigAPIKeyFile = "" },
+		func(s *UnitSpec) { s.RuntimeConfigPython = "" },
+		func(s *UnitSpec) { s.RuntimeConfigPath = "" },
+		func(s *UnitSpec) { s.RuntimeConfigAPIKeyFile += "\n" },
+		func(s *UnitSpec) { s.RuntimeConfigPython += `\` },
+		func(s *UnitSpec) { s.RuntimeConfigPath += `\` },
+	} {
+		bad := spec
+		set(&bad)
+		if _, _, _, err := RenderInstanceUnit(bad); err == nil {
+			t.Errorf("接受了非法运行时配置字段 %+v", bad)
+		}
+	}
+}
+
+func TestRuntimeConfigExecStartPre(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("本机没有 python3")
+	}
+	base := t.TempDir()
+	rt := filepath.Join(base, "llm-monitor-runtime/llm-qwen")
+	if err := os.MkdirAll(rt, 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(base, `key "$HOME" %n`)
+	dst := filepath.Join(rt, "config.yaml")
+	spec := UnitSpec{BinaryPath: python, Args: []string{"--config", dst}, RuntimeDirectory: "llm-monitor-runtime/llm-qwen",
+		RuntimeConfigPython: python, RuntimeConfigAPIKeyFile: src, RuntimeConfigPath: dst}
+	key := rand.Text() + `"\$#'中文`
+	write := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(src, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("\n  # comment\n\t\n  " + key + "  \r\nignored\n")
+	text, _, _, err := RenderInstanceUnit(spec)
+	if err != nil || strings.Contains(text, key) || !strings.Contains(text, "RuntimeDirectoryPreserve=no\nExecStartPre=") || strings.Count(text, "ExecStartPre=") != 1 {
+		t.Fatalf("运行时配置单元渲染失败: %v", err)
+	}
+	// 从单元文件还原真实参数，连同路径中的 systemd 转义一并验证。
+	_, tail, _ := strings.Cut(text, "\nExecStartPre=")
+	line, rest, _ := strings.Cut(tail, "\n")
+	var argv []string
+	for line != "" {
+		quoted, err := strconv.QuotedPrefix(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		word, err := strconv.Unquote(quoted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv = append(argv, strings.NewReplacer("%%", "%", "$$", "$").Replace(word))
+		line = strings.TrimSpace(line[len(quoted):])
+	}
+	if !strings.HasPrefix(rest, "ExecStart=") || len(argv) != 7 || !slices.Equal(argv[:4], []string{python, "-I", "-S", "-c"}) || argv[5] != src || argv[6] != dst {
+		t.Fatal("ExecStartPre 程序、参数或顺序不符")
+	}
+	run := func(name string, success bool) {
+		t.Helper()
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), "RUNTIME_DIRECTORY="+rt)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != success || strings.Contains(string(out), key) || !success && len(out) == 0 {
+			t.Fatalf("%s：启动前脚本退出状态或输出不符: %v", name, err)
+		}
+	}
+	for i := range 2 {
+		if i == 1 {
+			key = rand.Text()
+			write(key)
+		}
+		run("生成运行时配置", true)
+		data, err := os.ReadFile(dst)
+		var config map[string]string
+		if err != nil || json.Unmarshal(data, &config) != nil || len(config) != 1 || config["api-key"] != key || !strings.HasSuffix(string(data), "\n") {
+			t.Fatal("生成的配置未正确写入首条密钥")
+		}
+	}
+	for path, mode := range map[string]os.FileMode{rt: 0700, dst: 0600} {
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != mode {
+			t.Fatalf("%s 权限应为 %o: %v", path, mode, err)
+		}
+	}
+	if err := os.Chmod(src, 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("密钥权限过宽", false)
+	if err := os.Chmod(src, 0600); err != nil {
+		t.Fatal(err)
+	}
+	write("")
+	run("密钥文件为空", false)
+	write(" \t\r\n# comment\n  # ignored\r\n")
+	run("密钥文件只有空行和注释", false)
+	write(key)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(src, link); err != nil {
+		t.Fatal(err)
+	}
+	argv[5] = link
+	run("密钥文件为符号链接", false)
+	argv[5], argv[6] = src, filepath.Join(base, "outside.yaml")
+	run("配置路径在运行时目录外", false)
+	if _, err := os.Stat(argv[6]); !os.IsNotExist(err) {
+		t.Fatal("在运行时目录外生成了配置文件")
+	}
+	argv[6] = filepath.Join(rt, "link.yaml")
+	if err := os.Symlink(dst, argv[6]); err != nil {
+		t.Fatal(err)
+	}
+	run("配置文件为符号链接", false)
 }
 
 func TestInspectManualEdits(t *testing.T) {

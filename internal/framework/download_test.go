@@ -52,6 +52,11 @@ func testDownloader(t *testing.T) *Downloader {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return openTestDownloader(t, p)
+}
+
+func openTestDownloader(t *testing.T, p platform.Paths) *Downloader {
+	t.Helper()
 	db, err := store.Open(p.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -560,7 +565,7 @@ func TestDownloadReinstall(t *testing.T) {
 			if err := os.WriteFile(binary, []byte("#!/bin/sh\necho 'version: 1'\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			old, err := d.Registry.Register(ctx, binary, []string{target + "/old"})
+			old, err := d.Registry.RegisterVersion(ctx, RegisterRequest{BinaryPath: binary, LibPaths: []string{target + "/old"}, Source: map[string]any{"launch_mode": "script"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -595,7 +600,7 @@ func TestDownloadReinstall(t *testing.T) {
 			}
 			install := func(script string) DownloadJob {
 				t.Helper()
-				data = tarData(t, testEntry{"llama-server", "#!/bin/sh\n" + script + "\n", tar.TypeReg}, testEntry{"lib/libfoo.so", "x", tar.TypeReg})
+				data = tarData(t, testEntry{"llama-server", "#!/bin/sh\n" + script + "\n", tar.TypeReg}, testEntry{"lib/libfoo.so", "x", tar.TypeReg}, testEntry{"llama-fit-params", "#!/bin/sh\nexit 0\n", tar.TypeReg})
 				if _, err := d.Releases(ctx, true); err != nil {
 					t.Fatal(err)
 				}
@@ -622,6 +627,10 @@ func TestDownloadReinstall(t *testing.T) {
 				t.Fatal(job, v, err)
 			}
 			if !removed {
+				sum, err := FileSHA256(target + "/bin/llama-fit-params")
+				if err != nil || v.Source[SourceFitParamsSHA256] != sum || v.Source["launch_mode"] != "script" {
+					t.Fatal("下载任务覆盖了框架版本来源信息", v.Source, err)
+				}
 				for _, id := range []string{"live", "plain"} {
 					var reason string
 					err := d.Dirs.Store.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id=?`, id).Scan(&reason)
@@ -664,6 +673,50 @@ func TestCleanupProtectsRegisteredLibraryAlias(t *testing.T) {
 	}
 	if _, err := os.Stat(base + "/alias"); err != nil {
 		t.Fatal("误删了仍被登记引用的运行库", err)
+	}
+}
+
+func TestCleanupProtectsRegisteredOriginLibrary(t *testing.T) {
+	for _, entry := range []string{"$ORIGIN/../B", "${ORIGIN}/../B", "../B"} {
+		t.Run(entry, func(t *testing.T) {
+			d := testDownloader(t)
+			ctx := t.Context()
+			base := canonicalTemp(t)
+			j := DownloadJob{ID: "lib", TargetDir: base + "/llama-b", AssetName: "llama-b.zip"}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.Mkdir(base+"/A", 0700))
+			must(os.Mkdir(j.TargetDir, 0700))
+			must(os.Symlink("llama-b", base+"/B"))
+			must(os.WriteFile(j.TargetDir+"/"+j.marker(), nil, 0600))
+			t.Setenv("LD_LIBRARY_PATH", "")
+			script := fmt.Sprintf("#!/bin/sh\n[ \"$LD_LIBRARY_PATH\" = '%s' ] || exit 3\necho 'version: 2'\n", j.TargetDir)
+			must(os.WriteFile(base+"/A/llama-server", []byte(script), 0700))
+			must(os.Symlink("A/llama-server", base+"/launcher"))
+			v, err := d.Registry.Register(ctx, base+"/launcher", []string{entry})
+			must(err)
+			if !slices.Equal(v.LibPaths, []string{entry}) {
+				t.Fatal(v.LibPaths)
+			}
+			// 登记先提交，清理拿到写锁后必须通过真实程序路径找到 B。
+			must(d.cleanup(ctx, j))
+			_, err = os.Stat(base + "/B")
+			must(err)
+			if _, err := d.targetVersion(ctx, j.TargetDir); err == nil {
+				t.Fatal("允许覆盖已登记的运行库")
+			}
+			must(os.Remove(base + "/B"))
+			must(os.Symlink("B", base+"/B"))
+			if err := d.cleanup(ctx, j); err == nil {
+				t.Fatal("未报告无法解析的运行库路径")
+			}
+			_, err = os.Stat(j.TargetDir)
+			must(err)
+		})
 	}
 }
 
@@ -871,7 +924,9 @@ func TestSlowPythonProbeAllowsDownloadAndUnrelatedRefresh(t *testing.T) {
 				t.Fatal(err)
 			}
 			put(root+"/pyvenv.cfg", "")
-			put(root+"/bin/python", "#!/bin/sh\necho '{\"sglang\":\"1\"}'\n")
+			put(root+"/bin/python", `#!/bin/sh
+if [ "$1" != -I ]; then exec /bin/sh "$@"; fi
+echo '{"sglang":"1"}'`)
 			put(root+"/bin/sglang", `#!/bin/sh
 if [ -f "$0.pause" ]; then
   touch "$0.entered"
@@ -957,5 +1012,227 @@ func TestVersionDigestBypassesStaleContentCache(t *testing.T) {
 	fileDigests.Store(path, stale)
 	if got, _, err := ComputeVersionDigest(v, DigestOptions{BypassCache: true}); err != nil || got != want {
 		t.Fatal("确认时使用了过期文件摘要", got, want, err)
+	}
+}
+
+func TestRecoverReadyRegistration(t *testing.T) {
+	for _, mode := range []string{"ready", "failed-pending", "changed", "foreign"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDownloader(t)
+			ctx := t.Context()
+			target := d.Dirs.Paths.FrameworksDir + "/llama-b2-bin-linux-x64"
+			bin := target + "/bin/llama-server"
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.MkdirAll(filepath.Dir(bin), 0700))
+			must(os.WriteFile(bin, []byte("#!/bin/sh\necho 'version: 2'\n"), 0700))
+			v, err := d.Registry.Register(ctx, bin, []string{filepath.Dir(bin)})
+			must(err)
+			j := DownloadJob{ID: "mine", Framework: FrameworkLlamaCpp, State: "registering", TargetDir: target, AssetName: "llama-b2-bin-linux-x64.tgz", MainSHA256OK: true}
+			j.StageMarker = j.marker()
+			if mode == "failed-pending" {
+				j.State, j.CleanupPending, j.Error = "failed", true, "服务重启，下载已中断"
+			}
+			must(d.persist(ctx, j))
+			marker := target + "/" + j.marker()
+			must(os.WriteFile(marker, nil, 0600))
+			if mode == "changed" {
+				must(os.WriteFile(bin, []byte("changed"), 0700))
+			}
+			if mode == "foreign" {
+				must(os.WriteFile(target+"/.install-other", nil, 0600))
+			}
+			for range 2 {
+				must(d.RecoverOnStart(ctx))
+				got := d.Jobs()[0]
+				_, err = os.Stat(marker)
+				if mode == "ready" || mode == "failed-pending" {
+					if got.State != "done" || got.Error != "" || got.FrameworkVersionID != v.ID || !os.IsNotExist(err) || got.CleanupPending {
+						t.Fatal(got, err)
+					}
+					_, err = d.Registry.RefreshIfChanged(ctx, v.ID)
+					must(err)
+				} else if err != nil || !got.CleanupPending || !strings.Contains(got.StageDetail, "需人工核对") {
+					t.Fatal(got, err)
+				}
+				_, err = os.Stat(bin)
+				must(err)
+			}
+		})
+	}
+}
+
+func TestRegisterRejectsReplacedLibraryDirectory(t *testing.T) {
+	d := testDownloader(t)
+	ctx := t.Context()
+	root := canonicalTemp(t)
+	bin := root + "/A/llama-server"
+	lib := root + "/B"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Dir(bin), 0700))
+	must(os.Mkdir(lib, 0700))
+	must(os.WriteFile(bin, []byte(`#!/bin/sh
+touch "$0.entered"
+while [ ! -f "$0.exit" ]; do sleep 0.01; done
+echo 'version: 2'
+`), 0700))
+	done := make(chan error, 1)
+	go func() { _, err := d.Registry.Register(ctx, bin, []string{lib}); done <- err }()
+	defer os.WriteFile(bin+".exit", nil, 0600)
+	waitFile(t, bin+".entered")
+	d.Registry.pathsMu.Lock()
+	// 等待提交读锁期间，清理移走 B 并在原路径留下内容相同的空目录。
+	must(os.WriteFile(bin+".exit", nil, 0600))
+	must(os.Rename(lib, lib+".old"))
+	must(os.Mkdir(lib, 0700))
+	d.Registry.pathsMu.Unlock()
+	if err := <-done; err != errProbeChanged {
+		t.Fatal(err)
+	}
+	list, err := d.Registry.List(ctx)
+	must(err)
+	if len(list) != 0 {
+		t.Fatal(list)
+	}
+}
+
+func TestRecoverLegacyReadyRegistration(t *testing.T) {
+	// 旧版 ComputeBinaryDigest 对下方程序和 libsample.so.1 的固定结果。
+	const legacy = "73a28c6eab046b234d589e7f3ab8d3ba4341a17af2dd73ab52a4c67f018facc3"
+	for _, mode := range []string{"upgrade", "changed", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			base := canonicalTemp(t)
+			p := platform.Paths{DBPath: base + "/data/monitor.db", FrameworksDir: base + "/frameworks"}
+			target := p.FrameworksDir + "/llama-b2-bin-linux-x64"
+			bin, lib := target+"/bin/llama-server", target+"/bin/libsample.so.1"
+			marker := target + "/.install-old"
+			must(os.MkdirAll(filepath.Dir(bin), 0700))
+			must(os.WriteFile(bin, []byte("#!/bin/sh\necho 'version: 2'\n"), 0700))
+			must(os.WriteFile(lib, []byte("legacy library"), 0600))
+			must(os.WriteFile(marker, nil, 0600))
+			// 首次打开前只有旧版 12 列主表和 settings，没有版本附表和逐条任务表。
+			must(os.Mkdir(filepath.Dir(p.DBPath), 0700))
+			old, err := sql.Open("sqlite", p.DBPath)
+			must(err)
+			_, err = old.Exec(`CREATE TABLE framework_versions (
+ id TEXT PRIMARY KEY, framework TEXT, version TEXT, binary_path TEXT, lib_paths_json TEXT, binary_digest TEXT,
+ capabilities_json TEXT, unknown_flags_json TEXT, probe_status TEXT, probe_error TEXT, created_at INTEGER, updated_at INTEGER);
+ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)`)
+			must(err)
+			_, err = old.Exec(`INSERT INTO framework_versions VALUES('v1','llama.cpp','b2',?,'[]',?,'{}','[]','ready','',1,1)`, bin, legacy)
+			must(err)
+			jobs := fmt.Sprintf(`[{"id":"old","tag":"b2","state":"registering","asset_name":"llama-b2-bin-linux-x64.tgz","target_dir":%q,"main_sha256_ok":true}]`, target)
+			_, err = old.Exec(`INSERT INTO settings VALUES(?,?,1)`, jobsKey, jobs)
+			must(err)
+			must(old.Close())
+			must(os.Chmod(p.DBPath, 0600))
+			d := openTestDownloader(t, p)
+			if mode == "rollback" {
+				must(d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`CREATE TRIGGER fail_finish BEFORE UPDATE OF state ON framework_download_jobs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'interrupted'); END`)
+					return err
+				}))
+			}
+			if mode == "changed" {
+				must(os.WriteFile(lib, []byte("changed"), 0600))
+			}
+			err = d.RecoverOnStart(ctx)
+			if (err != nil) != (mode == "rollback") {
+				t.Fatal(err)
+			}
+			v, err := d.Registry.Get(ctx, "v1")
+			must(err)
+			_, err = os.Stat(bin)
+			must(err)
+			tasks, err := d.loadJobs(ctx)
+			must(err)
+			j := tasks[0]
+			_, err = os.Stat(marker)
+			if mode == "upgrade" {
+				if !os.IsNotExist(err) || j.State != "done" || j.FrameworkVersionID != v.ID || j.CleanupPending {
+					t.Fatal(j, err)
+				}
+				want, err := d.Registry.versionDigest(ctx, v, true)
+				must(err)
+				if v.DigestVersion != 2 || v.BinaryDigest != want || v.BinaryDigest == legacy {
+					t.Fatal(v, want)
+				}
+				return
+			}
+			if err != nil || v.DigestVersion != 1 || v.BinaryDigest != legacy || j.FrameworkVersionID != "" {
+				t.Fatal(v, j, err)
+			}
+			if mode == "rollback" && j.State != "registering" || mode == "changed" && (j.State != "failed" || !j.CleanupPending || !strings.Contains(j.StageDetail, "需人工核对")) {
+				t.Fatal(j)
+			}
+		})
+	}
+}
+
+func TestCleanupProtectsInstanceLibraryPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, cwd, paths string
+		keep             bool
+	}{
+		{"relative", "work", "lib", true},
+		{"legacy-absolute", "", "$ORIGIN:/TARGET/lib", true},
+		{"legacy-relative", "work", "$ORIGIN:lib", true},
+		{"legacy-empty", "llama-test", "$ORIGIN:", true},
+		{"unknown-cwd", "", "lib", true},
+		{"deleted", "other", "lib", false},
+		{"origin-only", "", "${ORIGIN}/lib", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDownloader(t)
+			ctx := t.Context()
+			base := canonicalTemp(t)
+			j := DownloadJob{ID: "test", AssetName: "llama-test.zip", TargetDir: base + "/llama-test"}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.MkdirAll(j.TargetDir+"/lib", 0700))
+			must(os.WriteFile(j.TargetDir+"/"+j.marker(), nil, 0600))
+			must(os.Mkdir(base+"/work", 0700))
+			must(os.Symlink(j.TargetDir+"/lib", base+"/work/lib"))
+			cwd := tc.cwd
+			if cwd != "" {
+				cwd = filepath.Join(base, cwd)
+			}
+			paths, _ := json.Marshal([]string{strings.ReplaceAll(tc.paths, "/TARGET", j.TargetDir)})
+			must(d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`INSERT INTO framework_versions(id,framework,binary_path,lib_paths_json,probe_status) VALUES('v','llama.cpp',?,?,'ready')`, base+"/bin/llama-server", string(paths)); err != nil {
+					return err
+				}
+				_, err := tx.Exec(`INSERT INTO instances(id,framework_version_id,working_dir,deleted_at) VALUES
+ ('first','v',?,NULL),('second','v',?,NULL),('deleted','v',?,1)`, base+"/first", cwd, base+"/work")
+				return err
+			}))
+			if _, err := d.targetVersion(ctx, j.TargetDir); (err != nil) != tc.keep {
+				t.Fatalf("覆盖检查不符: %v", err)
+			}
+			must(d.cleanup(ctx, j))
+			if _, err := os.Stat(j.TargetDir); (err == nil) != tc.keep || err != nil && !os.IsNotExist(err) {
+				t.Fatalf("运行库清理结果不符: %v", err)
+			}
+		})
 	}
 }
