@@ -3,12 +3,11 @@ package instance
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,26 +17,42 @@ import (
 )
 
 func (p RestartPolicy) defaults() RestartPolicy {
-	if p.RestartSec == 0 {
-		p.RestartSec = 2
+	return p.defaultsFor(framework.FrameworkLlamaCpp)
+}
+
+func (p RestartPolicy) defaultsFor(fw string) RestartPolicy {
+	d := framework.DefaultRestartPolicy(fw)
+	if p.RestartSec <= 0 || p.RestartSec > maxPolicySeconds {
+		p.RestartSec = d.RestartSec
 	}
-	if p.StartLimitIntervalSec == 0 {
-		p.StartLimitIntervalSec = 300
-	}
-	if p.StartLimitBurst == 0 {
-		p.StartLimitBurst = 10
+	if p.StartLimitBurst <= 0 {
+		p.StartLimitBurst = d.StartLimitBurst
 	}
 	// 停止和撤销删除会直接使用旧修订，不经过保存时的秒数校验。
 	if p.TimeoutStopSec <= 0 || p.TimeoutStopSec > maxPolicySeconds {
-		p.TimeoutStopSec = 60
+		p.TimeoutStopSec = d.TimeoutStopSec
 	}
 	if p.HealthTimeoutSec <= 0 || p.HealthTimeoutSec > maxPolicySeconds {
-		p.HealthTimeoutSec = 180
+		p.HealthTimeoutSec = d.HealthTimeoutSec
+	}
+	if p.StartLimitIntervalSec <= 0 || p.StartLimitIntervalSec > maxPolicySeconds {
+		// 先限制参与乘法的次数，避免旧修订中的极大值使窗口溢出。
+		burst := min(p.StartLimitBurst, maxPolicySeconds/60)
+		p.StartLimitIntervalSec = min(maxPolicySeconds, framework.ComputeStartLimitInterval(burst, p.HealthTimeoutSec, p.TimeoutStopSec, p.RestartSec))
 	}
 	if p.UMask == "" {
-		p.UMask = "0077"
+		p.UMask = d.UMask
 	}
 	return p
+}
+
+func (s *Service) policyFor(ctx context.Context, c InstanceConfig) RestartPolicy {
+	if s.d.Registry != nil {
+		if v, err := s.d.Registry.Get(ctx, c.FrameworkVersionID); err == nil {
+			return c.RestartPolicy.defaultsFor(v.Framework)
+		}
+	}
+	return c.RestartPolicy.defaults()
 }
 
 func ProbeHost(host string) string {
@@ -50,48 +65,94 @@ func ProbeHost(host string) string {
 	return host
 }
 
-func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) ([]string, error) {
-	if err := v.CheckInstanceSupport(); err != nil {
-		return nil, err
-	}
-	return s.commandArgs(c, v), nil
+func (s *Service) runtimeSubdir(instanceName string) string {
+	return "llm-monitor-runtime/" + s.d.UnitPrefix + instanceName
 }
 
-func (s *Service) commandArgs(c InstanceConfig, v framework.FrameworkVersion) []string {
-	args := []string{"--model", c.ModelPath, "--host", c.ListenHost, "--port", strconv.Itoa(c.ListenPort)}
-	if c.APIKeyFile != "" {
-		args = append(args, "--api-key-file", c.APIKeyFile)
+func (s *Service) runtimeConfigPath(instanceName string) (string, error) {
+	root := s.d.RuntimeRootDir
+	if root == "" {
+		root = os.Getenv("XDG_RUNTIME_DIR")
 	}
-	for _, path := range c.CompanionPaths {
-		args = append(args, "--mmproj", path)
+	if !filepath.IsAbs(root) {
+		return "", errors.New("带密钥启动时，XDG_RUNTIME_DIR 必须是绝对路径")
 	}
-	for _, a := range c.Args {
-		args = append(args, a.Flag)
-		def, ok := paramDefinition(v, s.d.Catalog, a.Flag)
-		if ok && def.Arity > 1 {
-			args = append(args, a.Values...)
-		} else if ok && def.ValueType != "bool" || !ok && a.Value != "" {
-			args = append(args, a.Value)
+	return filepath.Join(root, s.runtimeSubdir(instanceName), "config.yaml"), nil
+}
+
+func (s *Service) LaunchPlan(c InstanceConfig, v framework.FrameworkVersion) (framework.LaunchPlan, error) {
+	if v.Framework == "" && v.InstallKind == "" {
+		v.Framework = framework.FrameworkLlamaCpp
+	}
+	in := c.launchInput()
+	if v.Framework != framework.FrameworkLlamaCpp && c.APIKeyFile != "" {
+		path, err := s.runtimeConfigPath(c.Name)
+		if err != nil {
+			return framework.LaunchPlan{}, err
 		}
+		in.RuntimeConfigPath = path
 	}
-	return args
+	return framework.BuildLaunchPlan(v, s.catalogFor(v.Framework), in)
 }
 
-func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []string) unitgen.UnitSpec {
-	c := i.Config
-	p := c.RestartPolicy.defaults()
-	args := s.commandArgs(c, v)
-	env := c.Env
-	if len(v.LibPaths) > 0 {
-		env = append([]unitgen.EnvPair{{Key: "LD_LIBRARY_PATH", Value: strings.Join(v.LibPaths, ":")}}, env...)
+func (s *Service) CommandArgs(c InstanceConfig, v framework.FrameworkVersion) ([]string, error) {
+	plan, err := s.LaunchPlan(c, v)
+	return plan.Args, err
+}
+
+func (s *Service) PreviewCommand(ctx context.Context, cfg InstanceConfig) (string, bool, error) {
+	return s.previewCommand(ctx, cfg, false)
+}
+
+func (s *Service) PreviewCreateCommand(ctx context.Context, cfg InstanceConfig) (string, bool, error) {
+	return s.previewCommand(ctx, cfg, true)
+}
+
+func (s *Service) previewCommand(ctx context.Context, cfg InstanceConfig, create bool) (string, bool, error) {
+	v, err := s.readyVersion(ctx, cfg.FrameworkVersionID)
+	if err != nil {
+		return "", false, err
 	}
-	return unitgen.UnitSpec{
+	if create {
+		cfg.addInitialMetrics(v)
+	}
+	if s.d.RuntimeRootDir == "" && os.Getenv("XDG_RUNTIME_DIR") == "" && cfg.APIKeyFile != "" && v.Framework != framework.FrameworkLlamaCpp {
+		// 占位路径只用于预览，不允许落入单元文件。
+		s = &Service{d: s.d}
+		s.d.RuntimeRootDir = "/run/user/runtime"
+	}
+	plan, err := s.LaunchPlan(cfg, v)
+	if err != nil {
+		return "", false, err
+	}
+	cmd, err := unitgen.FormatExecStart(plan.BinaryPath, plan.Args)
+	return cmd, plan.LogLevelWarning, err
+}
+
+func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []string) (unitgen.UnitSpec, error) {
+	c := i.Config
+	plan, err := s.LaunchPlan(c, v)
+	if err != nil {
+		return unitgen.UnitSpec{}, err
+	}
+	p := c.RestartPolicy.defaultsFor(v.Framework)
+	spec := unitgen.UnitSpec{
 		InstanceID: i.ID, InstanceName: c.Name, Description: managedDescription(c), Documentation: c.Documentation, Revision: i.LastUnitRev + 1,
-		BinaryPath: v.BinaryPath, Args: args, Env: env, WorkingDir: c.WorkingDir,
+		BinaryPath: plan.BinaryPath, Args: plan.Args, WorkingDir: c.WorkingDir,
 		AfterUnits: after, ToolBinaryPath: s.d.ToolBinaryPath, ProbeHost: ProbeHost(c.ListenHost), ListenPort: c.ListenPort,
 		RestartSec: p.RestartSec, StartLimitBurst: p.StartLimitBurst, StartLimitIntervalSec: p.StartLimitIntervalSec,
 		TimeoutStopSec: p.TimeoutStopSec, HealthTimeoutSec: p.HealthTimeoutSec, UMask: p.UMask,
 	}
+	for _, pair := range plan.Env {
+		spec.Env = append(spec.Env, unitgen.EnvPair(pair))
+	}
+	if plan.UsesRuntimeConfigKey {
+		spec.RuntimeDirectory = s.runtimeSubdir(c.Name)
+		spec.RuntimeConfigAPIKeyFile = c.APIKeyFile
+		spec.RuntimeConfigPython = plan.BinaryPath
+		spec.RuntimeConfigPath, err = s.runtimeConfigPath(c.Name)
+	}
+	return spec, err
 }
 
 const managedDescriptionTag = " (managed by local-llm-monitor)"
@@ -118,7 +179,11 @@ func compare(spec unitgen.UnitSpec, p systemd.UnitProperties) error {
 	if err != nil {
 		return err
 	}
-	return unitgen.ComparePreStart(expected, p.ExecStart[0])
+	// 比对错误含有两边的原始参数值，不能把它们写进失败原因。
+	if err := unitgen.ComparePreStart(expected, p.ExecStart[0]); err != nil {
+		return errors.New("D-Bus ExecStart 与生产实例的启动命令不符")
+	}
+	return nil
 }
 
 type ManualEditError struct {
@@ -133,7 +198,7 @@ func (e *ManualEditError) Error() string {
 type unitChange struct {
 	previousState                        string
 	validatedAt                          *int64
-	wasRunning                           bool
+	beforeDelete                         *systemd.UnitProperties
 	wasEnabled, toggle, toggled, removed bool
 	next                                 Instance
 	spec                                 *unitgen.UnitSpec
@@ -159,9 +224,11 @@ func inspect(path string, i Instance, p systemd.UnitProperties, content string) 
 }
 
 func (s *Service) prepare(ctx context.Context, i Instance, v framework.FrameworkVersion, after []string, force bool) (*unitChange, error) {
-	spec := s.unitSpec(i, v, after)
+	spec, err := s.unitSpec(i, v, after)
+	if err != nil {
+		return nil, err
+	}
 	ch := &unitChange{next: i, path: filepath.Join(s.d.UnitDir, i.UnitName), spec: &spec}
-	var err error
 	ch.content, ch.next.LastUnitSHA256, _, err = unitgen.RenderInstanceUnit(spec)
 	if err != nil {
 		return nil, err
@@ -219,7 +286,7 @@ func (s *Service) RenderAndVerifyUnit(ctx context.Context, i Instance, after []s
 	if err != nil {
 		return err
 	}
-	if err := ValidateConfig(i.Config, v, s.d.Catalog); err != nil {
+	if err := ValidateConfig(i.Config, v, s.catalogFor(v.Framework)); err != nil {
 		return err
 	}
 	ch, err := s.prepare(ctx, i, v, after, false)
@@ -250,8 +317,11 @@ func (s *Service) CleanupUnrecordedUnit(ctx context.Context, unit string, cfg In
 		return err
 	}
 	id := unitgen.InitialUnitID(data)
-	spec := s.unitSpec(Instance{Config: cfg}, framework.FrameworkVersion{BinaryPath: binary}, nil)
-	command, err := unitgen.FormatExecStart(binary, spec.Args)
+	spec, err := s.unitSpec(Instance{Config: cfg}, framework.FrameworkVersion{Framework: framework.FrameworkLlamaCpp, BinaryPath: binary}, nil)
+	if err != nil {
+		return err
+	}
+	command, err := unitgen.FormatExecStart(spec.BinaryPath, spec.Args)
 	if id == "" || err != nil || !bytes.Contains(data, []byte("\nExecStart="+command+"\n")) {
 		return errors.New("目标服务文件与接管快照不符")
 	}
@@ -284,22 +354,6 @@ func (ch *unitChange) unchanged(want []byte) error {
 	return nil
 }
 
-func writeUnit(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".llm-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
-}
-
 func sameBody(ch *unitChange) bool {
 	_, a, _ := strings.Cut(string(ch.before), "\n")
 	_, b, _ := strings.Cut(ch.content, "\n")
@@ -330,7 +384,7 @@ func (s *Service) planDelete(ctx context.Context, i Instance) (*unitChange, erro
 	if err != nil {
 		return nil, err
 	}
-	return &unitChange{path: path, next: i, before: before}, nil
+	return &unitChange{path: path, next: i, before: before, wasEnabled: strings.HasPrefix(p.UnitFileState, "enabled")}, nil
 }
 
 func (s *Service) setEnabled(ctx context.Context, name string, enable bool) error {
@@ -340,7 +394,19 @@ func (s *Service) setEnabled(ctx context.Context, name string, enable bool) erro
 	return s.d.Manager.DisableUnit(ctx, name)
 }
 
+func (s *Service) restoreEnabled(ctx context.Context, name string, wasEnabled bool) error {
+	p, err := s.d.Manager.GetUnitProperties(ctx, name)
+	if err == nil && p.UnitFileState != "" && strings.HasPrefix(p.UnitFileState, "enabled") == wasEnabled {
+		return nil
+	}
+	return s.setEnabled(ctx, name, wasEnabled)
+}
+
+var writeUnit = unitgen.WriteUnit
+
 func (s *Service) undo(ctx context.Context, touched []*unitChange) (err error) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	for _, ch := range touched {
 		if ch.next.DeletedAt != nil && !ch.removed {
 			continue
@@ -352,31 +418,28 @@ func (s *Service) undo(ctx context.Context, touched []*unitChange) (err error) {
 		if changed := ch.unchanged(expected); changed != nil {
 			err = errors.Join(err, changed)
 		} else if ch.before == nil {
-			if e := os.Remove(ch.path); !os.IsNotExist(e) {
-				err = errors.Join(err, e)
-			}
+			err = errors.Join(err, s.removeNewUnit(cleanup, ch.path, ch.next.LastUnitSHA256, ch.toggled, ch.wasEnabled))
 		} else {
 			err = errors.Join(err, writeUnit(ch.path, ch.before))
 		}
 		for path, bak := range ch.backups {
 			if _, e := os.Lstat(path); os.IsNotExist(e) {
-				err = errors.Join(err, os.Rename(bak, path))
+				err = errors.Join(err, unitgen.Rename(bak, path))
 			} else {
 				err = errors.Join(err, fmt.Errorf("覆盖文件已变动，原内容保留在 %s", bak))
 			}
 		}
 	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	err = errors.Join(err, s.d.Manager.DaemonReload(cleanup))
 	for _, ch := range touched {
-		if ch.toggled {
-			err = errors.Join(err, s.setEnabled(cleanup, ch.next.UnitName, ch.wasEnabled))
+		if ch.toggled && ch.before != nil {
+			err = errors.Join(err, s.restoreEnabled(cleanup, ch.next.UnitName, ch.wasEnabled))
 		}
 	}
 	err = errors.Join(err, s.d.Manager.DaemonReload(cleanup))
 	for _, ch := range touched {
-		if !ch.wasRunning || ch.next.DeletedAt == nil {
+		p := ch.beforeDelete
+		if p == nil || p.MainPID == 0 || (p.ActiveState != "active" && p.ActiveState != "reloading") {
 			continue
 		}
 		if e := s.restoreDeleted(context.WithoutCancel(ctx), ch); e != nil {
@@ -410,7 +473,7 @@ func (s *Service) restoreDeleted(ctx context.Context, ch *unitChange) error {
 	if err := ch.unchanged(ch.before); err != nil {
 		return err
 	}
-	policy := ch.next.Config.RestartPolicy.defaults()
+	policy := s.policyFor(ctx, ch.next.Config)
 	timeout := time.Duration(policy.HealthTimeoutSec) * time.Second
 	restore, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
@@ -422,15 +485,6 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 		return err
 	}
 	m := s.d.Manager
-	var touched []*unitChange
-	defer func() {
-		if err == nil {
-			return
-		}
-		if len(touched) > 0 {
-			err = errors.Join(err, s.undo(ctx, touched))
-		}
-	}()
 	for _, ch := range changes {
 		if ch.next.DeletedAt != nil {
 			p, err := s.checkDelete(ctx, ch.next.UnitName)
@@ -438,7 +492,41 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 				return err
 			}
 			ch.wasEnabled = strings.HasPrefix(p.UnitFileState, "enabled")
-			ch.wasRunning = p.MainPID != 0 && (p.ActiveState == "active" || p.ActiveState == "reloading")
+			ch.beforeDelete = &p
+		}
+	}
+	id, plan, err := s.saveIntent(ctx, changes)
+	if err != nil {
+		return err
+	}
+	var touched []*unitChange
+	clear := func() {
+		if e := s.clearIntent(context.WithoutCancel(ctx), id); e != nil {
+			slog.Warn("单元文件对账记录留待启动时清理", "批次", id, "错误", e)
+		}
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if len(touched) > 0 {
+			if e := s.undo(ctx, touched); e != nil {
+				err = errors.Join(err, e)
+				return
+			}
+		}
+		clear()
+	}()
+	for n, ch := range changes {
+		if ch.next.DeletedAt != nil {
+			p, err := s.checkDelete(ctx, ch.next.UnitName)
+			if err != nil {
+				return err
+			}
+			before := ch.beforeDelete
+			if p.ActiveState != before.ActiveState || p.MainPID != before.MainPID || p.InvocationID != before.InvocationID {
+				return &ConflictError{Owner: "实例运行状态或主进程已变化，请核对后再删除"}
+			}
 			// 停止作业可能已被 systemd 接受，即使请求随后被取消。
 			touched = append(touched, ch)
 			if err := s.stopLocked(ctx, ch.next); err != nil {
@@ -455,22 +543,31 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 				return err
 			}
 			ch.removed = true
+			if err := unitgen.SyncDir(s.d.UnitDir); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := ch.unchanged(ch.before); err != nil {
 			return err
 		}
-		if err := writeUnit(ch.path, []byte(ch.content)); err != nil {
+		err = writeUnit(ch.path, []byte(ch.content))
+		if err == nil || errors.Is(err, unitgen.ErrRenameSync) {
+			touched = append(touched, ch)
+		}
+		if err != nil {
 			return err
 		}
-		touched = append(touched, ch)
 		ch.backups = map[string]string{}
 		for _, path := range ch.overrides {
-			bak := path + ".disabled-" + rand.Text()
+			bak := plan[n].Overrides[path].Backup
 			if err := os.Rename(path, bak); err != nil {
 				return err
 			}
 			ch.backups[path] = bak
+			if err := unitgen.SyncDir(filepath.Dir(path)); err != nil {
+				return err
+			}
 		}
 		if err := m.VerifyUnit(ctx, ch.path); err != nil {
 			return err
@@ -499,10 +596,10 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 	reload := false
 	for _, ch := range changes {
 		if ch.toggle {
+			ch.toggled = true
 			if err := s.setEnabled(ctx, ch.next.UnitName, ch.next.Config.Autostart); err != nil {
 				return err
 			}
-			ch.toggled = true
 			reload = true
 		}
 	}
@@ -512,7 +609,10 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 		}
 	}
 	if commit != nil {
-		return commit()
+		if err = commit(); err != nil {
+			return err
+		}
 	}
+	clear()
 	return nil
 }

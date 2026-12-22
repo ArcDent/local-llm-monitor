@@ -205,3 +205,35 @@ func TestProposalUpgradesLegacyOriginVersion(t *testing.T) {
 		t.Fatal(updated)
 	}
 }
+
+func TestTakeoverRejectsNonLlamaBeforeInsert(t *testing.T) {
+	ctx := t.Context()
+	d := direct(t)
+	s := NewSwitcher(d)
+	before, err := s.CreateProposal(ctx, oldUnit)
+	check(t, err)
+	v, err := d.Registry.Register(ctx, d.ProcRoot+"/llama-server", []string{d.ProcRoot})
+	check(t, err)
+	registered, err := s.CreateProposal(ctx, oldUnit)
+	check(t, err)
+	if before.Preview.Config.FrameworkVersionID != "" || registered.Preview.Config.FrameworkVersionID != v.ID {
+		t.Fatal("未覆盖登记前后的提案")
+	}
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE framework_versions SET framework=? WHERE id=?", framework.FrameworkSGLang, v.ID)
+		return err
+	}))
+	if _, err := s.CreateProposal(ctx, oldUnit); err == nil || !strings.Contains(err.Error(), "llama.cpp") {
+		t.Fatal("不应创建非 llama.cpp 提案", err)
+	}
+	for _, p := range []Proposal{before, registered} {
+		if _, err := s.StartSwitch(ctx, ConfirmRequest{ProposalID: p.ID}); err == nil || !strings.Contains(err.Error(), "llama.cpp") {
+			t.Fatal("不应开始切换", err)
+		}
+	}
+	var proposals, jobs int
+	check(t, d.Store.DB().QueryRow("SELECT (SELECT count(*) FROM takeover_proposals), (SELECT count(*) FROM switch_jobs)").Scan(&proposals, &jobs))
+	if proposals != 2 || jobs != 0 {
+		t.Fatal(proposals, jobs)
+	}
+}

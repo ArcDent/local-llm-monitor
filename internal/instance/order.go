@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"fmt"
 	"slices"
 	"time"
 )
@@ -30,6 +31,9 @@ func (s *Service) RefreshAutostartChainLocked(ctx context.Context, restored stri
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
+	if s.hasActiveLaunch(id) {
+		return launchConflict()
+	}
 	if err := checkPendingSwitch(ctx, s.d.Store.DB(), id); err != nil {
 		return err
 	}
@@ -85,6 +89,9 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 		return sql.ErrNoRows
 	}
 	if target != nil {
+		if err := checkConflicts(*target, list); err != nil {
+			return err
+		}
 		if target.LastUnitRev == 0 {
 			list = append(list, *target)
 		} else if old[target.ID].CurrentRevisionID != target.CurrentRevisionID || opts.BaseRevisionID != "" && old[target.ID].CurrentRevisionID != opts.BaseRevisionID {
@@ -142,6 +149,9 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	var changes []*unitChange
 	var deletion *unitChange
 	for _, i := range affected {
+		if s.hasActiveLaunch(i.ID) {
+			return launchConflict()
+		}
 		direct := target != nil && i.ID == target.ID
 		if !direct {
 			current, err := s.Get(ctx, i.ID)
@@ -182,6 +192,35 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	return s.publish(ctx, changes, func() error { return s.recordChanges(ctx, changes) })
 }
 
+func (s *Service) checkListenPort(ctx context.Context, old Instance, cfg InstanceConfig) error {
+	if cfg.ListenPort == old.Config.ListenPort && listenHostKey(cfg.ListenHost) == listenHostKey(old.Config.ListenHost) {
+		return nil
+	}
+	var free bool
+	var err error
+	switch {
+	case old.ID != "" && s.d.CheckPortFreeForCgroup != nil:
+		p, e := s.d.Manager.GetUnitProperties(ctx, old.UnitName)
+		if e != nil {
+			return fmt.Errorf("无法确认生产实例的控制组：%w", e)
+		}
+		free, err = s.d.CheckPortFreeForCgroup(cfg.ListenHost, cfg.ListenPort, p.ControlGroup)
+	case s.d.CheckPortFree != nil:
+		free, err = s.d.CheckPortFree(cfg.ListenHost, cfg.ListenPort)
+	case s.d.CheckPortFreeForCgroup != nil:
+		free, err = s.d.CheckPortFreeForCgroup(cfg.ListenHost, cfg.ListenPort, "")
+	default:
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("无法确认目标端口 %d 是否已被其他进程占用：%w", cfg.ListenPort, err)
+	}
+	if !free {
+		return &ConflictError{Owner: fmt.Sprintf("目标端口 %d 已被其他进程占用", cfg.ListenPort)}
+	}
+	return nil
+}
+
 func (s *Service) planUnit(ctx context.Context, i, old Instance, after []string, direct, requested bool, opts SaveOptions) (*unitChange, error) {
 	if i.DeletedAt != nil {
 		return s.planDelete(ctx, i)
@@ -192,7 +231,13 @@ func (s *Service) planUnit(ctx context.Context, i, old Instance, after []string,
 		if err != nil {
 			return nil, err
 		}
-		if err := ValidateConfig(i.Config, v, s.d.Catalog); err != nil {
+		if old.ID == "" {
+			i.Config.addInitialMetrics(v)
+		}
+		if err := ValidateConfig(i.Config, v, s.catalogFor(v.Framework)); err != nil {
+			return nil, err
+		}
+		if err := s.checkListenPort(ctx, old, i.Config); err != nil {
 			return nil, err
 		}
 		i.NextStartBlockedReason = ""

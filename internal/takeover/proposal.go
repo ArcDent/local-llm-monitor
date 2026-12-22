@@ -173,7 +173,7 @@ func (s *Switcher) VerifyAndCommitProposal(ctx context.Context, req ConfirmReque
 		}
 		version, err = s.Registry.Get(ctx, version.ID)
 	}
-	if err != nil || version.ProbeStatus != "ready" || !equalLibPaths(version.LibPaths, v.LibPaths, version.RealPath) {
+	if err != nil || version.ProbeStatus != "ready" || !equalLibPaths(version.LibPaths, v.LibPaths, version.RealPath, v.Config.WorkingDir) {
 		return VerifiedProposal{}, errors.New("无法按快照登记框架版本")
 	}
 	current, err := s.versionDigest(ctx, version, true)

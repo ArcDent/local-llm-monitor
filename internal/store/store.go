@@ -51,7 +51,7 @@ func Open(dbPath string) (*Store, error) {
 	}
 	uri := url.URL{Scheme: "file", Path: absolute}
 	// These pragmas must apply to every connection, not only the first pooled connection.
-	uri.RawQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	uri.RawQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err

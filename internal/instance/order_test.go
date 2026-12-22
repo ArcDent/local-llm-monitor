@@ -106,6 +106,46 @@ func TestDeleteRefusesTransitionOrJobBeforeAnyWrite(t *testing.T) {
 	}
 }
 
+func TestDeleteRechecksAfterSavingIntent(t *testing.T) {
+	for _, change := range []string{"pending-start", "activating", "replacement"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			d, m, cfg := setup(t)
+			s := NewService(d)
+			i, err := s.Create(ctx, cfg, "initial")
+			check(t, err)
+			m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "original"}
+			m.calls = nil
+			m.listJobs = func(_ context.Context, name string) ([]systemd.ActiveJob, error) {
+				if intentCount(t, s) == 0 {
+					return nil, nil
+				}
+				p := m.props[name]
+				switch change {
+				case "pending-start":
+					return []systemd.ActiveJob{{Unit: name, Type: "start", State: "waiting"}}, nil
+				case "activating":
+					p.ActiveState = "activating"
+				case "replacement":
+					p.InvocationID = "external"
+				}
+				m.props[name] = p
+				return nil, nil
+			}
+			var conflict *ConflictError
+			err = s.Delete(ctx, i.ID)
+			if !errors.As(err, &conflict) || intentCount(t, s) != 0 || slices.Contains(m.calls, "stop") || slices.Contains(m.calls, "start") || slices.Contains(m.calls, "reload") {
+				t.Fatal(err, m.calls)
+			}
+			got, err := s.Get(ctx, i.ID)
+			check(t, err)
+			if got.DeletedAt != nil || read(t, filepath.Join(m.dir, i.UnitName)) == "" {
+				t.Fatal("冲突后仍删除了实例或单元文件")
+			}
+		})
+	}
+}
+
 type restoreManager struct {
 	*manager
 	fail bool
@@ -154,7 +194,7 @@ func TestDeleteRollbackRestartsOriginal(t *testing.T) {
 		got, err := s.Get(ctx, i.ID)
 		check(t, err)
 		p := m.props[i.UnitName]
-		if got.DeletedAt != nil || read(t, ch.path) != string(ch.before) || p.UnitFileState != "enabled" || (p.ActiveState == "active") == fail || !slices.Equal(m.calls[len(m.calls)-5:], []string{"reload", "enable " + i.UnitName, "reload", "read", "start"}) {
+		if got.DeletedAt != nil || read(t, ch.path) != string(ch.before) || p.UnitFileState != "enabled" || (p.ActiveState == "active") == fail || !slices.Equal(m.calls[len(m.calls)-6:], []string{"reload", "read", "enable " + i.UnitName, "reload", "read", "start"}) {
 			t.Fatal("未按顺序恢复定义、自启与运行状态", m.calls, p)
 		}
 	}
@@ -431,6 +471,7 @@ func TestSaveSharedPortOrder(t *testing.T) {
 	a, e := s.Create(ctx, cfg, "first")
 	check(t, e)
 	cfg.Name = "later"
+	cfg.ListenHost = "127.0.0.2" // 同一端口只能在不重叠的地址上创建。
 	cfg.Autostart = true
 	cfg.StartOrder = 2
 	b, e := s.Create(ctx, cfg, "second")
@@ -463,7 +504,7 @@ func TestDeleteUndoReloadOrder(t *testing.T) {
 		}
 		m.calls = nil
 		err = s.publish(ctx, []*unitChange{ch}, func() error { return errors.New("commit failed") })
-		if err == nil || read(t, path) != want || !slices.Equal(m.calls[len(m.calls)-3:], []string{"reload", "enable " + a.UnitName, "reload"}) || edited && strings.Count(err.Error(), "已被手工修改") != 1 {
+		if err == nil || read(t, path) != want || !slices.Equal(m.calls[len(m.calls)-4:], []string{"reload", "read", "enable " + a.UnitName, "reload"}) || edited && strings.Count(err.Error(), "已被手工修改") != 1 {
 			t.Fatal(m.calls, err)
 		}
 	}

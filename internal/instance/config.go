@@ -3,6 +3,7 @@ package instance
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -40,17 +41,75 @@ type InstanceConfig struct {
 	Documentation                       []string
 }
 
+// ModelPaths 按生产实例的工作目录解析主权重和配套权重，不修改启动参数。
+func (cfg InstanceConfig) ModelPaths() (string, []string) {
+	paths := append([]string{cfg.ModelPath}, cfg.CompanionPaths...)
+	for i, path := range paths {
+		if !filepath.IsAbs(path) {
+			paths[i] = filepath.Join(cfg.WorkingDir, path)
+		}
+	}
+	return paths[0], paths[1:]
+}
+
 var instanceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 const maxPolicySeconds = 86400
+
+func (s *Service) catalogFor(fw string) *framework.ParamCatalog {
+	if s.d.Registry != nil {
+		catalog, _ := s.d.Registry.CatalogFor(fw)
+		return catalog
+	}
+	if s.d.Catalog != nil && (fw == "" || fw == framework.FrameworkLlamaCpp) {
+		return s.d.Catalog
+	}
+	catalog, _ := framework.LoadParamCatalog(fw)
+	return catalog
+}
+
+func (cfg *InstanceConfig) addInitialMetrics(v framework.FrameworkVersion) {
+	if _, supported := v.Capabilities["--metrics"]; !supported || v.Framework != framework.FrameworkLlamaCpp || cfg.Source == "takeover" {
+		return
+	}
+	for _, arg := range cfg.Args {
+		switch arg.Flag {
+		case "--metrics", "--no-metrics", "--no-slots":
+			return
+		}
+	}
+	cfg.Args = append(slices.Clip(cfg.Args), ArgEntry{Flag: "--metrics"})
+}
+
+func (cfg InstanceConfig) launchInput() framework.LaunchInput {
+	in := framework.LaunchInput{
+		ModelPath: cfg.ModelPath, CompanionPaths: cfg.CompanionPaths, APIKeyFile: cfg.APIKeyFile,
+		ListenHost: cfg.ListenHost, ListenPort: cfg.ListenPort,
+		WorkingDir: cfg.WorkingDir,
+	}
+	for _, arg := range cfg.Args {
+		in.Args = append(in.Args, framework.LaunchArg(arg))
+	}
+	for _, pair := range cfg.Env {
+		in.Env = append(in.Env, framework.LaunchEnv(pair))
+	}
+	return in
+}
+
+func (p RestartPolicy) validate() error {
+	if p.RestartSec < 0 || p.StartLimitBurst < 0 || p.StartLimitIntervalSec < 0 || p.TimeoutStopSec < 0 || p.HealthTimeoutSec < 0 {
+		return fmt.Errorf("重启和超时设置不能为负数")
+	}
+	if max(p.RestartSec, p.StartLimitIntervalSec, p.TimeoutStopSec, p.HealthTimeoutSec) > maxPolicySeconds {
+		return fmt.Errorf("重启间隔、启动限制周期、停止和健康检查超时不能超过 %d 秒", maxPolicySeconds)
+	}
+	return nil
+}
 
 func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *framework.ParamCatalog) error {
 	// 旧调用方只传参数能力，不含框架标识和安装形态。登记记录始终带安装形态。
 	if v.Framework == "" && v.InstallKind == "" {
 		v.Framework = framework.FrameworkLlamaCpp
-	}
-	if err := v.CheckInstanceSupport(); err != nil {
-		return err
 	}
 	if !instanceName.MatchString(cfg.Name) {
 		return fmt.Errorf("实例名只能用小写字母、数字和连字符，不能以连字符开头")
@@ -61,14 +120,17 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 	if cfg.ModelPath == "" || cfg.ListenHost == "" || cfg.ListenPort < 1 || cfg.ListenPort > 65535 {
 		return fmt.Errorf("请填写模型路径、监听地址和 1 到 65535 的端口")
 	}
-	p := cfg.RestartPolicy
-	if p.RestartSec < 0 || p.StartLimitBurst < 0 || p.StartLimitIntervalSec < 0 || p.TimeoutStopSec < 0 || p.HealthTimeoutSec < 0 {
-		return fmt.Errorf("重启和超时设置不能为负数")
+	if err := cfg.RestartPolicy.validate(); err != nil {
+		return err
 	}
-	if max(p.RestartSec, p.StartLimitIntervalSec, p.TimeoutStopSec, p.HealthTimeoutSec) > maxPolicySeconds {
-		return fmt.Errorf("重启间隔、启动限制周期、停止和健康检查超时不能超过 %d 秒", maxPolicySeconds)
+	if catalog == nil {
+		var err error
+		catalog, err = framework.LoadParamCatalog(v.Framework)
+		if err != nil {
+			return err
+		}
 	}
-	paths := []string{cfg.ModelPath, cfg.WorkingDir, cfg.APIKeyFile, cfg.ListenHost, cfg.OriginalUnitName, p.UMask, cfg.Description}
+	paths := []string{cfg.ModelPath, cfg.WorkingDir, cfg.APIKeyFile, cfg.ListenHost, cfg.OriginalUnitName, cfg.RestartPolicy.UMask, cfg.Description}
 	paths = append(paths, cfg.CompanionPaths...)
 	paths = append(paths, cfg.Documentation...)
 	if _, err := unitgen.ExpectedDBusArgv(v.BinaryPath, paths); err != nil {
@@ -86,38 +148,18 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		if err := v.CheckRemovedEnv(e.Key); err != nil {
 			return err
 		}
-		switch e.Key {
-		case "LLAMA_API_KEY", "LLAMA_ARG_API_KEY":
-			return fmt.Errorf("禁止通过环境变量传入 API key，请使用专用文件字段")
-		case "LLAMA_ARG_API_PREFIX":
-			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀，不能设置环境变量 %s", e.Key)
-		case "LLAMA_ARG_SSL_KEY_FILE", "LLAMA_ARG_SSL_CERT_FILE":
-			return fmt.Errorf("当前健康检查和指标采集暂不支持推理接口 HTTPS，不能设置环境变量 %s", e.Key)
-		case "LLAMA_ARG_CONTROL_VECTOR_LAYER_RANGE":
-			if e.Value != "" {
-				return fmt.Errorf("暂不支持需要两个独立参数值的环境变量 %s", e.Key)
-			}
-		}
 		if _, err := unitgen.FormatEnvironment(e.Key, e.Value); err != nil {
 			return err
 		}
 	}
-	if _, ok := v.Capabilities["--mmproj"]; len(cfg.CompanionPaths) > 0 && !ok && !unknown(v, "--mmproj") {
-		return fmt.Errorf("当前框架版本不支持参数 --mmproj")
+	// 框架规则会调用 ValidateRequiredLaunchCapabilities 校验自动附加的参数。
+	if err := framework.ValidateFrameworkLaunchRules(v, catalog, cfg.launchInput()); err != nil {
+		return err
 	}
 	seen := map[string]string{}
 	for _, a := range cfg.Args {
 		if _, err := unitgen.ExpectedDBusArgv(a.Flag, []string{a.Value}); err != nil {
 			return fmt.Errorf("%s: %w", a.Flag, err)
-		}
-		if catalog.IsProtected(a.Flag) {
-			return fmt.Errorf("%s 只能通过专用字段设置", a.Flag)
-		}
-		switch a.Flag {
-		case "--api-prefix":
-			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀 %s", a.Flag)
-		case "--ssl-key-file", "--ssl-cert-file":
-			return fmt.Errorf("当前健康检查和指标采集暂不支持推理接口 HTTPS，不能设置 %s", a.Flag)
 		}
 		if _, ok := v.Capabilities[a.Flag]; !ok && !unknown(v, a.Flag) {
 			return fmt.Errorf("当前框架版本不支持参数 %s", a.Flag)
@@ -177,9 +219,16 @@ func paramDefinition(v framework.FrameworkVersion, catalog *framework.ParamCatal
 	if known && def.Arity > 1 {
 		return def, true
 	}
-	// 同一拼写在不同版本中可能是无值开关或带值参数。类型相同时用最新目录的取值范围。
-	if probed, ok := v.Capabilities[flag]; ok && probed.ValueType != "" && (!known || def.ValueType != probed.ValueType) {
-		return &probed, true
+	// 同一拼写在不同版本中可能是无值开关或带值参数；类型相同时保留最新目录数值范围，但优先使用该版本实测枚举取值。
+	if probed, ok := v.Capabilities[flag]; ok && probed.ValueType != "" {
+		if !known || def.ValueType != probed.ValueType {
+			return &probed, true
+		}
+		if def.ValueType == "enum" && probed.EnumValues != nil {
+			merged := *def
+			merged.EnumValues = probed.EnumValues
+			return &merged, true
+		}
 	}
 	return def, known
 }

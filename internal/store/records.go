@@ -41,18 +41,22 @@ type Sample2s struct {
 
 func (s *Store) InsertSamples2s(ctx context.Context, samples []Sample2s) error {
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, "INSERT INTO samples_2s(series_id,ts,value,delta,dt_ms,missing) VALUES(?,?,?,?,?,?)")
-		if err != nil {
+		return InsertSamples2sTx(ctx, tx, samples)
+	})
+}
+
+func InsertSamples2sTx(ctx context.Context, tx *sql.Tx, samples []Sample2s) error {
+	stmt, err := tx.PrepareContext(ctx, "INSERT INTO samples_2s(series_id,ts,value,delta,dt_ms,missing) VALUES(?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, sample := range samples {
+		if _, err := stmt.ExecContext(ctx, sample.SeriesID, sample.TS, sample.Value, sample.Delta, sample.DTMs, sample.Missing); err != nil {
 			return err
 		}
-		defer stmt.Close()
-		for _, sample := range samples {
-			if _, err := stmt.ExecContext(ctx, sample.SeriesID, sample.TS, sample.Value, sample.Delta, sample.DTMs, sample.Missing); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 type Request struct {
@@ -71,4 +75,14 @@ func (s *Store) InsertRequest(ctx context.Context, request Request) error {
 			request.TTFTMs, request.TTFTNoQueue, request.ITLMs, request.PromptTokens, request.PredictedTokens, request.EvalMs)
 		return err
 	})
+}
+
+// CalibrationRecord 记录一次独立启动的空载实测值，差值为实测值减预计值。
+type CalibrationRecord struct {
+	ID                                                        int64
+	HardwareKey, Framework, FrameworkDigest, ModelFingerprint string
+	QuantKey, ParamsKey, InstanceID, InvocationID             string
+	PredictedVRAMBytes, MeasuredVRAMBytes, VRAMDeltaBytes     int64
+	PredictedRAMBytes, MeasuredRAMBytes, RAMDeltaBytes        int64
+	CreatedAt                                                 int64
 }

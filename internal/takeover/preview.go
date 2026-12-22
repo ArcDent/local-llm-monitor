@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -301,15 +300,37 @@ func (v *TakeoverPreview) checkFlags(ver framework.FrameworkVersion, flags args)
 }
 
 func (d DiscoverDeps) checkSourcePort(host string, port int, group string) error {
-	if _, err := CheckPortFree(d.proc(), host, port); err != nil {
-		return fmt.Errorf("无法核对监听地址或端口表: %w", err)
-	}
-	if group != "" {
-		if err := VerifyPortOwnedByCgroup(d.proc(), d.groups(), host, port, group); err != nil {
-			return fmt.Errorf("无法核对来源服务端口归属: %w", err)
-		}
+	if err := VerifyPortOwnedByCgroup(d.proc(), d.groups(), host, port, group); err != nil {
+		return fmt.Errorf("无法核对来源服务端口归属: %w", err)
 	}
 	return nil
+}
+
+func takeoverVersion(ctx context.Context, registry *framework.Registry, id, path string) (framework.FrameworkVersion, error) {
+	var v framework.FrameworkVersion
+	if id != "" {
+		var err error
+		v, err = registry.Get(ctx, id)
+		if err != nil {
+			return v, err
+		}
+	} else if registry != nil {
+		// 预览时未登记的程序可能在确认切换前被登记。
+		list, err := registry.List(ctx)
+		if err != nil {
+			return v, err
+		}
+		for _, x := range list {
+			if x.BinaryPath == path {
+				v = x
+				break
+			}
+		}
+	}
+	if v.ID != "" && v.Framework != framework.FrameworkLlamaCpp {
+		return v, errors.New("接管只支持 llama.cpp 框架版本")
+	}
+	return v, nil
 }
 
 func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) (TakeoverPreview, error) {
@@ -324,22 +345,9 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 	if p.duplicateLDLibraryPath {
 		v.IgnoredDirectives = append(v.IgnoredDirectives, "进程环境中有多条 LD_LIBRARY_PATH，已采用第一条，忽略其余条目")
 	}
-	var ver framework.FrameworkVersion
-	if d.Registry != nil {
-		list, err := d.Registry.List(ctx)
-		if err != nil {
-			v.Blockers = append(v.Blockers, "无法查询框架版本")
-			return v, nil
-		}
-		for _, x := range list {
-			if x.BinaryPath == v.BinaryPath {
-				if err := x.CheckInstanceSupport(); err != nil {
-					return v, err
-				}
-				ver = x
-				break
-			}
-		}
+	ver, err := takeoverVersion(ctx, d.Registry, "", v.BinaryPath)
+	if err != nil {
+		return v, err
 	}
 	c := &v.Config
 	c.Name = strings.TrimSuffix(p.UnitName, ".service")
@@ -369,7 +377,7 @@ func BuildPreview(ctx context.Context, target DiscoveredService, d PreviewDeps) 
 			v.Blockers = append(v.Blockers, "无法探测框架参数")
 			return v, nil
 		}
-	} else if ver.ProbeStatus != "ready" || !equalLibPaths(ver.LibPaths, v.LibPaths, ver.RealPath) {
+	} else if ver.ProbeStatus != "ready" || !equalLibPaths(ver.LibPaths, v.LibPaths, ver.RealPath, c.WorkingDir) {
 		v.Blockers = append(v.Blockers, "已登记框架不可用或运行库路径不同")
 	}
 	c.FrameworkVersionID = ver.ID
@@ -473,7 +481,7 @@ func absoluteIfModel(path, dir, alias string) string {
 }
 
 // 登记可能已展开软链或保留尾部斜杠。只在比对时解析，不改写快照中的路径和顺序。
-func equalLibPaths(a, b []string, exeRealPath string) bool {
+func equalLibPaths(a, b []string, exeRealPath, workingDir string) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -481,8 +489,8 @@ func equalLibPaths(a, b []string, exeRealPath string) bool {
 		if a[i] == b[i] {
 			continue
 		}
-		left, ok := framework.ResolveRuntimePath(a[i], exeRealPath, filepath.Dir(exeRealPath))
-		right, valid := framework.ResolveRuntimePath(b[i], exeRealPath, filepath.Dir(exeRealPath))
+		left, ok := framework.ResolveRuntimePath(a[i], exeRealPath, workingDir)
+		right, valid := framework.ResolveRuntimePath(b[i], exeRealPath, workingDir)
 		if !ok || !valid || left != right {
 			return false
 		}

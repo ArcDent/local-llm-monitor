@@ -84,6 +84,18 @@ func CheckPortFree(procRoot, host string, port int) (bool, error) {
 	return err == nil && len(s) == 0, err
 }
 
+// 修改监听地址时，只忽略能确认完全由当前生产实例持有的套接字。
+func CheckPortFreeExcludingCgroup(procRoot, cgroupRoot, host string, port int, excludeCgroup string) (bool, error) {
+	sockets, err := listeners(procRoot, host, port)
+	if err != nil || len(sockets) == 0 {
+		return err == nil, err
+	}
+	if excludeCgroup == "" || excludeCgroup == "/" {
+		return false, nil
+	}
+	return verifySocketOwners(procRoot, cgroupRoot, excludeCgroup, sockets) == nil, nil
+}
+
 func VerifyPortOwnedByCgroup(procRoot, cgroupRoot, host string, port int, controlGroup string) error {
 	if controlGroup == "" || controlGroup == "/" {
 		return errors.New("目标控制组为空")
@@ -98,6 +110,10 @@ func VerifyPortOwnedByCgroup(procRoot, cgroupRoot, host string, port int, contro
 	if len(sockets) > 1 {
 		return errors.New("目标端口匹配多个监听套接字，无法唯一确认归属")
 	}
+	return verifySocketOwners(procRoot, cgroupRoot, controlGroup, sockets)
+}
+
+func verifySocketOwners(procRoot, cgroupRoot, controlGroup string, sockets map[string]bool) error {
 	data, err := os.ReadFile(filepath.Join(cgroupRoot, controlGroup, "cgroup.procs"))
 	if err != nil {
 		return err

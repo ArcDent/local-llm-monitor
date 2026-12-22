@@ -1,6 +1,8 @@
 package instance
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -178,7 +180,9 @@ func TestLegacyLogColorsHasNoEmptyArgument(t *testing.T) {
 	cfg.Args = []ArgEntry{{Flag: "--log-colors", Value: ""}, {Flag: "-c", Value: "4096"}}
 	check(t, ValidateConfig(cfg, v, catalog))
 	s := NewService(Deps{Catalog: catalog})
-	args := s.unitSpec(Instance{Config: cfg}, v, nil).Args
+	spec, err := s.unitSpec(Instance{Config: cfg}, v, nil)
+	check(t, err)
+	args := spec.Args
 	if !slices.Equal(args[len(args)-3:], []string{"--log-colors", "-c", "4096"}) {
 		t.Fatal("旧版无值开关多出空参数", args)
 	}
@@ -189,7 +193,9 @@ func TestLegacyLogColorsHasNoEmptyArgument(t *testing.T) {
 	def, _ := catalog.Lookup("--log-colors")
 	v.Capabilities["--log-colors"] = *def
 	check(t, ValidateConfig(cfg, v, catalog))
-	args = s.unitSpec(Instance{Config: cfg}, v, nil).Args
+	spec, err = s.unitSpec(Instance{Config: cfg}, v, nil)
+	check(t, err)
+	args = spec.Args
 	if !slices.Equal(args[len(args)-4:], []string{"--log-colors", "on", "-c", "4096"}) {
 		t.Fatal("新版枚举参数没有正确传值", args)
 	}
@@ -228,5 +234,92 @@ func TestValidateRemovedEnvironment(t *testing.T) {
 	cfg.Env = []unitgen.EnvPair{{Key: "LLAMA_ARG_DRAFT_MIN", Value: "not-for-display"}}
 	if err := ValidateConfig(cfg, v, c); err == nil || err.Error() != "实例环境变量 LLAMA_ARG_DRAFT_MIN 对应新版本已移除的参数 --draft-min，请删除该环境变量后重试" {
 		t.Fatal(err)
+	}
+}
+
+func TestPythonLaunchRules(t *testing.T) {
+	for _, fw := range []string{"sglang", "ktransformers", "vllm"} {
+		v := framework.FrameworkVersion{Framework: fw, ID: "fw", ProbeStatus: "ready"}
+		v.Capabilities = map[string]framework.ParamDef{"--kt-weight-path": {}, "--kt-method": {}, "--enable-metrics": {}}
+		reject := func(cfg InstanceConfig, want string) {
+			t.Helper()
+			if err := ValidateConfig(cfg, v, nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s 应拒绝 %s，实际为 %v", fw, want, err)
+			}
+		}
+		cfg := config()
+		key := "SGLANG_API_KEY"
+		if fw == "vllm" {
+			key = "VLLM_API_KEY"
+		}
+		cfg.Env = []unitgen.EnvPair{{Key: key, Value: "synthetic"}}
+		reject(cfg, "专用文件")
+		cfg.Env = nil
+		cfg.Args = []ArgEntry{{Flag: "--config", Value: "/tmp/config"}}
+		reject(cfg, "专用字段")
+		cfg.Args = nil
+		cfg.CompanionPaths = []string{t.TempDir()}
+		if fw != "ktransformers" {
+			reject(cfg, "配套权重")
+			continue
+		}
+		cfg.Args = []ArgEntry{{Flag: "--kt-method", Value: "GGUF"}}
+		reject(cfg, "LLAMAFILE")
+		cfg.Args[0].Value = "LLAMAFILE"
+		reject(cfg, ".gguf")
+		cfg.Args[0].Value = "BF16"
+		check(t, os.WriteFile(filepath.Join(cfg.CompanionPaths[0], "config.json"), nil, 0600))
+		check(t, ValidateConfig(cfg, v, nil))
+		cfg.Args[0].Flag = "--kt-weight-path"
+		reject(cfg, "专用字段")
+	}
+}
+
+func TestLaunchInputMetricsAndCapabilities(t *testing.T) {
+	v, catalog := capabilities(t)
+	v.Framework = framework.FrameworkLlamaCpp
+	cfg := config()
+	s := NewService(Deps{Catalog: catalog, RuntimeRootDir: "/run/user/1000"})
+	for _, source := range []string{"", "managed", "takeover"} {
+		cfg.Source = source
+		args, err := s.CommandArgs(cfg, v)
+		check(t, err)
+		if slices.Contains(args, "--metrics") {
+			t.Fatal(source, args)
+		}
+		initial := cfg
+		initial.addInitialMetrics(v)
+		if (len(initial.Args) == 1) != (source != "takeover") {
+			t.Fatal(source, initial.Args)
+		}
+	}
+	cfg.Source = "managed"
+	for _, flag := range []string{"--metrics", "--no-metrics", "--no-slots"} {
+		cfg.Args = []ArgEntry{{Flag: flag}}
+		cfg.addInitialMetrics(v)
+		if len(cfg.Args) != 1 || cfg.Args[0].Flag != flag {
+			t.Fatal(flag, cfg.Args)
+		}
+	}
+	v.Capabilities["--no-slots"] = framework.ParamDef{Canonical: "--no-slots", ValueType: "bool"}
+	check(t, ValidateConfig(cfg, v, catalog))
+	delete(v.Capabilities, "--metrics")
+	cfg.Args = nil
+	cfg.addInitialMetrics(v)
+	if len(cfg.Args) != 0 {
+		t.Fatal("不支持指标参数的框架版本仍追加了参数", cfg.Args)
+	}
+	cfg = config()
+	cfg.APIKeyFile = "/keys/inference"
+	cfg.Args = []ArgEntry{{Flag: "--kt-method", Value: "BF16"}}
+	v.Framework = framework.FrameworkKTransformers
+	v.Capabilities = map[string]framework.ParamDef{"--kt-method": {}}
+	_, planErr := s.LaunchPlan(cfg, v)
+	for _, err := range []error{ValidateConfig(cfg, v, nil), planErr} {
+		for _, flag := range []string{"--config", "--log-level", "--enable-metrics", "--kt-weight-path"} {
+			if err == nil || !strings.Contains(err.Error(), flag) {
+				t.Errorf("缺少 %s 未拦截: %v", flag, err)
+			}
+		}
 	}
 }
