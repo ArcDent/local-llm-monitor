@@ -161,26 +161,30 @@ afterEach(() => {
   localStorage.clear();
 });
 
+const serviceRow = (name: string) => screen.findByRole('group', { name });
+/** 点开某个服务的方案。 */
+async function openPlan(name = 'llama-chatbot.service') {
+  fireEvent.click(within(await serviceRow(name)).getByRole('button', { name: '查看方案' }));
+  return screen.findByRole('region', { name: '接管方案' });
+}
+
 it('renders eligible, multi-model router, and non-independent unmanaged services with correct disabled reasons', async () => {
   render(<TakeoverPage />);
-  const servicesSection = await screen.findByRole('region', { name: '运行中未托管服务' });
-  await within(servicesSection).findByText('llama-chatbot.service');
+  const eligible = await screen.findByRole('region', { name: '可以接管' });
+  expect(within(eligible).getAllByRole('group')).toHaveLength(1);
+  expect(eligible.textContent).toContain('PID 4201');
+  expect(eligible.textContent).toContain('100.64.0.10:8200');
+  expect(eligible.textContent).toContain('demo_chatbot-9b-v3.2-cot-rl2');
+  expect(within(eligible).getByRole('button', { name: '查看方案' }).hasAttribute('disabled')).toBe(false);
 
-  const rows = within(servicesSection).getAllByRole('row').slice(1);
-  expect(rows).toHaveLength(3);
-
-  expect(rows[0].textContent).toContain('4201');
-  expect(rows[0].textContent).toContain('路由模式');
-  expect(rows[0].textContent).toContain('100.64.0.10:8200');
-  expect(rows[0].textContent).toContain('demo_chatbot-9b-v3.2-cot-rl2');
-  expect(within(rows[0]).getByRole('button', { name: '预览接管' }).hasAttribute('disabled')).toBe(false);
-
-  expect(rows[1].textContent).toContain('多模型路由需要转发入口，后续版本支持');
-  expect(within(rows[1]).getByRole('button', { name: '预览接管' }).hasAttribute('disabled')).toBe(true);
-
-  expect(rows[2].textContent).toContain('无独立用户服务');
-  expect(rows[2].textContent).toContain('非独立用户服务，无法保证安全回退');
-  expect(within(rows[2]).getByRole('button', { name: '预览接管' }).hasAttribute('disabled')).toBe(true);
+  // 不能接管的单独一组，写明原因，不给按钮。
+  const blocked = screen.getByRole('region', { name: '暂时不能接管' });
+  const rows = within(blocked).getAllByRole('group');
+  expect(rows).toHaveLength(2);
+  expect(rows[0].textContent).toContain('多模型路由需要转发入口，后续版本支持');
+  expect(rows[1].textContent).toContain('没有独立的用户服务');
+  expect(rows[1].textContent).toContain('非独立用户服务，无法保证安全回退');
+  expect(within(blocked).queryByRole('button')).toBeNull();
 });
 
 it('blocks switch when blockers exist, requires diff checkbox when diffs exist, and sends only proposal_id without paths', async () => {
@@ -227,32 +231,32 @@ it('blocks switch when blockers exist, requires diff checkbox when diffs exist, 
   } satisfies SwitchJob);
 
   render(<TakeoverPage />);
-  const servicesSection = await screen.findByRole('region', { name: '运行中未托管服务' });
-  await within(servicesSection).findByText('llama-chatbot.service');
+  const plan = await openPlan();
+  expect(plan.textContent).toContain('ExecStartPre=/usr/bin/check');
+  expect(plan.textContent).toContain('Nice=5 不会带过去');
+  expect(plan.textContent).not.toContain('调用方不用改任何东西');
+  fireEvent.click(within(plan).getByRole('button', { name: /项原样保留/ }));
+  expect(plan.textContent).toContain('/etc/chatbot/api.key');
+  expect(within(plan).getByRole('button', { name: '确认切换' }).hasAttribute('disabled')).toBe(true);
 
-  const previewBtn = within(within(servicesSection).getByText('llama-chatbot.service').closest('tr')!).getByRole('button', { name: '预览接管' });
-  fireEvent.click(previewBtn);
-
-  const previewSection = await screen.findByRole('region', { name: '接管等价对照预览' });
-  expect(previewSection.textContent).toContain('ExecStartPre=/usr/bin/check');
-  expect(previewSection.textContent).toContain('Nice=5');
-  expect(previewSection.textContent).toContain('/etc/chatbot/api.key');
-  expect(within(previewSection).getByRole('button', { name: '确认切换' }).hasAttribute('disabled')).toBe(true);
-
-  // Now reload preview with diffs (no blockers).
+  // Now reload the proposal with diffs (no blockers).
   proposalMode = 'diffs';
-  fireEvent.click(previewBtn);
-  await screen.findByText('8192');
+  fireEvent.click(screen.getByRole('button', { name: '收起方案' }));
+  expect(screen.queryByRole('region', { name: '接管方案' })).toBeNull();
+  await openPlan();
+  const diffs = screen.getByRole('group', { name: '启动参数的差异' });
+  expect(diffs.textContent).toContain('现在运行的是 8192');
+  expect(diffs.textContent).toContain('接管后是 16384');
 
   const confirmBtn = screen.getByRole('button', { name: '确认切换' });
   expect(confirmBtn.hasAttribute('disabled')).toBe(true);
 
-  fireEvent.input(screen.getByLabelText('健康检查超时（秒，可选）'), { target: { value: '150' } });
-  fireEvent.click(screen.getByRole('checkbox', { name: /核对上述模型推理参数差异/ }));
+  fireEvent.input(screen.getByLabelText('健康检查最多等多少秒'), { target: { value: '150' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: /核对上面的参数差异/ }));
   expect(confirmBtn.hasAttribute('disabled')).toBe(false);
 
   fireEvent.click(confirmBtn);
-  await screen.findByText('接管切换已完成');
+  await screen.findByText('切换完成，生产实例已接手原地址');
 
   const switchReq = requests.find(r => r.method === 'POST' && r.path === '/api/takeover/switch');
   expect(switchReq?.body).toEqual({
@@ -267,8 +271,8 @@ it('blocks switch when blockers exist, requires diff checkbox when diffs exist, 
   expect(bodyJson).not.toContain('/opt/llama');
 
   // Verify the two mandatory takeover success reminders.
-  expect(screen.getByText(/原服务的服务定义文件已保留/)).toBeTruthy();
-  expect(screen.getByText(/Prometheus 带 \?model= 参数/)).toBeTruthy();
+  expect(screen.getByText(/旧单元文件保留没删/)).toBeTruthy();
+  expect(screen.getByText(/Prometheus 在抓取原服务/)).toBeTruthy();
 });
 
 it('polls switch job to rollback and failure states, shows logs and manual recovery, and cleans up polling on unmount', async () => {
@@ -338,33 +342,44 @@ it('polls switch job to rollback and failure states, shows logs and manual recov
   });
 
   const { unmount } = render(<TakeoverPage />);
-  await vi.waitFor(() => expect(within(screen.getByRole('region', { name: '运行中未托管服务' })).getByText('llama-chatbot.service')).toBeTruthy());
-  const servicesSection = screen.getByRole('region', { name: '运行中未托管服务' });
+  await vi.waitFor(() => expect(screen.getByRole('group', { name: 'llama-chatbot.service' })).toBeTruthy());
+  // 还没处理完的失败任务一打开页面就摆出来，不收进记录里。
+  expect(within(screen.getByRole('region', { name: '当前切换任务' })).getByText('来源服务还没有确认恢复')).toBeTruthy();
 
   // Preview equivalent proposal and start switch.
-  fireEvent.click(within(within(servicesSection).getByText('llama-chatbot.service').closest('tr')!).getByRole('button', { name: '预览接管' }));
-  await vi.waitFor(() => expect(screen.getByText('等价')).toBeTruthy());
+  fireEvent.click(screen.getByRole('button', { name: '查看方案' }));
+  await vi.waitFor(() => expect(screen.getByText('调用方不用改任何东西')).toBeTruthy());
   fireEvent.click(screen.getByRole('button', { name: '确认切换' }));
   await vi.waitFor(() => {
-    const progress = screen.getByRole('region', { name: '切换 / 恢复任务进度' });
-    expect(within(progress).getByText('进行中')).toBeTruthy();
+    const progress = screen.getByRole('region', { name: '当前切换任务' });
+    expect(within(progress).getByText('第 4 阶段，共 5 阶段')).toBeTruthy();
+    expect(within(progress).getByText('检查健康状态')).toBeTruthy();
   });
+  // 读不到进度时接着读，不会停在这里。
+  const readJob = handlers['GET /api/takeover/jobs/job-poll'];
+  handlers['GET /api/takeover/jobs/job-poll'] = () => { throw new Error('网络中断'); };
+  await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+  expect(screen.getByText(/暂时读不到切换进度/)).toBeTruthy();
+  handlers['GET /api/takeover/jobs/job-poll'] = readJob;
 
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1100);
   });
 
   expect(pollCount).toBe(1);
-  expect(screen.getByText('新实例未通过检查，已自动回退到原服务 llama-chatbot.service')).toBeTruthy();
-  expect(screen.getByText(/CUDA out of memory/)).toBeTruthy();
+  expect(screen.queryByText(/暂时读不到切换进度/)).toBeNull();
+  expect(screen.getByText('已自动回滚，llama-chatbot.service 恢复可用')).toBeTruthy();
+  expect(screen.getAllByText(/CUDA out of memory/).length).toBeGreaterThan(0);
+  // 标出卡在哪个阶段。
+  expect(screen.getByRole('list', { name: '切换的五个阶段' }).querySelector('.step-node.failed')!.textContent).toContain('健康与冒烟校验');
 
   // Select failed historical job and verify critical warning & fallback manual recovery command with enable --now.
-  const historyRow = screen.getByText('llama-old.service → llm-old.service').closest('tr')!;
-  fireEvent.click(historyRow);
-  expect(screen.getByText('告警：原服务尚未确认恢复可用')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /切换记录/ }));
+  fireEvent.click(screen.getByRole('button', { name: '查看 llama-old.service → llm-old.service 的结果' }));
+  expect(screen.getByText('来源服务还没有确认恢复')).toBeTruthy();
   expect(screen.getByText(/systemctl --user disable --now llm-old\.service/)).toBeTruthy();
   expect(screen.getByText(/systemctl --user enable --now llama-old\.service/)).toBeTruthy();
-  expect(screen.getByText(/old-unit: exit code 1/)).toBeTruthy();
+  expect(screen.getAllByText(/old-unit: exit code 1/).length).toBeGreaterThan(0);
 
   unmount();
   await act(async () => {
@@ -416,20 +431,35 @@ it('shows restore-direction rollback copy and prioritizes backend-provided manua
   });
 
   render(<TakeoverPage />);
-  const historySection = await screen.findByRole('region', { name: '切换与恢复任务记录' });
-  const rows = await within(historySection).findAllByRole('row');
+  fireEvent.click(await screen.findByRole('button', { name: /切换记录/ }));
+  const views = screen.getAllByRole('button', { name: /^查看 .* 的结果$/ });
 
   // Click restore rolled_back job.
-  fireEvent.click(rows[1]);
-  expect(screen.getByText('原服务 llama-chatbot.service 未通过检查，已自动回退到托管实例 llm-chatbot.service')).toBeTruthy();
+  fireEvent.click(views[0]);
+  expect(screen.getByText('已自动回滚，生产实例 llm-chatbot.service 恢复可用')).toBeTruthy();
+  expect(screen.getByText('原服务 llama-chatbot.service 没通过检查，已经停掉。')).toBeTruthy();
 
   // Click rollback_failed job with backend-embedded commands.
-  fireEvent.click(rows[2]);
-  const progress = screen.getByRole('region', { name: '切换 / 恢复任务进度' });
-  const cmdPre = progress.querySelector('pre.code-pre')!;
-  expect(cmdPre.textContent).toBe(
+  fireEvent.click(views[1]);
+  const progress = screen.getByRole('region', { name: '当前切换任务' });
+  expect(progress.querySelector('.copy-cmd code')!.textContent).toBe(
     "systemctl --user disable --now 'llama-chatbot.service'\nsystemctl --user enable --now 'llm-chatbot.service'",
   );
+});
+
+it.each([
+  ['切换准备失败，未停止来源服务', 'render', '切换没有开始，来源服务一直在运行'],
+  ['systemd 作业状态待人工核对，未自动回退：job timeout', 'stop', 'systemd 作业状态还没核对清楚，没有自动回滚'],
+])('gives no start or stop command when the job reports %s', async (ErrorMessage, Step, title) => {
+  handlers['GET /api/takeover/jobs'] = () => ({ jobs: [{
+    ID: 'job-x', ProposalID: 'p', Direction: 'switch', SourceUnit: 'llama-chatbot.service', TargetUnit: 'llm-chatbot.service', InstanceID: 'inst-chatbot',
+    SourceWasEnabled: true, ListenHost: '100.64.0.10', ListenPort: 8200, State: 'failed', Step, ErrorMessage, TailLogs: '', CreatedAt: 1, UpdatedAt: 2, FinishedAt: 2,
+  } satisfies SwitchJob] });
+  render(<TakeoverPage />);
+  const job = await screen.findByRole('region', { name: '当前切换任务' });
+  expect(within(job).getByText(title)).toBeTruthy();
+  expect(job.textContent).toContain(ErrorMessage);
+  expect(job.textContent).not.toContain('systemctl --user');
 });
 
 it('confirms and tracks restoring a taken-over instance back to its original service', async () => {
@@ -453,16 +483,16 @@ it('confirms and tracks restoring a taken-over instance back to its original ser
   } satisfies SwitchJob);
 
   render(<TakeoverPage />);
-  const takenSection = await screen.findByRole('region', { name: '已接管的生产实例' });
-  await within(takenSection).findByText('llm-chatbot.service');
+  const takenSection = await screen.findByRole('region', { name: '已接管' });
+  expect(takenSection.textContent).toContain('来自 llama-chatbot.service');
 
   fireEvent.click(within(takenSection).getByRole('button', { name: '恢复原服务' }));
-  const dialog = await screen.findByRole('dialog', { name: '确认恢复原服务' });
+  const dialog = await screen.findByRole('dialog', { name: '恢复原服务？' });
   expect(dialog.textContent).toContain('llm-chatbot.service');
   expect(dialog.textContent).toContain('llama-chatbot.service');
   expect(dialog.textContent).toContain('开机顺序');
 
-  fireEvent.click(within(dialog).getByRole('button', { name: '确认' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: '恢复原服务' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   await screen.findByText('原服务已恢复运行');
   expect(requests.some(r => r.method === 'POST' && r.path === '/api/takeover/restore/inst-chatbot')).toBe(true);
@@ -481,15 +511,15 @@ it('restores focus to the original restore button when restoring fails', async (
   };
 
   render(<TakeoverPage />);
-  const takenSection = await screen.findByRole('region', { name: '已接管的生产实例' });
+  const takenSection = await screen.findByRole('region', { name: '已接管' });
   const restoreBtn = await within(takenSection).findByRole('button', { name: '恢复原服务' });
 
   restoreBtn.focus();
   expect(document.activeElement).toBe(restoreBtn);
   fireEvent.click(restoreBtn);
 
-  const dialog = await screen.findByRole('dialog', { name: '确认恢复原服务' });
-  fireEvent.click(within(dialog).getByRole('button', { name: '确认' }));
+  const dialog = await screen.findByRole('dialog', { name: '恢复原服务？' });
+  fireEvent.click(within(dialog).getByRole('button', { name: '恢复原服务' }));
 
   await waitFor(() => expect(jobCalls).toBe(2));
   await act(async () => {
@@ -529,24 +559,19 @@ it('removes static subtitle, hides empty sections, shows minimalist empty state 
   handlers['GET /api/takeover/jobs'] = () => ({ jobs: [] });
 
   const first = render(<TakeoverPage />);
-  await screen.findByRole('region', { name: '运行中未托管服务' });
-  expect(screen.queryByText(/扫描当前用户下未托管的 llama-server 进程/)).toBeNull();
-  expect(screen.queryByRole('region', { name: '切换与恢复任务记录' })).toBeNull();
-  expect(screen.queryByRole('region', { name: '已接管的生产实例' })).toBeNull();
-  expect(screen.queryByText('本机当前没有需要接管的推理服务或切换记录')).toBeNull();
+  await screen.findByRole('region', { name: '可以接管' });
+  expect(screen.queryByRole('button', { name: /切换记录/ })).toBeNull();
+  expect(screen.queryByRole('region', { name: '已接管' })).toBeNull();
+  expect(screen.queryByText('本机没有可以接管的服务，也没有切换记录。')).toBeNull();
   first.unmount();
 
-  // All three empty -> single minimalist centered empty state with primary Refresh button.
+  // All three empty -> one line and the rescan button in the header.
   handlers['GET /api/takeover/services'] = () => ({ services: [] });
   const second = render(<TakeoverPage />);
-  await screen.findByText('本机当前没有需要接管的推理服务或切换记录');
-  expect(screen.queryByRole('region', { name: '运行中未托管服务' })).toBeNull();
-  expect(screen.queryByRole('region', { name: '切换与恢复任务记录' })).toBeNull();
-  expect(screen.queryByRole('region', { name: '已接管的生产实例' })).toBeNull();
-  const refreshBtns = screen.getAllByRole('button', { name: '刷新' });
-  expect(refreshBtns.length).toBeGreaterThanOrEqual(1);
+  await screen.findByText('本机没有可以接管的服务，也没有切换记录。');
+  expect(screen.queryByRole('region')).toBeNull();
   const serviceCallsBefore = requests.filter(r => r.path === '/api/takeover/services').length;
-  fireEvent.click(refreshBtns[refreshBtns.length - 1]);
+  fireEvent.click(screen.getByRole('button', { name: '重新扫描' }));
   await waitFor(() => expect(requests.filter(r => r.path === '/api/takeover/services').length).toBeGreaterThan(serviceCallsBefore));
   second.unmount();
 
@@ -555,7 +580,7 @@ it('removes static subtitle, hides empty sections, shows minimalist empty state 
   render(<TakeoverPage />);
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toBeTruthy();
-  expect(screen.queryByText('本机当前没有需要接管的推理服务或切换记录')).toBeNull();
+  expect(screen.queryByText('本机没有可以接管的服务，也没有切换记录。')).toBeNull();
   expect(within(alert).getByRole('button', { name: '重试' })).toBeTruthy();
 });
 
@@ -577,13 +602,30 @@ it('renders multi-value args in ProposalPanel and omits static gray hints and em
   });
 
   render(<TakeoverPage />);
-  const servicesSection = await screen.findByRole('region', { name: '运行中未托管服务' });
-  fireEvent.click(within(within(servicesSection).getByText('llama-chatbot.service').closest('tr')!).getByRole('button', { name: '预览接管' }));
+  const plan = await openPlan();
+  expect(plan.textContent).toContain('调用方不用改任何东西');
+  expect(within(plan).queryByRole('group', { name: '启动参数的差异' })).toBeNull();
+  // 相同的字段平时收起，点开才列。
+  expect(plan.textContent).not.toContain('--control-vector-layer-range');
+  fireEvent.click(within(plan).getByRole('button', { name: /项原样保留/ }));
+  expect(plan.textContent).toContain('--control-vector-layer-range 2 18');
+});
 
-  const previewSection = await screen.findByRole('region', { name: '接管等价对照预览' });
-  expect(previewSection.textContent).toContain('--control-vector-layer-range 2 18');
-  expect(previewSection.textContent).not.toContain('核对对外监听地址、端口、key 文件与模型名是否与原服务保持一致');
-  expect(previewSection.textContent).not.toContain('以下模型推理参数与原运行态报告存在差异');
-  expect(within(previewSection).queryByRole('heading', { name: '对外契约核对' })).toBeNull();
-  expect(within(previewSection).queryByRole('heading', { name: '模型推理参数差异' })).toBeNull();
+it('does not present an earlier restore of the same instance as the one that just failed', async () => {
+  const earlier = {
+    ID: 'job-restore-old', ProposalID: '', Direction: 'restore', SourceUnit: 'llm-chatbot.service', TargetUnit: 'llama-chatbot.service', InstanceID: 'inst-chatbot',
+    SourceWasEnabled: true, ListenHost: '100.64.0.10', ListenPort: 8200, State: 'succeeded', Step: 'done', ErrorMessage: '', TailLogs: '',
+    CreatedAt: 1800000010000, UpdatedAt: 1800000011000, FinishedAt: 1800000011000,
+  } as unknown as SwitchJob;
+  let jobCalls = 0;
+  handlers['GET /api/takeover/jobs'] = () => { jobCalls++; return { jobs: [earlier] }; };
+  handlers['POST /api/takeover/restore/inst-chatbot'] = () => { throw new Error('端口还被占用'); };
+  render(<TakeoverPage />);
+  const taken = await screen.findByRole('region', { name: '已接管' });
+  fireEvent.click(await within(taken).findByRole('button', { name: '恢复原服务' }));
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '恢复原服务？' })).getByRole('button', { name: '恢复原服务' }));
+  await screen.findByRole('alert');
+  await waitFor(() => expect(jobCalls).toBe(2));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(screen.queryByRole('region', { name: '当前切换任务' })).toBeNull();
 });

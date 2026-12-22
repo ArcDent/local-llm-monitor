@@ -1,24 +1,18 @@
 import { expect, it, vi } from 'vitest';
-import { signal } from '@preact/signals';
-import { fireEvent, render, screen, within } from '@testing-library/preact';
 import type { RangeResponse } from '../../src/api/types';
 import {
-  ChartCard, SegmentBar, Sparkline, type ChartFrame, type Sample,
-  axisScale, areaPath, assignInstanceColors, instanceColor, linePath, placeLabels, stackLayers,
-  latencySeries, readAt, tableRows, formatSample,
+  type Sample, areaPath, assignInstanceColors, axisScale, formatSample, instanceColor,
+  latencySeries, linePath, niceTicks, readAt, stackLayers, tableRows,
 } from '../../src/charts';
 
 const points: Sample[] = [4, 5, null, 7, 0].map((value, ts) => ({ ts, value }));
 const identity = (n: number) => n;
 
-it('keeps each color after filtering, moves crowded labels inside the plot and breaks paths at missing samples', () => {
+it('keeps each color after filtering and breaks paths at missing samples', () => {
   const names = ['a', 'b', 'c', 'd'];
   const colors = names.map(instanceColor);
   expect(new Set(colors).size).toBe(4);
   expect(['d', 'b'].map(instanceColor)).toEqual([colors[3], colors[1]]);
-  const labels = placeLabels([95, 93, 2, 3], 10, 100, 14);
-  expect(labels).toEqual([100, 86, 10, 24]);
-  expect(placeLabels([1, 2, 3], 0, 10, 14)).toEqual([]);
   expect(linePath(points, identity, identity)).toBe('M0 4L1 5M3 7L4 0');
   const layers = stackLayers([points, [{ ts: 1, value: 3 }, { ts: 2, value: null }, { ts: 4, value: 2 }]]);
   expect(layers[1].map(p => [p.ts, p.base, p.value])).toEqual([[1, 5, 8], [2, 0, null], [4, 0, 2]]);
@@ -36,7 +30,7 @@ const names = new Map([['a', 'chatbot'], ['b', 'writer']]);
 
 it('mixes request dots with distribution lines by instance and preserves both values at identical times', () => {
   const series = latencySeries(data, '15m', 'TTFT', names);
-  expect(series.map(s => s.kind)).toEqual(['scatter', 'P50', 'P95']);
+  expect(series.map(s => s.kind)).toEqual(['scatter', 'P50', 'P95', 'P50', 'P95']);
   const rows = tableRows(series);
   expect(rows.map(r => r.ts)).toEqual([1000, 2000]);
   expect(rows[1].cells[0].map(p => p.value)).toEqual([10, 100]);
@@ -55,49 +49,6 @@ it('mixes request dots with distribution lines by instance and preserves both va
   expect(areaPath(stackLayers([points])[0], identity, identity).match(/Z/g)).toHaveLength(2);
 });
 
-it('shares a crosshair, keeps top legends without curve end-labels, marks no-queue dots and switches each plot to its own table', () => {
-  const frame: ChartFrame = { start: 0, end: 4000, range: '15m', focus: 'a', cursor: signal(null) };
-  const lines = [...names].map(([id, name]) => ({ id, name, step: 1000,
-    points: points.map(p => ({ ...p, ts: p.ts * 1000 })) }));
-  const { container } = render(<>
-    <ChartCard title="load" unit="%" series={lines} frame={frame} />
-    <ChartCard title="latency" unit="ms" log series={latencySeries(data, '15m', 'TTFT', names)} frame={frame} />
-    <ChartCard title="memory" unit="GB" stacked limit={20} series={lines} frame={frame} />
-    <Sparkline series={lines[0]} />
-    <SegmentBar parts={[{ name: 'chatbot', value: 10, color: 'red' }]} total={20} />
-  </>);
-  const load = screen.getByRole('region', { name: 'load' });
-  expect(load.querySelector('.end-label')).toBeNull();
-  expect(load.querySelector('.legend')?.textContent).toContain('chatbot');
-  expect(load.querySelector('.legend')?.textContent).toContain('writer');
-  expect(load.querySelector('.dim path')).not.toBeNull();
-  const latency = screen.getByRole('region', { name: 'latency' });
-  expect(latency.textContent).toContain('不含排队');
-  expect(latency.querySelectorAll('circle.request')).toHaveLength(2);
-  expect(latency.textContent).toContain('writer P95');
-  expect(container.querySelectorAll('.stack-fill')).toHaveLength(2);
-  expect(container.querySelector('.spark path')?.getAttribute('d')?.match(/M/g)).toHaveLength(2);
-  expect(container.querySelector('.segbar rect')?.getAttribute('width')).toBe('50%');
-  const svg = within(latency).getByRole('img');
-  fireEvent.mouseMove(svg, { clientX: 300 });
-  expect(frame.cursor.value).toBe(2000);
-  expect(container.querySelectorAll('.crosshair')).toHaveLength(3);
-  const readout = latency.querySelector<HTMLElement>('.readout.is-open')!;
-  expect(readout.textContent).toContain('10 不含排队');
-  expect(readout.style.transform).toBe('');
-  expect(readout.parentElement!.style.transform).toBe('translate3d(309px, 0, 0)');
-  expect(load.querySelector('.readout')?.textContent).toContain('不可用');
-  fireEvent.mouseLeave(svg);
-  expect(frame.cursor.value).toBeNull();
-  fireEvent.click(within(latency).getByRole('button'));
-  const table = within(latency).getByRole('table');
-  expect(table.textContent).toContain('10 不含排队');
-  expect(table.textContent).toContain('100');
-  expect(within(load).getByRole('img')).toBeTruthy();
-  fireEvent.click(within(latency).getByRole('button'));
-  expect(within(latency).getByRole('img')).toBeTruthy();
-});
-
 it('keeps all twelve slots distinct and readable on light and dark cards', async () => {
   const ids = ['home-chatbot', 'gpt-oss-20b', 'qwen3-30b-a3b', 'qwen3-next-80b'];
   expect(new Set(ids.map(instanceColor)).size).toBe(4);
@@ -108,7 +59,7 @@ it('keeps all twelve slots distinct and readable on light and dark cards', async
   const css = fs.readFileSync('src/styles/theme.css', 'utf8');
   const shades = colors.map(color => {
     const name = color.slice(4, -1);
-    return css.match(new RegExp(`${name}: light-dark\\((#[a-f0-9]{6}), (#[a-f0-9]{6})\\)`))!.slice(1);
+    return css.match(new RegExp(`${name}: light-dark\\((#[a-f0-9]{6}), (#[a-f0-9]{6})\\)`, 'i'))!.slice(1);
   });
   for (const mode of [0, 1]) {
     expect(new Set(shades.map(pair => pair[mode])).size).toBe(12);
@@ -128,101 +79,80 @@ it('probes colliding slots in sorted order, ignores duplicates and distributes o
   const palette = assignInstanceColors([...ids, ids[0]]);
   expect(palette).toEqual(assignInstanceColors([...ids].reverse()));
   expect(new Set(palette.values()).size).toBe(ids.length);
-  expect([...palette.values()].slice(12).every(color => color.startsWith('hsl('))).toBe(true);
+  expect([...palette.values()].slice(12).every(color => color.startsWith('light-dark(hsl('))).toBe(true);
   const prior = assignInstanceColors([repeated[1]]);
   expect(assignInstanceColors(repeated, prior).get(repeated[1])).toBe(prior.get(repeated[1]));
   expect(new Set(assignInstanceColors(repeated, prior).values()).size).toBe(repeated.length);
 });
 
-it('switches 12-instance (24-series) hover readout to compact two-column grid with vertical viewport avoidance', () => {
-  const frame: ChartFrame = { start: 0, end: 4000, range: '15m', cursor: signal(null) };
-  const manySeries = Array.from({ length: 12 }, (_, idx) => ([
-    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P50' as const, step: 1000, points: [{ ts: 1000, value: 8 + idx }, { ts: 2000, value: 10 + idx }, { ts: 3000, value: 12 + idx }] },
-    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P95' as const, step: 1000, points: [{ ts: 1000, value: 45 + idx }, { ts: 2000, value: 50 + idx }, { ts: 3000, value: 55 + idx }] },
-  ])).flat();
+it('propagates native overflow lower bounds as ≥', () => {
+  expect(formatSample({ value: 2500, lowerBound: true })).toBe('≥2500');
+  expect(formatSample({ value: 2500, lowerBound: true, noQueue: true })).toBe('≥2500 不含排队');
+  expect(formatSample({ value: 12.5, estimated: true, lowerBound: true })).toBe('≈≥12.5');
 
-  vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1200);
-  const vhSpy = vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
-  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains('readout-position') || this.classList.contains('readout') ? 360 : 0;
-  });
-  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains('readout-position') || this.classList.contains('readout') ? 240 : 0;
-  });
-
-  const { container } = render(<ChartCard title="latency-12" unit="ms" series={manySeries} frame={frame} />);
-  const chart = container.querySelector<HTMLElement>('.chart')!;
-  const svg = screen.getByRole('img', { name: 'latency-12' });
-
-  // Place chart near bottom of viewport so downward readout would overflow viewport bottom and lower cards.
-  let chartTop = 620;
-  vi.spyOn(chart, 'getBoundingClientRect').mockImplementation(() => new DOMRect(20, chartTop, 560, 164));
-
-  fireEvent.mouseMove(svg, { clientX: 300 });
-  const posEl = container.querySelector<HTMLElement>('.readout-position')!;
-  const readout = container.querySelector<HTMLElement>('.readout.is-open')!;
-  expect(readout.classList.contains('is-compact-grid')).toBe(true);
-  expect(posEl.classList.contains('is-compact')).toBe(true);
-  expect(readout.querySelectorAll('div')).toHaveLength(24);
-  expect(readout.textContent).toContain('model-0 P50');
-  expect(readout.textContent).toContain('model-11 P95');
-
-  const matchBottom = posEl.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)(?:px)?,\s*0\)/);
-  expect(matchBottom).not.toBeNull();
-  const offsetYNearBottom = Number(matchBottom![2]);
-  // Should flip above chart when near bottom of viewport.
-  expect(offsetYNearBottom).toBeLessThan(0);
-  expect(posEl.classList.contains('is-above')).toBe(true);
-  // Viewport top must stay >= 12px margin.
-  expect(chartTop + 4 + offsetYNearBottom).toBeGreaterThanOrEqual(12);
-
-  // Mid-page chart where 240px readout exceeds 164px plot height: shifts up to avoid occluding cards below.
-  chartTop = 320;
-  fireEvent.mouseMove(svg, { clientX: 420 });
-  const matchMid = posEl.style.transform.match(/translate3d\((-?\d+)px,\s*(-?\d+)(?:px)?,\s*0\)/);
-  expect(matchMid).not.toBeNull();
-  const offsetYMid = Number(matchMid![2]);
-  expect(offsetYMid).toBeLessThan(0);
-  expect(chartTop + 4 + offsetYMid + 240).toBeLessThanOrEqual(chartTop + 164);
-
-  // Very short viewport clamps readout maxHeight within viewport margins.
-  vhSpy.mockReturnValue(240);
-  chartTop = 60;
-  fireEvent.mouseMove(svg, { clientX: 160 });
-  expect(parseInt(readout.style.maxHeight, 10)).toBeLessThanOrEqual(240 - 24);
-  vi.restoreAllMocks();
+  const lbRange: RangeResponse = {
+    StartTS: 0,
+    EndTS: 4000,
+    StepMs: 2000,
+    Series: null,
+    Requests: null,
+    Latency: [
+      {
+        InstanceID: 'v',
+        TS: 2000,
+        TTFTP50: 120,
+        TTFTP95: 10000,
+        ITLP50: 18,
+        ITLP95: 500,
+        TTFTNoQueue: false,
+        TTFTP95LowerBound: true,
+        ITLP95LowerBound: true,
+      },
+    ],
+  };
+  const [p50, p95] = latencySeries(lbRange, '15m', 'ITL', new Map([['v', 'vllm-svc']]));
+  expect(p50.points[0].lowerBound).toBeUndefined();
+  expect(p95.points[0].lowerBound).toBe(true);
+  expect(formatSample(p95.points[0])).toBe('≥500');
 });
 
-it('allows pointer interaction on compact 24-series readout and preserves cursor until pointer leaves chart', async () => {
-  const fs = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
-  const chartsCss = fs.readFileSync('src/charts/charts.css', 'utf8');
-  const motionCss = fs.readFileSync('src/styles/motion.css', 'utf8');
-  expect(chartsCss).toMatch(/\.readout\s*\{[^}]*pointer-events:\s*none;/);
-  expect(chartsCss).toMatch(/\.readout\.is-compact-grid\s*\{[^}]*pointer-events:\s*auto;/);
-  expect(motionCss).toMatch(/\.chart \.readout-position\.is-compact\s*\{[^}]*pointer-events:\s*auto;/);
+it('coexists per-request scatter and native histogram quantiles in the same minute when an instance switches frameworks', () => {
+  const mixed: RangeResponse = {
+    StartTS: 0,
+    EndTS: 300000,
+    StepMs: 2000,
+    Series: null,
+    Requests: [
+      { ...req, InstanceID: 'a', FinishedTS: 12000, TTFTMs: 25, ITLMs: 8 },
+    ],
+    Latency: [
+      // Same minute as per-request record (minute 0) -> retained because backend short-window Latency only emits native histograms.
+      { TS: 0, InstanceID: 'a', TTFTP50: 30, TTFTP95: 90, ITLP50: 9, ITLP95: 18, TTFTNoQueue: false },
+      // Later minutes (minutes 2 and 3, e.g. after switching to vLLM) -> retained as P50/P95.
+      { TS: 120000, InstanceID: 'a', TTFTP50: 110, TTFTP95: 240, ITLP50: 15, ITLP95: 42, TTFTNoQueue: false },
+      { TS: 180000, InstanceID: 'a', TTFTP50: 130, TTFTP95: 310, ITLP50: 17, ITLP95: 48, TTFTNoQueue: false },
+    ],
+  };
 
-  const frame: ChartFrame = { start: 0, end: 4000, range: '15m', cursor: signal(null) };
-  const manySeries = Array.from({ length: 12 }, (_, idx) => ([
-    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P50' as const, step: 1000, points: [{ ts: 1000, value: 8 + idx }, { ts: 2000, value: 10 + idx }] },
-    { id: `inst-${idx}`, name: `model-${idx}`, kind: 'P95' as const, step: 1000, points: [{ ts: 1000, value: 45 + idx }, { ts: 2000, value: 50 + idx }] },
-  ])).flat();
+  const ttft = latencySeries(mixed, '15m', 'TTFT', new Map([['a', 'hybrid']]));
+  expect(ttft.map(s => s.kind)).toEqual(['scatter', 'P50', 'P95']);
+  expect(ttft[0].points.map(p => [p.ts, p.value])).toEqual([[12000, 25]]);
+  expect(ttft[1].points.map(p => [p.ts, p.value])).toEqual([[0, 30], [120000, 110], [180000, 130]]);
+  expect(ttft[2].points.map(p => [p.ts, p.value])).toEqual([[0, 90], [120000, 240], [180000, 310]]);
 
-  const { container } = render(<ChartCard title="latency-scroll" unit="ms" series={manySeries} frame={frame} />);
-  const chart = container.querySelector<HTMLElement>('.chart')!;
-  const svg = screen.getByRole('img', { name: 'latency-scroll' });
+  const itl = latencySeries(mixed, '15m', 'ITL', new Map([['a', 'hybrid']]));
+  expect(itl.map(s => s.kind)).toEqual(['scatter', 'P50', 'P95']);
+  expect(itl[0].points.map(p => [p.ts, p.value])).toEqual([[12000, 8]]);
+  expect(itl[1].points.map(p => [p.ts, p.value])).toEqual([[0, 9], [120000, 15], [180000, 17]]);
+  expect(itl[2].points.map(p => [p.ts, p.value])).toEqual([[0, 18], [120000, 42], [180000, 48]]);
+});
 
-  fireEvent.mouseMove(svg, { clientX: 300 });
-  expect(frame.cursor.value).toBe(2000);
-  const readout = container.querySelector<HTMLElement>('.readout.is-compact-grid')!;
-  expect(readout).toBeTruthy();
-
-  // Moving pointer from plot SVG into the compact scrollable readout must NOT clear cursor.
-  fireEvent.mouseLeave(svg, { relatedTarget: readout });
-  expect(frame.cursor.value).toBe(2000);
-  expect(container.querySelector('.readout.is-compact-grid')).toBe(readout);
-
-  // Leaving the shared .chart wrapper clears cursor and dismisses readout.
-  fireEvent.mouseLeave(chart, { relatedTarget: document.body });
-  expect(frame.cursor.value).toBeNull();
-  expect(container.querySelector('.readout.is-compact-grid')).toBeNull();
+it('rounds the axis to steps of 1, 2, 2.5 or 5 and always reaches the highest value', () => {
+  expect(niceTicks(100)).toEqual([0, 25, 50, 75, 100]);
+  for (const max of [.3, 7, 42, 187, 1035, 65536]) {
+    const ticks = niceTicks(max), step = ticks[1] - ticks[0], lead = step / 10 ** Math.floor(Math.log10(step));
+    expect([1, 2, 2.5, 5].some(n => Math.abs(lead - n) < 1e-9)).toBe(true);
+    expect(ticks.at(-1)).toBeGreaterThanOrEqual(max);
+    expect(ticks[0]).toBe(0);
+  }
 });

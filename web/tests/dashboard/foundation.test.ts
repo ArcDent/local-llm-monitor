@@ -3,7 +3,7 @@ import { t } from '../../src/i18n';
 import { setTheme, theme } from '../../src/styles/theme';
 
 it('uses the Chinese catalog, follows the system by default and remembers a manual theme', async () => {
-  expect(t('capacity', { value: 24 })).toBe('总量 24 GB');
+  expect(t('leftOver', { value: '24 GB' })).toBe('剩 24 GB');
   expect(theme.value).toBe('auto');
   expect(document.documentElement.dataset.theme).toBeUndefined();
   setTheme('dark');

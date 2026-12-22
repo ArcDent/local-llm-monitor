@@ -1,24 +1,19 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError } from '../../api/client';
-import type {
-  GPUInfo,
-  GPUProcess,
-  GPUProcessFilter,
-  HostSnapshot,
-  ManagedGPUInstance,
-  UpdateGPUPreferenceRequest,
-} from '../../api/types';
-import { HoverSurface, useHoverPopover } from '../../components/HoverSurface';
+import type { GPUInfo, GPUProcess, GPUProcessFilter, HostSnapshot, ManagedGPUInstance, UpdateGPUPreferenceRequest } from '../../api/types';
+import { InlineConfirm, OpSlot } from '../../components/Confirm';
+import { Disclosure, RevealButton } from '../../components/Disclosure';
+import { Icon } from '../../components/Icon';
+import type { Notice } from '../../components/Notice';
+import { Switch } from '../../components/Switch';
 import { t, type MessageKey } from '../../i18n';
+import { useSmoothHeight } from '../../motion/hooks';
+import type { HostState } from './useHostSnapshot';
 
 interface Props {
-  host: HostSnapshot | null;
-  liveStale?: boolean;
-  reprobing: boolean;
-  onReprobe: () => void;
-  onRefreshHost?: () => Promise<void>;
-  onUpdateGpu?: (req: UpdateGPUPreferenceRequest) => Promise<void>;
-  onInstanceAction?: (instanceId: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
+  state: HostState;
+  notice: Notice;
+  onDirty: (dirty: boolean) => void;
   onNavigate?: (path: string) => void;
 }
 
@@ -32,22 +27,13 @@ const filterOptions: { value: GPUProcessFilter; label: MessageKey }[] = [
   { value: 'hide_graphics', label: 'gpuFilterHideGraphics' },
 ];
 
-function formatGiB(bytes: number): string {
-  return `${(bytes / GiB).toFixed(1)} GiB`;
-}
+const gib = (bytes: number) => (bytes / GiB).toFixed(1);
+const reasonOf = (err: unknown) => err instanceof ApiError ? err.message : t('requestFailed');
 
-function formatGpuVramSummary(gpu: GPUInfo, liveStale: boolean): string {
-  if (liveStale) {
-    return gpu.TotalVRAMBytes > 0
-      ? `${t('heroUnavailable')} / ${formatGiB(gpu.TotalVRAMBytes)}`
-      : t('gpuVramLiveUnavailable');
-  }
-  return `${formatGiB(gpu.UsedVRAMBytes)} / ${formatGiB(gpu.TotalVRAMBytes)}`;
-}
-
-function formatProcVRAM(bytes: number): string {
-  if (bytes < GiB) return `${Math.round(bytes / MiB)} MiB`;
-  return `${(bytes / GiB).toFixed(2)} GiB`;
+function formatProcVRAM(proc: Pick<GPUProcess, 'UsedVRAMBytes' | 'UsedVRAMValid'>): string {
+  if (proc.UsedVRAMValid === false) return t('unavailable');
+  if (proc.UsedVRAMBytes < GiB) return `${Math.round(proc.UsedVRAMBytes / MiB)} MiB`;
+  return `${(proc.UsedVRAMBytes / GiB).toFixed(2)} GiB`;
 }
 
 function formatProcType(type: string): string {
@@ -78,500 +64,239 @@ function filterProcesses(procs: GPUProcess[] | null, filter: GPUProcessFilter): 
 }
 
 function uniqueManagedInstances(list?: ManagedGPUInstance[]): ManagedGPUInstance[] {
-  if (!list?.length) return [];
   const seen = new Set<string>();
-  return list.filter(item => {
+  return (list ?? []).filter(item => {
     if (!item.id || seen.has(item.id)) return false;
     seen.add(item.id);
     return true;
   });
 }
 
-function instanceStateLabel(state: string): string {
-  if (state === 'running' || state === 'starting' || state === 'stopped' || state === 'failed' || state === 'unavailable') {
-    return t(state);
-  }
-  return state || t('unavailable');
+const STATES = ['running', 'starting', 'stopped', 'failed', 'disconnected', 'unavailable'] as const;
+type InstanceState = typeof STATES[number];
+export function stateLabel(state: string): string {
+  return STATES.includes(state as InstanceState) ? t(state as InstanceState) : state || t('unavailable');
 }
-
-function instanceStateClass(state: string): string {
+export function stateTone(state: string): string {
   if (state === 'running') return 'good';
-  if (state === 'starting') return 'warning';
-  if (state === 'failed') return 'critical';
-  return '';
+  if (state === 'starting' || state === 'disconnected') return 'warn';
+  if (state === 'failed') return 'bad';
+  return 'off';
 }
 
-function GPUPanelContent({
-  gpu,
-  liveStale,
-  onRefreshHost,
-  onUpdateGpu,
-  onInstanceAction,
-  onNavigate,
-}: {
-  gpu: GPUInfo;
-  liveStale: boolean;
-  onRefreshHost?: () => Promise<void>;
-  onUpdateGpu?: (req: UpdateGPUPreferenceRequest) => Promise<void>;
-  onInstanceAction?: (instanceId: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
-  onNavigate?: (path: string) => void;
-}) {
-  const [noteDraft, setNoteDraft] = useState(gpu.note ?? '');
-  const [localFilter, setLocalFilter] = useState<GPUProcessFilter>(gpu.process_filter ?? 'all');
+function GPURow({ gpu, state, notice, onDirty, onNavigate }: Props & { gpu: GPUInfo }) {
+  const { liveStale: stale } = state;
+  const savedNote = gpu.note ?? '';
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState(savedNote);
+  const [filter, setFilter] = useState<GPUProcessFilter>(gpu.process_filter ?? 'all');
+  const [pendingMonitor, setPendingMonitor] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
-  const [noteSaved, setNoteSaved] = useState(false);
-  const [panelError, setPanelError] = useState('');
-
+  /** 正在确认的启停。生产实例不再是运行中时自动作废。 */
+  const [asking, setAsking] = useState<{ id: string; what: 'stop' | 'restart' } | null>(null);
+  const [error, setError] = useState('');
+  const noteInput = useRef<HTMLInputElement>(null);
+  const procs = useRef<HTMLDivElement>(null);
+  const drawer = useRef<HTMLDivElement>(null);
+  useSmoothHeight(procs, filter);
+  useEffect(() => { setNote(savedNote); }, [savedNote]);
+  useEffect(() => { setFilter(gpu.process_filter ?? 'all'); }, [gpu.process_filter]);
+  const dirty = note.trim() !== savedNote;
   useEffect(() => {
-    setNoteDraft(gpu.note ?? '');
-    setNoteSaved(false);
-    setPanelError('');
-  }, [gpu.StableID, gpu.Index, gpu.note]);
-
-  useEffect(() => {
-    setLocalFilter(gpu.process_filter ?? 'all');
-  }, [gpu.StableID, gpu.Index, gpu.process_filter]);
+    onDirty(dirty);
+    return () => onDirty(false);
+  }, [dirty]);
 
   const stableId = gpu.StableID ?? '';
-  const canEditPrefs = Boolean(stableId && onUpdateGpu);
-  const monitored = gpu.monitored !== false;
-  const filteredProcs = filterProcesses(gpu.Processes, localFilter);
+  const name = gpu.Vendor === 'NVIDIA' ? `GPU ${gpu.Index}` : `${gpu.Vendor} GPU ${gpu.Index}`;
+  const model = gpu.Name.replace(/^NVIDIA /, '');
+  const monitored = pendingMonitor ?? gpu.monitored !== false;
+  const editable = Boolean(stableId);
+  const rows = filterProcesses(gpu.Processes, filter);
   const managed = uniqueManagedInstances(gpu.managed_instances);
+  const valid = asking !== null && !stale && managed.some(inst => inst.id === asking.id && inst.state === 'running');
+  useEffect(() => { if (asking && !valid) setAsking(null); }, [asking, valid]);
+  const used = gpu.TotalVRAMBytes > 0 ? gpu.UsedVRAMBytes / gpu.TotalVRAMBytes : 0;
+  const readings = [gpu.TempC !== null && `${gpu.TempC} °C`, gpu.PowerWatts != null && `${Math.round(gpu.PowerWatts)} W`].filter(Boolean).join(' · ');
+  const drawerId = `gpu-${gpuKey(gpu)}`;
 
-  async function savePatch(patch: Omit<UpdateGPUPreferenceRequest, 'stable_id'>, markNoteSaved = false) {
-    if (!stableId || !onUpdateGpu) return;
-    setBusy(true);
-    setPanelError('');
-    setNoteSaved(false);
+  async function save(patch: Omit<UpdateGPUPreferenceRequest, 'stable_id'>, done: string, undo?: () => void) {
+    setError('');
     try {
-      await onUpdateGpu({ stable_id: stableId, ...patch });
-      if (markNoteSaved) setNoteSaved(true);
+      await state.updateGpu({ stable_id: stableId, ...patch });
+      if (done) notice.show(done, { undo });
+      return true;
     } catch (err) {
-      setPanelError(err instanceof ApiError ? err.message : t('requestFailed'));
+      setError(reasonOf(err));
+      return false;
+    }
+  }
+  async function monitor(next: boolean, undoable = true) {
+    setPendingMonitor(next);
+    await save({ monitored: next }, t(next ? 'gpuMonitorOn' : 'gpuMonitorOff', { name }), undoable ? () => void monitor(!next, false) : undefined);
+    setPendingMonitor(null);
+  }
+  async function saveNote(next: string, undoable = true) {
+    const before = savedNote;
+    setBusy(true);
+    const saved = await save({ note: next }, t('gpuNoteSaved', { name }), undoable ? () => { setNote(before); void saveNote(before, false); } : undefined);
+    setBusy(false);
+    if (saved) setNote(next);
+    if (undoable) noteInput.current?.focus({ preventScroll: true });
+  }
+  async function act(id: string, action: 'start' | 'stop' | 'restart') {
+    setAsking(null);
+    if (stale) return;
+    setBusy(true);
+    setError('');
+    try {
+      await state.instanceAction(id, action);
+    } catch (err) {
+      setError(reasonOf(err));
     } finally {
       setBusy(false);
     }
   }
-
-  async function handleFilterChange(next: GPUProcessFilter) {
-    setLocalFilter(next);
-    if (canEditPrefs) {
-      await savePatch({ process_filter: next });
-    }
+  /** 会中断推理请求的先问一句，取消后焦点回到原来的按钮。 */
+  function press(inst: ManagedGPUInstance, what: 'start' | 'stop' | 'restart') {
+    if (inst.state === 'running' && what !== 'start') setAsking({ id: inst.id, what });
+    else void act(inst.id, what);
   }
-
-  async function runInstanceAction(instanceId: string, action: 'start' | 'stop' | 'restart') {
-    if (!onInstanceAction || liveStale) return;
-    setBusy(true);
-    setPanelError('');
-    try {
-      await onInstanceAction(instanceId, action);
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.message : t('requestFailed'));
-    } finally {
-      setBusy(false);
-    }
+  function cancelAsk() {
+    const was = asking;
+    setAsking(null);
+    window.setTimeout(() => drawer.current?.querySelector<HTMLElement>(`[data-key="${was?.id}"] [data-op="${was?.what}"]`)?.focus({ preventScroll: true }), 0);
   }
+  const link = (id: string, label: string) => {
+    const path = `/instances/${encodeURIComponent(id)}`;
+    return <a class="line-name" href={path} onClick={e => { if (onNavigate) { e.preventDefault(); onNavigate(path); } }}>{label}</a>;
+  };
 
-  async function refreshNow() {
-    if (!onRefreshHost) return;
-    setBusy(true);
-    setPanelError('');
-    try {
-      await onRefreshHost();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.message : t('requestFailed'));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return <div class="stack-sm gpu-panel">
-    <div class="row">
-      <strong>{gpu.Name}</strong>
-      <span class="badge">{gpu.Vendor}</span>
-      <span class={`badge ${monitored ? 'good' : 'warning'}`}>
-        {t(monitored ? 'gpuMonitored' : 'gpuUnmonitored')}
-      </span>
-      {gpu.StableIDSource === 'pci_slot' && <span class="badge">{t('gpuSlotIdentity')}</span>}
-      <div class="spacer" />
-      {onRefreshHost && <button type="button" class="btn sm" disabled={busy} onClick={() => void refreshNow()}>
-        {t('gpuRefreshLive')}
-      </button>}
+  return <div class="gpu-row-wrap" role="group" aria-label={`${name} ${model}`}>
+    <div class="gpu-row">
+      <div class="gpu-id"><strong>{name}</strong><span class="soft">{savedNote || model}</span></div>
+      <div class="gpu-mid">{gpu.TelemetrySupported ? <>
+        <div class={`bar-track${stale ? ' stale' : ''}`}><div class={`bar-fill sampling ${used > .85 ? 'warn' : 'accent'}`} style={{ width: `${used * 100}%` }} /></div>
+        <div class="row-between">
+          <span class="num">{stale ? t('heroUnavailable') : gib(gpu.UsedVRAMBytes)} / {gib(gpu.TotalVRAMBytes)} GiB</span>
+          <span class="soft num">{stale ? t('gpuReadingsStale') : readings}</span>
+        </div>
+      </> : <span class="soft">{gpu.UnsupportedReason || t('amdUnsupportedFallback')}</span>}</div>
+      <div class="gpu-ops">
+        {(gpu.TelemetrySupported || editable) && <button type="button" class="btn ghost sm" aria-expanded={open} aria-controls={drawerId}
+          aria-label={t(open ? 'gpuCollapse' : 'gpuExpand', { name })} onClick={() => setOpen(!open)}>
+          <Icon name="chevRight" size={13} class="fold-chev" /><span>{t(open ? 'collapse' : 'details')}</span></button>}
+        {editable && <span class="switch-wrap"><span aria-hidden="true">{t('gpuMonitorShort')}</span>
+          <Switch label={t('gpuMonitorToggle', { name })} checked={monitored} disabled={pendingMonitor !== null} onChange={next => void monitor(next)} /></span>}
+      </div>
     </div>
-
-    {gpu.TelemetrySupported && <div class="row">
-      <span class="muted">{t('gpuVramUsedTotal')}:</span>
-      <strong class="num">{formatGpuVramSummary(gpu, liveStale)}</strong>
-      {gpu.PCIBusID && <span class="muted mono">{gpu.PCIBusID}</span>}
-    </div>}
-
-    {liveStale && <div class="banner warning" role="status">{t('gpuLiveStaleWarning')}</div>}
-    {panelError && <div class="banner critical" role="alert">{panelError}</div>}
-
-    {canEditPrefs && <div class="stack-sm gpu-panel-controls">
-      <label class="checkbox-row">
-        <input
-          type="checkbox"
-          checked={monitored}
-          disabled={busy}
-          onChange={e => void savePatch({ monitored: e.currentTarget.checked })}
-        />
-        <span>{t('gpuMonitorToggle')}</span>
-      </label>
-
-      <div class="field">
-        <label for={`gpu-note-${gpuKey(gpu)}`}>{t('gpuNoteLabel')}</label>
-        <div class="row">
-          <input
-            id={`gpu-note-${gpuKey(gpu)}`}
-            class="input"
-            type="text"
-            maxLength={MAX_NOTE_LEN}
-            value={noteDraft}
-            placeholder={t('gpuNotePlaceholder')}
-            disabled={busy}
-            style={{ flex: '1 1 180px' }}
-            onInput={e => {
-              setNoteDraft(e.currentTarget.value.slice(0, MAX_NOTE_LEN));
-              setNoteSaved(false);
-            }}
-          />
-          <button
-            type="button"
-            class="btn sm primary"
-            disabled={busy}
-            onClick={() => void savePatch({ note: noteDraft.slice(0, MAX_NOTE_LEN) }, true)}
-          >
-            {t('gpuNoteSave')}
-          </button>
-        </div>
-        {noteSaved && <span class="badge good" role="status">{t('gpuNoteSaved')}</span>}
-      </div>
-    </div>}
-
-    {gpu.TelemetrySupported && <div class="stack-sm">
-      <div class="row">
-        <span class="field-label">{t('gpuFilterLabel')}</span>
-        <div class="row" role="group" aria-label={t('gpuFilterLabel')}>
-          {filterOptions.map(opt => <button
-            key={opt.value}
-            type="button"
-            class="btn sm"
-            aria-pressed={localFilter === opt.value}
-            disabled={busy}
-            onClick={() => void handleFilterChange(opt.value)}
-          >
-            {t(opt.label)}
-          </button>)}
-        </div>
-      </div>
-
-      {liveStale ? <span class="muted">{t('gpuProcessesLiveStale')}</span> : !filteredProcs.length ? <span class="muted">{t('gpuNoProcesses')}</span> : <div class="table-wrap">
-        <table class="tbl">
-          <thead>
-            <tr>
-              <th>{t('procPid')}</th>
-              <th>{t('procName')}</th>
-              <th>{t('procType')}</th>
-              <th>{t('procVram')}</th>
-              <th>{t('gpuProcessOwner')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredProcs.map(proc => <tr key={`${proc.PID}-${proc.Name}`}>
-              <td class="num">{proc.PID}</td>
-              <td class="mono">{proc.Name}</td>
-              <td>{formatProcType(proc.Type)}</td>
-              <td class="num">{formatProcVRAM(proc.UsedVRAMBytes)}</td>
-              <td>{proc.instance_name ? <span class="badge info">{proc.instance_name}</span> : <span class="muted">{t('gpuExternalProcess')}</span>}</td>
-            </tr>)}
-          </tbody>
-        </table>
-      </div>}
-    </div>}
-
-    {managed.length > 0 && <div class="stack-sm">
-      <div class="field-label">{t('gpuManagedInstancesTitle')}</div>
-      {managed.map(inst => {
+    {error && <div class="banner bad row-alert" role="alert"><div class="banner-body">{error}</div></div>}
+    <Disclosure open={open} id={drawerId}><div ref={drawer} class="gpu-drawer">
+      {editable && <form class="note-row" onSubmit={e => { e.preventDefault(); if (dirty) void saveNote(note.trim()); }}>
+        <div class="field"><label for={`${drawerId}-note`}>{t('gpuNoteLabel')}</label>
+          <input ref={noteInput} id={`${drawerId}-note`} class="input" type="text" maxLength={MAX_NOTE_LEN} value={note}
+            placeholder={t('gpuNotePlaceholder')} disabled={busy} onInput={e => setNote(e.currentTarget.value.slice(0, MAX_NOTE_LEN))} /></div>
+        {dirty && <button type="submit" class="btn rise-in" disabled={busy}>{t('gpuNoteSave')}</button>}
+      </form>}
+      {managed.length > 0 && <div class="line-list">{managed.map(inst => {
         const stop = inst.state === 'running' || inst.state === 'starting';
-        const actionDisabled = busy || liveStale || inst.state === 'unavailable' || !onInstanceAction;
-        const detailPath = `/instances/${encodeURIComponent(inst.id)}`;
-        return <div key={inst.id} class="row gpu-managed-row">
-          <strong>{inst.name}</strong>
-          <span class={`badge ${instanceStateClass(inst.state)}`}>{instanceStateLabel(inst.state)}</span>
-          <div class="spacer" />
-          <button
-            type="button"
-            class="btn sm"
-            disabled={actionDisabled}
-            onClick={() => void runInstanceAction(inst.id, stop ? 'stop' : 'start')}
-          >
-            {t(stop ? 'stop' : 'start')}
-          </button>
-          <button
-            type="button"
-            class="btn sm"
-            disabled={actionDisabled}
-            onClick={() => void runInstanceAction(inst.id, 'restart')}
-          >
-            {t('restart')}
-          </button>
-          <a
-            class="btn sm"
-            href={detailPath}
-            onClick={e => {
-              if (onNavigate) {
-                e.preventDefault();
-                onNavigate(detailPath);
-              }
-            }}
-          >
-            {t('details')}
-          </a>
-        </div>;
-      })}
-    </div>}
+        const blocked = busy || stale || inst.state === 'unavailable' || inst.state === 'disconnected';
+        const ask = valid && !busy && asking!.id === inst.id ? asking!.what : null;
+        return <div key={inst.id} class="line-item" data-key={inst.id}><div class="line-row slim">
+          <div class="line-main">{link(inst.id, inst.name)}</div>
+          <span class="status-mark"><i class={`status-dot ${stateTone(inst.state)}`} />{stateLabel(inst.state)}</span>
+          <OpSlot mode={ask ? `confirm-${ask}` : 'ops'}>{ask
+            ? <InlineConfirm note={t('stopNote')} confirmLabel={t(ask === 'stop' ? 'confirmStop' : 'confirmRestart')} danger={ask === 'stop'} verb={ask === 'stop' ? 'danger' : 'refresh'}
+              onCancel={cancelAsk} onConfirm={() => void act(inst.id, ask)} />
+            : <div class="row">
+              <button type="button" class="btn sm" data-op={stop ? 'stop' : 'start'} disabled={blocked} aria-label={`${t(stop ? 'stop' : 'start')} ${inst.name}`} onClick={() => press(inst, stop ? 'stop' : 'start')}>{t(stop ? 'stop' : 'start')}</button>
+              <button type="button" class="btn sm" data-op="restart" data-verb="refresh" disabled={blocked} aria-label={`${t('restart')} ${inst.name}`} onClick={() => press(inst, 'restart')}>{t('restart')}</button>
+            </div>}</OpSlot>
+        </div></div>;
+      })}</div>}
+      {gpu.TelemetrySupported && <div>
+        <div class="proc-head"><label for={`${drawerId}-procs`}>{t('gpuProcessesTitle')}</label>
+          <select id={`${drawerId}-procs`} class="select" value={filter} onChange={e => {
+            const next = e.currentTarget.value as GPUProcessFilter;
+            setFilter(next);
+            if (editable) void save({ process_filter: next }, '');
+          }}>{filterOptions.map(opt => <option key={opt.value} value={opt.value}>{t(opt.label)}</option>)}</select></div>
+        <div ref={procs} class="proc-list">
+          {stale ? <p class="soft">{t('gpuProcessesLiveStale')}</p>
+            : !rows.length ? <p class="soft">{t(gpu.Processes?.length ? 'gpuNoFilteredProcesses' : 'gpuNoProcesses')}</p>
+              : rows.map(proc => <div key={`${proc.PID}-${proc.Name}`} class="proc-row">
+                {proc.instance_id && proc.instance_name ? link(proc.instance_id, proc.instance_name) : <span>{proc.Name}</span>}
+                <span class="soft">{proc.instance_name ? proc.Name : formatProcType(proc.Type)}</span>
+                <span class="soft num">PID {proc.PID}</span><span class="num">{formatProcVRAM(proc)}</span>
+              </div>)}
+        </div>
+      </div>}
+      <p class="field-hint">{[gpu.Name, gpu.PCIBusID, gpu.DriverVersion && t('gpuDriverValue', { version: gpu.DriverVersion }),
+        gpu.ComputeCap && t('gpuComputeCapValue', { value: gpu.ComputeCap }), gpu.StableIDSource === 'pci_slot' && t('gpuSlotIdentity')].filter(Boolean).join(' · ')}</p>
+    </div></Disclosure>
   </div>;
 }
 
-export function HardwareSection({
-  host,
-  liveStale: liveStaleProp,
-  reprobing,
-  onReprobe,
-  onRefreshHost,
-  onUpdateGpu,
-  onInstanceAction,
-  onNavigate,
-}: Props) {
-  const gpuPop = useHoverPopover<string>({ mode: 'dialog' });
-  const [refreshingLive, setRefreshingLive] = useState(false);
+function warningsOf(host: HostSnapshot): string[] {
+  const raw = host.System.Warnings ?? [], said = (word: string) => raw.some(w => w.toLowerCase().includes(word));
+  return [...raw,
+    ...(!host.System.SystemdUserAvailable && !said('systemd') ? [t('sysSystemdUnavailableWarn')] : []),
+    ...(!host.System.LingerEnabled && !said('linger') ? [t('sysLingerDisabledWarn')] : []),
+    ...(host.System.IsWSL2 && !said('wsl') ? [t('sysWsl2Warn')] : [])];
+}
 
-  if (!host) {
-    return <section class="card stack-sm" aria-label={t('hostHardwareTitle')}>
-      <div class="section-head">
-        <h2>{t('hostHardwareTitle')}</h2>
-      </div>
-      <p class="muted">{t('loadingData')}</p>
-    </section>;
+function HostDetails({ host }: { host: HostSnapshot }) {
+  const { CPU: cpu, Memory: mem, System: sys } = host;
+  const has = (on: boolean) => t(on ? 'supported' : 'unsupported');
+  const rows: [string, string][] = [
+    [t('cpuCoresThreads'), t('cpuCoresThreadsValue', { cores: cpu.PhysicalCores, threads: cpu.LogicalThreads })],
+    ...(cpu.PCores || cpu.ECores ? [[t('cpuHybridCores'), t('cpuHybridCoresValue', { p: cpu.PCores, e: cpu.ECores })] as [string, string]] : []),
+    [t('cpuISA'), `AVX2 ${has(cpu.AVX2)} · AVX-512 ${has(cpu.AVX512)} · AMX ${has(cpu.AMX)}`],
+    [t('cpuNuma'), String(cpu.NUMANodes)],
+    [t('memAvailable'), `${gib(mem.AvailableBytes)} / ${gib(mem.TotalBytes)} GiB`],
+    [t('memCached'), `${gib(mem.CachedBytes)} GiB`],
+    [t('memSwap'), `${gib(mem.SwapUsedBytes)} / ${gib(mem.SwapTotalBytes)} GiB`],
+    [t('sysKernel'), sys.Kernel || t('unavailable')],
+    [t('sysSystemd'), t(sys.SystemdUserAvailable ? 'available' : 'unavailable')],
+    [t('sysLinger'), t(sys.LingerEnabled ? 'enabled' : 'disabled')],
+    ...(sys.IsWSL2 ? [[t('sysWsl2'), t('yes')] as [string, string]] : []),
+    ...(host.ProbedAt ? [[t('probedAt'), new Date(host.ProbedAt).toLocaleString('zh-CN')] as [string, string]] : []),
+  ];
+  return <dl class="kv-structured host-details">{rows.map(([label, value]) => <div key={label} class="kv-cell"><dt>{label}</dt><dd class="num">{value}</dd></div>)}</dl>;
+}
+
+export function HardwareSection({ state, notice, onDirty, onNavigate }: Props) {
+  const { host, liveStale } = state;
+  const [details, setDetails] = useState(false);
+  const drafts = useRef(new Set<string>());
+  const gpus = host?.GPUs ?? [];
+  const watched = gpus.filter(gpu => gpu.TelemetrySupported);
+  const warnings = host ? warningsOf(host) : [];
+  async function reprobe() {
+    if (await state.reprobe()) notice.show(t('hostReprobed'));
   }
-
-  const gpus = host.GPUs ?? [];
-  const liveStale = Boolean(liveStaleProp || host.live_stale);
-  const rawWarnings = host.System.Warnings ?? [];
-  const warnings = [...rawWarnings];
-  if (!host.System.SystemdUserAvailable && !rawWarnings.some(w => w.toLowerCase().includes('systemd'))) {
-    warnings.push(t('sysSystemdUnavailableWarn'));
-  }
-  if (!host.System.LingerEnabled && !rawWarnings.some(w => w.toLowerCase().includes('linger'))) {
-    warnings.push(t('sysLingerDisabledWarn'));
-  }
-  if (host.System.IsWSL2 && !rawWarnings.some(w => w.toLowerCase().includes('wsl'))) {
-    warnings.push(t('sysWsl2Warn'));
-  }
-
-  async function handleLiveRefresh() {
-    if (!onRefreshHost) return;
-    setRefreshingLive(true);
-    try {
-      await onRefreshHost();
-    } catch {
-      // Parent handles top-level errors if needed.
-    } finally {
-      setRefreshingLive(false);
-    }
-  }
-
-  return <section class="stack" aria-label={t('hostHardwareTitle')}>
-    <div class="section-head">
-      <div class="row">
-        <h2>{t('hostHardwareTitle')}</h2>
-        {host.ProbedAt && <span class="muted">{t('probedAt', { time: host.ProbedAt })}</span>}
+  return <>
+    <div class="pick-head"><h2>{t('settingsHardware')}</h2>
+      {watched.length > 0 && <span class="soft num">{t('gpuMonitoredCount', { count: watched.filter(gpu => gpu.monitored !== false).length, total: watched.length })}</span>}</div>
+    {state.error && <div class="banner bad block-gap" role="alert"><div class="banner-head"><div class="banner-body">{state.error}</div>
+      <button type="button" class="btn" data-verb="refresh" onClick={() => void state.load()}>{t('retry')}</button></div></div>}
+    {!host ? !state.error && <p class="soft">{t('loadingData')}</p> : <>
+      {liveStale && watched.length > 0 && <div class="banner warn block-gap" role="status"><div class="banner-head">
+        <div class="banner-body">{t('gpuLiveStaleWarning')}</div>
+        <button type="button" class="btn" data-verb="refresh" onClick={() => void state.refreshHost().catch(err => notice.show(reasonOf(err), { tone: 'warn' }))}>{t('gpuRefreshLive')}</button></div></div>}
+      {!host.HasAvailableNVIDIA && <div class="banner warn block-gap" role="status">
+        <div class="banner-body"><strong>{host.GPUStatusNote || t('noNvidiaFallback')}</strong><br />{t('noNvidiaOtherFeaturesOk')}</div></div>}
+      {warnings.length > 0 && <div class="banner warn block-gap" role="status"><div class="banner-body">
+        {warnings.length === 1 ? warnings[0] : <ul>{warnings.map((warn, i) => <li key={i}>{warn}</li>)}</ul>}</div></div>}
+      {gpus.length > 0 && <div class="gpu-list">{gpus.map(gpu => <GPURow key={gpuKey(gpu)} gpu={gpu} state={state} notice={notice} onNavigate={onNavigate}
+        onDirty={on => { if (on) drafts.current.add(gpuKey(gpu)); else drafts.current.delete(gpuKey(gpu)); onDirty(drafts.current.size > 0); }} />)}</div>}
+      <div class="host-line">
+        <span>{[host.CPU.Model || t('unavailable'), t('hostCoresShort', { cores: host.CPU.PhysicalCores, threads: host.CPU.LogicalThreads }),
+          t('hostMemoryShort', { size: gib(host.Memory.TotalBytes) }), host.System.Distro].filter(Boolean).join(' · ')}</span>
+        <span class="row nowrap"><RevealButton open={details} onToggle={setDetails} id="host-details">{t('details')}</RevealButton>
+          <button type="button" class="btn ghost sm" data-verb="refresh" disabled={state.reprobing} onClick={() => void reprobe()}>{t(state.reprobing ? 'reprobing' : 'reprobeHost')}</button></span>
       </div>
-      <div class="row">
-        {onRefreshHost && <button type="button" class="btn" disabled={refreshingLive || reprobing} onClick={() => void handleLiveRefresh()}>
-          {t('gpuRefreshLive')}
-        </button>}
-        <button type="button" class="btn" disabled={reprobing} onClick={onReprobe}>
-          {reprobing ? t('reprobing') : t('reprobeHost')}
-        </button>
-      </div>
-    </div>
-
-    <div class="grid c2">
-      <div class="card stack-sm" aria-label={t('cpuCardTitle')}>
-        <h3>{t('cpuCardTitle')}</h3>
-        <dl class="kv-grid">
-          <div class="kv-item"><dt>{t('cpuModel')}</dt><dd>{host.CPU.Model || t('unavailable')}</dd></div>
-          <div class="kv-item">
-            <dt>{t('cpuCoresThreads')}</dt>
-            <dd class="num">{t('cpuCoresThreadsValue', { cores: host.CPU.PhysicalCores, threads: host.CPU.LogicalThreads })}</dd>
-          </div>
-          <div class="kv-item">
-            <dt>{t('cpuHybridCores')}</dt>
-            <dd class="num">{t('cpuHybridCoresValue', { p: host.CPU.PCores, e: host.CPU.ECores })}</dd>
-          </div>
-          <div class="kv-item"><dt>{t('cpuNuma')}</dt><dd class="num">{host.CPU.NUMANodes}</dd></div>
-        </dl>
-        <div class="row">
-          <span class="muted">{t('cpuISA')}:</span>
-          <span class={`badge ${host.CPU.AVX2 ? 'good' : ''}`}>AVX2: {host.CPU.AVX2 ? t('supported') : t('unsupported')}</span>
-          <span class={`badge ${host.CPU.AVX512 ? 'good' : ''}`}>AVX-512: {host.CPU.AVX512 ? t('supported') : t('unsupported')}</span>
-          <span class={`badge ${host.CPU.AMX ? 'good' : ''}`}>AMX: {host.CPU.AMX ? t('supported') : t('unsupported')}</span>
-        </div>
-      </div>
-
-      <div class="card stack-sm" aria-label={t('memoryCardTitle')}>
-        <h3>{t('memoryCardTitle')}</h3>
-        <dl class="kv-grid">
-          <div class="kv-item"><dt>{t('memTotal')}</dt><dd class="num">{formatGiB(host.Memory.TotalBytes)}</dd></div>
-          <div class="kv-item">
-            <dt>{t('memAvailable')} ({t('memAvailableNoSwap')})</dt>
-            <dd class="num">{formatGiB(host.Memory.AvailableBytes)}</dd>
-          </div>
-          <div class="kv-item"><dt>{t('memCached')}</dt><dd class="num">{formatGiB(host.Memory.CachedBytes)}</dd></div>
-          <div class="kv-item">
-            <dt>{t('memSwap')}</dt>
-            <dd class="num">{formatGiB(host.Memory.SwapUsedBytes)} / {formatGiB(host.Memory.SwapTotalBytes)}</dd>
-          </div>
-        </dl>
-      </div>
-    </div>
-
-    <div class="card stack-sm" aria-label={t('gpuCardTitle')}>
-      <div class="section-head">
-        <h3>{t('gpuCardTitle')}</h3>
-        {host.gpu_scope?.state === 'all_unmonitored' && (
-          <span class="badge warning">{t('heroAllUnmonitored')}</span>
-        )}
-      </div>
-
-      {!host.HasAvailableNVIDIA && <div class="banner warning" role="status">
-        <strong>{host.GPUStatusNote || t('noNvidiaFallback')}</strong>
-        <div>{t('noNvidiaOtherFeaturesOk')}</div>
-      </div>}
-
-      {gpus.length > 0 && <div class="gpu-grid">
-        {gpus.map(gpu => {
-          const key = gpuKey(gpu);
-          const monitored = gpu.monitored !== false;
-          const interactive = gpu.TelemetrySupported || Boolean(gpu.StableID);
-          const isOpen = gpuPop.activeKey === key;
-
-          if (!interactive) {
-            return <div key={key} class="card stack-sm gpu-card-static">
-              <div class="row">
-                <strong>{gpu.Name}</strong>
-                <span class="badge">{gpu.Vendor}</span>
-                <span class="badge warning">{t('unavailable')}</span>
-              </div>
-              <div class="banner warning">{gpu.UnsupportedReason || t('amdUnsupportedFallback')}</div>
-            </div>;
-          }
-
-          return <button
-            key={key}
-            type="button"
-            class={`card stack-sm gpu-card${!monitored ? ' is-unmonitored' : ''}${isOpen ? ' is-open' : ''}`}
-            aria-label={t('gpuPanelLabel', { name: gpu.Name })}
-            {...gpuPop.getTriggerProps(key)}
-          >
-            <div class="row">
-              <strong>{gpu.Name}</strong>
-              <span class="badge">{gpu.Vendor}</span>
-              {!gpu.TelemetrySupported && <span class="badge warning">{t('unavailable')}</span>}
-              <span class={`badge ${monitored ? 'good' : 'warning'}`}>
-                {t(monitored ? 'gpuMonitored' : 'gpuUnmonitored')}
-              </span>
-            </div>
-
-            {!gpu.TelemetrySupported ? (
-              <div class="banner warning">{gpu.UnsupportedReason || t('amdUnsupportedFallback')}</div>
-            ) : (
-              <>
-                <dl class="kv-grid gpu-card-metrics">
-                  <div class="kv-item">
-                    <dt>{t('gpuVramUsedTotal')}</dt>
-                    <dd class="num">{formatGpuVramSummary(gpu, liveStale)}</dd>
-                  </div>
-                  <div class="kv-item"><dt>{t('gpuComputeCap')}</dt><dd class="mono">{gpu.ComputeCap || t('unavailable')}</dd></div>
-                  <div class="kv-item"><dt>{t('gpuDriver')}</dt><dd class="mono">{gpu.DriverVersion || t('unavailable')}</dd></div>
-                  {!liveStale && gpu.TempC !== null && <div class="kv-item"><dt>{t('temp')}</dt><dd class="num">{gpu.TempC} °C</dd></div>}
-                </dl>
-                <div class="row">
-                  <span class="muted">{liveStale ? t('gpuProcessesLiveStale') : t('gpuProcessCount', { count: gpu.Processes?.length ?? 0 })}</span>
-                  {gpu.note && <span class="badge gpu-note-chip">{gpu.note}</span>}
-                </div>
-              </>
-            )}
-          </button>;
-        })}
-      </div>}
-
-      <HoverSurface
-        controller={gpuPop}
-        mode="dialog"
-        placement="bottom-start"
-        className="gpu-hover-surface"
-        freezeSampling={false}
-        label={(() => {
-          const found = gpus.find(g => gpuKey(g) === gpuPop.activeKey);
-          return found ? t('gpuPanelLabel', { name: found.Name }) : t('gpuCardTitle');
-        })()}
-      >
-        {activeKey => {
-          const activeGpu = gpus.find(g => gpuKey(g) === activeKey);
-          if (!activeGpu) return null;
-          return <GPUPanelContent
-            gpu={activeGpu}
-            liveStale={liveStale}
-            onRefreshHost={onRefreshHost}
-            onUpdateGpu={onUpdateGpu}
-            onInstanceAction={onInstanceAction}
-            onNavigate={onNavigate}
-          />;
-        }}
-      </HoverSurface>
-    </div>
-
-    <div class="card stack-sm" aria-label={t('systemCardTitle')}>
-      <h3>{t('systemCardTitle')}</h3>
-      <dl class="kv-grid">
-        <div class="kv-item"><dt>{t('sysDistro')}</dt><dd>{host.System.Distro || t('unavailable')}</dd></div>
-        <div class="kv-item"><dt>{t('sysKernel')}</dt><dd class="mono">{host.System.Kernel || t('unavailable')}</dd></div>
-        <div class="kv-item">
-          <dt>{t('sysSystemd')}</dt>
-          <dd>
-            <span class={`badge ${host.System.SystemdUserAvailable ? 'good' : 'critical'}`}>
-              {host.System.SystemdUserAvailable ? t('available') : t('unavailable')}
-            </span>
-          </dd>
-        </div>
-        <div class="kv-item">
-          <dt>{t('sysLinger')}</dt>
-          <dd>
-            <span class={`badge ${host.System.LingerEnabled ? 'good' : 'warning'}`}>
-              {host.System.LingerEnabled ? t('enabled') : t('disabled')}
-            </span>
-          </dd>
-        </div>
-        <div class="kv-item">
-          <dt>{t('sysWsl2')}</dt>
-          <dd>
-            <span class={`badge ${host.System.IsWSL2 ? 'warning' : ''}`}>
-              {host.System.IsWSL2 ? t('yes') : t('no')}
-            </span>
-          </dd>
-        </div>
-      </dl>
-
-      {warnings.length > 0 && <div class="banner warning" role="alert">
-        <strong>{t('sysWarningsTitle')}</strong>
-        <ul>
-          {warnings.map((warn, i) => <li key={i}>{warn}</li>)}
-        </ul>
-      </div>}
-    </div>
-  </section>;
+      <Disclosure open={details} id="host-details"><HostDetails host={host} /></Disclosure>
+    </>}
+  </>;
 }

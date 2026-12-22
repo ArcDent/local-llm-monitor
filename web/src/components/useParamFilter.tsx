@@ -16,10 +16,10 @@ export function describeParam(flag: string, def?: ParamDef): string {
   return def.description;
 }
 
-export function useParamFilter(framework: FrameworkVersion | undefined, editing = false) {
+export function useParamFilter(framework: FrameworkVersion | undefined, editing = false, showUnknown = false) {
   const [search, setSearch] = useState('');
   const [more, setMore] = useState(false);
-  const [unknown, setUnknown] = useState(false);
+  const [unknown, setUnknown] = useState(showUnknown);
   const { definitions, unknownMap, common, others, unknowns, legacy } = useMemo(() => {
     const definitions = new Map<string, ParamDef>();
     const known: Entry[] = [];

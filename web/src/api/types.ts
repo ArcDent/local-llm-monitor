@@ -10,12 +10,29 @@ export interface ManualEditReport {
   DropInPaths: string[] | null;
   Diff: string;
 }
+export interface PerGPUResourceChange {
+  stable_id: string;
+  name?: string;
+  previous_free_vram_bytes: number;
+  current_free_vram_bytes: number;
+  delta_bytes: number;
+}
+export interface ResourceChangeDetail {
+  previous_free_vram_bytes: number;
+  current_free_vram_bytes: number;
+  delta_bytes: number;
+  snapshot_stale?: boolean;
+  per_gpu_changes?: PerGPUResourceChange[];
+  estimate?: EstimateResponse;
+}
+export type ResourceChangedPayload = ResourceChangeDetail;
 export interface ApiFailure {
   error: string;
   code: string;
   manual_edit?: ManualEditReport;
   diff?: string;
   owner?: string;
+  resource_change?: ResourceChangeDetail;
 }
 
 export interface ArgEntry { flag: string; value?: string; values?: string[] }
@@ -60,7 +77,7 @@ export interface Instance {
   UpdatedAt: number;
 }
 export interface RuntimeStatus {
-  State: 'starting' | 'running' | 'stopped' | 'failed' | 'unavailable';
+  State: 'starting' | 'running' | 'stopped' | 'failed' | 'disconnected' | 'unavailable';
   Reason: string;
   TailLogs: string;
   CrashLoop: boolean;
@@ -76,6 +93,7 @@ export interface RuntimeStatus {
   TimeoutStopUSec: number;
   DropInPaths: string[] | null;
   ExecStart: null;
+  OOMDiagnosis?: OOMDiagnosis;
 }
 export interface InstanceInfo { instance: Instance; status: RuntimeStatus }
 export interface Revision {
@@ -95,6 +113,19 @@ export interface SaveConfig {
   summary?: string;
   force_overwrite?: boolean;
   base_revision_id?: string;
+}
+export interface CreateInstanceRequest {
+  config: InstanceConfig;
+  summary?: string;
+  expected_snapshot_ts?: number;
+  expected_free_vram_bytes?: number;
+  expected_per_gpu_free?: Record<string, number>;
+  expected_selected_gpu_ids?: string[];
+  ignore_resource_warning?: boolean;
+}
+export interface CommandPreviewResponse {
+  command: string;
+  log_level_warning?: boolean;
 }
 export interface AutostartOrderItem { InstanceID: string; BaseRevisionID: string; Autostart: boolean; StartOrder: number }
 
@@ -121,9 +152,11 @@ export interface TelemetryEvent {
   TS: number;
   Metrics: Metric[] | null;
   Requests: TelemetryRequest[] | null;
+  Latency?: LatencyPoint[] | null;
   Unavailable: Record<string, string> | null;
   LatencyUnavailable?: Record<string, boolean> | null;
   GPUScope?: GPUScope;
+  GPUScopeChangedAt?: number;
 }
 export interface Point { TS: number; Value: number | null; Max: number | null; Missing: boolean }
 export interface MetricSeries extends MetricKey { Points: Point[] }
@@ -135,6 +168,10 @@ export interface LatencyPoint {
   ITLP50: number | null;
   ITLP95: number | null;
   TTFTNoQueue: boolean;
+  TTFTP50LowerBound?: boolean;
+  TTFTP95LowerBound?: boolean;
+  ITLP50LowerBound?: boolean;
+  ITLP95LowerBound?: boolean;
 }
 export interface SpeedSummary {
   tokens_per_sec: number;
@@ -152,6 +189,7 @@ export interface RangeResponse {
   LatencyUnavailable?: Record<string, boolean> | null;
   GPUScope?: GPUScope;
   GPUScopeChangedAt?: number;
+  GPUScopeChanges?: number[] | null;
   LastRequestSpeed?: Record<string, SpeedSummary>;
 }
 
@@ -184,8 +222,10 @@ export type GPUScopeState = 'ok' | 'all_unmonitored' | 'unavailable';
 export interface GPUScope {
   state: GPUScopeState;
   monitored_count: number;
+  supported_monitored_count?: number;
   total_count: number;
   monitored_vram_bytes: number;
+  prefs_changed_at?: number;
   scope_changed_at?: number;
 }
 export interface ManagedGPUInstance {
@@ -198,6 +238,7 @@ export interface GPUProcess {
   Name: string;
   Type: string;
   UsedVRAMBytes: number;
+  UsedVRAMValid?: boolean;
   instance_id?: string;
   instance_name?: string;
   instance_state?: string;
@@ -494,3 +535,164 @@ export interface RemoteConfig {
   tls_key: string;
 }
 export interface RemoteStatus { config: RemoteConfig; status: string }
+
+export interface ModelDirsResponse {
+  dirs: string[];
+  revision?: string;
+}
+export interface ScannedModel {
+  path: string;
+  dir: string;
+  name: string;
+  format: 'gguf' | 'hf';
+  role: 'model' | 'mmproj' | 'companion';
+  size_bytes: number;
+  shard_count: number;
+  missing_shards?: string[];
+}
+export interface ModelScanResponse {
+  dirs: string[];
+  models: ScannedModel[];
+  truncated: boolean;
+  warnings?: string[];
+}
+
+export type RecommendationTierID = 'speed' | 'long_context' | 'concurrent';
+export interface ResourceUsageBreakdown {
+  vram_total_bytes: number;
+  vram_weights_bytes: number;
+  vram_kv_bytes: number;
+  vram_overhead_bytes: number;
+  vram_margin_bytes: number;
+  ram_total_bytes: number;
+  ram_weights_bytes: number;
+  ram_pinned_bytes: number;
+  ram_kv_bytes: number;
+  ram_overhead_bytes: number;
+  ram_margin_bytes: number;
+}
+export interface PerGPUAllocation {
+  stable_id: string;
+  index: number;
+  name: string;
+  total_vram_bytes: number;
+  free_vram_bytes: number;
+  needed_vram_bytes: number;
+  deficit_bytes: number;
+}
+export interface EvictionCandidate {
+  instance_id: string;
+  name: string;
+  reclaim_vram_bytes: number;
+  reclaim_ram_bytes: number;
+}
+export interface EvictionSuggestion {
+  target_tier: RecommendationTierID;
+  instances: EvictionCandidate[];
+  reclaim_vram_bytes: number;
+  reclaim_ram_bytes: number;
+  can_fit_after: boolean;
+  summary: string;
+}
+export interface RecommendationTier {
+  id: RecommendationTierID;
+  label: string;
+  available: boolean;
+  fit: boolean;
+  confidence: 'high' | 'medium' | 'low';
+  unavailable_reason?: string;
+  context_length: number;
+  concurrency: number;
+  kv_dtype?: string;
+  args: ArgEntry[];
+  env?: { Key: string; Value: string }[];
+  selected_gpu_ids?: string[];
+  usage: ResourceUsageBreakdown;
+  per_gpu?: PerGPUAllocation[];
+  calibration_applied: boolean;
+  calibration_samples: number;
+  calibration_delta_vram_bytes?: number;
+  calibration_delta_ram_bytes?: number;
+  source: string;
+  warnings?: string[];
+  eviction?: EvictionSuggestion;
+}
+export interface ModelMetaSummary {
+  format: 'gguf' | 'hf';
+  architecture: string;
+  unknown_architecture: boolean;
+  confidence: 'high' | 'medium' | 'low';
+  is_moe: boolean;
+  layer_count: number;
+  expert_count?: number;
+  experts_used?: number;
+  attention_kind: string;
+  max_context_length?: number;
+  non_expert_bytes: number;
+  routed_expert_bytes: number;
+  vision_bytes: number;
+  companion_bytes: number;
+  total_weight_bytes: number;
+  warnings?: string[];
+}
+export interface RecommendationRequest {
+  framework_version_id: string;
+  model_path: string;
+  companion_paths?: string[];
+  working_dir?: string;
+}
+export type RecommendRequest = RecommendationRequest;
+export interface RecommendationResponse {
+  snapshot_ts: number;
+  snapshot_stale: boolean;
+  is_wsl2: boolean;
+  framework: string;
+  framework_version_id: string;
+  eligible: boolean;
+  ineligible_reason?: string;
+  model: ModelMetaSummary;
+  unmanaged_vram_bytes: number;
+  tiers: RecommendationTier[];
+  warnings?: string[];
+}
+export interface EstimateRequest {
+  framework_version_id: string;
+  model_path: string;
+  companion_paths?: string[];
+  working_dir?: string;
+  args: ArgEntry[];
+  env?: { Key: string; Value: string }[];
+}
+export interface EstimateResponse {
+  snapshot_ts: number;
+  snapshot_stale: boolean;
+  is_wsl2: boolean;
+  fit: boolean;
+  confidence: 'high' | 'medium' | 'low';
+  selected_gpu_ids?: string[];
+  usage: ResourceUsageBreakdown;
+  per_gpu?: PerGPUAllocation[];
+  unmanaged_vram_bytes: number;
+  calibration_applied: boolean;
+  calibration_samples: number;
+  warnings?: string[];
+  eviction?: EvictionSuggestion;
+}
+
+export type OOMKind = 'none' | 'vram_oom' | 'ram_oom' | 'mlock_failed';
+export interface SuggestedParamDiff {
+  flag: string;
+  action: 'set' | 'remove';
+  old_value?: string;
+  new_value?: string;
+  reason: string;
+}
+export interface OOMDiagnosis {
+  kind: OOMKind;
+  summary: string;
+  evidence: string;
+  oom_kill_delta: number;
+  invocation_id: string;
+  suggested_changes: SuggestedParamDiff[];
+  eviction?: EvictionSuggestion;
+}

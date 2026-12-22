@@ -17,12 +17,12 @@ export function ManualEditModal({ detail, busy, onOverwrite, onAbandon }: Props)
   const bothDistinct = Boolean(mainDiff && dropInDiff && mainDiff !== dropInDiff);
   const singleDiff = mainDiff || dropInDiff;
 
-  return <ModalFrame open={Boolean(detail)} label={t('manualEditTitle')} className="stack-sm">
+  return <ModalFrame open={Boolean(detail)} label={t('manualEditTitle')} className="wide">
     {detail && <>
       <h2>{t('manualEditTitle')}</h2>
-      <p class="muted">{t('manualEditIntro')}</p>
+      <p class="soft">{t('manualEditIntro')}</p>
 
-      <div class="banner warning">
+      <div class="banner warn">
         {detail.error && <div>{detail.error}</div>}
         <ul>
           {report?.BodyMismatch && <li>{t('manualEditBodyMismatch')}</li>}
@@ -39,15 +39,15 @@ export function ManualEditModal({ detail, busy, onOverwrite, onAbandon }: Props)
       {bothDistinct ? <>
         <div>
           <h3>{t('manualEditMainDiffTitle')}</h3>
-          <pre class="diff-pre">{mainDiff}</pre>
+          <pre class="well">{mainDiff}</pre>
         </div>
         <div>
           <h3>{t('manualEditDropInDiffTitle')}</h3>
-          <pre class="diff-pre">{dropInDiff}</pre>
+          <pre class="well">{dropInDiff}</pre>
         </div>
       </> : singleDiff && <div>
         <h3>{mainDiff ? t('manualEditDiffTitle') : t('manualEditDropInDiffTitle')}</h3>
-        <pre class="diff-pre">{singleDiff}</pre>
+        <pre class="well">{singleDiff}</pre>
       </div>}
 
       <div class="modal-actions">

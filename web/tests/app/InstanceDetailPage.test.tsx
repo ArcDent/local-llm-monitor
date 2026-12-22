@@ -1,6 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { FrameworkVersion, InstanceDetail, InstanceInfo } from '../../src/api/types';
+import type { FrameworkVersion, InstanceDetail, InstanceInfo, OOMDiagnosis } from '../../src/api/types';
 import { login } from '../../src/auth/session';
 import { InstanceDetailPage } from '../../src/pages/instances/InstanceDetailPage';
 
@@ -263,13 +263,13 @@ const secondInstance: InstanceInfo = {
 type HandlerResult = { status?: number; body: unknown };
 type Handler = (req: { method: string; path: string; body?: unknown }) => HandlerResult | unknown;
 let handlers: Record<string, Handler>;
-let requests: { method: string; path: string; body?: unknown }[];
+let requests: { method: string; path: string; search: string; body?: unknown }[];
 
 const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
   const url = new URL(input, location.href);
   const method = init?.method ?? 'GET';
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-  requests.push({ method, path: url.pathname, body });
+  requests.push({ method, path: url.pathname, search: url.search, body });
   const fn = handlers[`${method} ${url.pathname}`];
   if (!fn) throw new Error(`Unhandled request: ${method} ${url.pathname}`);
   const out = fn({ method, path: url.pathname, body });
@@ -297,6 +297,7 @@ beforeEach(async () => {
     'GET /api/instances': () => ({
       instances: [{ instance: currentDetail.instance, status: currentDetail.status }, secondInstance],
     }),
+    'GET /api/telemetry/range': () => ({ StartTS: 0, EndTS: 900_000, StepMs: 1000, Series: null, Requests: null, Latency: null }),
   };
   vi.stubGlobal('fetch', fetchMock.mockClear());
   await login('local-token');
@@ -310,6 +311,28 @@ afterEach(() => {
 });
 
 afterAll(() => new Promise(resolve => setTimeout(resolve, 120)));
+
+/** 点开一行摘要。 */
+function openFold(name: string | RegExp) {
+  const button = screen.getByRole('button', { name });
+  if (button.getAttribute('aria-expanded') !== 'true') fireEvent.click(button);
+}
+const openArgs = () => openFold(/^其他参数/);
+const context = () => screen.getByLabelText(/^上下文/) as HTMLInputElement;
+const editContext = (value: string) => fireEvent.input(context(), { target: { value } });
+const statusText = (container: Element) => container.querySelector('.page-head .status-mark')?.textContent;
+/** 重启和停止先问一次再执行。 */
+function confirmOp(name: '重启' | '停止') {
+  fireEvent.click(screen.getByRole('button', { name }));
+  fireEvent.click(screen.getByRole('button', { name: `确认${name}` }));
+}
+async function pickMore(name: RegExp) {
+  const button = screen.getByRole('button', { name: '更多操作' }) as HTMLButtonElement;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  fireEvent.click(button);
+  fireEvent.click(screen.getByRole('menuitem', { name }));
+}
+const saveOnly = () => fireEvent.click(screen.getByRole('button', { name: '只保存' }));
 
 it('handles lifecycle controls, crash loop & failure logs, command preview, and one-click rollback to last healthy revision', async () => {
   currentDetail = makeDetail({
@@ -341,33 +364,45 @@ it('handles lifecycle controls, crash loop & failure logs, command preview, and 
   };
 
   render(<InstanceDetailPage instanceId="inst-1" />);
-  await screen.findByText('参数 --old-flag 已被移除');
-  expect(screen.getAllByText('反复崩溃').length).toBeGreaterThan(0);
-  expect(screen.getByText(/已重启 5 次/)).toBeTruthy();
-  expect(screen.getByText(/failed to load tensor/)).toBeTruthy();
+  const failure = await screen.findByRole('region', { name: '启动失败的原因' });
+  expect(failure.textContent).toContain('health check timed out');
+  expect(failure.textContent).toContain('已重启 5 次，systemd 不再自动拉起');
+  expect(failure.textContent).toContain('下次启动会被拦下：参数 --old-flag 已被移除');
+  expect(failure.textContent).toContain('failed to load tensor');
+  openFold(/^启动命令/);
   expect(screen.getByText(/--api-key-file \/etc\/chatbot\/api\.key/)).toBeTruthy();
 
-  // One-click rollback to last healthy revision.
-  fireEvent.click(screen.getByRole('button', { name: '一键回退到上一个启动成功的修订' }));
-  await screen.findByText('已回退到上一个启动成功的修订并重新启动');
+  // 回退并启动前先看对照再确认。
+  fireEvent.click(screen.getByRole('button', { name: '回退到修订 #1 并启动' }));
+  const dialog = await screen.findByRole('dialog', { name: '回退到最近启动成功的修订' });
+  expect(requests.some(r => r.path === '/api/instances/inst-1/rollback')).toBe(false);
+  fireEvent.click(within(dialog).getByRole('button', { name: '回退并启动' }));
+  await screen.findByText('已回退并启动，当前是修订 #2。');
   const rbReq = requests.find(r => r.method === 'POST' && r.path === '/api/instances/inst-1/rollback');
   expect(rbReq?.body).toEqual({ last_healthy: true });
 
-  // Stop -> Start -> Restart lifecycle sequence.
+  // 停止和重启都要确认，取消后不发请求，焦点回到原来的按钮。
   fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  expect(screen.getByText('会中断正在进行的推理请求')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  expect(requests.some(r => r.path === '/api/instances/inst-1/stop')).toBe(false);
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: '停止' }));
+  confirmOp('停止');
   await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/stop')).toBe(true));
-  fireEvent.click(screen.getByRole('button', { name: '启动' }));
+  fireEvent.click(await screen.findByRole('button', { name: '启动' }));
   await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/start')).toBe(true));
-  fireEvent.click(screen.getByRole('button', { name: '重启' }));
+  await screen.findByRole('button', { name: '重启' });
+  confirmOp('重启');
   await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/restart')).toBe(true));
 });
 
-it('shows three presets and collapsed server-provided descriptions, keeps advanced config collapsed, and saves preset with base_revision_id', async () => {
+it('applies a template, lists what changed in the save bar, keeps the rest collapsed, and saves with base_revision_id', async () => {
   handlers['PUT /api/instances/inst-1'] = ({ body }) => {
     const payload = body as { config: InstanceDetail['instance']['Config']; base_revision_id?: string };
     currentDetail = {
       ...currentDetail,
       instance: { ...currentDetail.instance, Config: payload.config, CurrentRevisionID: 'rev-3' },
+      revisions: [...currentDetail.revisions!, { ...currentDetail.revisions![1], ID: 'rev-3', RevNum: 3, Config: payload.config }],
     };
     return currentDetail.instance;
   };
@@ -375,45 +410,35 @@ it('shows three presets and collapsed server-provided descriptions, keeps advanc
   render(<InstanceDetailPage instanceId="inst-1" />);
   await screen.findByRole('heading', { name: 'chatbot' });
 
-  // Three presets visible by default.
-  const presetsGroup = screen.getByRole('group', { name: '推荐预设' });
-  expect(within(presetsGroup).getByRole('button', { name: /速度优先/ })).toBeTruthy();
-  expect(within(presetsGroup).getByRole('button', { name: /多并发/ })).toBeTruthy();
-  const longCtxBtn = within(presetsGroup).getByRole('button', { name: /长上下文/ });
-  expect(longCtxBtn).toBeTruthy();
+  const templates = screen.getByRole('group', { name: '套用模板' });
+  expect(within(templates).getAllByRole('button').map(button => button.textContent)).toEqual(['低延迟', '长上下文', '多槽并行']);
+  // 没有改动就没有保存按钮。
+  expect(screen.queryByRole('region', { name: '未保存的参数' })).toBeNull();
 
-  const summarySection = screen.getByLabelText('当前参数清单');
-  const toggle = within(summarySection).getByRole('button', { name: /当前参数清单/ });
+  // 其他参数平时收成一行，写明有认不出的参数。
+  const toggle = screen.getByRole('button', { name: /^其他参数/ });
   expect(toggle.getAttribute('aria-expanded')).toBe('false');
-  expect(toggle.textContent).toContain('3 项参数');
   expect(toggle.textContent).toContain('1 项未知');
-  expect(summarySection.querySelector('.param-summary-list')).toBeNull();
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  expect(summarySection.querySelectorAll('[data-summary-flag]')).toHaveLength(3);
-  expect(summarySection.textContent).toContain('--ctx-size');
-  expect(summarySection.textContent).toContain('上下文长度（由框架提供）');
-  expect(summarySection.textContent).toContain('--log-file');
-  expect(summarySection.textContent).toContain('日志输出文件');
-  expect(summarySection.textContent).not.toContain('仅本机可改');
-  expect(summarySection.textContent).toContain('--mystery-flag');
-  expect(summarySection.textContent).toContain('Use custom experimental weights');
-
-  // Advanced config is collapsed by default.
-  const advToggle = screen.getByRole('button', { name: '高级配置' });
-  expect(advToggle.getAttribute('aria-expanded')).toBe('false');
   expect(screen.queryByLabelText('参数名')).toBeNull();
-  expect(screen.queryByLabelText(/模型路径/)).toBeNull();
+  expect(screen.queryByLabelText(/模型权重路径/)).toBeNull();
+  fireEvent.click(toggle);
+  const rows = [...document.querySelectorAll<HTMLElement>('[data-arg-flag]')];
+  // 上下文已经单独摆出来，这里不重复。
+  expect(rows.map(row => row.dataset.argFlag)).toEqual(['--log-file', '--mystery-flag']);
+  expect(rows[0].textContent).toContain('日志输出文件');
+  expect(rows[1].textContent).toContain('Use custom experimental weights');
+  expect(document.body.textContent).not.toContain('仅本机可改');
 
-  // Apply Long Context preset and save directly without opening advanced config.
-  fireEvent.click(longCtxBtn);
-  expect(longCtxBtn.getAttribute('aria-pressed')).toBe('true');
-  expect(screen.getByText(/已应用「长上下文」预设/)).toBeTruthy();
-  expect(summarySection.textContent).toContain('65536');
-  expect(summarySection.textContent).toContain('q8_0');
+  const longContext = within(templates).getByRole('button', { name: '长上下文' });
+  fireEvent.click(longContext);
+  expect(longContext.getAttribute('aria-pressed')).toBe('true');
+  expect(context().value).toBe('65536');
+  const bar = screen.getByRole('region', { name: '未保存的参数' });
+  expect(bar.textContent).toContain('上下文 16384 → 65536');
+  expect(bar.textContent).toContain('另外 2 项');
 
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  await screen.findByText('配置已保存并生成新修订');
+  saveOnly();
+  expect((await screen.findAllByText('修订 #3 已保存，重启后生效。')).length).toBeGreaterThan(0);
 
   const saveReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
   const saved = saveReq?.body as { base_revision_id?: string; config: { Args: { flag: string; value: string }[] } };
@@ -426,15 +451,11 @@ it('shows three presets and collapsed server-provided descriptions, keeps advanc
     { flag: '--cache-type-v', value: 'q8_0' },
   ]));
 
-  // Expanding advanced config reveals base fields and fine-grained editor.
-  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
-  const collapseBtn = screen.getByRole('button', { name: '收起高级配置' });
-  expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
-  expect(screen.getByLabelText('参数名')).toBeTruthy();
-  expect(screen.getByLabelText(/模型路径/)).toBeTruthy();
+  openFold(/^模型权重/);
+  expect(screen.getByLabelText(/模型权重路径/)).toBeTruthy();
 });
 
-it('uses a published short flag and preserves an existing supported alias when applying a preset', async () => {
+it('uses a published short flag and preserves an existing supported alias when applying a template', async () => {
   const caps = framework.capabilities!;
   handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities: {
     '-c': caps['--ctx-size'], '--parallel': caps['--parallel'], '-np': caps['--parallel'],
@@ -442,9 +463,10 @@ it('uses a published short flag and preserves an existing supported alias when a
   currentDetail.instance.Config.Args = [{ flag: '--ctx-size', value: '8192' }, { flag: '-np', value: '1' }];
   handlers['PUT /api/instances/inst-1'] = () => currentDetail.instance;
   render(<InstanceDetailPage instanceId="inst-1" />);
-  fireEvent.click(await screen.findByRole('button', { name: /多并发/ }));
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  await screen.findByText('配置已保存并生成新修订');
+  fireEvent.click(await screen.findByRole('button', { name: '多槽并行' }));
+  expect(screen.getByText('这个版本不支持 --n-gpu-layers、--flash-attn，已跳过')).toBeTruthy();
+  saveOnly();
+  await screen.findByText(/^修订 #\d+ 已保存/);
   expect(requests.find(r => r.method === 'PUT')?.body).toMatchObject({ config: { Args: [
     { flag: '-c', value: '16384' }, { flag: '-np', value: '4' },
   ] } });
@@ -486,14 +508,7 @@ it('disables unsupported instance parameters, prompts deletion for existing unsu
   render(<InstanceDetailPage instanceId="inst-1" />);
   await screen.findByRole('heading', { name: 'chatbot' });
 
-  // Presets static gray hint is moved into accessible ? HelpTip dialog.
-  expect(screen.queryByText(/按使用场景一键应用推荐参数组合/)).toBeNull();
-  const presetsHelp = screen.getByRole('button', { name: '推荐档位说明' });
-  fireEvent.click(presetsHelp);
-  expect(screen.getByRole('dialog', { name: '推荐档位说明' }).textContent).toContain('自动跳过当前框架不支持的参数');
-  fireEvent.keyDown(presetsHelp, { key: 'Escape' });
-
-  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
+  openArgs();
   const select = screen.getByLabelText('参数名') as HTMLSelectElement;
   for (const [flag, reason] of Object.entries(unsupportedReasons)) {
     const option = [...select.options].find(item => item.value === flag)!;
@@ -530,9 +545,9 @@ it('disables unsupported instance parameters, prompts deletion for existing unsu
 
   // Edit existing dual row and save.
   fireEvent.input(within(pairRow).getByLabelText('--control-vector-layer-range 结束层号'), { target: { value: '24' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  await screen.findByText('配置已保存并生成新修订');
-  await waitFor(() => expect(screen.getByRole('button', { name: '保存配置' }).hasAttribute('disabled')).toBe(false));
+  saveOnly();
+  await screen.findByText(/^修订 #\d+ 已保存/);
+  await waitFor(() => expect(screen.queryByRole('region', { name: '未保存的参数' })).toBeNull());
   const saved = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1')?.body as {
     config: { Args: { flag: string; value?: string; values?: string[] }[] };
   };
@@ -556,18 +571,84 @@ it('preserves lifecycle action errors across post-action refresh and handles 409
 
   // Lifecycle failure triggers refresh (GET detail) yet keeps the error banner visible.
   const detailCallsBefore = requests.filter(r => r.method === 'GET' && r.path === '/api/instances/inst-1').length;
-  fireEvent.click(screen.getByRole('button', { name: '重启' }));
+  confirmOp('重启');
   await waitFor(() => expect(
     requests.filter(r => r.method === 'GET' && r.path === '/api/instances/inst-1').length,
   ).toBeGreaterThan(detailCallsBefore));
   expect(screen.getByRole('alert').textContent).toContain('重启失败：端口 8200 被其他进程占用');
 
-  // Save returning 409 revision_conflict shows clear conflict error and refresh guidance.
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  // 冲突时草稿还在，载入最新配置后才放弃。
+  editContext('24576');
+  saveOnly();
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('配置已在其他地方更新'));
+  expect(context().value).toBe('24576');
+  expect(screen.getByRole('button', { name: '只保存' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: '载入最新配置' }));
+  await waitFor(() => expect(context().value).toBe('16384'));
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('keeps the draft when another revision arrives, blocks saving, and never overwrites it silently', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  editContext('24576');
+  currentDetail = makeDetail({ instance: { ...makeDetail().instance, CurrentRevisionID: 'rev-3',
+    Config: { ...makeDetail().instance.Config, Args: [{ flag: '--ctx-size', value: '8192' }] } } });
+  await pickMore(/刷新状态/);
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toContain('实例配置已在其他页面更新');
-  expect(alert.textContent).toContain('刷新');
-  expect(within(alert).getByRole('button', { name: '刷新' })).toBeTruthy();
+  expect(alert.textContent).toContain('你没保存的改动还在');
+  expect(context().value).toBe('24576');
+  expect(screen.getByRole('button', { name: '保存并重启' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(within(alert).getByRole('button', { name: '载入最新配置' }));
+  await waitFor(() => expect(context().value).toBe('8192'));
+});
+
+it('saves and restarts after one confirmation, and says the config was saved when only the restart failed', async () => {
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const { config } = body as { config: InstanceDetail['instance']['Config'] };
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, Config: config, CurrentRevisionID: 'rev-3' },
+      revisions: [...currentDetail.revisions!, { ...currentDetail.revisions![1], ID: 'rev-3', RevNum: 3, Config: config }] };
+    return currentDetail.instance;
+  };
+  handlers['POST /api/instances/inst-1/restart'] = () => ({ status: 400, body: { code: 'operation_failed', error: '端口被占用' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  editContext('24576');
+  fireEvent.click(screen.getByRole('button', { name: '保存并重启' }));
+  expect(requests.some(r => r.method === 'PUT')).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '确认保存并重启' }));
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('配置已保存为修订 #3，但重启没有成功：端口被占用'));
+  // 还在用旧配置跑，提示重启后生效。
+  expect(screen.getByText('修订 #3 已保存，重启后生效。')).toBeTruthy();
+  handlers['POST /api/instances/inst-1/restart'] = () => {
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, LastHealthyRevisionID: 'rev-3' } };
+    return currentDetail.status;
+  };
+  fireEvent.click(screen.getByRole('button', { name: '立即重启以应用' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认重启' }));
+  await screen.findByText('已重启 chatbot。');
+  await waitFor(() => expect(screen.queryByText('修订 #3 已保存，重启后生效。')).toBeNull());
+});
+
+it('shows recent throughput with three readings only when there is history, and copies the config into a new launch', async () => {
+  const point = (TS: number, Value: number | null) => ({ TS, Value, Max: Value, Missing: Value === null });
+  const first = render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  expect(screen.queryByRole('region', { name: '最近 15 分钟' })).toBeNull();
+  first.unmount();
+  handlers['GET /api/telemetry/range'] = () => ({ StartTS: 0, EndTS: 900_000, StepMs: 1000,
+    Series: [
+      { ObjectType: 'instance', ObjectID: 'inst-1', Metric: 'generation_throughput', Points: [point(1000, 20), point(500_000, 40), point(800_000, null)] },
+      { ObjectType: 'instance', ObjectID: 'inst-1', Metric: 'generation_speed', Points: [point(500_000, 42.4)] },
+      { ObjectType: 'instance', ObjectID: 'inst-2', Metric: 'generation_throughput', Points: [point(1000, 900)] },
+    ], Requests: null,
+    Latency: [{ InstanceID: 'inst-1', TS: 500_000, TTFTP50: 1280, TTFTP95: 2000, ITLP50: null, ITLP95: null, TTFTNoQueue: false }] });
+  const onNavigate = vi.fn();
+  render(<InstanceDetailPage instanceId="inst-1" onNavigate={onNavigate} />);
+  const recent = await screen.findByRole('region', { name: '最近 15 分钟' });
+  expect([...recent.querySelectorAll('dd')].map(el => el.textContent)).toEqual(['30 tok/s', '42.4 tok/s', '1.28 秒']);
+  await pickMore(/用这份配置再开一个/);
+  expect(onNavigate).toHaveBeenCalledWith('/launch?copy=inst-1');
 });
 
 it('supports repeatable args ordering, prevents duplicate non-repeatable args, and saves config with summary', async () => {
@@ -583,7 +664,7 @@ it('supports repeatable args ordering, prevents duplicate non-repeatable args, a
   render(<InstanceDetailPage instanceId="inst-1" />);
   await screen.findByRole('heading', { name: 'chatbot' });
 
-  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
+  openArgs();
 
   const flagSelect = screen.getByLabelText('参数名') as HTMLSelectElement;
   const valInput = screen.getByLabelText('参数值') as HTMLInputElement;
@@ -611,9 +692,9 @@ it('supports repeatable args ordering, prevents duplicate non-repeatable args, a
   expect(otRows).toHaveLength(2);
   fireEvent.click(within(otRows[1]).getByRole('button', { name: '上移' }));
 
-  fireEvent.input(screen.getByLabelText('改动说明'), { target: { value: '添加 MoE 分层规则' } });
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  await screen.findByText('配置已保存并生成新修订');
+  fireEvent.input(screen.getByLabelText('变更说明'), { target: { value: '添加 MoE 分层规则' } });
+  saveOnly();
+  await screen.findByText(/^修订 #\d+ 已保存/);
 
   const saveReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
   const saved = saveReq?.body as { base_revision_id?: string; config: { Args: { flag: string; value: string }[] }; summary: string };
@@ -633,14 +714,13 @@ it('allows remote editing, with common flags first, searchable advanced and unkn
   handlers['PUT /api/instances/inst-1'] = () => currentDetail.instance;
   await login('remote-token');
   render(<InstanceDetailPage instanceId="inst-1" />);
-  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
+  await screen.findByRole('heading', { name: 'chatbot' });
   expect(screen.queryByText(/仅本机可改|仅限本机/)).toBeNull();
-  expect(within(orderSection).getByRole('button', { name: '保存开机顺序' }).hasAttribute('disabled')).toBe(false);
-  expect((within(orderSection).getByLabelText('chatbot 开机自启') as HTMLInputElement).disabled).toBe(false);
-  expect(within(orderSection).getAllByRole('button', { name: '下移' })[0].hasAttribute('disabled')).toBe(false);
-  expect(screen.getByRole('button', { name: '删除实例' }).hasAttribute('disabled')).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: '高级配置' }));
-  for (const label of [/模型路径/, /监听地址/, /工作目录/, '变量名 1', '--ctx-size 参数值', '--log-file 参数值', '--mystery-flag 参数值']) {
+  openArgs();
+  openFold(/^模型权重/);
+  openFold(/^访问地址/);
+  openFold(/^其他(?!参数)/);
+  for (const label of [/模型权重路径/, /监听地址/, /工作目录/, '变量名 1', /^上下文/, '--log-file 参数值', '--mystery-flag 参数值']) {
     expect((screen.getByLabelText(label) as HTMLInputElement).disabled).toBe(false);
   }
   fireEvent.input(screen.getByLabelText('--log-file 参数值'), { target: { value: '/tmp/changed.log' } });
@@ -660,8 +740,8 @@ it('allows remote editing, with common flags first, searchable advanced and unkn
   expect(screen.getByText('Read a custom directory')).toBeTruthy();
   fireEvent.input(screen.getByLabelText('参数值'), { target: { value: '/models/new' } });
   fireEvent.click(screen.getByRole('button', { name: '添加参数' }));
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  await screen.findByText('配置已保存并生成新修订');
+  saveOnly();
+  await screen.findByText(/^修订 #\d+ 已保存/);
   const saved = requests.find(r => r.method === 'PUT')?.body as { config: { Args: unknown[] } };
   expect(saved.config.Args).toEqual(expect.arrayContaining([
     { flag: '--log-file', value: '/tmp/changed.log' }, { flag: '--extra', value: '/models/new' },
@@ -696,8 +776,9 @@ it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and s
   await screen.findByRole('heading', { name: 'chatbot' });
 
   // Trigger save -> 409 manual_edit modal displays BOTH main file diff and drop-in override diff.
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  const dialog = await screen.findByRole('dialog', { name: '检测到服务定义被手工修改' });
+  editContext('24576');
+  saveOnly();
+  const dialog = await screen.findByRole('dialog', { name: '服务定义在别处被改过' });
   expect(dialog.textContent).toContain('主服务定义文件与工具生成的正文不一致');
   expect(dialog.textContent).toContain('可能被恢复成了旧版文件');
   expect(dialog.textContent).toContain('override.conf');
@@ -707,92 +788,50 @@ it('shows 409 manual_edit diff modal with both main-file and drop-in diffs and s
   expect(dialog.textContent).toContain('+Environment=FOO=bar');
 
   // Abandon closes modal without retrying.
-  fireEvent.click(within(dialog).getByRole('button', { name: '放弃' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: '取消，保留草稿' }));
   expect(screen.queryByRole('dialog')).toBeNull();
+  expect(context().value).toBe('24576');
   expect(requests.filter(r => r.method === 'PUT' && r.path === '/api/instances/inst-1')).toHaveLength(1);
 
   // Trigger again and click Overwrite & Continue -> retries with force_overwrite: true.
-  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
-  const dialog2 = await screen.findByRole('dialog', { name: '检测到服务定义被手工修改' });
+  saveOnly();
+  const dialog2 = await screen.findByRole('dialog', { name: '服务定义在别处被改过' });
   rejectOnce = false;
-  fireEvent.click(within(dialog2).getByRole('button', { name: '覆盖并继续' }));
-  await screen.findByText('配置已保存并生成新修订');
+  fireEvent.click(within(dialog2).getByRole('button', { name: '覆盖外部修改并继续' }));
+  await screen.findByText(/^修订 #\d+ 已保存/);
 
   const putCalls = requests.filter(r => r.method === 'PUT' && r.path === '/api/instances/inst-1');
   expect((putCalls.at(-1)?.body as { force_overwrite?: boolean }).force_overwrite).toBe(true);
 
   // Rollback to historical revision #1.
-  const revSection = screen.getByRole('region', { name: '历史配置修订' });
-  const rev1Row = within(revSection).getByText('#1').closest('tr')!;
-  fireEvent.click(within(rev1Row).getByRole('button', { name: '回退到此修订' }));
-  await screen.findByText(/已回退到此修订并保存配置/);
+  const row = within(screen.getByRole('region', { name: '修订历史' })).getByRole('group', { name: '修订 #1' });
+  fireEvent.click(within(row).getByRole('button', { name: '回退到此修订' }));
+  // 对照就在这一行下面，确认后才提交。
+  expect(row.textContent).toContain('和当前配置没有差别');
+  expect(requests.some(r => r.path === '/api/instances/inst-1/rollback')).toBe(false);
+  fireEvent.click(within(row).getByRole('button', { name: '确认回退到此修订' }));
+  await waitFor(() => expect(requests.some(r => r.path === '/api/instances/inst-1/rollback')).toBe(true));
   const rbReq = requests.find(r => r.method === 'POST' && r.path === '/api/instances/inst-1/rollback');
   expect(rbReq?.body).toEqual({ revision_id: 'rev-1' });
 });
 
-it('distinguishes 409 revision_conflict, conflict, and manual_edit messages in autostart order and clears stale errors on refresh', async () => {
-  let code = 'revision_conflict';
-  let error = 'writer 的配置已被修改';
-  handlers['PUT /api/instances/autostart-order'] = () => ({ status: 409, body: { code, error } });
-
-  render(<InstanceDetailPage instanceId="inst-1" />);
-  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
-  const saveOrderBtn = within(orderSection).getByRole('button', { name: '保存开机顺序' });
-
-  fireEvent.click(saveOrderBtn);
-  const revAlert = await within(orderSection).findByRole('alert');
-  expect(revAlert.textContent).toContain('配置已被其他操作更新，请刷新列表后重新调整顺序');
-  expect(revAlert.textContent).toContain('writer 的配置已被修改');
-
-  code = 'conflict';
-  error = 'instance busy';
-  fireEvent.click(saveOrderBtn);
-  await waitFor(() => expect(within(orderSection).getByRole('alert').textContent).toContain('当前有实例正在执行启停或顺序变更，请稍后重试'));
-
-  code = 'manual_edit';
-  error = 'unit edited manually';
-  fireEvent.click(saveOrderBtn);
-  await waitFor(() => expect(within(orderSection).getByRole('alert').textContent).toContain('检测到服务定义文件存在手工修改，请先到对应实例详情页处理后再调整顺序'));
-
-  // Refreshing the instance list clears the stale conflict banner inside AutostartOrderCard.
-  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
-  await waitFor(() => expect(within(orderSection).queryByRole('alert')).toBeNull());
-});
-
-it('uses ModalFrame focus trapping, Escape dismissal, and inert closing on delete confirmation and moves static hints into HelpTip', async () => {
+it('uses ModalFrame focus trapping, Escape dismissal, and inert closing on delete confirmation', async () => {
   render(<InstanceDetailPage instanceId="inst-1" />);
   await screen.findByRole('heading', { name: 'chatbot' });
 
-  // Static gray hints must not clutter the page inline; they live inside accessible HelpTip triggers.
-  expect(screen.queryByText(/后序自启实例会等待前序自启实例加载就绪/)).toBeNull();
-  expect(screen.queryByText(/删除实例会停止并移除 systemd 服务定义文件/)).toBeNull();
-  expect(screen.queryByText(/此预览与实际写入的启动命令一致/)).toBeNull();
+  const deleteTrigger = screen.getByRole('button', { name: '更多操作' }) as HTMLButtonElement;
+  await pickMore(/删除生产实例/);
 
-  const orderHelp = screen.getByRole('button', { name: '开机自启顺序说明' });
-  fireEvent.focus(orderHelp);
-  expect(screen.getByRole('tooltip').textContent).toContain('后序自启实例会等待前序自启实例加载就绪');
-  fireEvent.keyDown(orderHelp, { key: 'Escape' });
-  expect(screen.queryByRole('tooltip')).toBeNull();
-
-  const delHelp = screen.getByRole('button', { name: '删除实例说明' });
-  fireEvent.click(delHelp);
-  expect(screen.getByRole('tooltip').textContent).toContain('保留模型权重文件和全部历史监控数据');
-  fireEvent.keyDown(delHelp, { key: 'Escape' });
-
-  // Delete confirmation uses ModalFrame: focuses cancel, traps Tab, closes on Escape restoring focus, and sets inert on closing.
-  const deleteTrigger = screen.getByRole('button', { name: '删除实例' });
-  deleteTrigger.focus();
-  fireEvent.click(deleteTrigger);
-
-  const dialog = await screen.findByRole('dialog', { name: '确认删除生产实例' });
+  const dialog = await screen.findByRole('dialog', { name: '删除生产实例' });
   const cancelBtn = within(dialog).getByRole('button', { name: '取消' });
-  const confirmBtn = within(dialog).getByRole('button', { name: '确认删除' });
+  const confirmBtn = within(dialog).getByRole('button', { name: '确认删除生产实例' });
   expect(document.activeElement).toBe(cancelBtn);
 
-  fireEvent.keyDown(cancelBtn, { key: 'Tab', shiftKey: true });
+  fireEvent.keyDown(cancelBtn, { key: 'Tab' });
   expect(document.activeElement).toBe(confirmBtn);
   fireEvent.keyDown(confirmBtn, { key: 'Tab' });
-  expect(document.activeElement).toBe(cancelBtn);
+  expect(document.activeElement).toBe(within(dialog).getByRole('link', { name: '先去接管页恢复原服务' }));
+  cancelBtn.focus();
 
   fireEvent.keyDown(cancelBtn, { key: 'Escape' });
   expect(screen.queryByRole('dialog')).toBeNull();
@@ -800,11 +839,11 @@ it('uses ModalFrame focus trapping, Escape dismissal, and inert closing on delet
   expect(requests.some(r => r.method === 'DELETE')).toBe(false);
 
   // Closing with animation marks backdrop inert and ignores clicks on confirm button.
-  fireEvent.click(deleteTrigger);
-  const dialog2 = await screen.findByRole('dialog', { name: '确认删除生产实例' });
+  await pickMore(/删除生产实例/);
+  const dialog2 = await screen.findByRole('dialog', { name: '删除生产实例' });
   const backdrop = dialog2.parentElement!;
   vi.spyOn(backdrop, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 600));
-  const confirm2 = within(dialog2).getByRole('button', { name: '确认删除' });
+  const confirm2 = within(dialog2).getByRole('button', { name: '确认删除生产实例' });
   fireEvent.click(within(dialog2).getByRole('button', { name: '取消' }));
   expect(backdrop.getAttribute('aria-hidden')).toBe('true');
   expect(backdrop.hasAttribute('inert')).toBe(true);
@@ -812,35 +851,23 @@ it('uses ModalFrame focus trapping, Escape dismissal, and inert closing on delet
   expect(requests.some(r => r.method === 'DELETE')).toBe(false);
 });
 
-it('updates autostart order and requires double confirmation with data-preservation notice before deleting', async () => {
-  handlers['PUT /api/instances/autostart-order'] = () => ({ ok: true });
+it('links to the shared autostart order and requires confirmation with data-preservation notice before deleting', async () => {
   handlers['DELETE /api/instances/inst-1'] = () => ({ ok: true });
   const onNavigate = vi.fn();
 
   render(<InstanceDetailPage instanceId="inst-1" onNavigate={onNavigate} />);
-  const orderSection = await screen.findByRole('region', { name: '开机自启与启动顺序' });
+  await screen.findByRole('heading', { name: 'chatbot' });
+  expect(screen.getByText('第 1 位启动')).toBeTruthy();
+  fireEvent.click(screen.getByRole('link', { name: '调整' }));
+  expect(onNavigate).toHaveBeenCalledWith('/settings?instance=inst-1#autostart');
 
-  // Move chatbot down and disable writer's autostart.
-  const chatbotRow = within(orderSection).getByText('chatbot').closest('tr')!;
-  fireEvent.click(within(chatbotRow).getByRole('button', { name: '下移' }));
-  fireEvent.click(within(orderSection).getByLabelText('writer 开机自启'));
-  fireEvent.click(within(orderSection).getByRole('button', { name: '保存开机顺序' }));
-  await screen.findByText('开机自启与顺序已更新');
+  await pickMore(/删除生产实例/);
+  const delDialog = await screen.findByRole('dialog', { name: '删除生产实例' });
+  expect(delDialog.textContent).toContain('模型权重和历史监控数据保留');
+  // 接管来的实例要先提醒恢复的事。
+  expect(delDialog.textContent).toContain('删除不会恢复原服务 llama-chatbot.service');
 
-  const orderReq = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/autostart-order');
-  expect(orderReq?.body).toEqual({
-    items: [
-      { InstanceID: 'inst-2', BaseRevisionID: 'rev-writer', Autostart: false, StartOrder: 1 },
-      { InstanceID: 'inst-1', BaseRevisionID: 'rev-2', Autostart: true, StartOrder: 2 },
-    ],
-  });
-
-  // Delete instance with double confirmation.
-  fireEvent.click(screen.getByRole('button', { name: '删除实例' }));
-  const delDialog = await screen.findByRole('dialog', { name: '确认删除生产实例' });
-  expect(delDialog.textContent).toContain('保留模型权重文件和所有历史监控数据');
-
-  fireEvent.click(within(delDialog).getByRole('button', { name: '确认删除' }));
+  fireEvent.click(within(delDialog).getByRole('button', { name: '确认删除生产实例' }));
   await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/'));
   expect(requests.some(r => r.method === 'DELETE' && r.path === '/api/instances/inst-1')).toBe(true);
 });
@@ -850,7 +877,8 @@ it('shows editable known flags first and replaces obsolete descriptions in legac
     unknown_flags: [{ flag: '--mystery-flag', description: '工具不了解此参数的含义，禁止远程修改' }],
   }] });
   render(<InstanceDetailPage instanceId="inst-1" />);
-  fireEvent.click(await screen.findByRole('button', { name: '高级配置' }));
+  await screen.findByRole('heading', { name: 'chatbot' });
+  openArgs();
   const select = screen.getByLabelText('参数名') as HTMLSelectElement;
   const flags = () => [...select.options].map(o => o.value);
   expect(flags()).toEqual(expect.arrayContaining(['--ctx-size', '--log-file']));
@@ -862,4 +890,640 @@ it('shows editable known flags first and replaces obsolete descriptions in legac
   expect(flags()).toContain('--mystery-flag');
   fireEvent.change(select, { target: { value: '--mystery-flag' } });
   expect(screen.queryByText(/禁止远程修改/)).toBeNull();
+});
+
+it('shows warning badge and banner for disconnected systemd status, disables lifecycle actions, keeps refresh enabled, and does not confuse with failed', async () => {
+  const reason = 'systemd 连接断开，正在重连：EOF';
+  currentDetail = makeDetail({
+    status: {
+      ...makeDetail().status,
+      State: 'disconnected',
+      Reason: reason,
+      TailLogs: '',
+      CrashLoop: false,
+    },
+  });
+
+  const { container } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  const mark = container.querySelector('.page-head .status-mark')!;
+  expect(mark.textContent).toBe('连接断开');
+  expect(mark.querySelector('.status-dot.warn')).toBeTruthy();
+
+  const banner = container.querySelector('.banner.warn');
+  expect(banner?.textContent).toContain('连接断开');
+  expect(banner?.textContent).toContain(reason);
+
+  // Must not confuse disconnected status with instance failure logs.
+  expect(screen.queryByRole('region', { name: '启动失败的原因' })).toBeNull();
+
+  // 状态不明时不给启停按钮，只能刷新。
+  for (const name of ['启动', '停止', '重启']) expect(screen.queryByRole('button', { name })).toBeNull();
+  const refreshBtn = screen.getByRole('button', { name: '刷新状态' });
+  await waitFor(() => expect(refreshBtn.hasAttribute('disabled')).toBe(false));
+  // 改了参数只能先保存，不能顺便重启。
+  editContext('24576');
+  expect(screen.getByRole('button', { name: '只保存' }).classList.contains('primary')).toBe(true);
+  expect(screen.queryByRole('button', { name: /保存并/ })).toBeNull();
+
+  // Refreshing after reconnect restores normal running controls.
+  currentDetail = makeDetail();
+  fireEvent.click(refreshBtn);
+  await waitFor(() => expect(statusText(container)).toBe('运行中'));
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+  expect(screen.getByRole('button', { name: '重启' }).hasAttribute('disabled')).toBe(false);
+});
+
+it('polls starting instance every 2s, preserves unsaved draft, allows stopping mid-startup, and cleans up timer', async () => {
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  let detailCalls = 0;
+  handlers['GET /api/instances/inst-1'] = () => {
+    detailCalls++;
+    return { ...currentDetail, instance: { ...currentDetail.instance, Config: { ...currentDetail.instance.Config } } };
+  };
+  handlers['POST /api/instances/inst-1/stop'] = () => {
+    currentDetail = makeDetail({
+      status: { ...makeDetail().status, State: 'stopped', ActiveState: 'inactive', SubState: 'dead' },
+    });
+    return { ok: true };
+  };
+
+  vi.useFakeTimers();
+  const { container, unmount } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(statusText(container)).toBe('启动中');
+  expect(detailCalls).toBe(1);
+
+  // Open advanced config and edit an unsaved field while starting.
+  openFold(/^模型权重/);
+  const modelInput = screen.getByLabelText(/模型权重路径/) as HTMLInputElement;
+  fireEvent.input(modelInput, { target: { value: '/models/unsaved-edit.gguf' } });
+
+  // After 2s, poll runs without wiping unsaved ArgsEditor draft.
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(detailCalls).toBe(2);
+  expect(modelInput.value).toBe('/models/unsaved-edit.gguf');
+
+  // Stop button is enabled during starting and stops polling once state leaves starting.
+  const stopBtn = screen.getByRole('button', { name: '停止' });
+  expect(stopBtn.hasAttribute('disabled')).toBe(false);
+  await act(async () => {
+    fireEvent.click(stopBtn);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(requests.some(r => r.method === 'POST' && r.path === '/api/instances/inst-1/stop')).toBe(true);
+  expect(statusText(container)).toBe('已停止');
+
+  const callsAfterStop = detailCalls;
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(detailCalls).toBe(callsAfterStop);
+  unmount();
+  vi.useRealTimers();
+});
+
+it('displays four-framework metric scope summaries, hides llama templates for Python frameworks, adapts companions, and blocks Python HTTPS/root-path flags', async () => {
+  // 1. llama.cpp instance shows KV cache scope including reusable prompt cache.
+  const first = render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const scope = () => { fireEvent.click(screen.getByRole('button', { name: '指标口径' })); return screen.getByRole('dialog', { name: '指标口径' }).textContent; };
+  const llama = scope();
+  expect(llama).toContain('包含留在槽里供复用的提示缓存');
+  expect(llama).not.toContain('按解码步统计');
+  first.unmount();
+
+  // 2. vLLM instance shows active-only KV cache scope + step-based token interval scope, hides llama presets & empty companions, and blocks --ssl-keyfile/--ssl-certfile/--root-path.
+  const vllmFw: FrameworkVersion = {
+    ...framework,
+    id: 'fw-vllm',
+    framework: 'vllm',
+    version: '0.29.0',
+    capabilities: {
+      '--max-model-len': { ...framework.capabilities!['--ctx-size'], canonical: '--max-model-len', common: true, description: '最大上下文' },
+      '--ssl-keyfile': { ...framework.capabilities!['--log-file'], canonical: '--ssl-keyfile', common: true, description: 'SSL key' },
+      '--ssl-certfile': { ...framework.capabilities!['--log-file'], canonical: '--ssl-certfile', common: true, description: 'SSL cert' },
+      '--root-path': { ...framework.capabilities!['--log-file'], canonical: '--root-path', common: true, description: 'Root path' },
+    },
+    unknown_flags: null,
+  };
+  currentDetail = makeDetail({
+    instance: {
+      ...makeDetail().instance,
+      Config: {
+        ...makeDetail().instance.Config,
+        FrameworkVersionID: 'fw-vllm',
+        CompanionPaths: null,
+        Args: [{ flag: '--max-model-len', value: '32768' }],
+      },
+    },
+  });
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [vllmFw] });
+
+  const second = render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const vllm = scope();
+  expect(vllm).toContain('仅统计活跃请求占用，不含可淘汰提示缓存');
+  expect(vllm).toContain('按解码步统计，开启投机解码时一步可能产出多个 token');
+  expect(screen.queryByRole('group', { name: '套用模板' })).toBeNull();
+
+  openFold(/^模型权重/);
+  expect(screen.queryByLabelText(/配套权重/)).toBeNull();
+  openArgs();
+  const select = screen.getByLabelText('参数名') as HTMLSelectElement;
+  for (const flag of ['--ssl-keyfile', '--ssl-certfile', '--root-path']) {
+    const opt = [...select.options].find(o => o.value === flag)!;
+    expect(opt.disabled).toBe(true);
+  }
+  second.unmount();
+
+  // 3. KTransformers shows single-path --kt-weight-path companion input and active-only KV cache scope.
+  const ktFw: FrameworkVersion = { ...vllmFw, id: 'fw-kt', framework: 'ktransformers', version: '0.7.2' };
+  currentDetail = makeDetail({
+    instance: {
+      ...makeDetail().instance,
+      Config: {
+        ...makeDetail().instance.Config,
+        FrameworkVersionID: 'fw-kt',
+        CompanionPaths: ['/models/kt-experts.gguf'],
+        Args: [],
+      },
+    },
+  });
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [ktFw] });
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const kt = scope();
+  expect(kt).toContain('仅统计活跃请求占用，不含可淘汰提示缓存');
+  expect(kt).not.toContain('按解码步统计');
+  openFold(/^模型权重/);
+  const ktComp = screen.getByLabelText('专家权重目录（--kt-weight-path）') as HTMLInputElement;
+  expect(ktComp.tagName).toBe('INPUT');
+  expect(ktComp.value).toBe('/models/kt-experts.gguf');
+});
+
+it('fetches startup OOM diagnosis on failed instance, displays evidence and eviction link, and backfills suggested changes into ArgsEditor', async () => {
+  const onNavigate = vi.fn();
+  const GiB = 1024 ** 3;
+  const oomDiag: OOMDiagnosis = {
+    kind: 'ram_oom',
+    summary: '进程因系统内存耗尽被内核 OOM 终止',
+    evidence: 'memory.events oom_kill incremented by 1',
+    oom_kill_delta: 1,
+    invocation_id: 'inv-fail-1',
+    suggested_changes: [
+      { flag: '--ctx-size', action: 'set', old_value: '16384', new_value: '8192', reason: '减小上下文长度降低内存占用' },
+      { flag: '--log-file', action: 'remove', old_value: '/tmp/chatbot.log', reason: '移除非必要参数' },
+      { flag: '--n-gpu-layers', action: 'set', new_value: '48', reason: '提高显存卸载比例释放内存' },
+    ],
+    eviction: {
+      target_tier: 'speed',
+      instances: [
+        { instance_id: 'inst-2', name: 'writer', reclaim_vram_bytes: 0, reclaim_ram_bytes: 12 * GiB },
+      ],
+      reclaim_vram_bytes: 0,
+      reclaim_ram_bytes: 12 * GiB,
+      can_fit_after: true,
+      summary: '停用 writer 可释放约 12 GiB 内存',
+    },
+  };
+
+  currentDetail = makeDetail({
+    status: {
+      ...makeDetail().status,
+      State: 'failed',
+      InvocationID: 'inv-fail-1',
+      Reason: 'oom-kill',
+      TailLogs: 'Killed',
+    },
+  });
+  handlers['GET /api/instances/inst-1/oom-diagnosis'] = () => oomDiag;
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { config: InstanceDetail['instance']['Config'] };
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, Config: payload.config } };
+    return currentDetail.instance;
+  };
+
+  render(<InstanceDetailPage instanceId="inst-1" onNavigate={onNavigate} />);
+  const oomSection = await screen.findByRole('region', { name: '启动失败的原因' });
+  await within(oomSection).findByText('启动失败，内存不足');
+  expect(oomSection.textContent).toContain('内核因内存不足终止了进程 1 次');
+  expect(oomSection.textContent).toContain('memory.events oom_kill incremented by 1');
+  expect(within(oomSection).queryByRole('button', { name: /停止|停用/ })).toBeNull();
+
+  // 只给链接，在新标签页打开，不替人停止。
+  const evict = within(oomSection).getByRole('link', { name: '打开 writer 的详情' });
+  expect(evict.getAttribute('href')).toBe('/instances/inst-2');
+  expect(evict.getAttribute('target')).toBe('_blank');
+  expect(onNavigate).not.toHaveBeenCalled();
+
+  // 填进表单以后还要自己核对和保存。
+  expect(screen.getByRole('button', { name: /^其他参数/ }).getAttribute('aria-expanded')).toBe('false');
+  fireEvent.click(within(oomSection).getByRole('button', { name: '应用建议参数' }));
+  expect(screen.getByRole('button', { name: /^其他参数/ }).getAttribute('aria-expanded')).toBe('true');
+  expect(oomSection.textContent).toContain('还没有保存');
+  expect(context().value).toBe('8192');
+  expect(screen.queryByLabelText('--log-file 参数值')).toBeNull();
+  expect((screen.getByLabelText('--n-gpu-layers 参数值') as HTMLInputElement).value).toBe('48');
+
+  // Saving persists the backfilled args.
+  saveOnly();
+  await screen.findByText(/^修订 #\d+ 已保存/);
+  const saved = requests.find(r => r.method === 'PUT' && r.path === '/api/instances/inst-1')?.body as {
+    config: { Args: { flag: string; value?: string }[] };
+  };
+  expect(saved.config.Args).toEqual(expect.arrayContaining([
+    { flag: '--ctx-size', value: '8192' },
+    { flag: '--n-gpu-layers', value: '48' },
+  ]));
+  expect(saved.config.Args.some(a => a.flag === '--log-file')).toBe(false);
+});
+
+it('uses inline status.OOMDiagnosis without redundant fetch and shows backfill notice on Python frameworks where presets are hidden', async () => {
+  const vllmFw: FrameworkVersion = {
+    ...framework,
+    id: 'fw-vllm',
+    framework: 'vllm',
+    version: '0.29.0',
+    capabilities: {
+      '--gpu-memory-utilization': {
+        ...framework.capabilities!['--ctx-size'],
+        canonical: '--gpu-memory-utilization',
+        aliases: null,
+        value_type: 'float',
+        common: true,
+        description: '显存占用上限比例',
+      },
+    },
+    unknown_flags: null,
+  };
+  const inlineDiag: OOMDiagnosis = {
+    kind: 'mlock_failed',
+    summary: '系统锁页内存上限不足',
+    evidence: 'mlock failed: Cannot allocate memory',
+    oom_kill_delta: 0,
+    invocation_id: 'inv-vllm-fail',
+    suggested_changes: [
+      { flag: '--gpu-memory-utilization', action: 'set', old_value: '0.92', new_value: '0.80', reason: '降低显存上限比例' },
+    ],
+  };
+
+  currentDetail = makeDetail({
+    instance: {
+      ...makeDetail().instance,
+      Config: {
+        ...makeDetail().instance.Config,
+        FrameworkVersionID: 'fw-vllm',
+        CompanionPaths: null,
+        Args: [{ flag: '--gpu-memory-utilization', value: '0.92' }],
+      },
+    },
+    status: {
+      ...makeDetail().status,
+      State: 'failed',
+      InvocationID: 'inv-vllm-fail',
+      Reason: 'mlock failed',
+      OOMDiagnosis: inlineDiag,
+    },
+  });
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [vllmFw] });
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  const oomSection = await screen.findByRole('region', { name: '启动失败的原因' });
+  expect(oomSection.textContent).toContain('启动失败，内存锁页失败');
+  expect(requests.some(r => r.path === '/api/instances/inst-1/oom-diagnosis')).toBe(false);
+
+  fireEvent.click(within(oomSection).getByRole('button', { name: '应用建议参数' }));
+  expect((screen.getByLabelText('--gpu-memory-utilization 参数值') as HTMLInputElement).value).toBe('0.80');
+  expect(oomSection.textContent).toContain('建议参数已经填到表单里，还没有保存');
+  expect(screen.getByRole('region', { name: '未保存的参数' }).textContent).toContain('--gpu-memory-utilization 0.92 → 0.80');
+});
+
+it('uses async=1 on start button, enters starting polling immediately, and displays immediate failed status + diagnosis', async () => {
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'stopped', ActiveState: 'inactive', SubState: 'dead' },
+  });
+  let detailCalls = 0;
+  handlers['GET /api/instances/inst-1'] = () => {
+    detailCalls++;
+    return currentDetail;
+  };
+  handlers['POST /api/instances/inst-1/start'] = () => {
+    const nextStatus = { ...currentDetail.status, State: 'starting' as const, ActiveState: 'activating', SubState: 'start' };
+    currentDetail = { ...currentDetail, status: nextStatus };
+    return nextStatus;
+  };
+
+  vi.useFakeTimers();
+  const { container, unmount } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(statusText(container)).toBe('已停止');
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '启动' }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(requests.some(r => r.method === 'POST' && r.path === '/api/instances/inst-1/start' && r.search === '?async=1')).toBe(true);
+  expect(statusText(container)).toBe('启动中');
+
+  // 2s poll observes transition from starting -> running.
+  const callsBeforePoll = detailCalls;
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'running' } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(detailCalls).toBe(callsBeforePoll + 1);
+  expect(statusText(container)).toBe('运行中');
+  unmount();
+  vi.useRealTimers();
+
+  // Immediate failed response from start?async=1 renders failure and inline OOM diagnosis immediately.
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'stopped', ActiveState: 'inactive', SubState: 'dead' },
+  });
+  handlers['POST /api/instances/inst-1/start'] = () => ({
+    ...currentDetail.status,
+    State: 'failed',
+    Reason: 'out of memory during launch',
+    TailLogs: 'CUDA out of memory',
+    InvocationID: 'inv-fast-fail',
+    OOMDiagnosis: {
+      kind: 'vram_oom',
+      summary: '显存不足以加载模型',
+      evidence: 'CUDA out of memory',
+      oom_kill_delta: 0,
+      invocation_id: 'inv-fast-fail',
+      suggested_changes: [],
+    },
+  });
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '启动' }));
+  const failure = await screen.findByRole('region', { name: '启动失败的原因' });
+  await within(failure).findByText('显存不足以加载模型');
+  expect(failure.textContent).toContain('out of memory during launch');
+});
+
+it('tolerates commandPreview, frameworks, and instances auxiliary request failures so broken instances remain inspectable and editable', async () => {
+  currentDetail = makeDetail({
+    status: {
+      ...makeDetail().status,
+      State: 'failed',
+      Reason: 'invalid parameter',
+      TailLogs: 'unknown flag: --broken-flag',
+    },
+  });
+  handlers['GET /api/instances/inst-1/command-preview'] = () => ({
+    status: 400,
+    body: { code: 'invalid_argument', error: '无法生成启动命令：参数无效' },
+  });
+  handlers['GET /api/frameworks'] = () => ({
+    status: 500,
+    body: { code: 'internal_error', error: '框架探测列表暂不可用' },
+  });
+  handlers['GET /api/instances'] = () => ({
+    status: 500,
+    body: { code: 'internal_error', error: '实例列表读取超时' },
+  });
+
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+
+  // Core instance details, failure logs, controls, and ArgsEditor remain fully accessible.
+  expect(screen.getByText(/unknown flag: --broken-flag/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: '停止' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '回退到修订 #1 并启动' })).toBeTruthy();
+
+  // Auxiliary errors appear as localized warnings without blocking the page.
+  openFold(/^启动命令/);
+  expect(screen.getByText(/无法生成启动命令：参数无效/)).toBeTruthy();
+  expect(screen.getByText(/框架探测列表暂不可用/)).toBeTruthy();
+  expect(screen.getByText(/实例列表读取超时/)).toBeTruthy();
+
+  expect(context().value).toBe('16384');
+  openArgs();
+  expect(screen.getByLabelText('--log-file 参数值')).toBeTruthy();
+});
+
+it('preserves unsaved ArgsEditor draft when polling updates UpdatedAt upon async startup completion', async () => {
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  let pollNum = 0;
+  handlers['GET /api/instances/inst-1'] = () => {
+    pollNum++;
+    if (pollNum === 1) return currentDetail;
+    // Startup completes: UpdatedAt advances and Config is a fresh object, while ID and CurrentRevisionID are unchanged.
+    return {
+      ...currentDetail,
+      instance: {
+        ...currentDetail.instance,
+        UpdatedAt: currentDetail.instance.UpdatedAt + 5000,
+        LastHealthyRevisionID: currentDetail.instance.CurrentRevisionID,
+        Config: { ...currentDetail.instance.Config },
+      },
+      status: { ...currentDetail.status, State: 'running', ActiveState: 'active', SubState: 'running' },
+    };
+  };
+
+  vi.useFakeTimers();
+  const { container, unmount } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(statusText(container)).toBe('启动中');
+
+  const ctxInput = context();
+  fireEvent.input(ctxInput, { target: { value: '24576' } });
+  expect(ctxInput.value).toBe('24576');
+
+  // Poll fires after 2s -> instance becomes running with newer UpdatedAt, yet unsaved edit 24576 is preserved!
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(statusText(container)).toBe('运行中');
+  expect(context().value).toBe('24576');
+
+  unmount();
+  vi.useRealTimers();
+});
+
+it('keeps polling with 2s->4s->6s backoff across disconnected/unavailable/errors and resumes after concurrent manual refresh', async () => {
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  let detailCalls = 0;
+  let throwNext = false;
+  let deferNextPoll = false;
+  let resolveDeferredPoll: ((d: InstanceDetail) => void) | null = null;
+
+  handlers['GET /api/instances/inst-1'] = () => {
+    detailCalls++;
+    if (throwNext) {
+      throwNext = false;
+      throw new TypeError('temporary network failure');
+    }
+    if (deferNextPoll) {
+      deferNextPoll = false;
+      return new Promise<InstanceDetail>(resolve => { resolveDeferredPoll = resolve; });
+    }
+    return currentDetail;
+  };
+
+  vi.useFakeTimers();
+  const { container, unmount } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(detailCalls).toBe(1);
+  expect(statusText(container)).toBe('启动中');
+
+  // Concurrent manual refresh while an in-flight starting poll is pending must NOT permanently stop polling.
+  deferNextPoll = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(detailCalls).toBe(2);
+  expect(resolveDeferredPoll).not.toBeNull();
+
+  // Trigger manual refresh (increments detailSeq) while poll #2 is still in flight; loadAll returns starting.
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: '刷新状态' }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(detailCalls).toBe(3);
+
+  // Settle stale in-flight poll #2 after manual refresh completed.
+  await act(async () => {
+    resolveDeferredPoll?.(currentDetail);
+    await Promise.resolve();
+  });
+
+  // Next 2s poll still fires cleanly and observes transition to disconnected.
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'disconnected', Reason: 'systemd 重连中' },
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(detailCalls).toBe(4);
+  expect(statusText(container)).toBe('连接断开');
+
+  // Degraded backoff sequence: 2s -> 4s -> 6s (capped at 6s).
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'unavailable', Reason: '状态查询暂不可用' },
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+  expect(detailCalls).toBe(4);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(detailCalls).toBe(5);
+  expect(statusText(container)).toBe('不可用');
+
+  // Second degraded interval is 4s (hits transient network error, continues backing off to 6s cap).
+  throwNext = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+  expect(detailCalls).toBe(5);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(detailCalls).toBe(6);
+
+  // Third degraded interval is capped at 6s -> returns starting, resetting interval back to 2s.
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5999); });
+  expect(detailCalls).toBe(6);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(detailCalls).toBe(7);
+  expect(statusText(container)).toBe('启动中');
+
+  // Back in starting: polls again after 2s and settles into running.
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'running', ActiveState: 'active', SubState: 'running' },
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(detailCalls).toBe(8);
+  expect(statusText(container)).toBe('运行中');
+
+  // Stops polling once running.
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(detailCalls).toBe(8);
+
+  unmount();
+  vi.useRealTimers();
+});
+
+it('R3-M6: binds manual_edit overwrite confirmation to original baseRevisionId so concurrent polling revision updates trigger 409 revision_conflict instead of silent overwrite', async () => {
+  currentDetail = makeDetail({
+    status: { ...makeDetail().status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  const putPayloads: { base_revision_id?: string; force_overwrite?: boolean }[] = [];
+
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const payload = body as { base_revision_id?: string; force_overwrite?: boolean };
+    putPayloads.push(payload);
+    if (!payload.force_overwrite) {
+      return {
+        status: 409,
+        body: {
+          code: 'manual_edit',
+          error: '服务定义已被手工修改',
+          manual_edit: {
+            BodyMismatch: true,
+            RecordMismatch: false,
+            DropInPaths: null,
+            Diff: '',
+          },
+          diff: '--- current\n+++ expected\n-ExecStart=/old\n+ExecStart=/new',
+        },
+      };
+    }
+    if (payload.base_revision_id !== currentDetail.instance.CurrentRevisionID) {
+      return {
+        status: 409,
+        body: { code: 'revision_conflict', error: '实例配置已在其他页面更新，请刷新后重试' },
+      };
+    }
+    return currentDetail.instance;
+  };
+
+  vi.useFakeTimers();
+  const { unmount } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+  // Edit --ctx-size on rev-2 and save -> 409 manual_edit opens confirmation modal.
+  editContext('24576');
+  await act(async () => {
+    saveOnly();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  const dialog = screen.getByRole('dialog', { name: '服务定义在别处被改过' });
+  expect(putPayloads).toHaveLength(1);
+  expect(putPayloads[0]).toMatchObject({ base_revision_id: 'rev-2' });
+
+  // While confirmation modal is open, another client saves rev-3 and background poll refreshes detail to rev-3.
+  currentDetail = makeDetail({
+    instance: {
+      ...currentDetail.instance,
+      CurrentRevisionID: 'rev-3',
+      Config: {
+        ...currentDetail.instance.Config,
+        Args: [{ flag: '--ctx-size', value: '32768' }],
+      },
+    },
+    status: { ...currentDetail.status, State: 'starting', ActiveState: 'activating', SubState: 'start' },
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+
+  // Confirming overwrite MUST reuse original base_revision_id: rev-2 (not polled rev-3), letting backend reject with 409 revision_conflict.
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: '覆盖外部修改并继续' }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  expect(putPayloads).toHaveLength(2);
+  expect(putPayloads[1]).toMatchObject({
+    base_revision_id: 'rev-2',
+    force_overwrite: true,
+  });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const alert = screen.getByRole('alert');
+  expect(alert.textContent).toContain('配置已在其他地方更新');
+  expect(context().value).toBe('24576');
+  expect(within(alert).getByRole('button', { name: '载入最新配置' })).toBeTruthy();
+
+  unmount();
+  vi.useRealTimers();
 });

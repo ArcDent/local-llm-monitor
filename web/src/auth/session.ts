@@ -197,7 +197,7 @@ export function connectTelemetryStream(sinceTS: number, onEvent: (event: Telemet
           seen.set(key, lastTS);
           return true;
         }) ?? null;
-        if (ev.Metrics?.length || ev.Requests?.length || Object.keys(ev.Unavailable ?? {}).length || Object.keys(ev.LatencyUnavailable ?? {}).length || Boolean(ev.GPUScope)) onEvent(ev);
+        if (ev.Metrics?.length || ev.Requests?.length || ev.Latency?.length || Object.keys(ev.Unavailable ?? {}).length || Object.keys(ev.LatencyUnavailable ?? {}).length || Boolean(ev.GPUScope) || Boolean(ev.GPUScopeChangedAt)) onEvent(ev);
       };
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) stop();
@@ -216,6 +216,8 @@ export async function logout() {
   if (token === bearer) clearSession();
   return result;
 }
+/** 退出请求失败时只清除这个浏览器里的会话，服务端的旧会话要等到期或重置令牌才失效。 */
+export const forgetSession = () => clearSession();
 export async function resetToken(scope: SessionInfo['scope']) {
   const token = bearer;
   const result = await write<{ ok: true }>(`settings/tokens/${scope}/reset`);
