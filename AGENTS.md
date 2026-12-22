@@ -19,4 +19,7 @@
   - Go 全量竞态测试：`go test -race ./...`
   - Linux 集成测试交叉编译检查：`for p in ./internal/systemd ./internal/unitgen ./internal/instance ./internal/takeover ./internal/telemetry ./cmd/local-llm-monitor; do GOOS=linux go test -tags linux_integration -c -o /dev/null "$p" || exit 1; done`
   - 前端类型检查、单测与构建：`npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build`
-- 禁止自动 `git commit` / `git push`，禁止写入明文凭证，不在生产机 `home-linux` 直接执行部署、重启或实机操作（归入清单「待你执行」）。
+- 禁止自动 `git commit` / `git push`，禁止写入明文凭证。
+- 生产机 `home-linux` 的部署、重启和实机操作：
+  - 用户开口要求时才做，升级按 `llm-monitor-upgrade` skill。
+  - 用户没要求时，归入清单「待你执行」。
