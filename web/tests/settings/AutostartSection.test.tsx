@@ -36,6 +36,14 @@ it('submits one instance when a switch is flipped and offers undo', async () => 
   await waitFor(() => expect(save.mock.calls.at(-1)).toEqual([[{ InstanceID: 'b', BaseRevisionID: 'rev-b', Autostart: true, StartOrder: 2 }]]));
 });
 
+it('lists instances by their display name', async () => {
+  list[0]!.instance.DisplayName = '写作 助手';
+  render(<Host />);
+  await screen.findByText('写作 助手');
+  expect(names()).toEqual(['chatbot', '写作 助手', 'coder']);
+  expect(screen.getByRole('switch', { name: '写作 助手 开机自启' })).toBeTruthy();
+});
+
 it('keeps a reordered draft until it is saved or discarded', async () => {
   const save = vi.spyOn(api, 'setAutostartOrder').mockResolvedValue({ ok: true } as never);
   render(<Host />);

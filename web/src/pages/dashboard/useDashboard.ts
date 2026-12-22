@@ -1,6 +1,7 @@
 import { useSignal } from '@preact/signals';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type { GPUScope, HostSnapshot, InstanceInfo, LatencyPoint, MetricKey, MetricSeries, RangeResponse, TelemetryEvent, TimeRange } from '../../api/types';
 import { connectTelemetryStream, requestKey, sessionReady, type StreamStatus } from '../../auth/session';
 import { isLive } from '../../charts';
@@ -273,14 +274,14 @@ export function useDashboard(range: TimeRange) {
         api.range(range, Math.round(width > 1000 ? width / 2 : width)), api.instances(), api.frameworks(), api.host(),
       ]);
       if (stale()) return;
-      const names = new Map(instances.map(({ instance }) => [instance.ID, instance.Config.Name]));
+      const names = new Map(instances.map(({ instance }) => [instance.ID, labelOf(instance)]));
       const archived = [...historyIDs(history)].filter(id => !names.has(id));
       // The list omits deleted instances, but detail retains their original names.
       const details = await Promise.allSettled(archived.map(api.instance));
       if (stale()) return;
       for (const result of details) if (result.status === 'fulfilled') {
         const { instance } = result.value;
-        names.set(instance.ID, instance.Config.Name);
+        names.set(instance.ID, labelOf(instance));
       }
       // A start or stop can refresh the visible table while history is still loading.
       let nextInstances = instances;

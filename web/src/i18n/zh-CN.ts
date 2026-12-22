@@ -221,6 +221,12 @@ export const zhCN = {
   // Instance detail page
   instanceDetailTitle: '生产实例详情',
   instanceUnit: 'systemd 单元',
+  displayName: '显示名称',
+  renameEdit: '修改显示名称',
+  renameHint: '只改界面上的名字，马上生效，不用重启。清空就恢复成 {name}。',
+  renameTooLong: '最长 {max} 个字，现在有 {count} 个。',
+  renamed: '已改名为「{name}」。',
+  renameRestored: '已恢复成 {name}。',
   restart: '重启',
   nextStartBlocked: '下次启动会被拦下',
   crashLoopDesc: '已重启 {count} 次，systemd 不再自动拉起。',
@@ -815,6 +821,7 @@ export const zhCN = {
   adjust: '调整',
   takenOverFrom: '接管自 {unit}',
   deleteModalAsk: '删除生产实例 {name}？',
+  deleteUnitNote: '对应的服务是 {unit}。',
   deleteAdoptedNote: '它是接管来的。删除不会恢复原服务 {unit}，删除后也没法再恢复。',
   goRestoreFirst: '先去接管页恢复原服务',
 

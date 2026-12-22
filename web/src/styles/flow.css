@@ -204,7 +204,27 @@
   line-height: 34px;
   font-weight: 550;
 }
-.page-head h1.latin { letter-spacing: -.02em; }
+.page-head h1.latin { letter-spacing: -.02em; overflow-wrap: anywhere; }
+/* 标题和改名输入框共用同一套字号和内边距，切换时文字停在原处。四周留出的空隙给边框和焦点环。 */
+.title-block { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 6px; margin: -5px -16px; padding: 5px 16px; }
+.title-block .field-hint { margin: 0; }
+.title-block > .is-leaving { position: absolute; left: 16px; right: 16px; }
+.title-field { min-width: 0; display: flex; align-items: center; }
+.title-text { position: relative; min-width: 0; margin-left: -12px; padding: 1px 12px; font-size: 26px; line-height: 34px; font-weight: 550; letter-spacing: -.02em; }
+.is-editing .title-text { flex: 0 1 auto; }
+.title-text h1, .title-input { position: relative; z-index: 1; }
+.title-input { display: block; width: 100%; height: 34px; margin: 0; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); font: inherit; letter-spacing: inherit; }
+.title-input::placeholder { color: var(--muted); opacity: 1; }
+.title-frame { position: absolute; inset: 0; border: 1px solid var(--control-line); border-radius: var(--r-ctrl); background: var(--surface); opacity: 0; pointer-events: none; }
+.is-editing .title-frame { opacity: 1; }
+.title-input:focus-visible ~ .title-frame { border-color: var(--focus); outline: 1px solid var(--focus); }
+.title-input[aria-invalid="true"] ~ .title-frame { border-color: var(--bad); outline-color: var(--bad); }
+.title-tail { position: relative; flex: none; display: flex; align-items: center; }
+.title-tail > .icon-btn { margin-left: -8px; }
+.rename-btns { display: flex; gap: 6px; margin-left: 8px; }
+.title-tail > .is-leaving { position: absolute; left: 0; }
+.title-block .is-leaving { opacity: 0; pointer-events: none; }
+.title-mark { display: inline-flex; }
 .page-sub {
   margin: 0;
   font-size: 13.5px;

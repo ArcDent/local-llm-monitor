@@ -199,7 +199,8 @@ func TestRecommendationCPUInstanceAndMissingMemory(t *testing.T) {
 	call := apiSession(t, a, auth.Local)
 	ctx, now := t.Context(), live.UpdatedAt
 	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO instances(id,name,deleted_at) VALUES ('cpu','cpu-only',NULL), ('deleted','deleted',1), ('stopped','stopped',NULL), ('cached','cached',NULL), ('missing','missing',NULL), ('loading','loading',NULL), ('failed','failed',NULL)`)
+		_, err := tx.Exec(`INSERT INTO instances(id,name,deleted_at) VALUES ('cpu','cpu-only',NULL), ('deleted','deleted',1), ('stopped','stopped',NULL), ('cached','cached',NULL), ('missing','missing',NULL), ('loading','loading',NULL), ('failed','failed',NULL);
+ UPDATE instances SET display_name='日常聊天' WHERE id='cpu'`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -234,14 +235,14 @@ func TestRecommendationCPUInstanceAndMissingMemory(t *testing.T) {
 	live.InstanceStates = map[string]string{"cpu": "active", "loading": "starting"}
 	a.LiveGPU.Update(live)
 	req, err = a.recommendInput(ctx, in, live, false)
-	if err != nil || len(req.RunningInstances) != 1 || req.RunningInstances["cpu"].Name != "cpu-only" || req.InstanceRAMBytes["loading"] != 2*recommend.GiB {
+	if err != nil || len(req.RunningInstances) != 1 || req.RunningInstances["cpu"].Name != "日常聊天" || req.InstanceRAMBytes["loading"] != 2*recommend.GiB {
 		t.Fatal("尚无显卡进程时，加载中的匿名内存只抵扣预留，不参与腾挪", req.RunningInstances, req.InstanceRAMBytes, err)
 	}
 	body := object{"framework_version_id": v.ID, "model_path": model, "args": []instance.ArgEntry{{Flag: "--ctx-size", Value: "4096"}, {Flag: "--parallel", Value: "1"}}}
 	const path = "/api/recommendations/estimate"
 	est := call("POST", path, body, 200)
 	candidate := est["eviction"].(object)["instances"].([]any)[0].(object)
-	if candidate["name"] != "cpu-only" || candidate["reclaim_ram_bytes"] != float64(recommend.GiB) || candidate["reclaim_vram_bytes"] != 0.0 {
+	if candidate["name"] != "日常聊天" || candidate["reclaim_ram_bytes"] != float64(recommend.GiB) || candidate["reclaim_vram_bytes"] != 0.0 {
 		t.Fatal(est)
 	}
 	a.ProbeMemory = func() (hostprobe.MemoryInfo, error) { return hostprobe.MemoryInfo{}, errors.New("meminfo unavailable") }

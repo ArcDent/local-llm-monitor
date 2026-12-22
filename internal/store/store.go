@@ -105,6 +105,7 @@ func migrateInstanceUnitMeta(db *sql.DB) error {
 	for _, col := range []struct{ name, ddl string }{
 		{"description", "ALTER TABLE instances ADD COLUMN description TEXT NOT NULL DEFAULT ''"},
 		{"documentation_json", "ALTER TABLE instances ADD COLUMN documentation_json TEXT NOT NULL DEFAULT '[]'"},
+		{"display_name", "ALTER TABLE instances ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"},
 	} {
 		if cols[col.name] {
 			continue

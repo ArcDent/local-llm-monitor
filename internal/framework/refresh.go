@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"local-llm-monitor/internal/store"
 )
 
 type RefreshDiff struct {
@@ -368,7 +370,7 @@ func resultFlags(result ProbeResult) map[string]bool {
 }
 
 func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, catalog *ParamCatalog, supported map[string]bool, libsChanged bool) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,name,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),
+	rows, err := tx.QueryContext(ctx, `SELECT id,`+store.InstanceLabel+`,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),
  COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]'),COALESCE(api_key_file,''),COALESCE(model_path,''),COALESCE(working_dir,'')
  FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
 	if err != nil {

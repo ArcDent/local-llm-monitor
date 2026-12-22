@@ -443,7 +443,7 @@ func (s *Service) undo(ctx context.Context, touched []*unitChange) (err error) {
 			continue
 		}
 		if e := s.restoreDeleted(context.WithoutCancel(ctx), ch); e != nil {
-			err = errors.Join(err, fmt.Errorf("原生产实例 %s 自动恢复失败，请手动检查运行状态：%w", ch.next.Config.Name, e))
+			err = errors.Join(err, fmt.Errorf("原生产实例 %s 自动恢复失败，请手动检查运行状态：%w", ch.next.Label(), e))
 		}
 	}
 	return err

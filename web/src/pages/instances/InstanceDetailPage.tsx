@@ -1,6 +1,7 @@
 import { useSignal } from '@preact/signals';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type {
   ApiFailure, FrameworkVersion, Instance, InstanceConfig, InstanceDetail, InstanceInfo, OOMDiagnosis, Rollback, SuggestedParamDiff,
 } from '../../api/types';
@@ -22,6 +23,7 @@ import { FailurePanel } from './FailurePanel';
 import { applySuggestedChangesToArgs, kvScopeDetailKey } from './frameworkMeta';
 import { ManualEditModal } from './ManualEditModal';
 import { RecentFlow } from './RecentFlow';
+import { RenameTitle } from './RenameTitle';
 import { ChangeList, RevisionList } from './RevisionList';
 
 export interface InstanceDetailPageProps {
@@ -273,10 +275,20 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     setRevisionConflict(false);
   }
 
+  /** 只换界面上的名字，配置草稿和运行状态都不动。 */
+  async function rename(name: string, undoable = true) {
+    const before = detail?.instance.DisplayName ?? '';
+    const { DisplayName } = await api.renameInstance(instanceId, name);
+    if (!mountedRef.current) return;
+    setDetail(prev => (prev ? { ...prev, instance: { ...prev.instance, DisplayName } } : prev));
+    notice.show(DisplayName ? t('renamed', { name: DisplayName }) : t('renameRestored', { name: detail?.instance.Config.Name ?? '' }),
+      { undo: undoable ? () => { rename(before, false).catch(err => { if (mountedRef.current) setError(reasonOf(err)); }); } : undefined });
+  }
+
   /** saved 是刚存好的修订号，启停失败时要说明配置已经存下来了。 */
   async function runLifecycle(action: Lifecycle, saved?: number) {
     begin(action);
-    const name = detail?.instance.Config.Name ?? '';
+    const name = detail ? labelOf(detail.instance) : '';
     const done = () => notice.show(saved ? t('savedAndRan', { num: saved, action: t(action), name }) : t(action === 'stop' ? 'stoppedNotice' : action === 'start' ? 'startedNotice' : 'restartedNotice', { name }));
     const fail = (reason: string) => setError(saved ? t('savedButFailed', { num: saved, action: t(action), reason }) : reason);
     let hadError = false;
@@ -459,7 +471,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   return <main class="page-body" aria-label={t('instanceDetailTitle')}><div class="detail">
     {back}
     <div class="page-head"><div class="page-head-main">
-      <div class="row"><h1 class="latin">{cfg.Name}</h1><span class="status-mark" role="status"><i class={`status-dot ${stateTone(state)}`} />{stateLabel(state)}</span></div>
+      <RenameTitle key={instance.ID} instance={instance} onRename={name => rename(name)}><span class="status-mark" role="status"><i class={`status-dot ${stateTone(state)}`} />{stateLabel(state)}</span></RenameTitle>
       <div class="meta-line"><span>{framework ? `${framework.framework} ${framework.version}` : cfg.FrameworkVersionID}</span>
         <button type="button" class="copy-line mono" data-verb="copy" aria-label={t('copyAddress', { address })} onClick={copyAddress}>{address}<Icon name="copy" size={13} /></button></div></div>
       <div ref={opSlot} class="page-actions"><OpSlot mode={asking === 'stop' || asking === 'restart' ? `confirm-${asking}` : state}>{ops}</OpSlot></div></div>
@@ -514,8 +526,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
         <button type="button" class="btn primary" disabled={working} onClick={() => void executeRollback({ last_healthy: true })}>{t('rollbackAndStartConfirm')}</button></div>
     </ModalFrame>
     <ModalFrame open={deleteOpen} label={t('deleteModalTitle')}>
-      <h2>{t('deleteModalAsk', { name: cfg.Name })}</h2>
-      <p>{t('deleteModalBody')}</p>
+      <h2>{t('deleteModalAsk', { name: labelOf(instance) })}</h2>
+      <p>{instance.DisplayName && t('deleteUnitNote', { unit: instance.UnitName })}{t('deleteModalBody')}</p>
       {cfg.OriginalUnitName && <div class="banner warn"><div class="banner-body">{t('deleteAdoptedNote', { unit: cfg.OriginalUnitName })}</div><div>{link('/takeover', t('goRestoreFirst'))}</div></div>}
       <div class="modal-actions"><button type="button" class="btn" onClick={() => setDeleteOpen(false)} disabled={working}>{t('cancel')}</button>
         <button type="button" class="btn danger-solid" onClick={() => void handleConfirmDelete()} disabled={working}>{t('confirmDelete')}</button></div>

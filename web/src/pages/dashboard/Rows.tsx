@@ -1,6 +1,7 @@
 import type { RefObject } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type { InstanceInfo } from '../../api/types';
 import { Icon } from '../../components/Icon';
 import { t, type MessageKey } from '../../i18n';
@@ -119,23 +120,23 @@ export function Rows({ box, data, model, alerts, focus, stale, onFocus, refresh,
   }
 
   return <div ref={box} class="insts" role="table" aria-label={t('instances')}>{data.instances.map((item, index) => {
-    const { instance: { ID: id, Config: cfg }, status } = item, state = status.State, act = doing[id], asking = active?.id === id ? active : null;
+    const { instance: { ID: id }, status } = item, name = labelOf(item.instance), state = status.State, act = doing[id], asking = active?.id === id ? active : null;
     const bad = state === 'failed' && !act, off = bad || state === 'stopped', alert = alerts.find(a => a.id === id), can = actionsOf(item), path = `/instances/${encodeURIComponent(id)}`;
     const read = (metric: string) => (state === 'running' ? latest(model.find(id, metric)) : null);
     const ttft = data.history.LatencyUnavailable?.[id] ? null : state === 'running' ? readingOf(latency.get(id) ?? [], null) : null;
     const first = `${ttft?.lowerBound ? '≥' : ''}${ms(ttft?.value)}`, memory = gb(latest(model.find(id, 'vram_bytes')));
     let note = t(act ? DOING[act] : state), tone = '';
     if (asking) {
-      const name = t(NAMES[asking.what]);
-      note = asking.what === 'rollback' ? t('askRollback') : busy === null ? t('askUnknown', { name }) : busy > 0 ? t(asking.recheck ? 'askBusyMore' : 'askBusy', { name, count: count(busy) }) : t('askIdle', { name, instance: cfg.Name });
+      const what = t(NAMES[asking.what]);
+      note = asking.what === 'rollback' ? t('askRollback') : busy === null ? t('askUnknown', { name: what }) : busy > 0 ? t(asking.recheck ? 'askBusyMore' : 'askBusy', { name: what, count: count(busy) }) : t('askIdle', { name: what, instance: name });
       tone = 'warn';
     } else if (failures[id] && !act) [note, tone] = [failures[id], 'bad'];
     else if (notice?.id === id) [note, tone] = [notice.text, 'warn'];
     else if (bad) [note, tone] = [t('startFailedNote', { reason: failureOf(item) }), 'bad'];
     else if (state === 'disconnected' || state === 'unavailable') [note, tone] = [[t(state), status.Reason].filter(Boolean).join('，'), state === 'disconnected' ? 'warn' : ''];
     else if (alert && !act) [note, tone] = [alert.text, 'warn'];
-    const link = <a href={path} data-tip="instance" data-id={id} aria-label={t('openInstance', { name: cfg.Name })} onClick={e => { if (onNavigate && !e.metaKey && !e.ctrlKey) { e.preventDefault(); onNavigate(path); } }}>{cfg.Name}</a>;
-    const button = (what: Action, icon: boolean) => <button key={what} type="button" class={icon ? 'ico' : 'act'} data-op={what} aria-label={t('actOn', { action: t(NAMES[what]), name: cfg.Name })} title={icon ? t(NAMES[what]) : undefined}
+    const link = <a href={path} data-tip="instance" data-id={id} aria-label={t('openInstance', { name })} onClick={e => { if (onNavigate && !e.metaKey && !e.ctrlKey) { e.preventDefault(); onNavigate(path); } }}>{name}</a>;
+    const button = (what: Action, icon: boolean) => <button key={what} type="button" class={icon ? 'ico' : 'act'} data-op={what} aria-label={t('actOn', { action: t(NAMES[what]), name })} title={icon ? t(NAMES[what]) : undefined}
       disabled={stale || Boolean(act) || state === 'disconnected'} onClick={() => press(item, what)}>{icon ? <Icon name={what === 'restart' ? 'restart' : 'stop'} size={16} /> : t(NAMES[what])}</button>;
     const lines = status.TailLogs?.trim(), hint = status.OOMDiagnosis?.eviction?.instances.map(x => x.name).join('、');
     const cls = [state !== 'running' && 'off', state === 'stopped' && 'flat', bad && 'bad', focus && focus !== id && 'dim', state === 'running' && !tone && 'fine', asking && 'asking'].filter(Boolean).join(' ');

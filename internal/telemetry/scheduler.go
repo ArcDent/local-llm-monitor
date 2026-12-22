@@ -163,7 +163,7 @@ func (s *Scheduler) CollectOnce(ctx context.Context, now time.Time) error {
 		if inst.InstanceID != "" {
 			ownershipIncomplete = ownershipIncomplete || inst.pids == nil
 			for pid := range inst.pids {
-				owners[pid] = ManagedGPUInstance{inst.InstanceID, list[i].Config.Name, states[i]}
+				owners[pid] = ManagedGPUInstance{inst.InstanceID, list[i].Label(), states[i]}
 			}
 		}
 	}

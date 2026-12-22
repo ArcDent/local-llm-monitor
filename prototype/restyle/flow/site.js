@@ -28,6 +28,7 @@
     ext: 'M10 3h3v3M6 10l7-7M12 9v3.5a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1H7',
     lock: 'M4.5 7.5V5.5a3.5 3.5 0 0 1 7 0v2M3.5 7.5h9v6.5h-9z',
     help: 'M6.2 6a1.8 1.8 0 1 1 2.7 1.5c-.6.4-.9.8-.9 1.5M8 11.8v.4',
+    edit: 'M10.9 3l2.1 2.1-7.4 7.4-2.7.6.6-2.7zM9.4 4.5l2.1 2.1',
     copy: 'M6 5.5V3.5a1 1 0 0 1 1-1h5.5a1 1 0 0 1 1 1V9a1 1 0 0 1-1 1h-2M3.5 6H9a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1',
     more: 'M3.4 8h.01M8 8h.01M12.6 8h.01',
     up: 'M8 13V3.5M4 7.2l4-4 4 4',
@@ -974,7 +975,7 @@
     if (!opts.fromHistory) syncAddress(isRouteChange);
     if (isRouteChange || opts.sample) window.scrollTo(0, 0);
     shell.loginHost.replaceChildren();
-    document.title = `${({ launch: '开启生产', detail: state.instance?.name || '生产实例详情', takeover: '接管', frameworks: '框架版本', settings: '本机与设置', login: '登录' })[nextRoute]} · 流线演示`;
+    document.title = `${({ launch: '开启生产', detail: state.instance ? shownName(state.instance.name) : '生产实例详情', takeover: '接管', frameworks: '框架版本', settings: '本机与设置', login: '登录' })[nextRoute]} · 流线演示`;
 
     closePopover(true, false);
     closeModal(true);
@@ -1671,6 +1672,16 @@
       h('p', { class: 'field-hint' }, '访问地址、密钥文件和开机自启不变。'));
   }
 
+  /* 显示名称只影响界面，服务名不变。没有设置时显示服务名。 */
+  const displayNames = {};
+  const shownName = id => displayNames[id] || id;
+  const NAME_MAX = 40;
+  function nameProblem(id, value) {
+    if ([...value].length > NAME_MAX) return `最长 ${NAME_MAX} 个字，现在有 ${[...value].length} 个。`;
+    const shown = value || id;
+    return state.settings.autostartList.some(row => row.id !== id && shownName(row.id) === shown) ? `已经有生产实例显示为「${shown}」，换一个名称。` : '';
+  }
+
   function mountDetailView() {
     const D = state.detail;
     const sc = state.scene;
@@ -1747,12 +1758,12 @@
         next = h('div', { class: 'inline-confirm' }, h('span', { class: 'soft', style: 'font-size:13px' }, stop ? '会中断正在进行的推理请求' : `会中断推理请求，然后按修订 #${D.savedRevision} 启动`),
           h('span', { class: 'inline-confirm-btns' }, focus, h('button', { type: 'button', class: 'pill-btn solid', 'data-verb': stop ? 'danger' : 'refresh', onclick: () => {
             changeStatus(stop ? 'stopped' : 'running');
-            showFlashNotice(stop ? `已停止 ${name}。` : `已重启 ${name}，正在使用修订 #${D.savedRevision}。`);
+            showFlashNotice(stop ? `已停止 ${shownName(name)}。` : `已重启 ${shownName(name)}，正在使用修订 #${D.savedRevision}。`);
           } }, stop ? '确认停止' : '确认重启')));
       } else if (isNeedsReview) {
         next = h('div', { class: 'row' }, main('核对当前状态', () => { mountRoute('detail', 'running'); showFlashNotice('没有发现残留进程，可以正常操作。'); }, { 'data-verb': 'refresh' }), more);
       } else if (stopped()) {
-        const start = main('启动', () => { changeStatus('running'); showFlashNotice(`已启动 ${name}，正在使用修订 #${D.savedRevision}。`); });
+        const start = main('启动', () => { changeStatus('running'); showFlashNotice(`已启动 ${shownName(name)}，正在使用修订 #${D.savedRevision}。`); });
         next = h('div', { class: 'row' }, start, more);
         focus = refocus ? start : null;
       } else {
@@ -1767,9 +1778,9 @@
     }
     function askDelete() {
       openModal({
-        title: `删除生产实例 ${name}？`,
+        title: `删除生产实例 ${shownName(name)}？`,
         body: h('div', { class: 'stack-sm' },
-          h('p', { style: 'margin:0' }, '会停止服务、关闭开机自启并移除服务定义文件。模型权重和历史监控数据保留。'),
+          h('p', { style: 'margin:0' }, displayNames[name] ? `对应的服务是 llm-${name}.service。` : '', '会停止服务、关闭开机自启并移除服务定义文件。模型权重和历史监控数据保留。'),
           adoptedFrom ? h('div', { class: 'banner warn' }, h('div', { class: 'banner-body' }, `它是接管来的。删除不会恢复原服务 ${adoptedFrom}，删除后也没法再恢复。`),
             h('div', null, h('button', { type: 'button', class: 'accent-link', 'data-verb': 'link', onclick: () => { closeModal(true); navigateTo('takeover'); } }, '先去接管页恢复原服务'))) : null),
         confirmLabel: '确认删除生产实例', confirmCls: 'btn danger-solid',
@@ -1909,7 +1920,7 @@
       const word = stopped() || isCrash ? '启动' : '重启';
       saveRevision();
       changeStatus('running');
-      showFlashNotice(`已保存为修订 #${D.savedRevision}，并${word}了 ${name}。`);
+      showFlashNotice(`已保存为修订 #${D.savedRevision}，并${word}了 ${shownName(name)}。`);
     }
     const cmdPre = h('pre', { class: 'well' });
     const cmdFold = createFold({ title: '启动命令', content: h('div', { class: 'fold-body' }, cmdPre, h('p', { class: 'field-hint' }, '这是已保存的配置，密钥已隐藏。')) });
@@ -1946,12 +1957,86 @@
       }));
     }
 
+    /* ---------- 修改显示名称 ----------
+       标题和输入框的文字在同一个位置，边框从文字外沿展开，按钮贴着边框右沿，状态跟着让位。
+       收回时原路返回，中途反向从眼前的位置接着走。回车保存，Esc 取消。 */
+    const titleEl = h('h1', { class: 'latin' }, shownName(name));
+    const nameInput = h('input', { id: 'rename-input', class: 'title-input', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: name, 'aria-label': '显示名称', 'aria-describedby': 'rename-hint', oninput: () => say('') });
+    const frame = h('span', { class: 'title-frame' }), nameText = h('div', { class: 'title-text' }, titleEl, frame);
+    const editBtn = h('button', { type: 'button', class: 'icon-btn sm', 'data-verb': 'select', 'aria-label': '修改显示名称', title: '修改显示名称', onclick: () => {
+      nameInput.value = shownName(name);
+      nameInput.style.width = `${Math.max(380, nameText.offsetWidth) - 24}px`;
+      say('');
+      turn(true);
+    } }, ico('edit', 15));
+    const nameBtns = h('div', { class: 'rename-btns' }, h('button', { type: 'submit', class: 'btn', 'data-verb': 'commit' }, '保存'),
+      h('button', { type: 'button', class: 'btn ghost', 'data-verb': 'cancel', onclick: () => turn(false) }, '取消'));
+    const nameTail = h('div', { class: 'title-tail' }, editBtn), nameMark = h('span', { class: 'title-mark' }, statusMark), nameHint = h('p', { class: 'field-hint', id: 'rename-hint' });
+    const nameField = h('form', { class: 'title-field', onsubmit: e => { e.preventDefault(); if (nameOpen) saveName(); },
+      onkeydown: e => { if (e.key === 'Escape' && nameOpen && !e.isComposing) { e.preventDefault(); e.stopPropagation(); turn(false); } } }, nameText, nameTail);
+    const titleBlock = h('div', { class: 'title-block' }, h('div', { class: 'row' }, nameField, nameMark));
+    let nameOpen = false, nameRuns = [];
+    function say(problem) {
+      text(nameHint, problem || `只改界面上的名字，马上生效，不用重启。清空就恢复成 ${name}。`);
+      nameHint.classList.toggle('bad-fg', !!problem);
+      set(nameInput, { 'aria-invalid': String(!!problem) });
+    }
+    function look() {
+      const o = titleBlock.getBoundingClientRect(), at = el => { const r = el.getBoundingClientRect(); return { x: r.left - o.left, y: r.top - o.top }; };
+      const op = el => (el.isConnected ? Number(getComputedStyle(el).opacity) : 0), words = nameText.firstElementChild;
+      return { width: frame.getBoundingClientRect().width, tail: at(nameTail).x, mark: at(nameMark), hintTop: nameHint.isConnected ? at(nameHint).y : 0,
+        frame: op(frame), btns: op(nameBtns), pencil: op(editBtn), hint: op(nameHint), words: words.value?.trim() ?? words.textContent, height: nameText.offsetHeight };
+    }
+    /* 先读眼前的位置，再换内容，从原处走到新位置。 */
+    function morph(change) {
+      if (Kit.still()) { change(); settleName(); return; }
+      const from = look();
+      FlowChanges.resize(titleBlock, () => { change(); for (const run of nameRuns) run.cancel(); });
+      nameHint.style.top = nameOpen ? '' : `${from.hintTop}px`;
+      const to = look(), options = { duration: FlowChanges.TURN_MS, easing: FLOW_CSS };
+      const dim = (el, a, b) => Kit.animate(el, [{ opacity: a }, { opacity: b }], options);
+      const slide = (el, dx, dy) => Kit.animate(el, [{ transform: `translate(${dx}px,${dy}px)` }, { transform: 'none' }], options);
+      nameRuns = [
+        Kit.animate(frame, [{ width: `${from.width}px`, opacity: from.frame }, { width: `${to.width}px`, opacity: to.frame }], options),
+        slide(nameTail, from.tail - to.tail, 0), slide(nameMark, from.mark.x - to.mark.x, from.mark.y - to.mark.y),
+        dim(nameBtns, from.btns, to.btns), dim(editBtn, from.pencil, to.pencil), dim(nameHint, from.hint, to.hint),
+        Kit.motion.schedule(FlowChanges.TURN_MS, settleName),
+      ];
+      // 文字没变就一直留在原处，换了名字或折行变了才淡入。
+      if (from.words !== to.words || Math.abs(from.height - to.height) > 4) nameRuns.push(Kit.animate(nameText.firstElementChild, [{ opacity: .3 }, { opacity: 1 }], options));
+    }
+    function settleName() { (nameOpen ? editBtn : nameBtns).remove(); if (!nameOpen) nameHint.remove(); }
+    function turn(open) {
+      morph(() => {
+        nameOpen = open;
+        nameField.classList.toggle('is-editing', open);
+        nameText.firstElementChild.replaceWith(open ? nameInput : titleEl);
+        nameTail.append(nameBtns, editBtn);
+        titleBlock.append(nameHint);
+        for (const [el, on] of [[nameBtns, open], [nameHint, open], [editBtn, !open]]) { el.classList.toggle('is-leaving', !on); el.inert = !on; }
+      });
+      if (open) { nameInput.focus({ preventScroll: true }); nameInput.setSelectionRange(nameInput.value.length, nameInput.value.length); } else editBtn.focus({ preventScroll: true });
+    }
+    function applyName(value) {
+      if (value && value !== name) displayNames[name] = value; else delete displayNames[name];
+      text(titleEl, shownName(name));
+      if (state.instance) document.title = `${shownName(name)} · 流线演示`;
+    }
+    function saveName() {
+      const value = nameInput.value.trim(), before = displayNames[name] || '', problem = nameProblem(name, value);
+      if (problem) { say(problem); nameInput.focus(); return; }
+      const changed = (value || name) !== shownName(name);
+      if (changed) applyName(value);
+      turn(false);
+      if (changed) showFlashNotice(value && value !== name ? `已改名为「${value}」。` : `已恢复成 ${name}。`, 'good', { undo: () => morph(() => applyName(before)) });
+    }
+
     const fact = (label, ...value) => h('div', { class: 'kv-cell' }, h('dt', null, label), h('dd', null, value));
     let el = null;
     el = h('div', { class: 'detail' },
       h('nav', { class: 'breadcrumb', 'aria-label': '返回' }, h('a', { href: buildDashHref(), 'data-dash-link': '1' }, ico('chevRight', 12, 'back'), '看板')),
       h('div', { class: 'page-head' },
-        h('div', { class: 'page-head-main' }, h('div', { class: 'row' }, h('h1', { class: 'latin' }, name), statusMark),
+        h('div', { class: 'page-head-main' }, titleBlock,
           h('div', { class: 'meta-line' }, h('span', null, `${fw} ${ver}`), h('button', { type: 'button', class: 'copy-line mono', 'data-verb': 'copy', 'aria-label': `复制访问地址 ${address}`, onclick: () => {
             const copied = navigator.clipboard?.writeText(address);
             if (copied) copied.then(() => showFlashNotice(`已复制 ${address}`)).catch(() => showFlashNotice('浏览器不允许复制，请手动选中地址。', 'warn'));
@@ -2538,7 +2623,7 @@
         const rows = g.procs.filter(p => filter === 'all' || (filter === 'hide_graphics' ? p.type !== '图形' : p.type === '计算'));
         if (stale || !rows.length) { procHost.replaceChildren(h('p', { class: 'soft' }, stale ? '显卡数据过期了，先不显示进程。' : g.procs.length ? '这个筛选下没有进程。' : '没有进程占用这张卡。')); return; }
         procHost.replaceChildren(...rows.map(p => h('div', { class: 'proc-row' },
-          p.owner ? h('a', { class: 'line-name', href: `#/instances/${p.owner}`, onclick: e => { e.preventDefault(); navigateTo('detail', { instance: p.owner === 'chatbot' ? null : lookupInstance(p.owner) }); } }, p.owner) : h('span', null, p.name),
+          p.owner ? h('a', { class: 'line-name', href: `#/instances/${p.owner}`, onclick: e => { e.preventDefault(); navigateTo('detail', { instance: p.owner === 'chatbot' ? null : lookupInstance(p.owner) }); } }, shownName(p.owner)) : h('span', null, p.name),
           h('span', { class: 'soft' }, p.owner ? p.name : `${p.type}进程`), h('span', { class: 'soft num' }, `PID ${p.pid}`), h('span', { class: 'num' }, p.vram))));
       }
       const inner = h('div', { class: 'gpu-drawer' },
@@ -2604,7 +2689,7 @@
       let ref = autoRefs.get(item.id);
       if (ref) return ref;
       const rank = h('span', { class: 'auto-rank num' });
-      const sw = switchBtn(`${item.name} 开机自启`, item.enabled, () => {
+      const sw = switchBtn(`${shownName(item.id)} 开机自启`, item.enabled, () => {
         const on = !item.enabled;
         const apply = value => () => {
           const live = S.autostartList.find(x => x.id === item.id), saved = entryDraft.autostartList.find(x => x.id === item.id);
@@ -2612,12 +2697,12 @@
           syncAuto();
         };
         apply(on)();
-        showFlashNotice(`${item.name} ${on ? '以后随本机启动' : '不再随本机启动'}。`, 'good', { undo: apply(!on) });
+        showFlashNotice(`${shownName(item.id)} ${on ? '以后随本机启动' : '不再随本机启动'}。`, 'good', { undo: apply(!on) });
       });
-      const move = (dir, label, icon, verb) => h('button', { 'data-verb': verb, type: 'button', class: 'icon-btn sm', 'aria-label': `${label} ${item.name}`, title: label, onclick: () => moveAuto(item.id, dir) }, ico(icon, 15));
+      const move = (dir, label, icon, verb) => h('button', { 'data-verb': verb, type: 'button', class: 'icon-btn sm', 'aria-label': `${label} ${shownName(item.id)}`, title: label, onclick: () => moveAuto(item.id, dir) }, ico(icon, 15));
       const up = move(-1, '上移', 'up', 'up'), down = move(1, '下移', 'down', 'down');
       const row = h('div', { class: `line-item${state.autostartHighlightId === item.id ? ' is-targeted' : ''}`, 'data-inst-id': item.id }, h('div', { class: 'line-row slim' }, rank,
-        h('div', { class: 'line-main' }, h('span', { class: 'line-name' }, item.name)), h('div', { class: 'auto-move' }, up, down), sw));
+        h('div', { class: 'line-main' }, h('span', { class: 'line-name' }, shownName(item.id))), h('div', { class: 'auto-move' }, up, down), sw));
       ref = { row, rank, sw, up, down };
       autoRefs.set(item.id, ref);
       return ref;

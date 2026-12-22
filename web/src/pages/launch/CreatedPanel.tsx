@@ -1,4 +1,5 @@
 import type { ComponentChildren } from 'preact';
+import { labelOf } from '../../api/label';
 import type { InstanceInfo, OOMDiagnosis, SuggestedParamDiff } from '../../api/types';
 import { t } from '../../i18n';
 import { FailurePanel } from '../instances/FailurePanel';
@@ -21,7 +22,7 @@ interface Props {
 
 /** 刚提交的生产实例走到哪一步了。放在最上面，第一眼能看到。 */
 export function CreatedPanel({ created, diagnosis, applied, busy, conflict, reloading, error, onStop, onRestart, onReload, onApply, onNavigate }: Props) {
-  const { instance, status } = created, name = instance.Config.Name, path = `/instances/${encodeURIComponent(instance.ID)}`;
+  const { instance, status } = created, name = labelOf(instance), path = `/instances/${encodeURIComponent(instance.ID)}`;
   const detail = (label: string, cls = 'accent-link') => <a class={cls} href={path} onClick={e => { e.preventDefault(); onNavigate(path); }}>{label}</a>;
   const banner = (tone: string, title: string, body: ComponentChildren, actions: ComponentChildren) => <div class={`banner ${tone}`} role="status">
     <div class="banner-title">{title}</div>{body && <div class="banner-body">{body}</div>}<div class="row">{actions}</div></div>;

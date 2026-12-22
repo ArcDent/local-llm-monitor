@@ -52,6 +52,7 @@ export const api = {
   stop: (key: string) => write<T.OK>(`${instance(key)}/stop`),
   rollback: (key: string, body: T.Rollback) => write<T.Instance>(`${instance(key)}/rollback`, 'POST', body),
   saveInstance: (key: string, body: T.SaveConfig) => write<T.Instance>(instance(key), 'PUT', body),
+  renameInstance: (key: string, name: string) => write<T.Instance>(`${instance(key)}/display-name`, 'PUT', { display_name: name }),
   setAutostartOrder: (items: T.AutostartOrderItem[]) => write<T.OK>('instances/autostart-order', 'PUT', { items }),
   deleteInstance: (key: string) => write<T.OK>(instance(key), 'DELETE'),
   oomDiagnosis: (key: string) => get<T.OOMDiagnosis>(`${instance(key)}/oom-diagnosis`),

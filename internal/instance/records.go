@@ -5,16 +5,30 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"local-llm-monitor/internal/store"
 )
 
 type Instance struct {
-	ID, UnitName                             string
+	ID, UnitName, DisplayName                string
 	Config                                   InstanceConfig
 	CurrentRevisionID, LastHealthyRevisionID string
 	LastUnitRev                              int
 	LastUnitSHA256, NextStartBlockedReason   string
 	DeletedAt                                *int64
 	CreatedAt, UpdatedAt                     int64
+}
+
+// Label 返回界面和提示里用的名字，没有设置显示名称时就是服务名。
+func (i Instance) Label() string {
+	if i.DisplayName != "" {
+		return i.DisplayName
+	}
+	return i.Config.Name
 }
 
 type Revision struct {
@@ -30,7 +44,7 @@ const instanceQuery = `SELECT id,unit_name,name,framework_version_id,model_path,
  listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,
  autostart,start_order,source,original_unit_name,current_revision_id,COALESCE(last_healthy_revision_id,''),
  last_unit_rev,last_unit_sha256,COALESCE(next_start_blocked_reason,''),deleted_at,created_at,updated_at,
- COALESCE(description,''),COALESCE(documentation_json,'[]') FROM instances`
+ COALESCE(description,''),COALESCE(documentation_json,'[]'),COALESCE(display_name,'') FROM instances`
 
 func scanInstance(row interface{ Scan(...any) error }) (Instance, error) {
 	var i Instance
@@ -39,7 +53,7 @@ func scanInstance(row interface{ Scan(...any) error }) (Instance, error) {
 	err := row.Scan(&i.ID, &i.UnitName, &c.Name, &c.FrameworkVersionID, &c.ModelPath, &paths,
 		&c.ListenHost, &c.ListenPort, &c.APIKeyFile, &args, &env, &c.WorkingDir, &policy, &c.Autostart, &c.StartOrder,
 		&c.Source, &c.OriginalUnitName, &i.CurrentRevisionID, &i.LastHealthyRevisionID, &i.LastUnitRev, &i.LastUnitSHA256,
-		&i.NextStartBlockedReason, &i.DeletedAt, &i.CreatedAt, &i.UpdatedAt, &c.Description, &docs)
+		&i.NextStartBlockedReason, &i.DeletedAt, &i.CreatedAt, &i.UpdatedAt, &c.Description, &docs, &i.DisplayName)
 	if err != nil {
 		return i, err
 	}
@@ -62,6 +76,42 @@ func scanInstance(row interface{ Scan(...any) error }) (Instance, error) {
 
 func (s *Service) Get(ctx context.Context, id string) (Instance, error) {
 	return scanInstance(s.d.Store.DB().QueryRowContext(ctx, instanceQuery+" WHERE id=?", id))
+}
+
+const maxDisplayName = 40
+
+// SetDisplayName 只改界面上的名字，不产生修订，也不动单元文件和正在运行的进程。传空或服务名就是恢复成服务名。
+func (s *Service) SetDisplayName(ctx context.Context, id, name string) (Instance, error) {
+	name = strings.TrimSpace(name)
+	if utf8.RuneCountInString(name) > maxDisplayName {
+		return Instance{}, fmt.Errorf("显示名称最长 %d 个字", maxDisplayName)
+	}
+	if strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }) {
+		return Instance{}, errors.New("显示名称不能有换行等控制字符")
+	}
+	err := s.d.Store.Write(ctx, func(tx *sql.Tx) error {
+		i, err := scanInstance(tx.QueryRowContext(ctx, instanceQuery+" WHERE id=? AND deleted_at IS NULL", id))
+		if err != nil {
+			return err
+		}
+		i.DisplayName = name
+		if name == i.Config.Name {
+			i.DisplayName = ""
+		}
+		var taken bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instances WHERE deleted_at IS NULL AND id<>? AND `+store.InstanceLabel+`=?)`, id, i.Label()).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return &ConflictError{Owner: fmt.Sprintf("已经有生产实例显示为「%s」，请换一个名称", i.Label())}
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE instances SET display_name=? WHERE id=?", i.DisplayName, id)
+		return err
+	})
+	if err != nil {
+		return Instance{}, err
+	}
+	return s.Get(ctx, id)
 }
 
 func (s *Service) GetByName(ctx context.Context, name string) (Instance, error) {

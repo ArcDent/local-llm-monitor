@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type { ResourceBreakdown, ResourceUsage } from '../../api/types';
 import { formatSample, isLive, timeLabel } from '../../charts';
 import { t, type MessageKey } from '../../i18n';
@@ -68,7 +69,7 @@ function instanceDetail(id: string, { data, model }: Context): Detail | null {
   rows.push({ label: t('modelWeights'), value: cfg.ModelPath.split('/').at(-1) ?? '' }, { label: t('framework'), value: version ? `${version.framework} ${version.version}` : cfg.FrameworkVersionID },
     { label: t('address'), value: `${cfg.ListenHost}:${cfg.ListenPort}` },
     { label: t('launchArgsSection'), value: [t(cfg.Autostart ? 'autostart' : 'manual'), ...(cfg.Args ?? []).filter(({ flag, value: v }) => ARGS[flag] && /^-?\d+$/.test(v ?? '')).map(({ flag, value: v }) => t(ARGS[flag], { value: v! }))].join(' · ') });
-  return { title: cfg.Name, color: model.colorOf(id), value: t(status.State), note: status.State === 'failed' ? failureOf(item) : status.State === 'disconnected' || status.State === 'unavailable' ? status.Reason : '', rows, logs: status.State === 'failed' ? status.TailLogs?.trim() : '' };
+  return { title: labelOf(item.instance), color: model.colorOf(id), value: t(status.State), note: status.State === 'failed' ? failureOf(item) : status.State === 'disconnected' || status.State === 'unavailable' ? status.Reason : '', rows, logs: status.State === 'failed' ? status.TailLogs?.trim() : '' };
 }
 
 function detailOf({ tip, id = '', metric, ts }: DOMStringMap, ctx: Context): Detail | null {

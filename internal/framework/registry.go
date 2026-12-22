@@ -364,7 +364,7 @@ func (r *Registry) Get(ctx context.Context, id string) (FrameworkVersion, error)
 
 func (r *Registry) Remove(ctx context.Context, id string) error {
 	return r.st.Write(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, "SELECT name FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name", id)
+		rows, err := tx.QueryContext(ctx, "SELECT "+store.InstanceLabel+" FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name", id)
 		if err != nil {
 			return err
 		}
