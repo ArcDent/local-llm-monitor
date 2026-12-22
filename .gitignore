@@ -18,3 +18,6 @@
 /.gocache/
 *.test
 coverage.out
+
+# 本机工具目录
+/.agents/
