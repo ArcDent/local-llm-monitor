@@ -1,8 +1,9 @@
-# 推送 v1.2.3 这种 tag 时：测试、构建，全部通过后建 GitHub Release
-name: Release
+# 推送 dev、main 时只测试和构建。推送 v1.2.3 这种 tag 时，全部通过后再建 GitHub Release
+name: 测试和发布
 
 on:
   push:
+    branches: [dev, main]
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
@@ -42,7 +43,8 @@ jobs:
       - name: 核对程序里的版本号
         run: ./dist/local-llm-monitor-linux-amd64 --version | grep -Fx "local-llm-monitor $GITHUB_REF_NAME"
 
-      - uses: actions/upload-artifact@v7
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -51,6 +53,7 @@ jobs:
   release:
     name: 建 GitHub Release
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
