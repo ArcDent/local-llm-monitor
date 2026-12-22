@@ -97,7 +97,7 @@ func (f healthStub) RoundTrip(r *http.Request) (*http.Response, error) { return 
 func TestWaitReady(t *testing.T) {
 	n := 0
 	rt := healthStub(func(r *http.Request) (*http.Response, error) {
-		if limit, ok := r.Context().Deadline(); !ok || time.Until(limit) < 1500*time.Millisecond || time.Until(limit) > 2*time.Second {
+		if limit, ok := r.Context().Deadline(); !ok || time.Until(limit) < 9*time.Second || time.Until(limit) > 10*time.Second {
 			t.Fatal("单次健康探测预算不符")
 		}
 		if r.URL.String() != "http://127.0.0.1:8000/health" {
@@ -106,11 +106,16 @@ func TestWaitReady(t *testing.T) {
 		n++
 		code := 503
 		if n == 2 {
+			select {
+			case <-r.Context().Done():
+				t.Fatal("慢于两秒的健康探测被提前取消")
+			case <-time.After(2100 * time.Millisecond):
+			}
 			code = 200
 		}
 		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
-	args := []string{"--host", "127.0.0.1", "--port", "8000", "--timeout", "5", "--main-pid", strconv.Itoa(os.Getpid())}
+	args := []string{"--host", "127.0.0.1", "--port", "8000", "--timeout", "20", "--main-pid", strconv.Itoa(os.Getpid())}
 	if err := waitReady(t.Context(), args, rt); err != nil || n != 2 {
 		t.Fatal(n, err)
 	}

@@ -59,7 +59,7 @@ func TestPeerFilter(t *testing.T) {
 	}
 }
 
-func TestOpen(t *testing.T) {
+func TestOpenAndStatus(t *testing.T) {
 	root := t.TempDir()
 	p, _ := platform.ResolvePathsWithEnv(func(string) string { return root }, root)
 	ctx := context.Background()
@@ -72,7 +72,7 @@ func TestOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Handler(httpapi.NewServer(httpapi.Deps{Auth: m}), 8765)
+	h := Handler(httpapi.NewServer(httpapi.Deps{Auth: m}), 8765, "v1.2.3")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/open", strings.NewReader(`{}`)))
 	code, ok := strings.CutPrefix(strings.TrimSpace(w.Body.String()), "http://127.0.0.1:8765/#code=")
@@ -81,5 +81,11 @@ func TestOpen(t *testing.T) {
 	}
 	if _, _, err := m.ExchangeLoginCode(code); err != nil {
 		t.Fatal(err)
+	}
+	// 安装脚本按这段原文确认运行中的版本。
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/status", strings.NewReader(`{}`)))
+	if !strings.Contains(w.Body.String(), `"version":"v1.2.3"`) {
+		t.Fatal(w.Body.String())
 	}
 }

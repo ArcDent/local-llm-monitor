@@ -77,12 +77,18 @@ func TestDashboardSettingsAndFrameworkEndpoints(t *testing.T) {
 	if remote("PUT", dir, object{"dir": target}, 200)["is_custom"] != true || local("GET", dir, nil, 200)["dir"] != target {
 		t.Fatal("未保存框架目录")
 	}
+	if got, err := a.Recommend.FrameworksDir(t.Context()); err != nil || got != target {
+		t.Fatal("推荐配置没有使用自定义框架目录", got, err)
+	}
 	if remote("GET", "/api/frameworks/discover", nil, 200)["truncated"] != false {
 		t.Fatal("扫描超时")
 	}
 	local("PUT", dir, object{"dir": ""}, 200)
 	if remote("GET", dir, nil, 200)["is_custom"] != false {
 		t.Fatal("未恢复默认目录")
+	}
+	if got, err := a.Recommend.FrameworksDir(t.Context()); err != nil || got != a.FrameworksDir.Paths.FrameworksDir {
+		t.Fatal("推荐配置没有恢复默认框架目录", got, err)
 	}
 	const downloads = "/api/frameworks/downloads"
 	if !reflect.DeepEqual(remote("GET", downloads, nil, 200)["jobs"], []any{}) {
@@ -105,6 +111,25 @@ func TestDashboardSettingsAndFrameworkEndpoints(t *testing.T) {
 	job := remote("POST", downloads, object{"tag": "b1", "asset_id": 42}, 200)
 	if local("DELETE", downloads+"/"+job["id"].(string), nil, 200)["state"] != "cancelled" {
 		t.Fatal("下载未取消")
+	}
+}
+
+func TestFrameworkDownloadsRemovedVersionIDs(t *testing.T) {
+	a := testAPI(t)
+	call := apiSession(t, a, auth.Local)
+	const path = "/api/frameworks/downloads"
+	if got := call("GET", path, nil, 200); !reflect.DeepEqual(got["removed_version_ids"], []any{}) {
+		t.Fatal(got)
+	}
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO framework_versions(id,probe_status) VALUES('v3','removed'),('v2','ready'),('v1','removed')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := call("GET", path, nil, 200)
+	if !reflect.DeepEqual(got["jobs"], []any{}) || !reflect.DeepEqual(got["removed_version_ids"], []any{"v1", "v3"}) {
+		t.Fatal(got)
 	}
 }
 
@@ -232,7 +257,7 @@ func TestFrameworkProviders(t *testing.T) {
 		kind := []string{"binary", "venv", "venv", "venv"}[i]
 		reason, ok := p["unavailable_reason"].(string)
 		if p["id"] != strings.ToLower(name) || p["name"] != name || p["install_kind"] != kind ||
-			p["supports_instances"] != (i == 0) || !ok || (reason == "") != (i == 0) ||
+			p["supports_instances"] != true || !ok || (reason == "") != (i == 0) ||
 			p["uv_available"] != false || p["uv_path"] != "" || p["python_available"] != false || p["python_version"] != "" {
 			t.Fatal(p)
 		}
@@ -250,11 +275,15 @@ func TestFrameworkProviders(t *testing.T) {
 	}
 }
 
+const vllmTestPython = `#!/bin/sh
+case "$1" in */bin/vllm) exec /bin/sh "$@";; esac
+`
+
 func TestFrameworkRegisterVenv(t *testing.T) {
 	call := apiSession(t, testAPI(t), auth.Remote)
 	root := t.TempDir()
 	for path, data := range map[string]string{
-		"pyvenv.cfg": "", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  model path'\n",
+		"pyvenv.cfg": "", "bin/python": vllmTestPython + "exit 1\n", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  model path'\n",
 		"lib/python3.11/site-packages/vllm-1.2.dist-info/METADATA": "Name: vllm\nVersion: 1.2\n",
 	} {
 		path = filepath.Join(root, path)
@@ -284,7 +313,7 @@ func TestFrameworkRegisterVenv(t *testing.T) {
 func TestInstanceRejectsUnsupportedFrameworkHTTP(t *testing.T) {
 	a, call, i, _ := managedAPI(t)
 	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE framework_versions SET framework='sglang' WHERE id=?`, i.Config.FrameworkVersionID)
+		_, err := tx.Exec(`UPDATE framework_versions SET framework='unknown' WHERE id=?`, i.Config.FrameworkVersionID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -297,7 +326,7 @@ func TestInstanceRejectsUnsupportedFrameworkHTTP(t *testing.T) {
 		call("POST", endpoint+"/restart", nil, 400),
 		call("POST", endpoint+"/rollback", object{"revision_id": i.CurrentRevisionID}, 400),
 	} {
-		if resp["error"] != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 sglang" {
+		if !strings.Contains(resp["error"].(string), "unknown") {
 			t.Fatal(resp)
 		}
 	}
@@ -349,9 +378,13 @@ func TestFrameworkRejectsTakeoverPreviewAndSwitch(t *testing.T) {
 		call("POST", endpoint, req, 400),
 		call("POST", "/api/takeover/switch", object{"proposal_id": p["proposal_id"]}, 400),
 	} {
-		if resp["error"] != "当前仅 llama.cpp 框架版本支持生产实例托管，暂不支持 ktransformers" {
+		if resp["error"] != "接管只支持 llama.cpp 框架版本" {
 			t.Fatal(resp)
 		}
+	}
+	var proposals int
+	if err := a.Store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM takeover_proposals`).Scan(&proposals); err != nil || proposals != 1 {
+		t.Fatal("拒绝接管后只应保留最初的 llama.cpp 提案", proposals, err)
 	}
 	if jobs, err := a.Switcher.ListJobs(t.Context()); err != nil || len(jobs) != 0 {
 		t.Fatal(jobs, err)
@@ -365,7 +398,7 @@ func TestFrameworkDiscoveryFilter(t *testing.T) {
 	a.Discoverer.CommonDirs = []string{root}
 	a.Discoverer.PathEnv = ""
 	a.Discoverer.ProcRoot = ""
-	for path, body := range map[string]string{"pyvenv.cfg": "", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  path'\n", "lib/python3.12/site-packages/vllm-1.dist-info/METADATA": "Name: vllm\nVersion: 1\n"} {
+	for path, body := range map[string]string{"pyvenv.cfg": "", "bin/python": vllmTestPython + "exit 1\n", "bin/vllm": "#!/bin/sh\necho '  --model MODEL  path'\n", "lib/python3.12/site-packages/vllm-1.dist-info/METADATA": "Name: vllm\nVersion: 1\n"} {
 		p := filepath.Join(root, path)
 		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 			t.Fatal(err)
@@ -424,7 +457,9 @@ func TestFrameworkDownloadPythonHTTP(t *testing.T) {
 	if err := os.WriteFile(a.Downloader.UVPath, []byte(`#!/bin/sh
 if [ "$1" = venv ]; then
  mkdir -p "$6/bin"; touch "$6/pyvenv.cfg"
- printf '#!/bin/sh\necho "{\\"vllm\\":\\"1.0\\"}"\n' > "$6/bin/python"
+ cat > "$6/bin/python" <<'PYTHON'
+`+vllmTestPython+`echo '{"vllm":"1.0"}'
+PYTHON
  printf '#!/bin/sh\necho "  --model MODEL  path"\n' > "$6/bin/vllm"
  chmod +x "$6/bin/python" "$6/bin/vllm"
 fi

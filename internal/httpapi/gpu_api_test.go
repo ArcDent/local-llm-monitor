@@ -128,15 +128,17 @@ func TestGPUHostLiveHTTP(t *testing.T) {
 func TestGPUBreakdownHTTP(t *testing.T) {
 	a := testAPI(t)
 	a.Host = gpuTestProber(t)
-	if _, err := a.Host.ProbeAll(t.Context()); err != nil {
+	snap, err := a.Host.ProbeAll(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
+	firstID := snap.GPUs[0].StableID
 	call := apiSession(t, a, auth.Local)
 	prefs := call("PUT", "/api/settings/gpus", object{"stable_id": "B", "monitored": false}, 200)
 	changedAt := int64(prefs["changed_at"].(float64))
 	a.LiveGPU = &telemetry.LiveGPUStore{}
 	live := telemetry.LiveGPUSnapshot{UpdatedAt: changedAt, Cards: []telemetry.LiveGPUCard{
-		{StableID: "A", TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 20, FreeVRAMBytes: 8,
+		{StableID: firstID, TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 20, FreeVRAMBytes: 8,
 			Processes: []telemetry.LiveGPUProcess{{InstanceID: "one", UsedVRAMBytes: 9}, {UsedVRAMBytes: 3}}},
 		{StableID: "B", TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 30, FreeVRAMBytes: 20,
 			Processes: []telemetry.LiveGPUProcess{{InstanceID: "one", UsedVRAMBytes: 6}, {UsedVRAMBytes: 4}}},
@@ -149,8 +151,14 @@ func TestGPUBreakdownHTTP(t *testing.T) {
 		if scope["state"] != state || b["FreeVRAMBytes"] != free || b["OtherVRAMBytes"] != other {
 			t.Fatal(b)
 		}
-		if state == "ok" && (scope["monitored_vram_bytes"] != 20.0 || scope["monitored_count"] != 1.0 || scope["total_count"] != 2.0) {
+		if state == "ok" && (scope["monitored_vram_bytes"] != 20.0 || scope["monitored_count"] != 1.0 || scope["supported_monitored_count"] != 1.0 || scope["total_count"] != 2.0) {
 			t.Fatal(scope)
+		}
+		if state == "unavailable" {
+			if b["Instances"] != nil {
+				t.Fatal("过期快照不应合并实例读数", b)
+			}
+			return
 		}
 		item := b["Instances"].([]any)[0].(object)
 		if item["VRAM"].(object)["MeasuredBytes"] != measured || item["Memory"].(object)["MeasuredBytes"] != 512.0 {
@@ -158,6 +166,8 @@ func TestGPUBreakdownHTTP(t *testing.T) {
 		}
 	}
 	before, after := changedAt-1, changedAt+1
+	live.UpdatedAt = before
+	a.LiveGPU.Update(live)
 	addBreakdownSample(t, a, "instance", "one", "memory_bytes", before, 512)
 	addBreakdownSample(t, a, "instance", "one", "vram_bytes", before, 15)
 	addBreakdownSample(t, a, "host", "host", "other_vram_bytes", before, 7)
@@ -167,8 +177,11 @@ func TestGPUBreakdownHTTP(t *testing.T) {
 	addBreakdownSample(t, a, "instance", "one", "vram_bytes", after, 9)
 	addBreakdownSample(t, a, "host", "host", "other_vram_bytes", after, 3)
 	addBreakdownSample(t, a, "gpu", "0", "vram_free_bytes", after, 8)
+	check("ok", 8.0, 3.0, nil)
+	live.UpdatedAt = after
+	a.LiveGPU.Update(live)
 	check("ok", 8.0, 3.0, 9.0)
-	call("PUT", "/api/settings/gpus", object{"stable_id": "A", "monitored": false}, 200)
+	call("PUT", "/api/settings/gpus", object{"stable_id": firstID, "monitored": false}, 200)
 	check("all_unmonitored", nil, nil, nil)
 	live.UpdatedAt -= 6001
 	a.LiveGPU.Update(live)
@@ -206,6 +219,13 @@ func TestGPURangeAndLastRequestSpeedHTTP(t *testing.T) {
 	changedAt := int64(prefs["changed_at"].(float64))
 	a.LiveGPU = &telemetry.LiveGPUStore{}
 	const path = "/api/telemetry/range?range="
+	// 历史查询读取采样时落盘的监控范围切点，不用修改偏好的时间代替。
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO gpu_scope_changes(ts) VALUES(?)`, changedAt)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	live := telemetry.LiveGPUSnapshot{UpdatedAt: changedAt, Cards: []telemetry.LiveGPUCard{
 		{StableID: "A", TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 20},
 		{StableID: "B", TelemetrySupported: true, Monitored: true, TotalVRAMBytes: 30},
@@ -253,5 +273,47 @@ func TestGPUScopeOnlySSE(t *testing.T) {
 	var event object
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(w.Body.String(), "data: ")), &event); err != nil || event["GPUScope"].(object)["state"] != "all_unmonitored" {
 		t.Fatal(w.Body.String(), err)
+	}
+}
+
+func TestSSEBackfillWithoutMetrics(t *testing.T) {
+	a := testAPI(t)
+	minute := time.Now().Add(-time.Minute).Truncate(time.Minute).UnixMilli()
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO gpu_scope_changes(ts) VALUES(?)`, minute-2000); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO instances(id) VALUES('one');
+ INSERT INTO latency_1m(instance_id,ts_min,ttft_buckets_json,count) VALUES('one',?,'{"bounds":[4,8],"counts":[0,10],"inf":0}',10)`, minute)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ticket := apiSession(t, a, auth.Local)("POST", "/api/auth/sse-ticket", nil, 200)["ticket"].(string)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	r := httptest.NewRequestWithContext(ctx, "GET", "http://"+localAddr+"/api/events?since=1&ticket="+ticket, nil)
+	w := streamWriter{httptest.NewRecorder(), make(chan struct{}, 3)}
+	done := make(chan struct{})
+	go func() { defer close(done); a.Handler(auth.Local, RemoteConfig{Listen: localAddr}).ServeHTTP(w, r) }()
+	for range 3 { // 响应头和两条独立补查事件。
+		select {
+		case <-w.flushed:
+		case <-done:
+		}
+	}
+	cancel()
+	<-done
+	var events []telemetry.Event
+	for line := range strings.Lines(w.Body.String()) {
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			var event telemetry.Event
+			if err := json.Unmarshal([]byte(data), &event); err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, event)
+		}
+	}
+	if len(events) != 2 || events[0].GPUScopeChangedAt != minute-2000 || len(events[1].Latency) != 1 || events[1].Latency[0].InstanceID != "one" || events[1].Latency[0].TTFTP50 == nil {
+		t.Fatal("缺少监控范围切点或延迟分布", w.Body.String())
 	}
 }
