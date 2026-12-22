@@ -313,6 +313,10 @@ func TestUpgradeActiveInstanceNames(t *testing.T) {
 	if insert("dup", "demo", "other") == nil || insert("dup", "other", "llm-demo.service") == nil {
 		t.Fatal("在用名称或服务名不再唯一")
 	}
+	var shown string
+	if err = db.DB().QueryRow("SELECT " + store.InstanceLabel + " FROM instances WHERE id='old' AND deleted_at=1 AND description='' AND documentation_json='[]' AND display_name=''").Scan(&shown); err != nil || shown != "demo" {
+		t.Fatal("重建表后列错位", shown, err)
+	}
 	var rev string
 	if err = db.DB().QueryRow("SELECT current_revision_id FROM instances JOIN revisions ON instances.id=revisions.instance_id WHERE instances.id='old'").Scan(&rev); err != nil || rev != "r" {
 		t.Fatal(rev, err)
@@ -351,10 +355,10 @@ INSERT INTO instances(id,name,unit_name) VALUES('legacy','demo','llm-demo.servic
 		if err != nil {
 			t.Fatal(err)
 		}
-		var desc, docs string
-		if err := reopened.DB().QueryRow("SELECT description, documentation_json FROM instances WHERE id='legacy'").Scan(&desc, &docs); err != nil || desc != "" || docs != "[]" {
+		var desc, docs, shown, label string
+		if err := reopened.DB().QueryRow("SELECT description, documentation_json, display_name, "+store.InstanceLabel+" FROM instances WHERE id='legacy'").Scan(&desc, &docs, &shown, &label); err != nil || desc != "" || docs != "[]" || shown != "" || label != "demo" {
 			reopened.Close()
-			t.Fatalf("迁移后列值异常: desc=%q docs=%q err=%v", desc, docs, err)
+			t.Fatalf("迁移后列值异常: desc=%q docs=%q shown=%q label=%q err=%v", desc, docs, shown, label, err)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)

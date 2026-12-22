@@ -15,6 +15,7 @@ import (
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/modelmeta"
 	"local-llm-monitor/internal/recommend"
+	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/telemetry"
 	"local-llm-monitor/internal/unitgen"
 )
@@ -69,7 +70,7 @@ func (a *Server) hostSnapshot() hostprobe.HostSnapshot {
 
 func (a *Server) runningInstancesForEviction(ctx context.Context, live telemetry.LiveGPUSnapshot) (map[string]recommend.RunningInstanceInfo, map[string]uint64, error) {
 	// 已停止的生产实例不再采样，不能沿用上一轮的匿名内存。
-	rows, err := a.Store.DB().QueryContext(ctx, `SELECT s.object_id, coalesce(i.name,''), CAST(p.value AS INTEGER)
+	rows, err := a.Store.DB().QueryContext(ctx, `SELECT s.object_id, coalesce(`+store.InstanceLabel+`,''), CAST(p.value AS INTEGER)
  FROM series s JOIN instances i ON i.id=s.object_id
  JOIN samples_2s p ON p.series_id=s.id AND p.ts=? AND p.missing=0 AND p.value IS NOT NULL
  WHERE s.object_type='instance' AND s.metric='memory_anon_bytes' AND i.deleted_at IS NULL`, live.UpdatedAt)

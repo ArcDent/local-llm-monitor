@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type {
   ArgEntry, CommandPreviewResponse, CreateInstanceRequest, EstimateResponse, FrameworkID, FrameworkProvider, FrameworkVersion, InstanceConfig, InstanceInfo,
   OOMDiagnosis, RecommendationResponse, RecommendationTier, RecommendationTierID, ResourceChangeDetail, RestartPolicy, ScannedModel, SuggestedParamDiff,
@@ -1459,7 +1460,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       while (others.some(item => item.ListenPort === port)) port++;
       while (others.some(item => item.Name === `${stem}-${index}`)) index++;
       applyConfigToForm({ ...cfg, Name: `${stem}-${index}`, ListenPort: Math.min(65535, port), APIKeyFile: '', Autostart: false });
-      setCopied(cfg.Name);
+      setCopied(labelOf(detail.instance));
       reveal('access');
     }).catch(err => { if (mountedRef.current) setCopyError(err instanceof ApiError ? err.message : t('requestFailed')); });
   }, [copyFrom, loadingMeta]);

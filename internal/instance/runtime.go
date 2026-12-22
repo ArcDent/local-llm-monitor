@@ -164,7 +164,7 @@ func (s *Service) lockInstance(ctx context.Context, id, op, expectedRevisionID s
 	}
 	var keys ResourceKeys
 	keys.add(i)
-	lease, err := s.d.Locker.Acquire(keys, op+" "+i.Config.Name)
+	lease, err := s.d.Locker.Acquire(keys, op+" "+i.Label())
 	if err != nil {
 		return i, nil, err
 	}

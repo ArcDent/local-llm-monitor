@@ -984,6 +984,66 @@ it('polls starting instance every 2s, preserves unsaved draft, allows stopping m
   vi.useRealTimers();
 });
 
+it('renames in place, applies at once, and undoes without touching the draft or the service', async () => {
+  const saved: unknown[] = [];
+  handlers['PUT /api/instances/inst-1/display-name'] = ({ body }) => {
+    const { display_name } = body as { display_name: string };
+    saved.push(display_name);
+    if (display_name === '写作') return { status: 409, body: { code: 'conflict', error: '已经有生产实例显示为「写作」，请换一个名称' } };
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, DisplayName: display_name === 'chatbot' ? '' : display_name } };
+    return currentDetail.instance;
+  };
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  openArgs();
+  const heading = () => screen.getByRole('heading', { level: 1 }).textContent;
+  const open = () => { fireEvent.click(screen.getByRole('button', { name: '修改显示名称' })); return screen.getByLabelText('显示名称') as HTMLInputElement; };
+  const submit = (value: string) => { const input = screen.getByLabelText('显示名称'); fireEvent.input(input, { target: { value } }); fireEvent.submit(input.closest('form')!); };
+
+  // Escape 取消，焦点回到铅笔。
+  const input = open();
+  expect(input.value).toBe('chatbot');
+  expect(document.activeElement).toBe(input);
+  fireEvent.input(input, { target: { value: '不要保存' } });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(heading()).toBe('chatbot');
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: '修改显示名称' }));
+
+  // 没改就不发请求，太长时说明原因。
+  open(); submit(' chatbot ');
+  await screen.findByRole('heading', { name: 'chatbot' });
+  open(); submit('长'.repeat(41));
+  expect(screen.getByRole('alert').textContent).toBe('最长 40 个字，现在有 41 个。');
+  expect(saved).toEqual([]);
+
+  // 服务端拒绝时保留输入。
+  submit('写作');
+  await screen.findByText('已经有生产实例显示为「写作」，请换一个名称');
+  expect((screen.getByLabelText('显示名称') as HTMLInputElement).value).toBe('写作');
+
+  submit('  日常 聊天 ');
+  await screen.findByText('已改名为「日常 聊天」。');
+  expect(heading()).toBe('日常 聊天');
+  expect(screen.getByText('llm-chatbot.service')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '只保存' })).toBeNull();
+  await pickMore(/删除生产实例/);
+  const dialog = await screen.findByRole('dialog', { name: '删除生产实例' });
+  expect(dialog.textContent).toContain('删除生产实例 日常 聊天？');
+  expect(dialog.textContent).toContain('对应的服务是 llm-chatbot.service。');
+  fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+  fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+  await screen.findByText('已恢复成 chatbot。');
+  expect(heading()).toBe('chatbot');
+
+  // 清空等于恢复服务名，已经是服务名就不用再存。
+  open(); submit('临时');
+  await screen.findByText('已改名为「临时」。');
+  open(); submit('  ');
+  await screen.findByText('已恢复成 chatbot。');
+  expect(saved).toEqual(['写作', '日常 聊天', '', '临时', '']);
+  expect(requests.filter(r => r.method !== 'GET' && !r.path.endsWith('/display-name') && !r.path.startsWith('/api/auth'))).toEqual([]);
+});
+
 it('displays four-framework metric scope summaries, hides llama templates for Python frameworks, adapts companions, and blocks Python HTTPS/root-path flags', async () => {
   // 1. llama.cpp instance shows KV cache scope including reusable prompt cache.
   const first = render(<InstanceDetailPage instanceId="inst-1" />);

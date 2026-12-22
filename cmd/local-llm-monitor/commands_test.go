@@ -151,7 +151,7 @@ func TestUninstallRequiresConfirmation(t *testing.T) {
 	}
 	err = db.Write(t.Context(), func(tx *sql.Tx) error {
 		_, e := tx.Exec(`INSERT INTO framework_versions(id) VALUES('v');
- INSERT INTO instances(id,name,unit_name,framework_version_id,model_path,companion_paths_json,listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,autostart,start_order,source,original_unit_name,last_unit_rev,last_unit_sha256,created_at,updated_at) VALUES('one','one','llm-one.service','v','m','[]','localhost',8000,'','[]','[]','','{}',0,0,'','',1,'',0,0);
+ INSERT INTO instances(id,name,unit_name,framework_version_id,model_path,companion_paths_json,listen_host,listen_port,api_key_file,args_json,env_json,working_dir,restart_policy_json,autostart,start_order,source,original_unit_name,last_unit_rev,last_unit_sha256,created_at,updated_at,display_name) VALUES('one','one','llm-one.service','v','m','[]','localhost',8000,'','[]','[]','','{}',0,0,'','',1,'',0,0,'日常聊天');
  INSERT INTO revisions(id,instance_id) VALUES('r','one'); UPDATE instances SET current_revision_id='r';`)
 		return e
 	})
@@ -163,7 +163,7 @@ func TestUninstallRequiresConfirmation(t *testing.T) {
 	var out bytes.Buffer
 	tool := toolService{paths: p, name: serviceName, manager: m, out: &out}
 	err = tool.uninstall(t.Context(), []string{"--delete-instances", "--purge-data"}, strings.NewReader("no\n"))
-	if err == nil || !strings.Contains(out.String(), "llm-one.service") || strings.Join(m.calls, ",") != "stop "+serviceName+",start "+serviceName {
+	if err == nil || !strings.Contains(out.String(), "日常聊天 llm-one.service") || strings.Join(m.calls, ",") != "stop "+serviceName+",start "+serviceName {
 		t.Fatal("未列出实例或未确认就执行了卸载")
 	}
 }

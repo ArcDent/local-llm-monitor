@@ -1,3 +1,4 @@
+import { labelOf } from '../../api/label';
 import type { FrameworkVersion, GPUInfo, GPUScope, HostSnapshot, InstanceInfo, RangeResponse, TimeRange } from '../../api/types';
 import { assignInstanceColors, isLive, latencySeries, type Series } from '../../charts';
 import { t } from '../../i18n';
@@ -118,7 +119,7 @@ export function dashboardModel(data: DashboardData, previousColors?: Map<string,
   const frameworkByVersionId = new Map(data.frameworks.map(fw => [fw.id, fw.framework]));
   const instanceFramework = new Map<string, string>();
   for (const { instance } of instances) {
-    names.set(instance.ID, instance.Config.Name);
+    names.set(instance.ID, labelOf(instance));
     const fwKind = frameworkByVersionId.get(instance.Config.FrameworkVersionID);
     if (fwKind) instanceFramework.set(instance.ID, fwKind);
   }

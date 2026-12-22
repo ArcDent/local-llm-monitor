@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type { InstanceInfo } from '../../api/types';
 import { Icon } from '../../components/Icon';
 import type { Notice } from '../../components/Notice';
@@ -77,7 +78,7 @@ export function AutostartSection({ active, highlight, notice, onDirty }: Props) 
     try {
       await api.setAutostartOrder([{ InstanceID: id, BaseRevisionID: instance.CurrentRevisionID, Autostart: on, StartOrder: instance.Config.StartOrder }]);
       await load();
-      notice.show(t(on ? 'autostartOn' : 'autostartOff', { name: instance.Config.Name }), { undo: undoable ? () => void toggle(id, !on, false) : undefined });
+      notice.show(t(on ? 'autostartOn' : 'autostartOff', { name: labelOf(instance) }), { undo: undoable ? () => void toggle(id, !on, false) : undefined });
     } catch (err) {
       setError(formatOrderError(err));
     } finally {
@@ -119,7 +120,7 @@ export function AutostartSection({ active, highlight, notice, onDirty }: Props) 
       <button type="button" class="btn" data-verb="refresh" disabled={busy} onClick={() => void load()}>{t('gpuRefreshLive')}</button></div></div>}
     {!items ? !error && <p class="soft">{t('loadingData')}</p> : !rows.length ? <p class="soft">{t('autostartEmpty')}</p>
       : <div ref={list} class="line-list auto-list">{rows.map(({ instance }, i) => {
-        const { ID: id, Config: { Name: name, Autostart } } = instance;
+        const { ID: id, Config: { Autostart } } = instance, name = labelOf(instance);
         const on = pending?.id === id ? pending.on : Autostart;
         return <div key={id} data-key={id} class={`line-item${on ? '' : ' is-off'}${highlight === id ? ' is-targeted' : ''}`} role="group" aria-label={name}><div class="line-row slim">
           <span class="auto-rank num">{on ? ++rank : '—'}</span>

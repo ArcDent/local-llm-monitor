@@ -2,6 +2,7 @@ import { useSignal } from '@preact/signals';
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
+import { labelOf } from '../../api/label';
 import type { ConfirmRequest, DiscoveredService, InstanceInfo, Proposal, SwitchJob } from '../../api/types';
 import { Disclosure } from '../../components/Disclosure';
 import { ModalFrame } from '../../components/ModalFrame';
@@ -212,8 +213,8 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
 
     {takenOver.length > 0 && <Group title={t('takenOverInstances')}>{takenOver.map(item => {
       const { instance, status } = item, path = `/instances/${encodeURIComponent(instance.ID)}`;
-      return <div key={instance.ID} class="line-item" role="group" aria-label={instance.Config.Name}><div class="line-row">
-        <div class="line-main"><a class="line-name" href={path} onClick={e => { if (onNavigate) { e.preventDefault(); onNavigate(path); } }}>{instance.Config.Name}</a>
+      return <div key={instance.ID} class="line-item" role="group" aria-label={labelOf(instance)}><div class="line-row">
+        <div class="line-main"><a class="line-name" href={path} onClick={e => { if (onNavigate) { e.preventDefault(); onNavigate(path); } }}>{labelOf(instance)}</a>
           <div class="line-sub"><span class="status-mark"><i class={`status-dot ${stateTone(status.State)}`} />{stateLabel(status.State)}</span>
             <span>{t('takenFrom')} <span class="mono">{instance.Config.OriginalUnitName}</span></span><span class="mono">{instance.UnitName}</span></div></div>
         <button type="button" class="btn" disabled={actionBusy || running} onClick={() => { restoreTarget.value = item; }}>{t('restoreOriginal')}</button></div></div>;

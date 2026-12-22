@@ -43,7 +43,7 @@ func (a *Server) routes() *http.ServeMux {
 	register("GET /api/auth/me", "POST /api/auth/logout", "POST /api/auth/sse-ticket",
 		"GET /api/host", "POST /api/host/reprobe", "GET /api/frameworks", "GET /api/instances", "GET /api/instances/{id}", "GET /api/instances/{id}/revisions", "GET /api/instances/{id}/command-preview",
 		"POST /api/instances", "POST /api/instances/preview",
-		"POST /api/instances/{id}/start", "POST /api/instances/{id}/stop", "POST /api/instances/{id}/restart", "PUT /api/instances/{id}", "POST /api/instances/{id}/rollback",
+		"POST /api/instances/{id}/start", "POST /api/instances/{id}/stop", "POST /api/instances/{id}/restart", "PUT /api/instances/{id}", "PUT /api/instances/{id}/display-name", "POST /api/instances/{id}/rollback",
 		"GET /api/takeover/services", "GET /api/takeover/jobs", "GET /api/takeover/jobs/{id}", "POST /api/takeover/proposals", "POST /api/takeover/switch", "POST /api/takeover/restore/{id}", "GET /api/telemetry/range", "GET /api/telemetry/breakdown", "GET /api/settings/remote")
 	register("PUT /api/instances/autostart-order", "DELETE /api/instances/{id}", "POST /api/frameworks", "POST /api/frameworks/{id}/refresh", "DELETE /api/frameworks/{id}", "POST /api/settings/remote", "POST /api/settings/tokens/local/reset", "POST /api/settings/tokens/remote/reset")
 	register("GET /api/settings/dashboard-charts", "PUT /api/settings/dashboard-charts",
@@ -373,6 +373,16 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		restoreMaskedArgs(in.Config.Args, current.Config.Args)
 		i, err := svc.SaveConfig(ctx, id, *in.Config, instance.SaveOptions{BaseRevisionID: in.BaseRevisionID, Summary: in.Summary, ForceOverwrite: in.Force})
+		clean(&i.Config)
+		return i, err
+	case "PUT /api/instances/{id}/display-name":
+		var in struct {
+			DisplayName *string `json:"display_name"`
+		}
+		if decode(r, &in) != nil || in.DisplayName == nil {
+			return nil, errBody
+		}
+		i, err := svc.SetDisplayName(ctx, id, *in.DisplayName)
 		clean(&i.Config)
 		return i, err
 	case "POST /api/instances/{id}/rollback":

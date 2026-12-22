@@ -466,6 +466,19 @@ it('names deleted instances in the charts without listing them as rows', async (
   expect(screen.getByRole('table', { name: '生产实例' }).textContent).not.toContain('archived-model');
 });
 
+it('shows the display name in rows, actions and charts, and keeps the service name out', async () => {
+  const [first, ...rest] = instances, service = first!.instance.Config.Name;
+  responses['/api/instances'] = { instances: [{ ...first!, instance: { ...first!.instance, DisplayName: '日常 聊天' } }, ...rest] };
+  show();
+  await ready();
+  press('表格');
+  const rows = screen.getByRole('table', { name: '生产实例' });
+  expect(within(rows).getByRole('link', { name: '打开 日常 聊天 的详情' }).textContent).toBe('日常 聊天');
+  expect(within(rows).getByRole('button', { name: '停止 日常 聊天' })).toBeTruthy();
+  expect(screen.getByRole('table', { name: '生成吞吐' }).textContent).toContain('日常 聊天');
+  expect(document.body.textContent).not.toContain(service);
+});
+
 it('refreshes starting instances and marks a partly missing total instead of calling it idle', async () => {
   responses['/api/telemetry/range'] = { ...history, Series: [series('generation_throughput', [0]), series('generation_throughput', [null], '1'),
     ...['prompt_throughput', 'requests_processing', 'requests_queued'].map(metric => series(metric, [0]))] };

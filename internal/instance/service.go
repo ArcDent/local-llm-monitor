@@ -119,12 +119,12 @@ func checkConflicts(target Instance, list []Instance) error {
 		if i.ID == target.ID {
 			continue
 		}
-		if i.Config.Name == cfg.Name {
-			return &ConflictError{Owner: fmt.Sprintf("生产实例 %s 已存在，请换一个实例名", cfg.Name)}
+		if i.Config.Name == cfg.Name || i.Label() == target.Label() {
+			return &ConflictError{Owner: fmt.Sprintf("生产实例 %s 已存在，请换一个实例名", target.Label())}
 		}
 		other := listenHostKey(i.Config.ListenHost)
 		if cfg.ListenPort == i.Config.ListenPort && listenHostsOverlap(host, other) {
-			return &ConflictError{Owner: fmt.Sprintf("监听端口 %d 与生产实例 %s 冲突", cfg.ListenPort, i.Config.Name)}
+			return &ConflictError{Owner: fmt.Sprintf("监听端口 %d 与生产实例 %s 冲突", cfg.ListenPort, i.Label())}
 		}
 	}
 	return nil
@@ -232,7 +232,7 @@ func (s *Service) saveAndLock(ctx context.Context, old Instance, cfg InstanceCon
 	if old.LastUnitRev != 0 {
 		keys.add(old)
 	}
-	lease, err := s.d.Locker.Acquire(keys, "保存 "+cfg.Name)
+	lease, err := s.d.Locker.Acquire(keys, "保存 "+next.Label())
 	if err != nil {
 		return Instance{}, nil, err
 	}

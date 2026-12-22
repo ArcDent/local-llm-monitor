@@ -98,6 +98,8 @@ async function launchChrome() {
   };
 }
 
+// 检查脚本按浅色系统写的，不跟着这台电脑的外观走。
+const LIGHT = { name: 'prefers-color-scheme', value: 'light' };
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 export async function startTest() {
@@ -112,6 +114,7 @@ export async function openPage(browser, baseUrl, outDir, settle = 160) {
   const call = (m, p = {}) => browser.send(m, p, sessionId);
   await call('Page.enable');
   await call('Runtime.enable');
+  await call('Emulation.setEmulatedMedia', { features: [LIGHT] });
   const pageErrors = [];
   browser.on('Runtime.exceptionThrown', (params, sid) => {
     if (sid === sessionId) pageErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'error');
@@ -146,7 +149,7 @@ export async function openPage(browser, baseUrl, outDir, settle = 160) {
         setTimeout(() => resolve(false), 1000);
       });
     })()`);
-    await call('Emulation.setEmulatedMedia', { features: on ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [] });
+    await call('Emulation.setEmulatedMedia', { features: [LIGHT, ...(on ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [])] });
     if (!await evalJS('window.mediaFlip')) throw Error('Missing reduced motion change');
   };
   return { call, pageErrors, nav, evalJS, setVP, shot, setOsReduced };

@@ -1,5 +1,8 @@
 package store
 
+// InstanceLabel 是查询里取界面名字的表达式，和 instance.Instance 的 Label 一致。
+const InstanceLabel = `CASE WHEN display_name='' THEN name ELSE display_name END`
+
 const instanceColumns = `(
  id TEXT PRIMARY KEY, name TEXT, unit_name TEXT,
  framework_version_id TEXT REFERENCES framework_versions(id), model_path TEXT,
@@ -9,7 +12,8 @@ const instanceColumns = `(
  current_revision_id TEXT REFERENCES revisions(id), last_healthy_revision_id TEXT REFERENCES revisions(id),
  last_unit_rev INTEGER, last_unit_sha256 TEXT, next_start_blocked_reason TEXT,
  deleted_at INTEGER, created_at INTEGER, updated_at INTEGER,
- description TEXT NOT NULL DEFAULT '', documentation_json TEXT NOT NULL DEFAULT '[]'
+ description TEXT NOT NULL DEFAULT '', documentation_json TEXT NOT NULL DEFAULT '[]',
+ display_name TEXT NOT NULL DEFAULT ''
 );
 `
 

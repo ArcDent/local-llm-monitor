@@ -66,6 +66,7 @@ export interface InstanceConfig {
 export interface Instance {
   ID: string;
   UnitName: string;
+  DisplayName?: string;
   Config: InstanceConfig;
   CurrentRevisionID: string;
   LastHealthyRevisionID: string;

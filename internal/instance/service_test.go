@@ -200,6 +200,81 @@ func TestSaveRevision(t *testing.T) {
 	}
 }
 
+func TestDisplayName(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	s := NewService(d)
+	a, err := s.Create(ctx, cfg, "a")
+	check(t, err)
+	other := cfg
+	other.Name, other.ListenPort = "test-2", cfg.ListenPort+1
+	b, err := s.Create(ctx, other, "b")
+	check(t, err)
+	path := filepath.Join(m.dir, a.UnitName)
+	unit := read(t, path)
+	m.calls = nil
+	long := strings.Repeat("长", maxDisplayName)
+	for _, name := range []string{"  日常 聊天  ", long} {
+		got, err := s.SetDisplayName(ctx, a.ID, name)
+		check(t, err)
+		if got.DisplayName != strings.TrimSpace(name) || got.Label() != got.DisplayName || got.Config.Name != cfg.Name || got.CurrentRevisionID != a.CurrentRevisionID {
+			t.Fatalf("改名结果不符: %+v", got)
+		}
+	}
+	revs, err := s.ListRevisions(ctx, a.ID)
+	check(t, err)
+	if len(revs) != 1 || len(m.calls) != 0 || read(t, path) != unit {
+		t.Fatal("改名不应产生修订、调用 systemd 或改动单元文件", len(revs), m.calls)
+	}
+	var conflict *ConflictError
+	for _, name := range []string{long + "长", "两\n行", "制\t表", "分\u2028行"} {
+		if _, err := s.SetDisplayName(ctx, a.ID, name); err == nil || errors.As(err, &conflict) {
+			t.Fatalf("接受了不合法的显示名称 %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"test-2", " test-2 "} {
+		if _, err := s.SetDisplayName(ctx, a.ID, name); !errors.As(err, &conflict) {
+			t.Fatal("和其他实例的服务名重复却没有拒绝", err)
+		}
+	}
+	if _, err := s.SetDisplayName(ctx, b.ID, long); !errors.As(err, &conflict) {
+		t.Fatal("和其他实例的显示名称重复却没有拒绝", err)
+	}
+	next := cfg
+	next.Args = []ArgEntry{{Flag: "-c", Value: "100"}}
+	saved, err := s.SaveConfig(ctx, a.ID, next, SaveOptions{})
+	check(t, err)
+	restored, err := s.RollbackToRevision(ctx, a.ID, a.CurrentRevisionID, SaveOptions{})
+	check(t, err)
+	if saved.DisplayName != long || restored.DisplayName != long {
+		t.Fatal("保存或回退配置改动了显示名称", saved.DisplayName, restored.DisplayName)
+	}
+	// 别的实例让出服务名后也不能清空回去，否则两个实例显示同一个名字。
+	if _, err := s.SetDisplayName(ctx, b.ID, cfg.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetDisplayName(ctx, a.ID, ""); !errors.As(err, &conflict) {
+		t.Fatal("恢复服务名时没有检查重复", err)
+	}
+	if _, err := s.SetDisplayName(ctx, b.ID, " "); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SetDisplayName(ctx, a.ID, cfg.Name); err != nil || got.DisplayName != "" || got.Label() != cfg.Name {
+		t.Fatal("填回服务名应当等于清空", got.DisplayName, err)
+	}
+	_, err = s.SetDisplayName(ctx, a.ID, "临时")
+	check(t, err)
+	check(t, s.Delete(ctx, a.ID))
+	if _, err := s.SetDisplayName(ctx, a.ID, "已删除"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("已删除的实例不能改名", err)
+	}
+	again, err := s.Create(ctx, cfg, "重建")
+	check(t, err)
+	if again.DisplayName != "" {
+		t.Fatal("重新创建的实例带上了旧的显示名称", again.DisplayName)
+	}
+}
+
 func TestManualEditsAndFailedSave(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)

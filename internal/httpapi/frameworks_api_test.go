@@ -208,6 +208,35 @@ func TestRemoteRenameMatchesLocalRule(t *testing.T) {
 	}
 }
 
+func TestDisplayNameHTTP(t *testing.T) {
+	a, remote, i, _ := managedAPI(t)
+	path := "/api/instances/" + i.ID + "/display-name"
+	got := remote("PUT", path, object{"display_name": "日常聊天"}, 200)
+	listed := remote("GET", "/api/instances", nil, 200)["instances"].([]any)[0].(object)["instance"].(object)
+	if got["DisplayName"] != "日常聊天" || listed["DisplayName"] != "日常聊天" || listed["Config"].(object)["Name"] != "demo" {
+		t.Fatal(got, listed)
+	}
+	refused := remote("DELETE", "/api/frameworks/"+i.Config.FrameworkVersionID, nil, 400)
+	if !strings.Contains(refused["error"].(string), "日常聊天") {
+		t.Fatal("框架版本被占用的提示没有用显示名称", refused)
+	}
+	remote("PUT", path, object{}, 400)
+	remote("PUT", path, object{"display_name": strings.Repeat("长", 41)}, 400)
+	remote("PUT", "/api/instances/missing/display-name", object{"display_name": "x"}, 404)
+	h := a.Handler(auth.Local, RemoteConfig{Listen: localAddr})
+	session, bearer, err := a.Auth.ExchangeLoginCode(a.Auth.IssueLoginCode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body, origin = `{"display_name":"x"}`, "http://" + localAddr
+	expect(t, request(h, localAddr, "PUT", path, body, "", "", origin), 401)
+	expect(t, request(h, localAddr, "PUT", path, body, bearer, "", origin), 403)
+	expect(t, request(h, localAddr, "PUT", path, body, bearer, a.Auth.IssueCSRF(session.ID), "http://evil.example"), 403)
+	if i, err = a.Instances.Get(t.Context(), i.ID); err != nil || i.DisplayName != "日常聊天" {
+		t.Fatal("被拒绝的请求改动了显示名称", i.DisplayName, err)
+	}
+}
+
 func TestRemoteBusinessOperations(t *testing.T) {
 	_, remote, i, binary := managedAPI(t)
 	cfg := i.Config

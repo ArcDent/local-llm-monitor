@@ -138,6 +138,55 @@ try {
     click('接管', '.app-links a'); click('放弃修改并离开'); click('本机与设置', '.app-links a');
     return $('[data-gpu-id=gpu-0] .switch-btn').getAttribute('aria-checked') === 'false' && $('#r-remoteListen').value === '100.64.0.10:8090';
   });
+  const press = async key => { for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: key === 'Enter' ? 13 : 27, ...(key === 'Enter' && type === 'keyDown' ? { text: '\r' } : {}) }); await sleep(60); };
+  const rename = value => evalJS(`(() => {
+    document.querySelector('.page-head [aria-label="修改显示名称"]').click();
+    const el = document.querySelector('#rename-input'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await nav('flow/site.html?route=detail&theme=light&motion=off&nodemo=1');
+  await rename('不要保存');
+  await press('Escape');
+  await check('改名时按 Esc 不保存，焦点回到铅笔按钮', () => $('h1').textContent === 'chatbot' && !$('#rename-input') && document.activeElement.getAttribute('aria-label') === '修改显示名称');
+  await rename('  日常 聊天  ');
+  await press('Enter');
+  await check('回车改名后标题立即更新，服务名不变，撤销能退回', () => {
+    if ($('h1').textContent !== '日常 聊天' || !$('.kv-structured, dl')?.closest('main, body').innerText.includes('llm-chatbot.service') || $('.save-bar:not([hidden])')) return false;
+    click('撤销');
+    return $('h1').textContent === 'chatbot';
+  });
+  await rename('coder-32b');
+  await press('Enter');
+  await check('重名和超过 40 字都不保存，说明原因并保留输入', () => {
+    const el = $('#rename-input'), note = () => $('#rename-hint').textContent;
+    if (!note().includes('coder-32b') || el.getAttribute('aria-invalid') !== 'true') return false;
+    input('#rename-input', '长'.repeat(41)); find('保存').click();
+    if (!note().includes('41') || $('#rename-input').value.length !== 41) return false;
+    input('#rename-input', '长'.repeat(40)); find('保存').click();
+    return $('h1').textContent === '长'.repeat(40);
+  });
+  await check('设置页跟着显示新名称，删除确认写出服务名', () => {
+    find('更多').click(); click('删除生产实例', '[role=menuitem]');
+    const dialog = $('[role=dialog]').innerText;
+    if (!dialog.includes('长'.repeat(40)) || !dialog.includes('llm-chatbot.service')) return false;
+    click('取消', '[role=dialog] button'); click('调整', 'a');
+    return $('[data-inst-id=chatbot] .line-name').textContent === '长'.repeat(40);
+  });
+  await nav('flow/site.html?route=detail&theme=light&motion=off&nodemo=1');
+  await rename('临时');
+  await press('Enter');
+  await rename('');
+  await press('Enter');
+  await check('清空后恢复成服务名', () => $('h1').textContent === 'chatbot');
+  for (const width of [390, 320]) {
+    await setVP(width, 844, true);
+    await nav('flow/site.html?route=detail&theme=light&motion=off&nodemo=1');
+    await rename('长'.repeat(40));
+    await check(`${width}px 改名输入框和长名称不撑破页面`, () => {
+      if (document.documentElement.scrollWidth > innerWidth) return false;
+      find('保存').click();
+      return $('h1').textContent.length === 40 && document.documentElement.scrollWidth <= innerWidth;
+    });
+  }
   for (const width of [390, 320]) {
     await setVP(width, 844, true);
     await nav(`flow/site.html?theme=light&motion=off&width=${width}`);

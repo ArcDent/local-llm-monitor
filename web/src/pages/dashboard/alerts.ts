@@ -1,3 +1,4 @@
+import { labelOf } from '../../api/label';
 import { isLive } from '../../charts';
 import { t } from '../../i18n';
 import { ms, span } from './format';
@@ -16,7 +17,7 @@ export const failureOf = ({ instance, status }: DashboardData['instances'][numbe
 export function alertsOf(data: DashboardData, model: Model): Alert[] {
   const out: Alert[] = [], latency = new Map(groupByID(model.ttft));
   for (const item of data.instances) {
-    const { instance: { ID: id, Config: { Name: name } }, status } = item;
+    const { instance: { ID: id }, status } = item, name = labelOf(item.instance);
     if (status.State === 'failed') {
       out.push({ uid: `failed:${id}:${status.InvocationID}`, id, kind: 'failed', title: t(status.CrashLoop ? 'alertCrash' : 'alertFailed', { name }), text: failureOf(item) });
       continue;

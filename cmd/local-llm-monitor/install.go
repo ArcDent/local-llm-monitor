@@ -103,7 +103,7 @@ func (t toolService) uninstall(ctx context.Context, args []string, in io.Reader)
 			return errors.Join(err, db.Close())
 		}
 		for _, i := range list {
-			fmt.Fprintln(t.out, i.Config.Name, i.UnitName)
+			fmt.Fprintln(t.out, i.Label(), i.UnitName)
 		}
 		if len(list) > 0 {
 			fmt.Fprintln(t.out, "确认停止并删除以上生产实例的服务？输入 yes 继续，模型权重会保留。")
