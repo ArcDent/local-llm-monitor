@@ -114,7 +114,11 @@ func setup(t *testing.T) (Deps, *manager, InstanceConfig) {
 	cfg := config()
 	cfg.FrameworkVersionID = v.ID
 	m := &manager{dir: filepath.Join(dir, "units"), props: map[string]systemd.UnitProperties{}}
-	return Deps{Store: st, Registry: registry, Catalog: c, Manager: m, Locker: NewOpLocker(), UnitDir: m.dir, ToolBinaryPath: "/bin/tool"}, m, cfg
+	// Linux 上 journalctl 查不到这次启动也算成功，会用空内容盖过用例里的 TailLogs。
+	noJournal := func(context.Context, string, string) (string, error) {
+		return "", errors.New("测试不读本机日志")
+	}
+	return Deps{Store: st, Registry: registry, Catalog: c, Manager: m, Locker: NewOpLocker(), UnitDir: m.dir, ToolBinaryPath: "/bin/tool", TailInvocationLogs: noJournal}, m, cfg
 }
 
 func TestPreviewCreateCommandInitialMetrics(t *testing.T) {
