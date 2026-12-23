@@ -28,20 +28,21 @@ interface Props {
   frameworks: FrameworkVersion[];
   busy: boolean;
   dirty: boolean;
-  /** 展开对照前重新读一次最新配置。 */
-  onOpen: () => void;
+  /** 正在对照的修订。 */
+  target?: string;
+  onOpen: (id: string) => void;
+  onClose: () => void;
   onRollback: (rev: Revision) => void;
 }
 
 /** 修订历史。对照就在所点那一行下面展开。 */
-export function RevisionList({ instance, revisions, frameworks, busy, dirty, onOpen, onRollback }: Props) {
+export function RevisionList({ instance, revisions, frameworks, busy, dirty, target, onOpen, onClose, onRollback }: Props) {
   const box = useRef<HTMLDivElement>(null);
-  const [target, setTarget] = useState('');
   const [all, setAll] = useState(false);
   const newest = revisions[0]?.ID, last = useRef(newest);
   useSmoothHeight(box, `${revisions.length}|${all}`);
   useLayoutEffect(() => {
-    if (last.current !== newest) { setTarget(''); appear(box.current?.querySelector<HTMLElement>('.line-item'), 0, -7); }
+    if (last.current !== newest) appear(box.current?.querySelector<HTMLElement>('.line-item'), 0, -7);
     last.current = newest;
   }, [newest]);
   const framework = frameworks.find(item => item.id === instance.Config.FrameworkVersionID);
@@ -53,11 +54,11 @@ export function RevisionList({ instance, revisions, frameworks, busy, dirty, onO
       return <div key={rev.ID} class="line-item" role="group" aria-label={t('revisionName', { num: rev.RevNum })}><div class="line-row rev-row">
         <span class="rev-no"><b class="num">#{rev.RevNum}</b>{current && <span class="badge accent">{t('revCurrent')}</span>}{rev.ID === instance.LastHealthyRevisionID && <span class="badge good">{t('revLastHealthy')}</span>}</span>
         <span class="line-main">{revisionNote(rev, revisions)}</span><span class="soft num">{new Date(rev.CreatedAt).toLocaleString('zh-CN', { hour12: false })}</span>
-        {!current && <button type="button" class="btn ghost sm" aria-expanded={open} aria-controls={id} disabled={busy} onClick={() => { setTarget(open ? '' : rev.ID); if (!open) onOpen(); }}>{t(open ? 'collapse' : 'rollbackToRev')}</button>}</div>
+        {!current && <button type="button" class="btn ghost sm" aria-expanded={open} aria-controls={id} data-op={rev.ID} disabled={busy} onClick={() => (open ? onClose() : onOpen(rev.ID))}>{t(open ? 'collapse' : 'rollbackToRev')}</button>}</div>
         <Disclosure open={open} id={id}><div class="rev-compare">
           <ChangeList changes={diffConfig(instance.Config, rev.Config, framework, { schedule: true, versionName })}
             notes={[!rev.StartSucceeded && t('revStartUnverified'), dirty && t('rollbackDropsDraft')].filter((note): note is string => Boolean(note))} />
-          <div class="row"><button type="button" class="btn" data-verb="cancel" disabled={busy} onClick={() => setTarget('')}>{t('cancel')}</button>
+          <div class="row"><button type="button" class="btn" data-verb="cancel" disabled={busy} onClick={onClose}>{t('cancel')}</button>
             <button type="button" class="btn" data-verb="commit" disabled={busy} onClick={() => onRollback(rev)}>{t('rollbackConfirm')}</button></div></div></Disclosure>
       </div>;
     })}</div>
