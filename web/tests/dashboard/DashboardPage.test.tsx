@@ -1416,3 +1416,47 @@ it('starts asynchronously, polls until it is running, and keeps an immediate fai
   expect(within(row('assistant')).getByRole('alert').textContent).toContain('CUDA OOM during startup');
   expect(row('assistant').classList.contains('bad')).toBe(true);
 });
+
+it('omits missing running-instance VRAM segments and includes their capacity in other', async () => {
+  const twoRunning = instances.map((item, index) => index < 2 ? { ...item, status: { ...item.status, State: 'running' } } : item);
+  responses['/api/instances'] = { instances: twoRunning };
+  responses['/api/telemetry/range'] = { ...history, Series: history.Series?.filter(s => !(s.ObjectType === 'instance' && s.ObjectID === '1' && s.Metric === 'vram_bytes')) };
+  show();
+  await ready();
+  expect(cap('vram').textContent).toContain('1/2 有数据');
+  expect(cap('vram').querySelectorAll('.seg')).toHaveLength(1);
+  expect([...cap('vram').querySelectorAll('.seg')].map(el => el.getAttribute('aria-label'))).toEqual(['chatbot，10.0 GB']);
+  expect(cap('vram').textContent).not.toContain('demo');
+  expect(cap('vram').textContent).toContain('12.0 / 24 GB');
+});
+
+it('keeps missing running instances in 24-hour coverage while excluding stopped instances', async () => {
+  const state = instances.map((item, index) => ({ ...item, status: { ...item.status, State: index < 2 ? 'running' : 'stopped' } }));
+  responses['/api/instances'] = { instances: state };
+  show();
+  await ready();
+  press('24 小时');
+  await waitFor(() => expect(screen.getByRole('button', { name: '24 小时' }).getAttribute('aria-pressed')).toBe('true'));
+  expect($('.now .big .aside').textContent).toContain('1/2 个生产实例有数据');
+});
+
+it('keeps chart-title and point details pinned while total details stay live', async () => {
+  responses['/api/telemetry/range'] = { ...history, Latency: [{ InstanceID: '0', TS: end - 2000, TTFTP50: 120, TTFTP95: 180, ITLP50: 20, ITLP95: 35, TTFTNoQueue: false }] };
+  show();
+  await ready();
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  press('定格');
+  Stream.all[0]!.emit(update(end + 2000, 50));
+  expect(total()).toBe('50');
+
+  const title = await detail(document.querySelector('[data-tip="metric"][data-id="generation_throughput"]')!);
+  expect(title.textContent).toContain('22');
+  expect(title.textContent).toContain('定格于');
+
+  const point = await detail(document.querySelector('[data-tip="point"][data-metric="ttft"]')!);
+  expect(point.textContent).toContain('120');
+  expect(point.textContent).toContain('定格于');
+
+  const summary = await detail(document.querySelector('.now .big[data-tip="total"]')!);
+  expect(summary.textContent).toContain('50');
+});

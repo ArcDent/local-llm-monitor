@@ -248,6 +248,6 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
         {smalls.length > 0 && <div class="smalls">{smalls.map(id => <SmallPlot key={id} id={id} view={view} canAdd={mains.length < MAX_MAINS} onOpen={add => open(id, add)} />)}</div>}
         <div ref={axis} class={`cursor${pinned ? ' pinned' : ''}`} aria-hidden="true"><Cursor at={at} pinned={pinned} frame={frame} /></div>
       </div>}
-    <DetailTip data={now} model={model} />
+    <DetailTip data={now} model={model} chart={{ data: shown, model: past, at: pin.value }} />
   </main>;
 }

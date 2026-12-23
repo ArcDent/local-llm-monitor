@@ -14,7 +14,9 @@ import { GB, latest, type DashboardData, type Model } from './model';
 
 interface Line { label: string; value: string; color?: string; share?: number; sub?: string }
 interface Detail { title: string; color?: string; value: string; unit?: string; note?: string; rows: Line[]; logs?: string }
-interface Context { data: DashboardData; model: Model; parts?: ResourceBreakdown; partsFailed: boolean }
+/** 图表正在显示的数据。定格后停在 at 那一刻，data 和 model 仍是实时的。 */
+interface Chart { data: DashboardData; model: Model; at: number | null }
+interface Context { data: DashboardData; model: Model; parts?: ResourceBreakdown; partsFailed: boolean; chart: Chart }
 
 const ARGS: Record<string, MessageKey> = {
   '--ctx-size': 'context', '-c': 'context', '--context-length': 'context', '--max-model-len': 'context', '--parallel': 'parallel', '-np': 'parallel',
@@ -73,7 +75,7 @@ function instanceDetail(id: string, { data, model }: Context): Detail | null {
 }
 
 function detailOf({ tip, id = '', metric, ts }: DOMStringMap, ctx: Context): Detail | null {
-  const { data, model } = ctx, own = (key: string) => ({ label: model.names.get(key) ?? key, color: model.colorOf(key) });
+  const { data, model, chart } = ctx, pinnedNote = chart.at === null ? '' : t('pinnedAt', { time: timeLabel(chart.at, chart.data.range) }), own = (key: string) => ({ label: model.names.get(key) ?? key, color: model.colorOf(key) });
   switch (tip) {
     case 'vram': case 'memory': return resourceDetail(tip, ctx);
     case 'instance': return instanceDetail(id, ctx);
@@ -87,16 +89,16 @@ function detailOf({ tip, id = '', metric, ts }: DOMStringMap, ctx: Context): Det
       return series ? { ...own(id), title: own(id).label, value: gb(latest(series)).replace(' GB', ''), unit: 'GB', note: t('noteEstimate'), rows: usage ? splitOf(usage).split(' · ').map(text => { const cut = text.lastIndexOf(' '); return { label: text.slice(0, cut), value: `${text.slice(cut + 1)} GB` }; }) : [] } : null;
     }
     case 'metric': {
-      const { label, note, show } = metricOf(id as MetricID), plot = plotOf(id as MetricID, model), { text, highest } = summaryOf(id as MetricID, model, null);
-      return { title: t(label), value: text, unit: highest ? t('highest') : '', note: [t(note), id === 'generation_throughput' && t('noteStream')].filter(Boolean).join('。'),
-        rows: groupByID(plot.series).map(([key, list]) => { const p = readingOf(list, null); return { label: list[0].name, color: key === 'other' ? undefined : list[0].color, value: `${p?.lowerBound ? '≥' : ''}${show(p?.value)}`, sub: list[0].scopeTag }; }) };
+      const { label, note, show } = metricOf(id as MetricID), plot = plotOf(id as MetricID, chart.model), { text, highest } = summaryOf(id as MetricID, chart.model, chart.at);
+      return { title: t(label), value: text, unit: highest ? t('highest') : '', note: [t(note), id === 'generation_throughput' && t('noteStream'), pinnedNote].filter(Boolean).join('。'),
+        rows: groupByID(plot.series).map(([key, list]) => { const p = readingOf(list, chart.at); return { label: list[0].name, color: key === 'other' ? undefined : list[0].color, value: `${p?.lowerBound ? '≥' : ''}${show(p?.value)}`, sub: list[0].scopeTag }; }) };
     }
     case 'point': {
-      const series = (metric === 'ttft' ? model.ttft : model.itl).filter(s => s.id === id), at = Number(ts), read = (kind: string) => series.find(s => s.kind === kind)?.points.find(p => p.ts === at), text = (p?: { value: number | null; lowerBound?: boolean }) => `${p?.lowerBound ? '≥' : ''}${ms(p?.value)}`;
-      const dot = read('scatter'), request = dot && data.history.Requests?.find(r => r.InstanceID === id && r.FinishedTS === at), head = { ...own(id), title: own(id).label }, scope = series[0]?.scopeTag;
-      if (dot) return { ...head, value: text(dot), unit: t(metric as MessageKey), note: dot.noQueue ? t('noQueue') : '', rows: [{ label: t('finishedAt'), value: timeLabel(at, data.range) },
+      const series = (metric === 'ttft' ? chart.model.ttft : chart.model.itl).filter(s => s.id === id), at = Number(ts), read = (kind: string) => series.find(s => s.kind === kind)?.points.find(p => p.ts === at), text = (p?: { value: number | null; lowerBound?: boolean }) => `${p?.lowerBound ? '≥' : ''}${ms(p?.value)}`;
+      const dot = read('scatter'), request = dot && chart.data.history.Requests?.find(r => r.InstanceID === id && r.FinishedTS === at), head = { ...own(id), title: own(id).label }, scope = series[0]?.scopeTag;
+      if (dot) return { ...head, value: text(dot), unit: t(metric as MessageKey), note: [dot.noQueue ? t('noQueue') : '', pinnedNote].filter(Boolean).join('。'), rows: [{ label: t('finishedAt'), value: timeLabel(at, chart.data.range) },
         ...(request ? [{ label: t('promptTokens'), value: tok(request.PromptTokens) }, { label: t('generatedTokens'), value: tok(request.PredictedTokens) }, { label: t(metric === 'ttft' ? 'itl' : 'ttft'), value: ms(metric === 'ttft' ? request.ITLMs : request.TTFTMs) }] : [])] };
-      return { ...head, value: text(read('P50')), unit: 'P50', note: scope ?? (read('P50')?.noQueue ? t('noQueue') : ''), rows: [{ label: 'P95', value: text(read('P95')) }, { label: t('time'), value: timeLabel(at, data.range) }] };
+      return { ...head, value: text(read('P50')), unit: 'P50', note: [scope ?? (read('P50')?.noQueue ? t('noQueue') : ''), pinnedNote].filter(Boolean).join('。'), rows: [{ label: 'P95', value: text(read('P95')) }, { label: t('time'), value: timeLabel(at, chart.data.range) }] };
     }
     case 'host': {
       const use = model.gpu('utilization_pct').map(s => ({ label: s.name, value: [percent(latest(s)), watt(latest(model.gpu('power_watts').find(o => o.id === s.id))), degree(latest(model.gpu('temperature_c').find(o => o.id === s.id)))].join('，') }));
@@ -130,7 +132,7 @@ function place(anchor: Element, box: HTMLElement) {
 }
 
 const OPEN_MS = 90, CLOSE_MS = 120;
-export function DetailTip({ data, model }: { data: DashboardData; model: Model }) {
+export function DetailTip({ data, model, chart }: Pick<Context, 'data' | 'model' | 'chart'>) {
   const [anchor, setAnchor] = useState<HTMLElement | SVGElement | null>(null);
   const [parts, setParts] = useState<{ info?: ResourceBreakdown; failed: boolean }>({ failed: false });
   const box = useRef<HTMLDivElement>(null), now = useRef<Element | null>(null), last = useRef<{ x: number; y: number } | null>(null);
@@ -188,7 +190,7 @@ export function DetailTip({ data, model }: { data: DashboardData; model: Model }
     return () => { over = true; };
   }, [anchor, needs]);
 
-  const detail = anchor?.isConnected ? detailOf(anchor.dataset, { data, model, parts: parts.info, partsFailed: parts.failed }) : null;
+  const detail = anchor?.isConnected ? detailOf(anchor.dataset, { data, model, chart, parts: parts.info, partsFailed: parts.failed }) : null;
   const sync = (moving: boolean) => {
     const el = box.current, at = el && anchor?.isConnected ? place(anchor, el) : null;
     if (!el) return;
