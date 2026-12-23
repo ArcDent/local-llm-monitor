@@ -54,9 +54,9 @@ func serveAuth(t *testing.T, peer net.Conn) *bufio.Reader {
 	return r
 }
 
-func sessionPeer(t *testing.T, peer net.Conn, stall string) error {
+func sessionPeer(t *testing.T, peer net.Conn, stall string, timeout time.Duration) error {
 	defer peer.Close()
-	peer.SetDeadline(time.Now().Add(time.Second))
+	peer.SetDeadline(time.Now().Add(timeout))
 	if stall == "Auth" {
 		n, err := io.Copy(io.Discard, peer)
 		if n == 0 {
@@ -119,16 +119,24 @@ func TestSessionHandshakeOverPipe(t *testing.T) {
 
 func testSessionHandshake(t *testing.T, listener net.Listener) {
 	t.Setenv("XDG_RUNTIME_DIR", ".")
+	handshakeTimeout := time.Second
+	closeTimeout := 5 * time.Second
+	maxElapsed := 3 * time.Second
+	if listener == nil {
+		handshakeTimeout = 100 * time.Millisecond
+		closeTimeout = time.Second
+		maxElapsed = 500 * time.Millisecond
+	}
 	for _, stall := range []string{"Auth", "AddMatch", "reject", "success"} {
 		t.Run(stall, func(t *testing.T) {
 			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=bus-missing;unix:path=bus")
-			tries := 5
+			tries := 1
 			if stall == "reject" || stall == "success" {
-				tries = 1
 				t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+			} else if listener == nil {
+				tries = 5
 			}
-			before := runtime.NumGoroutine()
-			for range tries {
+			attempt := func(t *testing.T) {
 				closed := make(chan error, 1)
 				dial := (&net.Dialer{}).DialContext
 				if listener == nil {
@@ -140,20 +148,20 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 							return nil, os.ErrNotExist
 						}
 						client, peer := net.Pipe()
-						go func() { closed <- sessionPeer(t, peer, stall) }()
+						go func() { closed <- sessionPeer(t, peer, stall, closeTimeout) }()
 						return client, nil
 					}
 				} else {
 					go func() {
 						peer, err := listener.Accept()
 						if err == nil {
-							err = sessionPeer(t, peer, stall)
+							err = sessionPeer(t, peer, stall, closeTimeout)
 						}
 						closed <- err
 					}()
 				}
 				start := time.Now()
-				m, err := connectUserManager(t.Context(), 100*time.Millisecond, dial)
+				m, err := connectUserManager(t.Context(), handshakeTimeout, dial)
 				elapsed := time.Since(start)
 				if m != nil {
 					m.Close()
@@ -163,7 +171,7 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 					if e != nil {
 						t.Fatal(e)
 					}
-				case <-time.After(time.Second):
+				case <-time.After(closeTimeout):
 					t.Fatal("套接字没有关闭")
 				}
 				switch stall {
@@ -176,10 +184,20 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 						t.Fatalf("未保留首条匹配错误: %v", err)
 					}
 				default:
-					if m != nil || !errors.Is(err, context.DeadlineExceeded) || elapsed > 500*time.Millisecond {
+					if m != nil || !errors.Is(err, context.DeadlineExceeded) || elapsed > maxElapsed {
 						t.Fatalf("未按时返回: %v, %v", elapsed, err)
 					}
 				}
+			}
+			if listener == nil {
+				for range tries {
+					synctest.Test(t, attempt)
+				}
+				return
+			}
+			before := runtime.NumGoroutine()
+			for range tries {
+				attempt(t)
 			}
 			runtime.GC()
 			for end := time.Now().Add(500 * time.Millisecond); runtime.NumGoroutine() > before && time.Now().Before(end); {

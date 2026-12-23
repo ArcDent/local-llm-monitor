@@ -377,33 +377,35 @@ func (m slowRestartManager) StopUnit(ctx context.Context, name string, timeout t
 }
 
 func TestRestartSeparatesStopAndReadiness(t *testing.T) {
-	ctx := t.Context()
-	d, m, cfg := setup(t)
-	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
-	check(t, err)
-	slow := &slowStartManager{manager: m}
-	d.Manager = slowRestartManager{slow, t}
-	cfg.RestartPolicy.TimeoutStopSec = 5 // 实际生效的 systemd 停止时限为 60 秒。
-	cfg.RestartPolicy.HealthTimeoutSec = 1
-	d.ReadCmdline = func(uint32) ([]string, error) {
-		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
-	}
-	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) || time.Until(deadline) > 400*time.Millisecond {
-			t.Fatal("重启时健康检查另起了一轮等待", deadline, slow.deadline)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+		check(t, err)
+		slow := &slowStartManager{manager: m}
+		d.Manager = slowRestartManager{slow, t}
+		cfg.RestartPolicy.TimeoutStopSec = 5 // 实际生效的 systemd 停止时限为 60 秒。
+		cfg.RestartPolicy.HealthTimeoutSec = 1
+		d.ReadCmdline = func(uint32) ([]string, error) {
+			return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
 		}
-		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
-	})}
-	s := NewService(d)
-	i, err := s.Create(ctx, cfg, "initial")
-	check(t, err)
-	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 41, TimeoutStopUSec: 60_000_000}
-	m.calls = nil
-	st, err := s.Restart(ctx, i.ID)
-	check(t, err)
-	if st.State != "running" || st.MainPID != 42 || m.props[i.UnitName].MainPID != 42 || !slices.Equal(m.calls, []string{"read", "stop", "start", "read", "read"}) {
-		t.Fatal(st, m.calls)
-	}
+		d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) || time.Until(deadline) != 350*time.Millisecond {
+				t.Fatal("重启时健康检查另起了一轮等待", deadline, slow.deadline)
+			}
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})}
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 41, TimeoutStopUSec: 60_000_000}
+		m.calls = nil
+		st, err := s.Restart(ctx, i.ID)
+		check(t, err)
+		if st.State != "running" || st.MainPID != 42 || m.props[i.UnitName].MainPID != 42 || !slices.Equal(m.calls, []string{"read", "stop", "start", "read", "read"}) {
+			t.Fatal(st, m.calls)
+		}
+	})
 }
 
 type slowStartManager struct {
@@ -419,44 +421,46 @@ func (m *slowStartManager) StartUnit(ctx context.Context, name string, timeout t
 }
 
 func TestStartJobMarginDoesNotExtendHealthDeadline(t *testing.T) {
-	ctx := t.Context()
-	d, m, cfg := setup(t)
-	slow := &slowStartManager{manager: m}
-	d.Manager = slow
-	cfg.RestartPolicy.HealthTimeoutSec = 1
-	d.TailLogs = func(context.Context, string) (string, error) {
-		if slices.Contains(m.calls, "stop") {
-			t.Fatal("停服前未抓取日志")
-		}
-		return "startup error", nil
-	}
-	probes := 0
-	d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
-		probes++
-		if probes == 2 {
-			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 200*time.Millisecond || time.Now().Before(slow.deadline) {
-				t.Fatal("超时收尾只能短暂复查一次就绪状态", deadline)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		slow := &slowStartManager{manager: m}
+		d.Manager = slow
+		cfg.RestartPolicy.HealthTimeoutSec = 1
+		d.TailLogs = func(context.Context, string) (string, error) {
+			if slices.Contains(m.calls, "stop") {
+				t.Fatal("停服前未抓取日志")
 			}
-			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+			return "startup error", nil
 		}
-		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) {
-			t.Fatalf("健康检查另起了等待时间: %v, 作业截止时间 %v", deadline, slow.deadline)
+		probes := 0
+		d.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			probes++
+			if probes == 2 {
+				if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) != 200*time.Millisecond || !time.Now().Equal(slow.deadline) {
+					t.Fatal("超时收尾只能短暂复查一次就绪状态", deadline)
+				}
+				return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+			}
+			if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(slow.deadline) || time.Until(deadline) != 350*time.Millisecond {
+				t.Fatalf("健康检查另起了等待时间: %v, 作业截止时间 %v", deadline, slow.deadline)
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "initial")
+		check(t, err)
+		st, err := s.Start(ctx, i.ID)
+		if !errors.Is(err, context.DeadlineExceeded) || probes != 2 || time.Since(slow.deadline) != 0 {
+			t.Fatal("启动和健康检查未共用一秒超时", err, time.Since(slow.deadline))
 		}
-		<-r.Context().Done()
-		return nil, r.Context().Err()
-	})}
-	s := NewService(d)
-	i, err := s.Create(ctx, cfg, "initial")
-	check(t, err)
-	st, err := s.Start(ctx, i.ID)
-	if !errors.Is(err, context.DeadlineExceeded) || probes != 2 || time.Since(slow.deadline) > 400*time.Millisecond {
-		t.Fatal("启动和健康检查未共用一秒超时", err, time.Since(slow.deadline))
-	}
-	got, err := s.Status(ctx, i.ID)
-	check(t, err)
-	if st.MainPID != 42 || !slices.Contains(m.calls, "stop") || got.State != "failed" || got.TailLogs != "startup error" {
-		t.Fatal(st, got, m.calls)
-	}
+		got, err := s.Status(ctx, i.ID)
+		check(t, err)
+		if st.MainPID != 42 || !slices.Contains(m.calls, "stop") || got.State != "failed" || got.TailLogs != "startup error" {
+			t.Fatal(st, got, m.calls)
+		}
+	})
 }
 
 func TestStartTimeoutLeavesUnconfirmedProcessRunning(t *testing.T) {
