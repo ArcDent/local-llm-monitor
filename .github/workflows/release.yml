@@ -1,69 +1,114 @@
-# 推送 dev、main 时只测试和构建。推送 v1.2.3 这种 tag 时，全部通过后再建 GitHub Release
+# 推送 dev 时只测试和构建。推送 v1.2.3 这种 tag 时，全部通过后再建 GitHub Release
+# 推送 main 不触发，否则发版时 main 和 tag 一起推，同一个提交会跑两遍
 name: 测试和发布
 
 on:
   push:
-    branches: [dev, main]
+    branches: [dev]
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+  # 定时在 main 上跑，让编译缓存一直可用。只有 main 存的缓存各个 tag 才能共用，7 天没人用就会被清掉
+  schedule:
+    - cron: "17 11 * * 1,4"
 
 jobs:
-  # 依赖包的代码只在这一段运行，这一段没有发布权限
-  build:
-    name: 测试和构建
+  # 依赖包的代码只在 race 和 dist 两段运行，这两段没有发布权限
+  race:
+    name: Go 竞态测试
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "1.27.x"
+
+      # Go 会把前端打进程序，测试前要先有构建好的前端。类型检查在 dist 那段做
+      - run: npm --prefix web ci
+      - run: npx vite build
+        working-directory: web
+
+      - run: go test -race ./...
+
+  dist:
+    name: 前端测试和构建
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.27.x"
+          # 默认按 go.mod 区分缓存。这里换成 go.sum，和 race 各存一份，否则先跑完的会存下只有一半内容的缓存
+          cache-dependency-path: go.sum
 
       - run: npm --prefix web ci
       - run: npm --prefix web test
 
-      # 前端要先构建，Go 才能把它打进程序，下面的 Go 测试也要用到。前端类型检查包含在构建里
+      # 前端类型检查包含在构建里
       - name: 构建
         run: make dist VERSION="$GITHUB_REF_NAME" REPO="$GITHUB_REPOSITORY"
 
-      - run: go test -race ./...
-
       - name: 集成测试只检查能否编译
-        run: |
-          for p in ./internal/systemd ./internal/unitgen ./internal/instance ./internal/takeover ./internal/telemetry ./cmd/local-llm-monitor; do
-            GOOS=linux go test -tags linux_integration -c -o /dev/null "$p" || exit 1
-          done
+        run: go test -tags linux_integration -c -o /dev/null ./internal/{systemd,unitgen,instance,takeover,telemetry,platform} ./cmd/local-llm-monitor
 
       - name: 核对程序里的版本号
         run: ./dist/local-llm-monitor-linux-amd64 --version | grep -Fx "local-llm-monitor $GITHUB_REF_NAME"
 
       - if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
+          overwrite: true
 
   release:
     name: 建 GitHub Release
-    needs: build
+    needs: [race, dist]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
 
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+      - name: 核对 tag 还指向这次测试的提交
+        run: |
+          git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" | grep "^$GITHUB_SHA" || {
+            echo "::error::$GITHUB_REF_NAME 已经指向别的提交，这次的构建不能发布"
+            exit 1
+          }
+
+      - name: 建 Release
+        run: |
+          drafts=$(gh release list --json tagName,isDraft --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")
+          case "$drafts" in
+          *false*)
+            echo "::error::$GITHUB_REF_NAME 已经发布过，请换新版本号"
+            exit 1
+            ;;
+          # 上次发布到一半留下的草稿，删掉重建
+          *true*) gh release delete "$GITHUB_REF_NAME" --yes ;;
+          esac
+          # 先建草稿再公开。一条命令做完时，公开请求出错会删掉 Release，可能把已经公开的也删了
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
