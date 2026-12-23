@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -114,21 +115,37 @@ func (a Adapter) probeVenv(ctx context.Context, root string, v *FrameworkVersion
 	}
 
 	mode := "script"
-	entry, helpFlag := "sglang", "--help"
-	if a.ID == FrameworkVLLM {
-		entry, helpFlag = "vllm", "--help=all"
-	}
-	script := filepath.Join(root, "bin", entry)
-	// 与生产实例使用同一解释器，不能依赖入口脚本首行指定的路径。
-	help, err := runProbe(ctx, python, nil, script, "serve", helpFlag)
-	if err != nil && a.ID == FrameworkSGLang && ctx.Err() == nil && !errors.Is(err, errProbeLimit) {
-		if _, statErr := os.Stat(script); os.IsNotExist(statErr) || missingServe.MatchString(err.Error()) {
-			mode = "module"
-			help, err = runProbe(ctx, python, nil, "-I", "-m", "sglang.launch_server", "--help")
+	var help string
+	if a.ID == FrameworkKTransformers {
+		// KTransformers 自带的 sglang serve 会加载图像生成部分，缺可选依赖就退出。
+		mode = "module"
+	} else {
+		script, helpFlag := filepath.Join(root, "bin", a.ID), "--help"
+		if a.ID == FrameworkVLLM {
+			helpFlag = "--help=all"
+		}
+		// 与生产实例使用同一解释器，不能依赖入口脚本首行指定的路径。
+		help, err = runProbe(ctx, python, nil, script, "serve", helpFlag)
+		if err != nil && a.ID == FrameworkSGLang && ctx.Err() == nil && !errors.Is(err, errProbeLimit) {
+			if _, statErr := os.Stat(script); os.IsNotExist(statErr) || missingServe.MatchString(err.Error()) {
+				mode = "module"
+			}
 		}
 	}
+	if mode == "module" {
+		help, err = runProbe(ctx, python, nil, "-I", "-m", "sglang.launch_server", "--help")
+	}
 	if err != nil {
-		return err
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			return err
+		}
+		var detail string
+		if text := strings.TrimSpace(help); text != "" {
+			last := strings.TrimSpace(text[strings.LastIndexByte(text, '\n')+1:])
+			detail = fmt.Sprintf("，%.600s", last)
+		}
+		return fmt.Errorf("%s 没能列出启动参数：%w%s", a.Name, exit, detail)
 	}
 	catalog, err := LoadParamCatalog(a.ID)
 	if err != nil {

@@ -35,7 +35,7 @@ func (r *Registry) StartBackgroundRefresh(ctx context.Context) (wait func()) {
 				break
 			}
 			force := framework == FrameworkLlamaCpp && !buildNumber.MatchString(version) || strings.Contains(unknown, legacyDescription)
-			if force || digest != CatalogDigestFor(framework) || format < 2 {
+			if force || digest != CatalogDigestFor(framework) || format < digestVersion {
 				pending = append(pending, job{id, force})
 			}
 		}

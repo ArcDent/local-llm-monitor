@@ -20,7 +20,7 @@ import (
 	"local-llm-monitor/internal/platform"
 )
 
-const digestVersion = 2
+const digestVersion = 3
 
 // SourceFitParamsSHA256 是登记或刷新时核对过的 llama-fit-params 文件摘要。
 const SourceFitParamsSHA256 = "fit_params_sha256"
@@ -137,7 +137,7 @@ func legacyBinaryDigest(binaryPath string) (string, error) {
 }
 
 func ComputeVersionDigest(v FrameworkVersion, opts DigestOptions) (string, int, error) {
-	base, deep, err := versionDigests(v, opts)
+	base, deep, err := versionDigests(v, opts, digestVersion)
 	if opts.ForceDeep && deep != "" {
 		return deep, digestVersion, err
 	}
@@ -151,11 +151,11 @@ func (r *Registry) versionDigest(ctx context.Context, v FrameworkVersion, force 
 		return "", err
 	}
 	// 强制刷新读取外部库内容，但持久化的仍是常规启动可复核的指纹。
-	base, _, err := versionDigests(v, DigestOptions{ForceDeep: force, FrameworksDir: dir.Dir})
+	base, _, err := versionDigests(v, DigestOptions{ForceDeep: force, FrameworksDir: dir.Dir}, digestVersion)
 	return base, err
 }
 
-func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, error) {
+func versionDigests(v FrameworkVersion, opts DigestOptions, format int) (string, string, error) {
 	h := sha256.New()
 	var deep hash.Hash
 	add := func(path string, content bool) error {
@@ -186,7 +186,7 @@ func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, err
 		return nil
 	}
 	if v.InstallKind == "venv" || v.Framework != "" && v.Framework != FrameworkLlamaCpp {
-		if err := digestVenv(v, h, add); err != nil {
+		if err := digestVenv(v, format, h, add); err != nil {
 			return "", "", err
 		}
 	} else {
@@ -251,14 +251,26 @@ func versionDigests(v FrameworkVersion, opts DigestOptions) (string, string, err
 	return base, hex.EncodeToString(deep.Sum(nil)), nil
 }
 
-func digestVenv(v FrameworkVersion, h hash.Hash, add func(string, bool) error) error {
+func digestVenv(v FrameworkVersion, format int, h hash.Hash, add func(string, bool) error) error {
 	root := v.InstallRoot
 	entry := v.Framework
 	if entry == FrameworkKTransformers {
 		entry = FrameworkSGLang
 	}
+	entries := []string{"pyvenv.cfg", "bin/python", "bin/" + entry}
+	if v.Framework == FrameworkKTransformers && format >= 3 {
+		const module = "lib/python*/site-packages/sglang/launch_server.py"
+		paths, err := fs.Glob(os.DirFS(root), module)
+		if err != nil {
+			return err
+		}
+		if len(paths) == 0 {
+			fmt.Fprintf(h, "missing %q\n", filepath.Join(root, module))
+		}
+		entries = append(entries, paths...)
+	}
 	var missingPython error
-	for _, file := range []string{"pyvenv.cfg", "bin/python", "bin/" + entry} {
+	for _, file := range entries {
 		path := filepath.Join(root, file)
 		if err := add(path, file != "bin/python"); err != nil {
 			if os.IsNotExist(err) && file == "bin/python" && path != v.BinaryPath {

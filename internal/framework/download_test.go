@@ -1016,7 +1016,7 @@ func TestVersionDigestBypassesStaleContentCache(t *testing.T) {
 }
 
 func TestRecoverReadyRegistration(t *testing.T) {
-	for _, mode := range []string{"ready", "failed-pending", "changed", "foreign"} {
+	for _, mode := range []string{"ready", "v2", "failed-pending", "changed", "foreign"} {
 		t.Run(mode, func(t *testing.T) {
 			d := testDownloader(t)
 			ctx := t.Context()
@@ -1032,6 +1032,12 @@ func TestRecoverReadyRegistration(t *testing.T) {
 			must(os.WriteFile(bin, []byte("#!/bin/sh\necho 'version: 2'\n"), 0700))
 			v, err := d.Registry.Register(ctx, bin, []string{filepath.Dir(bin)})
 			must(err)
+			if mode == "v2" {
+				must(d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE framework_version_meta SET digest_version=2 WHERE version_id=?`, v.ID)
+					return err
+				}))
+			}
 			j := DownloadJob{ID: "mine", Framework: FrameworkLlamaCpp, State: "registering", TargetDir: target, AssetName: "llama-b2-bin-linux-x64.tgz", MainSHA256OK: true}
 			j.StageMarker = j.marker()
 			if mode == "failed-pending" {
@@ -1050,7 +1056,7 @@ func TestRecoverReadyRegistration(t *testing.T) {
 				must(d.RecoverOnStart(ctx))
 				got := d.Jobs()[0]
 				_, err = os.Stat(marker)
-				if mode == "ready" || mode == "failed-pending" {
+				if mode == "ready" || mode == "v2" || mode == "failed-pending" {
 					if got.State != "done" || got.Error != "" || got.FrameworkVersionID != v.ID || !os.IsNotExist(err) || got.CleanupPending {
 						t.Fatal(got, err)
 					}
@@ -1170,7 +1176,7 @@ func TestRecoverLegacyReadyRegistration(t *testing.T) {
 				}
 				want, err := d.Registry.versionDigest(ctx, v, true)
 				must(err)
-				if v.DigestVersion != 2 || v.BinaryDigest != want || v.BinaryDigest == legacy {
+				if v.DigestVersion != 3 || v.BinaryDigest != want || v.BinaryDigest == legacy {
 					t.Fatal(v, want)
 				}
 				return

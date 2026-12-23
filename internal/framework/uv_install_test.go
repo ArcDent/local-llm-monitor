@@ -3,11 +3,13 @@ package framework
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -84,18 +86,143 @@ func waitDownload(t *testing.T, d *Downloader, id string) DownloadJob {
 	return DownloadJob{}
 }
 
+const ktHelp = `echo '  --kt-method METHOD  method'
+echo '  --kt-weight-path PATH  weights'
+`
+
 const ktInstall = `cat > "$root/bin/python" <<'PY'
 #!/bin/sh
 if [ "$1" != -I ]; then exec /bin/sh "$@"; fi
-echo '{"sglang-kt":"0.7.2","kt-kernel":"0.7.2"}'
-PY
+if [ "$2" = -c ]; then echo '{"sglang-kt":"0.7.2","kt-kernel":"0.7.2"}'; exit 0; fi
+test "$*" = "-I -m sglang.launch_server --help" || exit 2
+` + ktHelp + `PY
 cat > "$root/bin/sglang" <<'SG'
 #!/bin/sh
-echo '  --kt-method METHOD  method'
-echo '  --kt-weight-path PATH  weights'
+touch "$0.called"
+` + ktHelp + `exit 1
 SG
 chmod +x "$root/bin/sglang" "$root/bin/python"
 `
+
+func TestUVProgress(t *testing.T) {
+	const both = "Downloading lxml (5.0MiB)\nDownloading torch (858.1MiB)\n"
+	const partial = both + " Downloaded lxml\n"
+	resolve := InstallProgress{Stage: "resolve"}
+	downloading := InstallProgress{Stage: "download", Done: 1, Left: 1, LeftBytes: 899_783_066}
+	for _, tc := range []struct {
+		name, stderr string
+		want         InstallProgress
+	}{
+		{"空文件", "", resolve},
+		{"只有解析结果", "Resolved 178 packages in 9.90s\n", resolve},
+		{"部分下完", partial, downloading},
+		{"重复下载", partial + both, downloading},
+		{"全部下完", partial + " Downloaded torch\n", InstallProgress{Stage: "download", Done: 2}},
+		{"开始安装", partial + "Prepared 178 packages in 12.3s\n", InstallProgress{Stage: "install"}},
+		{"混合单位", "Downloading a (1.0GiB)\nDownloading b (51MiB)\nDownloading c (512KiB)\n", InstallProgress{Stage: "download", Left: 3, LeftBytes: 1<<30 + 51<<20 + 512<<10}},
+		{"不足 1 MiB", "Downloading a (512KiB)\n", InstallProgress{Stage: "download", Left: 1, LeftBytes: 512 << 10}},
+		{"刚满 1 GiB", "Downloading a (1024MiB)\n", InstallProgress{Stage: "download", Left: 1, LeftBytes: 1 << 30}},
+		{"忽略未知行", partial + "Downloading bad (2.0MB)\n Downloaded unknown\n", downloading},
+		{"末行未写完", partial + " Downloaded torch", downloading},
+		{"安装行未写完", partial + "Prepared 178 packages in 12", downloading},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "stderr-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if _, err := file.WriteString(tc.stderr); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := uvProgress(file); got != tc.want {
+				t.Fatalf("得到 %+v，期望 %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUVQuickDownloadSkipsInstall(t *testing.T) {
+	d := uvDownloader(t, `echo 'Resolved 178 packages in 9.90s' >&2
+: > "$log.resolved"
+while [ -f "$log.resolved" ]; do sleep 0.001; done
+echo 'Downloading lxml (5.0MiB)' >&2
+`+ktInstall)
+	d.progressInterval, d.installTimeout = 25*time.Millisecond, 6*time.Second
+	j := DownloadJob{ID: "test", Framework: FrameworkKTransformers, Tag: "0.7.2", TargetDir: canonicalTemp(t) + "/ktransformers-0.7.2-test"}
+	j.StageMarker = j.marker()
+	var stages []string
+	update := func(_, _ string) error {
+		stages = append(stages, j.Progress.Stage)
+		// 让轮询先读到单独的 Resolved，再放行下载。
+		_ = os.Remove(d.UVPath + ".log.resolved")
+		return nil
+	}
+	err := d.installUV(t.Context(), &j, update, d.UVPath, d.PythonPath, "", "official")
+	if err != nil || !slices.Equal(slices.Compact(stages), []string{"venv", "resolve", "download"}) {
+		t.Fatal(stages, err)
+	}
+}
+
+func TestDownloadUVProgress(t *testing.T) {
+	d := uvDownloader(t, `pause() { while [ ! -f "$log.$1" ]; do sleep 0.01; done; }
+pause resolve
+echo 'Resolved 178 packages in 9.90s' >&2
+pause download
+printf 'Downloading lxml (5.0MiB)\nDownloading torch (858.1MiB)\n Downloaded lxml\n' >&2
+pause finish
+echo ' Downloaded torch' >&2
+pause install
+echo 'Prepared 178 packages in 12.3s' >&2
+pause continue
+`+ktInstall)
+	defer d.Close()
+	d.progressInterval = 10 * time.Millisecond
+	ctx := t.Context()
+	j, err := d.StartFor(ctx, DownloadRequest{Framework: FrameworkKTransformers, Version: "0.7.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitAndContinue := func(want InstallProgress, detail, next string) int64 {
+		t.Helper()
+		want.LimitMinutes = 120
+		for deadline := time.Now().Add(6 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			got := d.Jobs()[0]
+			if got.State == "installing" && got.StageDetail == detail && got.Progress == want {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("等待 %s %+v 超时，任务为 %+v", detail, want, got)
+			}
+		}
+		var stored string
+		var updated int64
+		if err := d.Dirs.Store.DB().QueryRow(`SELECT stage_detail,updated_at FROM framework_download_jobs WHERE id=?`, j.ID).Scan(&stored, &updated); err != nil || stored != detail {
+			t.Fatal(stored, err)
+		}
+		if err := os.WriteFile(d.UVPath+".log."+next, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+	waitAndContinue(InstallProgress{Stage: "resolve"}, "正在解析依赖", "resolve")
+	waitAndContinue(InstallProgress{Stage: "install"}, "正在安装到虚拟环境", "download")
+	before := waitAndContinue(InstallProgress{Stage: "download", Done: 1, Left: 1, LeftBytes: 899_783_066}, "正在下载", "finish")
+	after := waitAndContinue(InstallProgress{Stage: "download", Done: 2}, "正在下载", "install")
+	if after != before {
+		t.Fatal("只有进度数字变化时不应写库", before, after)
+	}
+	waitAndContinue(InstallProgress{Stage: "install"}, "正在安装到虚拟环境", "continue")
+	j = waitDownload(t, d, j.ID)
+	v, err := d.Registry.Get(ctx, j.FrameworkVersionID)
+	if j.State != "completed" || err != nil || v.InstallRoot != j.TargetDir+"/venv" {
+		t.Fatal(j, v, err)
+	}
+	data, err := json.Marshal(j)
+	if err != nil || j.Progress != (InstallProgress{}) || strings.Contains(string(data), `"progress":`) {
+		t.Fatal(string(data), err)
+	}
+}
 
 func TestDownloadUVInstallation(t *testing.T) {
 	for _, k := range []string{"UV_INDEX_URL", "PIP_INDEX_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"} {
@@ -121,7 +248,7 @@ func TestDownloadUVInstallation(t *testing.T) {
 			}
 			job = waitDownload(t, d, job.ID)
 			if preset == "broken" {
-				if _, err := os.Stat(job.TargetDir); !os.IsNotExist(err) || job.State != "failed" {
+				if _, err := os.Stat(job.TargetDir); !os.IsNotExist(err) || job.State != "failed" || job.Error != "安装后的框架版本探测失败：KTransformers 帮助缺少 --kt-method" {
 					t.Fatal(job, err)
 				}
 				return
@@ -132,6 +259,9 @@ func TestDownloadUVInstallation(t *testing.T) {
 			v, err := d.Registry.Get(ctx, job.FrameworkVersionID)
 			if job.State != "completed" || err != nil || v.InstallRoot != root || v.Components["kt-kernel"] != "0.7.2" || v.Components["sglang-kt"] != "0.7.2" || v.Source["index_preset"] != preset || strings.Contains(fmt.Sprint(v.Source, job), "private-path") {
 				t.Fatal(job, v, err)
+			}
+			if _, err := os.Stat(root + "/bin/sglang.called"); !os.IsNotExist(err) || v.Source["launch_mode"] != "module" {
+				t.Fatal("KTransformers 应直接探测模块入口", v.Source, err)
 			}
 			data, err := os.ReadFile(d.UVPath + ".log")
 			if err != nil {
@@ -173,6 +303,26 @@ func TestDownloadUVInstallation(t *testing.T) {
 				t.Fatal(state, err)
 			}
 		})
+	}
+}
+
+func TestDownloadUVProbeFailure(t *testing.T) {
+	const prefix = "安装后的框架版本探测失败：KTransformers 没能列出启动参数：exit status 1"
+	const cause = "ModuleNotFoundError: No module named 'remote_pdb'"
+	for _, tc := range []struct{ script, want string }{
+		{strings.Repeat(ktHelp, 100) + `echo "` + cause + `" >&2; echo '  ' >&2`, prefix + "，" + cause},
+		{"echo " + strings.Repeat("错", 601), prefix + "，" + strings.Repeat("错", 600)},
+		{"", prefix},
+	} {
+		d := uvDownloader(t, strings.Replace(ktInstall, ktHelp, tc.script+"\nexit 1\n", 1))
+		j, err := d.StartFor(t.Context(), DownloadRequest{Framework: FrameworkKTransformers, Version: "0.7.2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j = waitDownload(t, d, j.ID)
+		if j.State != "failed" || j.Error != tc.want {
+			t.Fatal(j.Error)
+		}
 	}
 }
 
@@ -247,16 +397,21 @@ PY
 chmod +x "$root/bin/python"
 sleep 8 &
 echo $! > "$log.child"
+echo 'Prepared 1 package in 20ms' >&2
 exit 0
 `)
+	d.progressInterval = time.Hour
 	ctx := t.Context()
 	j, err := d.StartFor(ctx, DownloadRequest{Framework: "sglang", Tag: "0.7.2"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFile(t, j.TargetDir+"/venv/bin/python.probing")
+	if got := d.Jobs()[0]; got.State != "registering" || got.StageDetail != "正在探测并登记框架版本" || got.Progress != (InstallProgress{Stage: "install", LimitMinutes: 120}) {
+		t.Fatal(got)
+	}
 	j, err = d.Cancel(ctx, j.ID)
-	if err != nil || j.State != "cancelled" {
+	if err != nil || j.State != "cancelled" || j.Progress != (InstallProgress{}) {
 		t.Fatal(j, err)
 	}
 	if _, err := os.Stat(j.TargetDir); !os.IsNotExist(err) {
@@ -273,7 +428,7 @@ sleep 30`)
 		t.Fatal(err)
 	}
 	j = waitDownload(t, d, j.ID)
-	if _, err := os.Stat(j.TargetDir); !os.IsNotExist(err) || j.State != "failed" || !strings.Contains(j.Error, "超时") || strings.Contains(j.Error, "do not show") {
+	if _, err := os.Stat(j.TargetDir); !os.IsNotExist(err) || j.State != "failed" || j.Progress != (InstallProgress{}) || !strings.Contains(j.Error, "超时") || strings.Contains(j.Error, "do not show") {
 		t.Fatal(j, err)
 	}
 }
@@ -435,7 +590,7 @@ func TestUVCancelKillsGroupAgainBeforeWait(t *testing.T) {
 }
 
 func TestRecoverReadyVenv(t *testing.T) {
-	for _, mode := range []string{"ready", "wrong-entry", "changed"} {
+	for _, mode := range []string{"ready", "v2", "v2-changed", "wrong-entry", "changed"} {
 		t.Run(mode, func(t *testing.T) {
 			d := testDownloader(t)
 			ctx := t.Context()
@@ -445,17 +600,34 @@ func TestRecoverReadyVenv(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			j := DownloadJob{ID: "mine", Framework: FrameworkSGLang, Tag: "0.7.2", State: "registering", TargetDir: d.Dirs.Paths.FrameworksDir + "/sglang-0.7.2-mine"}
+			id, packages := FrameworkSGLang, `{"sglang":"0.7.2"}`
+			if strings.HasPrefix(mode, "v2") {
+				id, packages = FrameworkKTransformers, `{"sglang-kt":"0.7.2","kt-kernel":"0.7.2"}`
+			}
+			j := DownloadJob{ID: "mine", Framework: id, Tag: "0.7.2", State: "registering", TargetDir: d.Dirs.Paths.FrameworksDir + "/" + id + "-0.7.2-mine"}
 			j.StageMarker = j.marker()
 			root, marker := j.TargetDir+"/venv", j.TargetDir+"/"+j.StageMarker
 			must(os.MkdirAll(root+"/bin", 0700))
 			must(os.WriteFile(root+"/pyvenv.cfg", nil, 0600))
 			must(os.WriteFile(root+"/bin/python", []byte(`#!/bin/sh
 if [ "$1" != -I ]; then exec /bin/sh "$@"; fi
-echo '{"sglang":"0.7.2"}'`), 0700))
+if [ "$2" = -c ]; then echo '`+packages+`'; exit; fi
+`+ktHelp), 0700))
 			must(os.WriteFile(root+"/bin/sglang", []byte("#!/bin/sh\necho '  --model-path MODEL   model'\n"), 0700))
 			v, err := d.Registry.RegisterVersion(ctx, RegisterRequest{Framework: j.Framework, InstallRoot: root})
 			must(err)
+			if strings.HasPrefix(mode, "v2") {
+				old, _, err := versionDigests(v, DigestOptions{}, 2)
+				must(err)
+				if old == v.BinaryDigest {
+					t.Fatal("第 3 版没有记录模块入口缺失")
+				}
+				must(d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE framework_version_meta SET digest_version=2;
+ UPDATE framework_versions SET binary_digest=?`, old)
+					return err
+				}))
+			}
 			must(os.WriteFile(marker, nil, 0600))
 			must(d.persist(ctx, j))
 			switch mode {
@@ -464,7 +636,7 @@ echo '{"sglang":"0.7.2"}'`), 0700))
 					_, err := tx.Exec(`UPDATE framework_versions SET binary_path='/other' WHERE id=?`, v.ID)
 					return err
 				}))
-			case "changed":
+			case "changed", "v2-changed":
 				must(os.WriteFile(root+"/pyvenv.cfg", []byte("changed"), 0600))
 			}
 			for range 2 {
@@ -473,9 +645,13 @@ echo '{"sglang":"0.7.2"}'`), 0700))
 				_, err := os.Stat(v.BinaryPath)
 				must(err)
 				_, err = os.Stat(marker)
-				if mode == "ready" {
+				if mode == "ready" || mode == "v2" {
 					if got.State != "completed" || got.FrameworkVersionID != v.ID || got.CleanupPending || !os.IsNotExist(err) {
 						t.Fatal(got, err)
+					}
+					upgraded, err := d.Registry.Get(ctx, v.ID)
+					if err != nil || upgraded.DigestVersion != 3 || upgraded.BinaryDigest != v.BinaryDigest {
+						t.Fatal(upgraded, err)
 					}
 					_, err = d.Registry.RefreshIfChanged(ctx, v.ID)
 					must(err)

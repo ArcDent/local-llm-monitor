@@ -318,7 +318,10 @@ func (r *Registry) refreshWithFiles(ctx context.Context, v FrameworkVersion, dig
 		if err := saveCatalogDigest(ctx, tx, v); err != nil {
 			return err
 		}
-		diff.AffectedInstances, err = blockAffectedInstances(ctx, tx, v, catalog, after, libsChanged)
+		oldMode, _ := diff.Version.Source["launch_mode"].(string)
+		newMode, _ := v.Source["launch_mode"].(string)
+		modeChanged := oldMode != "" && newMode != "" && oldMode != newMode
+		diff.AffectedInstances, err = blockAffectedInstances(ctx, tx, v, catalog, after, libsChanged, modeChanged)
 		if err == nil && job != nil {
 			return job.complete(ctx, tx, v.ID)
 		}
@@ -369,7 +372,7 @@ func resultFlags(result ProbeResult) map[string]bool {
 	return flags
 }
 
-func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, catalog *ParamCatalog, supported map[string]bool, libsChanged bool) ([]string, error) {
+func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, catalog *ParamCatalog, supported map[string]bool, libsChanged, modeChanged bool) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,`+store.InstanceLabel+`,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),
  COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]'),COALESCE(api_key_file,''),COALESCE(model_path,''),COALESCE(working_dir,'')
  FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name`, v.ID)
@@ -417,6 +420,7 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		const valuePrefix = "框架升级后参数取值不兼容 "
 		const requiredPrefix = "框架升级后启动校验失败，"
 		const libraryReason = "框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义"
+		const modeReason = "框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新"
 		var reasons []string
 		for part := range strings.SplitSeq(previous, "；") {
 			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) && !strings.HasPrefix(part, requiredPrefix) && !(strings.HasPrefix(part, "实例环境变量 ") && strings.Contains(part, " 对应新版本已移除的参数 ")) {
@@ -444,7 +448,10 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		if libsChanged && !slices.Contains(reasons, libraryReason) {
 			reasons = append(reasons, libraryReason)
 		}
-		if len(missing) > 0 || len(incompatible) > 0 || libsChanged || removedEnv || requiredErr != nil {
+		if modeChanged && !slices.Contains(reasons, modeReason) {
+			reasons = append(reasons, modeReason)
+		}
+		if len(missing) > 0 || len(incompatible) > 0 || libsChanged || modeChanged || removedEnv || requiredErr != nil {
 			names = append(names, name)
 		}
 		if reason := strings.Join(reasons, "；"); reason != previous {

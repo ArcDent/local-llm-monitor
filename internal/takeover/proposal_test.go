@@ -201,7 +201,7 @@ func TestProposalUpgradesLegacyOriginVersion(t *testing.T) {
 	check(t, err)
 	updated, err := d.Registry.Get(ctx, got.Config.FrameworkVersionID)
 	check(t, err)
-	if updated.ID != v.ID || updated.DigestVersion != 2 || updated.BinaryDigest != v.BinaryDigest {
+	if updated.ID != v.ID || updated.DigestVersion != v.DigestVersion || updated.BinaryDigest != v.BinaryDigest {
 		t.Fatal(updated)
 	}
 }

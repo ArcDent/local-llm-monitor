@@ -99,6 +99,7 @@ type Downloader struct {
 	maxBytes                     int64
 	maxEntries                   int
 	installTimeout               time.Duration
+	progressInterval             time.Duration
 
 	PyPIBaseURL, PythonPath, UVPath string
 	pypi                            map[string]packageIndex
@@ -390,6 +391,17 @@ func (d *Downloader) assets(r githubRelease, preferred string, cuda int) []Relea
 	return assets
 }
 
+// InstallProgress 是用 uv 安装时的进度，只在 installing 和 registering 状态下有值。
+type InstallProgress struct {
+	Stage          string `json:"stage"` // venv、resolve、download、install
+	Done           int    `json:"done"`
+	Left           int    `json:"left"`
+	LeftBytes      int64  `json:"left_bytes"`
+	IdleMinutes    int    `json:"idle_minutes"`
+	ElapsedMinutes int    `json:"elapsed_minutes"`
+	LimitMinutes   int    `json:"limit_minutes"`
+}
+
 type DownloadJob struct {
 	Framework          string `json:"framework"`
 	RepairVersionID    string `json:"repair_version_id,omitempty"`
@@ -413,6 +425,8 @@ type DownloadJob struct {
 	CreatedAt          int64  `json:"created_at"`
 	UpdatedAt          int64  `json:"updated_at"`
 	FinishedAt         int64  `json:"finished_at"`
+
+	Progress InstallProgress `json:"progress,omitzero"`
 }
 
 type downloadTask struct {
@@ -553,17 +567,20 @@ func (d *Downloader) Close() {
 }
 
 func (d *Downloader) run(ctx context.Context, t *downloadTask, j DownloadJob, work installWork) {
+	savedState, savedDetail := j.State, j.StageDetail
 	update := func(state, detail string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		persist := j.State != state || j.StageDetail != detail
 		j.State, j.StageDetail, j.UpdatedAt = state, detail, time.Now().UnixMilli()
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		t.DownloadJob = j
-		if persist {
-			return d.persist(ctx, j)
+		if state != savedState || detail != savedDetail {
+			if err := d.persist(ctx, j); err != nil {
+				return err
+			}
+			savedState, savedDetail = state, detail
 		}
 		return nil
 	}

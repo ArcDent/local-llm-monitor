@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -168,6 +170,54 @@ func waitUVGroup(ctx context.Context, pid int, killGroup func()) error {
 	return err
 }
 
+var uvResolved = regexp.MustCompile(`(?m)^Resolved \d+ packages? in \d.*\n`)
+var uvDownloading = regexp.MustCompile(`(?m)^Downloading ([\w.-]+) \((\d+(?:\.\d+)?)([KMG]iB)\)\n`)
+var uvDownloaded = regexp.MustCompile(`(?m)^ Downloaded ([\w.-]+)\n`)
+var uvPrepared = regexp.MustCompile(`(?m)^Prepared \d+ packages? in \d.*\n`)
+
+var uvStageDetail = map[string]string{
+	"venv":     "正在创建虚拟环境",
+	"resolve":  "正在解析依赖",
+	"download": "正在下载",
+	"install":  "正在安装到虚拟环境",
+}
+
+// uv 只列 1 MiB 以上的包，总数会随下载陆续增加。
+func uvProgress(file *os.File) (InstallProgress, bool) {
+	p := InstallProgress{Stage: "resolve"}
+	info, err := file.Stat()
+	if err != nil {
+		return p, false
+	}
+	data := make([]byte, info.Size())
+	n, _ := file.ReadAt(data, 0)
+	text := string(data[:n])
+	if uvPrepared.MatchString(text) {
+		return InstallProgress{Stage: "install"}, false
+	}
+	downloaded := make(map[string]bool)
+	for _, m := range uvDownloaded.FindAllStringSubmatch(text, -1) {
+		downloaded[m[1]] = true
+	}
+	units := map[string]float64{"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+	seen := make(map[string]bool)
+	for _, m := range uvDownloading.FindAllStringSubmatch(text, -1) {
+		size, err := strconv.ParseFloat(m[2], 64)
+		if err != nil || seen[m[1]] {
+			continue
+		}
+		seen[m[1]] = true
+		p.Stage = "download"
+		if downloaded[m[1]] {
+			p.Done++
+		} else {
+			p.Left++
+			p.LeftBytes += int64(math.Round(size * units[m[3]]))
+		}
+	}
+	return p, p.Stage == "resolve" && uvResolved.MatchString(text)
+}
+
 // 自定义索引的路径可能是私密的，报错里的网址只留协议和主机名。
 var uvErrorURL = regexp.MustCompile("(?i)(https?://)(?:[^\\s/?#`\"<>]*@)?([^\\s/?#`\"<>)]+)(?:[^\\s`\"<>]*[^\\s`\"<>).,;:])?")
 
@@ -191,7 +241,9 @@ func uvErrorText(file *os.File) string {
 }
 
 func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUpdate, uv, python, index, preset string) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, cmp.Or(d.installTimeout, time.Hour))
+	start := time.Now()
+	limit := cmp.Or(d.installTimeout, 2*time.Hour)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	defer func() {
 		if err != nil && ctx.Err() == context.DeadlineExceeded {
@@ -228,6 +280,7 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 	}
 	defer func() {
 		if err != nil {
+			j.Progress = InstallProgress{}
 			j.CleanupPending = d.cleanup(context.Background(), *j) != nil
 		}
 	}()
@@ -245,18 +298,62 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 		}
 		defer stderr.Close()
 		cmd.Stderr = stderr
-		if err := runProcessGroup(ctx, cmd); err != nil {
+		var lastDone time.Time
+		var resolved bool
+		var resolvedIntervals int
+		report := func() error {
+			p := InstallProgress{Stage: "venv"}
+			if args[0] == "pip" {
+				p, resolved = uvProgress(stderr)
+				// 全部命中缓存时 uv 不写 Prepared，先留三个轮询间隔等下载开始。
+				if resolved && resolvedIntervals >= 3 {
+					p.Stage = "install"
+				}
+			}
+			now := time.Now()
+			if p.Done > j.Progress.Done {
+				lastDone = now
+			}
+			if p.Done > 0 && p.Left > 0 {
+				p.IdleMinutes = int(now.Sub(lastDone) / time.Minute)
+			}
+			p.ElapsedMinutes = int(now.Sub(start) / time.Minute)
+			p.LimitMinutes = int(limit / time.Minute)
+			j.Progress = p
+			return update("installing", uvStageDetail[p.Stage])
+		}
+		if err := report(); err != nil {
+			return err
+		}
+		done := make(chan error, 1)
+		go func() { done <- runProcessGroup(ctx, cmd) }()
+		ticker := time.NewTicker(cmp.Or(d.progressInterval, time.Second))
+		defer ticker.Stop()
+		for {
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				err = <-done
+			case <-ticker.C:
+				if resolved {
+					resolvedIntervals++
+				}
+				_ = report()
+				continue
+			}
+			break
+		}
+		if err != nil {
 			if text := uvErrorText(stderr); text != "" && ctx.Err() == nil {
 				err = fmt.Errorf("%w，%s", err, text)
 			}
 			return fmt.Errorf("uv %s 执行失败：%w", args[0], err)
 		}
+		// uv 可能在两次轮询之间输出 Prepared 并退出。
+		_ = report()
 		return nil
 	}
 	root := filepath.Join(j.TargetDir, "venv")
-	if err = update("installing", "正在创建虚拟环境"); err != nil {
-		return err
-	}
 	if err = run("venv", "--no-config", "--no-python-downloads", "--python", python, root); err != nil {
 		return err
 	}
@@ -265,15 +362,14 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 	for _, pkg := range packageNames(j.Framework) {
 		args = append(args, pkg+"=="+j.Tag)
 	}
-	if err = update("installing", "正在安装二进制包"); err != nil {
-		return err
-	}
 	if err = run(args...); err != nil {
 		return err
 	}
 	if err = update("registering", "正在探测并登记框架版本"); err != nil {
 		return err
 	}
+	// Jobs 仍读取登记时的副本，登记事务则会把 j 作为已完成任务写入数据库。
+	j.Progress = InstallProgress{}
 	req := RegisterRequest{Framework: j.Framework, InstallRoot: root, Source: map[string]any{"index_preset": preset, "source_summary": j.SourceSummary}}
 	if _, err = d.Registry.registerVersion(ctx, req, j); err != nil {
 		return err

@@ -36,7 +36,7 @@ func launchVenv(t *testing.T, registry *framework.Registry, fw string) framework
 		help = "  --uvicorn-log-level LEVEL  logging\n  --tensor-parallel-size N  parallelism"
 	}
 	help += "\n  --config PATH  config file"
-	python := "#!/bin/sh\nif [ \"$1\" = -I ]; then echo '" + packages + "'; else exec /bin/sh \"$@\"; fi\n"
+	python := "#!/bin/sh\nif [ \"$*\" = '-I -m sglang.launch_server --help' ]; then exec /bin/sh \"${0%/*}/sglang\"; elif [ \"$1\" = -I ]; then echo '" + packages + "'; else exec /bin/sh \"$@\"; fi\n"
 	check(t, os.WriteFile(filepath.Join(root, "bin/python"), []byte(python), 0700))
 	check(t, os.WriteFile(filepath.Join(root, "bin", entry), []byte("#!/bin/sh\necho '"+help+"'\n"), 0700))
 	v, err := registry.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: fw, InstallRoot: root})
@@ -123,7 +123,11 @@ func TestCreateAndLaunchFrameworks(t *testing.T) {
 						t.Fatal("运行时配置或日志级别不符", line)
 					}
 				}
-				if raw[0] != v.InstallRoot+"/bin/python" || raw[1] != v.BinaryPath || raw[2] != "serve" || strings.Contains(cmd, cfg.APIKeyFile) || strings.Contains(cmd, "--api-key") {
+				entry := []string{v.InstallRoot + "/bin/python", v.BinaryPath, "serve"}
+				if fw == framework.FrameworkKTransformers {
+					entry = []string{entry[0], "-I", "-m", "sglang.launch_server"}
+				}
+				if !slices.Equal(raw[:len(entry)], entry) || strings.Contains(cmd, cfg.APIKeyFile) || strings.Contains(cmd, "--api-key") {
 					t.Fatal("Python 命令不符合密钥约定", cmd)
 				}
 				if fw == framework.FrameworkVLLM && !strings.Contains(text, `Environment="VLLM_LOGGING_LEVEL=WARNING"`) || fw != framework.FrameworkVLLM && !slices.Contains(args, "--enable-metrics") || fw == framework.FrameworkKTransformers && !slices.Contains(args, "--kt-weight-path") {
