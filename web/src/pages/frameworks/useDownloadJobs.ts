@@ -23,6 +23,7 @@ export function useDownloadJobs(frameworks: FrameworkVersion[], listReady: boole
   const [refreshJobs, setRefreshJobs] = useState(true);
   const [pollError, setPollError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
 
   const notifyRegistered = useCallback((job: DownloadJob, initial = false) => {
     if (!isDone(job) || notifiedIds.current.has(job.id)) return;
@@ -91,15 +92,16 @@ export function useDownloadJobs(frameworks: FrameworkVersion[], listReady: boole
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, []);
 
-  /** 开始或取消一个任务。请求没有回应时回读列表，不重复提交。失败时把原因抛给调用方显示。 */
-  const change = useCallback(async (request: () => Promise<DownloadJob>) => {
+  /** 开始一个任务。请求没有回应时回读列表，不重复提交。失败时把原因抛给调用方显示。 */
+  const start = useCallback(async (request: () => Promise<DownloadJob>, onStarted: (job: DownloadJob) => void) => {
     fetchSeq.current++;
     setBusy(true);
     try {
       const job = await request();
       setJobs(current => [job, ...current.filter(old => old.id !== job.id)]);
+      // 面板收起和新任务出现放在同一次更新里，两处高度才会一起走。
+      onStarted(job);
       notifyRegistered(job);
-      return job;
     } catch (err) {
       setRefreshJobs(true);
       throw err;
@@ -108,6 +110,22 @@ export function useDownloadJobs(frameworks: FrameworkVersion[], listReady: boole
     }
   }, [notifyRegistered]);
 
-  return { jobs, busy, pollError, refreshing: refreshJobs, earlier: earlier.current, change, refresh: () => setRefreshJobs(true) };
+  /** 取消一个任务，各任务互不影响。任务留在原来的位置。 */
+  const cancel = useCallback(async (id: string) => {
+    setCancelling(current => new Set(current).add(id));
+    try {
+      const job = await api.cancelFrameworkDownload(id);
+      fetchSeq.current++;
+      setJobs(current => current.map(old => old.id === id ? job : old));
+      notifyRegistered(job);
+    } catch (err) {
+      setRefreshJobs(true);
+      throw err;
+    } finally {
+      setCancelling(current => new Set([...current].filter(other => other !== id)));
+    }
+  }, [notifyRegistered]);
+
+  return { jobs, busy, cancelling, pollError, refreshing: refreshJobs, ready: initialSyncDoneRef.current, earlier: earlier.current, start, cancel, refresh: () => setRefreshJobs(true) };
 }
 export type DownloadJobs = ReturnType<typeof useDownloadJobs>;

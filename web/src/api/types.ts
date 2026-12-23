@@ -439,6 +439,16 @@ export type DownloadJobState =
   | 'completed'
   | 'failed'
   | 'cancelled';
+/** 用 uv 安装时的进度。大小是没下完的包的整包大小之和。 */
+export interface InstallProgress {
+  stage: 'venv' | 'resolve' | 'download' | 'install';
+  done: number;
+  left: number;
+  left_bytes: number;
+  idle_minutes: number;
+  elapsed_minutes: number;
+  limit_minutes: number;
+}
 export interface DownloadJob {
   id: string;
   framework?: string;
@@ -455,6 +465,7 @@ export interface DownloadJob {
   stage_detail: string;
   downloaded_bytes: number;
   total_bytes: number;
+  progress?: InstallProgress;
   main_sha256_ok: boolean;
   companion_sha256_ok: boolean;
   framework_version_id: string;

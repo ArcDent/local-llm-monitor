@@ -93,14 +93,13 @@ export function InstallPane({ active, providers, state, onStarted, onDirty }: {
     if (blocked || !release) return;
     setError('');
     try {
-      const job = await state.change(() => isVenv ? api.downloadFramework({
+      await state.start(() => isVenv ? api.downloadFramework({
         framework: framework as Exclude<FrameworkID, 'llama.cpp'>, version: release.tag, index_preset: indexPreset,
         ...(custom ? { custom_index_url: customUrl.trim(), confirm_custom_index: true } : {}),
-      }) : api.downloadFramework(tag, asset!.id));
+      }) : api.downloadFramework(tag, asset!.id), onStarted);
       setCustomUrl('');
       setConfirmed(false);
       setIndexPreset('official');
-      onStarted(job);
     } catch (err) {
       setError(reasonOf(err));
     }
