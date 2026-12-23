@@ -786,3 +786,15 @@ func TestEvictionFiltersByDeficitAndMarksApproximation(t *testing.T) {
 		t.Fatal(ev)
 	}
 }
+
+func TestSummaryKTransformersCompanionExperts(t *testing.T) {
+	m := modelmeta.ModelMetadata{NonExpertBytes: 3, RoutedExpertBytes: 7, VisionBytes: 2, CompanionExpertBytes: 11, CompanionNonExpertBytes: 2, CompanionBytes: 13, TotalWeightBytes: 18}
+	got := summary(m, true)
+	if got.NonExpertBytes+got.RoutedExpertBytes+got.VisionBytes+got.CompanionBytes != got.TotalWeightBytes || got.RoutedExpertBytes != 11 || got.CompanionBytes != 2 {
+		t.Fatal(got)
+	}
+	m.CompanionExpertBytes = 0
+	if got := summary(m, false); got.CompanionBytes != 13 {
+		t.Fatal(got)
+	}
+}

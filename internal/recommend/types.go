@@ -138,12 +138,17 @@ type ModelMetaSummary struct {
 	Warnings            []string                `json:"warnings,omitempty"`
 }
 
-func summary(m modelmeta.ModelMetadata) ModelMetaSummary {
+// summary 的各项字节只计实际加载的部分，相加等于总量。
+func summary(m modelmeta.ModelMetadata, isKT bool) ModelMetaSummary {
+	routed, companion := m.EffectiveRoutedExpertBytes(isKT), m.CompanionBytes
+	if isKT {
+		companion -= m.CompanionExpertBytes
+	}
 	return ModelMetaSummary{
 		Format: m.Format, Architecture: m.Architecture, UnknownArchitecture: m.UnknownArchitecture, Confidence: m.Confidence,
 		IsMoE: m.IsMoE, LayerCount: m.LayerCount, ExpertCount: m.ExpertCount, ExpertsUsed: m.ExpertsUsed,
 		AttentionKind: m.KV.Kind, MaxContextLength: m.MaxContextLength, NonExpertBytes: m.NonExpertBytes,
-		RoutedExpertBytes: m.RoutedExpertBytes, VisionBytes: m.VisionBytes, CompanionBytes: m.CompanionBytes,
+		RoutedExpertBytes: routed, VisionBytes: m.VisionBytes, CompanionBytes: companion,
 		TotalWeightBytes: m.TotalWeightBytes, Warnings: m.Warnings,
 	}
 }
