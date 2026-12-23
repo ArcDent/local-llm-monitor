@@ -323,7 +323,7 @@ func runProbe(ctx context.Context, binaryPath string, libPaths []string, args ..
 	out := &probeOutput{cancel: cancel, limit: defaultMaxOutput}
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", fmt.Errorf("探测 %s 超时或已取消: %w", binaryPath, err)
 	}
 	if err := cmd.Start(); err != nil {
 		return "", err
