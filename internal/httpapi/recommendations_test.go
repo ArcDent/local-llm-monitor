@@ -293,6 +293,13 @@ func TestRecommendationEvictionRAMAndBreakdown(t *testing.T) {
 	if gpu["Weights"].(object)["Bytes"] != 16.0 || gpu["KV"].(object)["Bytes"] != float64(512*2*256) {
 		t.Fatal("vLLM 应按每个并发请求分配 KV 缓存", item)
 	}
+	live.InstanceKVCacheTokens = map[string]int{"active": 2048}
+	a.LiveGPU.Update(live)
+	item = call("GET", "/api/telemetry/breakdown", nil, 200)["Instances"].([]any)[0].(object)
+	gpu = item["VRAM"].(object)
+	if kv := float64(2048 * 256); gpu["Weights"].(object)["Bytes"] != 16.0 || gpu["KV"].(object)["Bytes"] != kv || gpu["OtherOverheadBytes"] != 1000000-16-kv {
+		t.Fatal("vLLM 报告了缓存池容量时应按它计算", item)
+	}
 }
 
 type oomAPIManager struct {

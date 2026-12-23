@@ -121,6 +121,7 @@ func gpuScheduler(t *testing.T) (*Scheduler, *cardXML) {
 	<process_info><pid>3</pid><type>G</type><used_memory>8</used_memory></process_info></processes></gpu></log>`
 	inst := testInstance()
 	inst.Config.Name = "示例"
+	inst.CurrentRevisionID = "rev"
 	return &Scheduler{Store: db, Broker: NewEventBroker(db),
 		Host:      NewHostCollector(HostCollectorDeps{ProcRoot: root, SysRoot: root, Runner: &xml}),
 		Instances: NewInstanceCollector(InstanceCollectorDeps{CgroupRoot: root, Transport: transport((&llama{totals: []int{0}}).serve)}),
@@ -145,7 +146,7 @@ func TestSchedulerLiveGPU(t *testing.T) {
 		t.Fatal(live, stale)
 	}
 	b := live.Cards[1]
-	if len(b.ManagedInstances) != 1 || b.ManagedInstances[0] != (ManagedGPUInstance{"i", "示例", "running"}) || len(b.Processes) != 3 || b.Processes[1].InstanceID != "i" || b.Processes[2].InstanceID != "" {
+	if len(b.ManagedInstances) != 1 || b.ManagedInstances[0] != (ManagedGPUInstance{"i", "示例", "running", "rev"}) || len(b.Processes) != 3 || b.Processes[1].InstanceID != "i" || b.Processes[2].InstanceID != "" {
 		t.Fatal(b)
 	}
 	b.Processes[1].InstanceID, *b.TempC = "", 0

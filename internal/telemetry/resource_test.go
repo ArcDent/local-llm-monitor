@@ -111,6 +111,19 @@ func TestResourceHF(t *testing.T) {
 			}
 		})
 	}
+	// 每 token 的 KV 是 240 字节，按上下文和并发只有 300 个 token。
+	for _, tc := range []struct {
+		kind string
+		pool int
+		kv   uint64
+	}{{framework.FrameworkVLLM, 0, 72000}, {framework.FrameworkVLLM, 3000, 720000}, {framework.FrameworkSGLang, 3000, 72000}} {
+		s := InstanceResourceSummary{KVCacheTokens: tc.pool, VRAM: ResourceEstimate{MeasuredBytes: new(uint64(1 << 20))}}
+		s.EstimateWithFramework(instance.InstanceConfig{WorkingDir: dir, ModelPath: "hf", Args: []instance.ArgEntry{
+			{Flag: "--max-model-len", Value: "100"}, {Flag: "--max-num-seqs", Value: "3"}}}, tc.kind)
+		if got := split(s.VRAM); got.Weights.Bytes != 160 || got.KV.Bytes != tc.kv || got.Weights.Bytes+got.KV.Bytes+got.OtherOverheadBytes != 1<<20 {
+			t.Fatalf("%s 缓存池 %d：%+v", tc.kind, tc.pool, got)
+		}
+	}
 	put(t, hf, "config.json", `{"model_type":"gemma3","num_hidden_layers":2,"num_attention_heads":2,"head_dim":16,"sliding_window":7,"sliding_window_pattern":2}`)
 	cfg := instance.InstanceConfig{ModelPath: hf, Args: []instance.ArgEntry{{Flag: "--context-length", Value: "100"}, {Flag: "--max-running-requests", Value: "3"}}}
 	s := InstanceResourceSummary{VRAM: ResourceEstimate{MeasuredBytes: new(uint64(1 << 20))}}

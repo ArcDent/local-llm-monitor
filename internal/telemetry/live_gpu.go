@@ -20,9 +20,10 @@ type GPUScope struct {
 }
 
 type ManagedGPUInstance struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	State string `json:"state"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	State      string `json:"state"`
+	RevisionID string `json:"revision_id,omitempty"`
 }
 
 type LiveGPUProcess struct {
@@ -56,12 +57,13 @@ type LiveGPUCard struct {
 }
 
 type LiveGPUSnapshot struct {
-	UpdatedAt           int64             `json:"updated_at"`
-	PrefsRevision       int64             `json:"prefs_revision"`
-	OwnershipIncomplete bool              `json:"ownership_incomplete,omitempty"`
-	InstanceStates      map[string]string `json:"instance_states,omitempty"`
-	GPUScope            GPUScope          `json:"gpu_scope"`
-	Cards               []LiveGPUCard     `json:"cards"`
+	UpdatedAt             int64             `json:"updated_at"`
+	PrefsRevision         int64             `json:"prefs_revision"`
+	OwnershipIncomplete   bool              `json:"ownership_incomplete,omitempty"`
+	InstanceStates        map[string]string `json:"instance_states,omitempty"`
+	InstanceKVCacheTokens map[string]int    `json:"-"`
+	GPUScope              GPUScope          `json:"gpu_scope"`
+	Cards                 []LiveGPUCard     `json:"cards"`
 }
 
 type LiveGPUStore struct {
@@ -70,6 +72,7 @@ type LiveGPUStore struct {
 
 func (live LiveGPUSnapshot) Clone() LiveGPUSnapshot {
 	live.InstanceStates = maps.Clone(live.InstanceStates)
+	live.InstanceKVCacheTokens = maps.Clone(live.InstanceKVCacheTokens)
 	live.Cards = slices.Clone(live.Cards)
 	for i := range live.Cards {
 		c := &live.Cards[i]
@@ -142,6 +145,7 @@ func scopeWithPrefs(live *LiveGPUSnapshot, prefs GPUPreferencesState) GPUScope {
 // 漏报的卡只补设备信息，不能把静态探测时的读数和进程当作本轮采样。
 func (live LiveGPUSnapshot) withKnownGPUs(known []hostprobe.GPUInfo, prefs GPUPreferencesState) LiveGPUSnapshot {
 	live.InstanceStates = maps.Clone(live.InstanceStates)
+	live.InstanceKVCacheTokens = maps.Clone(live.InstanceKVCacheTokens)
 	live.Cards = slices.Clip(live.Cards)
 	for _, g := range known {
 		if g.StableID == "" || slices.ContainsFunc(live.Cards, func(c LiveGPUCard) bool { return c.StableID == g.StableID }) {

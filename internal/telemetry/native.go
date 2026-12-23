@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 
 	"local-llm-monitor/internal/framework"
 )
@@ -75,6 +76,7 @@ func (st *instanceState) collectNative(body []byte, kind, invocation string, s *
 	m := parseProm(body, prefix)
 	n := &nativeCounters{kind: kind, ttft: m.histograms("time_to_first_token_seconds"), itl: m.histograms("inter_token_latency_seconds")}
 	if kind == framework.FrameworkVLLM {
+		s.KVCacheTokens = vllmKVCacheTokens(m)
 		s.Processing, s.Queued = m.sum("num_requests_running"), m.sum("num_requests_waiting")
 		s.KVRatio = m.avg("kv_cache_usage_perc")
 		if s.KVRatio == nil {
@@ -129,4 +131,33 @@ func (st *instanceState) collectNative(body []byte, kind, invocation string, s *
 		s.GenerationSpeed = &Rate{Delta: tokens, DTMs: ms}
 	}
 	return nil
+}
+
+// vllmKVCacheTokens 返回 vLLM 实际分配的缓存池能放多少 token。
+func vllmKVCacheTokens(m promMetrics) *int {
+	series := m["cache_config_info"]
+	label := func(i int, name string) int {
+		n, _ := strconv.Atoi(series[i].labels[name])
+		return max(0, n)
+	}
+	var total int
+	for i := range series {
+		n := label(i, "kv_cache_size_tokens")
+		if n == 0 || total > math.MaxInt-n {
+			total = 0
+			break
+		}
+		total += n
+	}
+	// 多个引擎时，块数有的版本写单个引擎的，有的写总和，分不清就不用。
+	if total == 0 && len(series) == 1 {
+		blocks, size := label(0, "num_gpu_blocks"), label(0, "block_size")
+		if size > 0 && blocks <= math.MaxInt/size {
+			total = blocks * size
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	return &total
 }

@@ -163,7 +163,7 @@ func (s *Scheduler) CollectOnce(ctx context.Context, now time.Time) error {
 		if inst.InstanceID != "" {
 			ownershipIncomplete = ownershipIncomplete || inst.pids == nil
 			for pid := range inst.pids {
-				owners[pid] = ManagedGPUInstance{inst.InstanceID, list[i].Label(), states[i]}
+				owners[pid] = ManagedGPUInstance{inst.InstanceID, list[i].Label(), states[i], list[i].CurrentRevisionID}
 			}
 		}
 	}
@@ -185,9 +185,13 @@ func (s *Scheduler) CollectOnce(ctx context.Context, now time.Time) error {
 		live = live.withKnownGPUs(known, prefs)
 	}
 	live.InstanceStates = make(map[string]string, len(list))
+	live.InstanceKVCacheTokens = make(map[string]int)
 	for i, state := range states {
 		if state != "" {
 			live.InstanceStates[list[i].ID] = state
+		}
+		if samples[i].KVCacheTokens != nil {
+			live.InstanceKVCacheTokens[list[i].ID] = *samples[i].KVCacheTokens
 		}
 	}
 	if live.GPUScope.State != "ok" {
@@ -355,6 +359,14 @@ func (s *Scheduler) record(ctx context.Context, h HostSample, instances []Instan
 		if err := s.Store.DB().QueryRowContext(ctx, "SELECT coalesce(max(id),0) FROM requests WHERE finished_ts<=?", s.lastTS).Scan(&s.lastRequestID); err != nil {
 			return err
 		}
+	}
+	// 明细清空后 SQLite 会从头编号，记住的旧编号会挡住之后迟到的请求。
+	var maxRequestID int64
+	if err := s.Store.DB().QueryRowContext(ctx, "SELECT coalesce(max(id),0) FROM requests").Scan(&maxRequestID); err != nil {
+		return err
+	}
+	if maxRequestID < s.lastRequestID {
+		s.lastRequestID = 0
 	}
 	ev.LatencyUnavailable, err = latencyUnavailable(ctx, s.Store)
 	if err != nil {
