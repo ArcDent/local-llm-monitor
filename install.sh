@@ -14,6 +14,15 @@ die() { printf '安装失败：%s\n' "$*" >&2; exit 1; }
 # 控制命令只连正在运行的服务，所以这里查到的是运行中的版本，不是磁盘上的。
 running() { timeout 5 "$1" status 2>/dev/null | grep -qF "\"version\":\"$version\""; }
 
+# 确认服务真的停了。反复崩溃的服务在等待自动重启时不算 active，也要停，否则备份到一半它又会启动。
+halt() {
+	systemctl --user stop "$service" || true
+	case $(systemctl --user show -p ActiveState --value "$service") in
+	inactive | failed) ;;
+	*) return 1 ;;
+	esac
+}
+
 # 首次安装就移除程序。升级则换回旧程序和旧数据库，备份没做完说明还没替换过，直接启动旧版。
 restore() {
 	if [ "$upgrade" = 0 ]; then
@@ -21,8 +30,9 @@ restore() {
 		rm -f "$bin"
 		return
 	fi
-	systemctl --user stop "$service" || true
 	if [ "$backed" = 1 ]; then
+		# 新版还在写数据库时不能换文件。
+		halt || return 1
 		mv -f "$work/old" "$bin" || return 1
 		if [ -f "$work/monitor.db" ]; then
 			rm -f "$data/monitor.db" "$data/monitor.db-wal" "$data/monitor.db-shm" || return 1
@@ -41,7 +51,7 @@ finish() {
 	if [ "$changing" = 1 ]; then
 		say '安装没有完成，正在还原。' >&2 || true
 		if ! restore; then
-			say "还原没有完成，备份在 $work，请不要删除。" >&2 || true
+			say "还原没有完成，备份在 $work，请不要删除。先运行 systemctl --user stop $service，再把里面的 old 放回 $bin，把 monitor.db 开头的文件放回 $data，然后启动服务。" >&2 || true
 			exit 1
 		fi
 		say "已还原。原因可查看：journalctl --user -u $service -n 50" >&2 || true
@@ -86,14 +96,21 @@ main() {
 	chmod 755 "$work/$name-linux-$arch"
 	"$work/$name-linux-$arch" --version >/dev/null || die '下载的程序在这台机器上运行不了'
 
-	data=${XDG_DATA_HOME:-$HOME/.local/share}/$name
+	data=''
 	[ ! -f "$bin" ] || upgrade=1
+	if [ "$upgrade" = 1 ]; then
+		# 数据目录由服务的环境决定，当前终端里的设置可能不一样。
+		data=$(systemctl --user show-environment | sed -n 's/^XDG_DATA_HOME=//p')
+		case "$data" in
+		'' | /*) ;;
+		*) die '认不出服务的数据目录，没法备份数据库' ;;
+		esac
+	fi
+	data=${data:-$HOME/.local/share}/$name
 	changing=1
 	if [ "$upgrade" = 1 ]; then
 		say '正在停止工具服务并备份，生产实例继续运行'
-		if systemctl --user is-active --quiet "$service"; then
-			systemctl --user stop "$service"
-		fi
+		halt || die '工具服务停不下来'
 		cp -p "$bin" "$work/old"
 		for file in "$data/monitor.db" "$data/monitor.db-wal" "$data/monitor.db-shm"; do
 			[ ! -f "$file" ] || cp -p "$file" "$work/"

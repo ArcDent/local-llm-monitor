@@ -92,8 +92,8 @@ function GPURow({ gpu, state, notice, onDirty, onNavigate }: Props & { gpu: GPUI
   const [filter, setFilter] = useState<GPUProcessFilter>(gpu.process_filter ?? 'all');
   const [pendingMonitor, setPendingMonitor] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
-  /** 正在确认的启停。生产实例不再是运行中时自动作废。 */
-  const [asking, setAsking] = useState<{ id: string; what: 'stop' | 'restart' } | null>(null);
+  /** 正在确认的启停。生产实例的状态或修订变了就自动作废。 */
+  const [asking, setAsking] = useState<{ id: string; what: 'stop' | 'restart'; state: string; revision?: string } | null>(null);
   const [error, setError] = useState('');
   const noteInput = useRef<HTMLInputElement>(null);
   const procs = useRef<HTMLDivElement>(null);
@@ -114,8 +114,9 @@ function GPURow({ gpu, state, notice, onDirty, onNavigate }: Props & { gpu: GPUI
   const editable = Boolean(stableId);
   const rows = filterProcesses(gpu.Processes, filter);
   const managed = uniqueManagedInstances(gpu.managed_instances);
-  const valid = asking !== null && !stale && managed.some(inst => inst.id === asking.id && inst.state === 'running');
-  useEffect(() => { if (asking && !valid) setAsking(null); }, [asking, valid]);
+  const asked = asking && managed.find(inst => inst.id === asking.id);
+  const gone = !asking ? '' : stale ? 'askStale' : asked?.state !== asking.state ? 'askStateChanged' : asked.revision_id !== asking.revision ? 'askRevisionChanged' : '';
+  useEffect(() => { if (gone) { setError(t(gone)); cancelAsk(); } }, [gone]);
   const used = gpu.TotalVRAMBytes > 0 ? gpu.UsedVRAMBytes / gpu.TotalVRAMBytes : 0;
   const readings = [gpu.TempC !== null && `${gpu.TempC} °C`, gpu.PowerWatts != null && `${Math.round(gpu.PowerWatts)} W`].filter(Boolean).join(' · ');
   const drawerId = `gpu-${gpuKey(gpu)}`;
@@ -159,7 +160,7 @@ function GPURow({ gpu, state, notice, onDirty, onNavigate }: Props & { gpu: GPUI
   }
   /** 会中断推理请求的先问一句，取消后焦点回到原来的按钮。 */
   function press(inst: ManagedGPUInstance, what: 'start' | 'stop' | 'restart') {
-    if (inst.state === 'running' && what !== 'start') setAsking({ id: inst.id, what });
+    if ((inst.state === 'running' || inst.state === 'starting') && what !== 'start') setAsking({ id: inst.id, what, state: inst.state, revision: inst.revision_id });
     else void act(inst.id, what);
   }
   function cancelAsk() {
@@ -201,7 +202,7 @@ function GPURow({ gpu, state, notice, onDirty, onNavigate }: Props & { gpu: GPUI
       {managed.length > 0 && <div class="line-list">{managed.map(inst => {
         const stop = inst.state === 'running' || inst.state === 'starting';
         const blocked = busy || stale || inst.state === 'unavailable' || inst.state === 'disconnected';
-        const ask = valid && !busy && asking!.id === inst.id ? asking!.what : null;
+        const ask = !gone && !busy && asking?.id === inst.id ? asking.what : null;
         return <div key={inst.id} class="line-item" data-key={inst.id}><div class="line-row slim">
           <div class="line-main">{link(inst.id, inst.name)}</div>
           <span class="status-mark"><i class={`status-dot ${stateTone(inst.state)}`} />{stateLabel(inst.state)}</span>

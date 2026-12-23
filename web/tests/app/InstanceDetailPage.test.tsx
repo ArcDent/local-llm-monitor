@@ -272,7 +272,7 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
   requests.push({ method, path: url.pathname, search: url.search, body });
   const fn = handlers[`${method} ${url.pathname}`];
   if (!fn) throw new Error(`Unhandled request: ${method} ${url.pathname}`);
-  const out = fn({ method, path: url.pathname, body });
+  const out = await fn({ method, path: url.pathname, body });
   const res = typeof out === 'object' && out !== null && 'body' in out && 'status' in out
     ? (out as HandlerResult)
     : { status: 200, body: out };
@@ -575,7 +575,7 @@ it('preserves lifecycle action errors across post-action refresh and handles 409
   await waitFor(() => expect(
     requests.filter(r => r.method === 'GET' && r.path === '/api/instances/inst-1').length,
   ).toBeGreaterThan(detailCallsBefore));
-  expect(screen.getByRole('alert').textContent).toContain('重启失败：端口 8200 被其他进程占用');
+  await screen.findByText('重启失败：端口 8200 被其他进程占用');
 
   // 冲突时草稿还在，载入最新配置后才放弃。
   editContext('24576');
@@ -1586,4 +1586,122 @@ it('R3-M6: binds manual_edit overwrite confirmation to original baseRevisionId s
 
   unmount();
   vi.useRealTimers();
+});
+
+it('ignores a detail read started before rename and clears its loading state', async () => {
+  const old = makeDetail();
+  let holdRead = false;
+  let releaseRead!: (detail: InstanceDetail) => void;
+  handlers['GET /api/instances/inst-1'] = () => {
+    if (holdRead) {
+      holdRead = false;
+      return new Promise(resolve => { releaseRead = resolve; });
+    }
+    return currentDetail;
+  };
+  handlers['PUT /api/instances/inst-1/display-name'] = ({ body }) => {
+    const { display_name } = body as { display_name: string };
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, DisplayName: display_name } };
+    return currentDetail.instance;
+  };
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  holdRead = true;
+  await pickMore(/刷新状态/);
+  await waitFor(() => expect(releaseRead).toBeTypeOf('function'));
+
+  fireEvent.click(screen.getByRole('button', { name: '修改显示名称' }));
+  const input = screen.getByLabelText('显示名称');
+  fireEvent.input(input, { target: { value: '新名称' } });
+  fireEvent.submit(input.closest('form')!);
+  await screen.findByRole('heading', { name: '新名称' });
+  await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' }).hasAttribute("disabled")).toBe(false));
+
+  await act(async () => { releaseRead(old); });
+  await screen.findByText('已改名为「新名称」。');
+  expect(screen.getByRole('heading', { name: '新名称' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+  expect((await screen.findByRole('menuitem', { name: '刷新状态' })).hasAttribute('disabled')).toBe(false);
+});
+
+it.each([
+  ['stop', async () => { fireEvent.click(screen.getByRole('button', { name: '停止' })); return screen.getByRole('button', { name: '确认停止' }); }, '状态变了'],
+  ['restart', async () => { fireEvent.click(screen.getByRole('button', { name: '重启' })); return screen.getByRole('button', { name: '确认重启' }); }, '状态变了'],
+  ['save and restart', async () => {
+    editContext('24576');
+    fireEvent.click(screen.getByRole('button', { name: '保存并重启' }));
+    return screen.getByRole('button', { name: '确认保存并重启' });
+  }, '配置变了'],
+  ['rollback and start', async () => {
+    fireEvent.click(screen.getByRole('button', { name: '回退到修订 #1 并启动' }));
+    return within(await screen.findByRole('dialog', { name: '回退到最近启动成功的修订' })).getByRole('button', { name: '回退并启动' });
+  }, '配置变了'],
+  ['revision rollback', async () => {
+    const row = within(screen.getByRole('region', { name: '修订历史' })).getByRole('group', { name: '修订 #1' });
+    fireEvent.click(within(row).getByRole('button', { name: '回退到此修订' }));
+    return within(row).getByRole('button', { name: '确认回退到此修订' });
+  }, '状态变了'],
+  ['delete', async () => {
+    await pickMore(/删除生产实例/);
+    return within(await screen.findByRole('dialog', { name: '删除生产实例' })).getByRole('button', { name: '确认删除生产实例' });
+  }, '状态变了'],
+] as const)('%s confirmation is cancelled when the latest instance state or revision changed', async (kind, open, expected) => {
+  if (kind === 'rollback and start') currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'failed' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const confirm = await open();
+  if (kind === 'save and restart' || kind === 'rollback and start') {
+    currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, CurrentRevisionID: 'rev-new' } };
+  } else {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'stopped' } };
+  }
+  fireEvent.click(confirm);
+  await screen.findByText(`${expected}，刚才的确认已经取消`);
+  // 撤回后确认按钮收起，没保存的参数还在。
+  await waitFor(() => expect(confirm.isConnected && !confirm.closest('[inert]')).toBe(false));
+  if (kind === 'save and restart') {
+    expect(context().value).toBe('24576');
+    expect(screen.getByText('配置已在其他地方更新')).toBeTruthy();
+  }
+  const operation = kind === 'stop' ? '/stop' : kind === 'restart' ? '/restart' : kind === 'save and restart' ? '/inst-1' : kind.includes('rollback') ? '/rollback' : '/inst-1';
+  const method = kind === 'delete' ? 'DELETE' : kind === 'save and restart' ? 'PUT' : 'POST';
+  expect(requests.some(req => req.path.endsWith(operation) && req.method === method)).toBe(false);
+});
+
+it('reopens a withdrawn revision comparison and runs it once nothing changes', async () => {
+  handlers['POST /api/instances/inst-1/rollback'] = () => currentDetail.instance;
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const row = within(within(screen.getByRole('region', { name: '修订历史' })).getByRole('group', { name: '修订 #1' }));
+  fireEvent.click(row.getByRole('button', { name: '回退到此修订' }));
+  const confirm = row.getByRole('button', { name: '确认回退到此修订' });
+  confirm.focus();
+  currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'stopped' } };
+  fireEvent.click(confirm);
+  await screen.findByText('状态变了，刚才的确认已经取消');
+  await waitFor(() => expect(document.activeElement).toBe(row.getByRole('button', { name: '回退到此修订' })));
+  fireEvent.click(row.getByRole('button', { name: '回退到此修订' }));
+  fireEvent.click(row.getByRole('button', { name: '确认回退到此修订' }));
+  await waitFor(() => expect(requests.filter(req => req.method === 'POST' && req.path.endsWith('/rollback'))).toHaveLength(1));
+});
+
+it('says nothing about a confirmation that was already cancelled', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'stopped' } };
+  await pickMore(/刷新状态/);
+  await screen.findByRole('button', { name: '启动' });
+  expect(document.body.textContent).not.toContain('刚才的确认已经取消');
+});
+
+it('does not execute a confirmed operation when the latest detail read fails', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  handlers['GET /api/instances/inst-1'] = () => ({ status: 503, body: { code: 'unavailable', error: '最新状态暂时读不到' } });
+  fireEvent.click(screen.getByRole('button', { name: '确认停止' }));
+  await screen.findByText('最新状态暂时读不到');
+  expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/stop'))).toBe(false);
 });

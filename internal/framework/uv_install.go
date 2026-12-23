@@ -168,6 +168,28 @@ func waitUVGroup(ctx context.Context, pid int, killGroup func()) error {
 	return err
 }
 
+// 自定义索引的路径可能是私密的，报错里的网址只留协议和主机名。
+var uvErrorURL = regexp.MustCompile("(?i)(https?://)(?:[^\\s/?#`\"<>]*@)?([^\\s/?#`\"<>)]+)(?:[^\\s`\"<>]*[^\\s`\"<>).,;:])?")
+
+// uvErrorText 从 uv 的 stderr 末尾取最后一段报错，压成一行。
+func uvErrorText(file *os.File) string {
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	start := max(0, info.Size()-16<<10)
+	data := make([]byte, info.Size()-start)
+	n, _ := file.ReadAt(data, start)
+	text := "\n" + string(data[:n])
+	if i := strings.LastIndex(text, "\nerror:"); i >= 0 {
+		text = text[i:]
+	}
+	text, _, _ = strings.Cut(text, "\nhint:")
+	text = uvErrorURL.ReplaceAllString(strings.Join(strings.Fields(text), " "), "$1$2")
+	runes := []rune(text)
+	return string(runes[:min(len(runes), 600)])
+}
+
 func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUpdate, uv, python, index, preset string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(d.installTimeout, time.Hour))
 	defer cancel()
@@ -178,7 +200,8 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 	}()
 	cache := filepath.Join(filepath.Dir(j.TargetDir), ".uv-cache")
 	tmp := filepath.Join(cache, "tmp")
-	for _, path := range []string{cache, tmp} {
+	homeBase := filepath.Join(filepath.Dir(cache), ".uv-home")
+	for _, path := range []string{cache, tmp, homeBase} {
 		if e := os.Mkdir(path, 0700); e != nil && !os.IsExist(e) {
 			return e
 		}
@@ -189,7 +212,8 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 			return e
 		}
 	}
-	home, err := os.MkdirTemp(cache, "home-")
+	// uv 拒绝在自己的缓存目录里运行，这里又是它的工作目录，所以放在外面。
+	home, err := os.MkdirTemp(homeBase, "home-")
 	if err != nil {
 		return err
 	}
@@ -214,8 +238,17 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 		cmd := exec.Command(uv, args...)
 		cmd.Dir = home
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "UV_CACHE_DIR=" + cache, "TMPDIR=" + tmp, "LC_ALL=C"}
-		// 保持输出为空，避免子进程继承管道后阻塞 Wait。
+		// 用普通文件接收 stderr，避免子进程继承管道后让 Wait 卡住。
+		stderr, err := os.CreateTemp(home, "stderr-")
+		if err != nil {
+			return err
+		}
+		defer stderr.Close()
+		cmd.Stderr = stderr
 		if err := runProcessGroup(ctx, cmd); err != nil {
+			if text := uvErrorText(stderr); text != "" && ctx.Err() == nil {
+				err = fmt.Errorf("%w，%s", err, text)
+			}
 			return fmt.Errorf("uv %s 执行失败：%w", args[0], err)
 		}
 		return nil
@@ -229,14 +262,6 @@ func (d *Downloader) installUV(ctx context.Context, j *DownloadJob, update jobUp
 	}
 	args := []string{"pip", "install", "--no-config", "--no-python-downloads", "--index-strategy", "first-index",
 		"--only-binary", ":all:", "--python", filepath.Join(root, "bin/python"), "--default-index", index}
-	if level := cudaLevel(d.snapshot()); preset == "official" && level != 0 {
-		for _, cu := range []int{132, 130, 129, 128, 126, 124, 121, 118} {
-			if cu <= level {
-				args = append(args, "--extra-index-url", fmt.Sprintf("https://download.pytorch.org/whl/cu%d", cu))
-				break
-			}
-		}
-	}
 	for _, pkg := range packageNames(j.Framework) {
 		args = append(args, pkg+"=="+j.Tag)
 	}

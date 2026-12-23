@@ -1946,3 +1946,32 @@ it('applyGpuPrefsToHost only patches strictly lagging host revisions, preserves 
     scope_changed_at: 1800000000500,
   });
 });
+
+it('asks before stopping a starting GPU-managed instance and cancels if its revision changed', async () => {
+  await login('local-token');
+  let gpu = {
+    ...nvidiaHost.GPUs![0]!,
+    StableID: 'GPU-uuid-0', StableIDSource: 'uuid' as const, PCIBusID: '0000:01:00.0',
+    note: '', monitored: true, process_filter: 'all' as const,
+    managed_instances: [{ id: 'inst-1', name: 'chatbot', state: 'starting', revision_id: 'rev-1' }],
+  };
+  let hostState: HostSnapshot = { ...nvidiaHost, GPUs: [gpu], live_stale: false, prefs_revision: 1 };
+  handlers['GET /api/host'] = () => hostState;
+  handlers['PUT /api/settings/gpus'] = () => ({ revision: 2, changed_at: 1800000005000, items: {
+    'GPU-uuid-0': { note: '', monitored: false, process_filter: 'all' },
+  } });
+  handlers['POST /api/instances/inst-1/stop'] = () => ({ ok: true });
+  render(<SettingsPage />);
+  const row = await openGpu('GPU 0 RTX 4080 Laptop');
+  fireEvent.click(within(row).getByRole('button', { name: '停止 chatbot' }));
+  expect(screen.getByRole('button', { name: '确认停止' })).toBeTruthy();
+  expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/stop'))).toBe(false);
+
+  gpu = { ...gpu, managed_instances: [{ ...gpu.managed_instances[0]!, revision_id: 'rev-2' }] };
+  hostState = { ...hostState, GPUs: [gpu] };
+  fireEvent.click(within(row).getByRole('switch', { name: '监控 GPU 0' }));
+  await screen.findByText('配置变了，刚才的确认已经取消');
+  await waitFor(() => expect(document.activeElement).toBe(within(row).getByRole('button', { name: '停止 chatbot' })));
+  expect(screen.queryByRole('button', { name: '确认停止' })).toBeNull();
+  expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/stop'))).toBe(false);
+});

@@ -323,3 +323,34 @@ func TestNativeLatencyWriteIsAtomic(t *testing.T) {
 		t.Fatal("直方图写入失败后仍提交或推送了采样", count, len(ch))
 	}
 }
+
+func TestSchedulerRequestIDsAfterCleanup(t *testing.T) {
+	s, _ := gpuScheduler(t)
+	db := s.Store
+	ctx := t.Context()
+	base := time.Now().Add(-time.Minute).UnixMilli()
+	insert := func(id, ts int64) {
+		t.Helper()
+		_, err := db.DB().Exec(`INSERT INTO requests(id,instance_id,invocation_id,task_id,finished_ts) VALUES(?, 'i','inv',?,?)`, id, id, ts)
+		check(t, err)
+	}
+	insert(900, base)
+	check(t, s.record(ctx, HostSample{TS: base + 4000}, nil, LiveGPUSnapshot{}))
+	if s.lastRequestID != 900 {
+		t.Fatal(s.lastRequestID)
+	}
+	_, err := db.DB().Exec("DELETE FROM requests")
+	check(t, err)
+	ch, stop := s.Broker.Subscribe("test", "local", 4)
+	defer stop()
+	insert(1, base+1000)
+	check(t, s.record(ctx, HostSample{TS: base + 6000}, nil, LiveGPUSnapshot{}))
+	ev := <-ch
+	if len(ev.Requests) != 1 || ev.Requests[0].TaskID != 1 {
+		t.Fatal(ev.Requests)
+	}
+	check(t, s.record(ctx, HostSample{TS: base + 8000}, nil, LiveGPUSnapshot{}))
+	if ev = <-ch; len(ev.Requests) != 0 {
+		t.Fatal(ev.Requests)
+	}
+}

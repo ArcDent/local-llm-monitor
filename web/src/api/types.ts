@@ -233,6 +233,7 @@ export interface ManagedGPUInstance {
   id: string;
   name: string;
   state: string;
+  revision_id?: string;
 }
 export interface GPUProcess {
   PID: number;

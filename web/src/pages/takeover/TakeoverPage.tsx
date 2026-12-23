@@ -75,16 +75,18 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
     void loadAll();
   }, [loadAll]);
 
+  // 看历史记录时，正在跑的任务也要继续读进度。
+  const currentJob = activeJob && !isJobTerminal(activeJob.State) ? activeJob : jobs.find(job => !isJobTerminal(job.State));
   useEffect(() => {
-    if (!activeJob || isJobTerminal(activeJob.State)) return;
+    if (!currentJob) return;
     let cancelled = false;
-    const jobId = activeJob.ID;
+    const jobId = currentJob.ID;
     const timer = window.setTimeout(async () => {
       try {
         const latest = await api.job(jobId);
         if (cancelled) return;
         setError('');
-        setActiveJob(latest);
+        setActiveJob(prev => prev?.ID === latest.ID ? latest : prev);
         setJobs(prev => [latest, ...prev.filter(j => j.ID !== latest.ID)]);
         if (isJobTerminal(latest.State)) {
           void loadAll();
@@ -100,7 +102,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeJob, retry, loadAll]);
+  }, [currentJob, retry, loadAll]);
 
   // 刚开始的任务从方案所在的位置接过来，其余分组补位。
   useSlide(page, `${activeJob?.ID}|${services.map(s => s.PID).join()}|${instances.length}`);
@@ -179,7 +181,7 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
     }
   }
 
-  const running = activeJob !== null && !isJobTerminal(activeJob.State);
+  const running = currentJob !== undefined;
   const eligible = services.filter(svc => svc.TakeoverEligible && svc.UnitName), blocked = services.filter(svc => !eligible.includes(svc));
   const takenOver = instances.filter(item => Boolean(item.instance.Config.OriginalUnitName) && !item.instance.DeletedAt);
   const empty = loaded && !services.length && !takenOver.length && !activeJob && !jobs.length;

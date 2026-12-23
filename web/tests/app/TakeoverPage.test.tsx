@@ -629,3 +629,42 @@ it('does not present an earlier restore of the same instance as the one that jus
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(screen.queryByRole('region', { name: '当前切换任务' })).toBeNull();
 });
+
+it('keeps polling a running job while a historical result is selected, then refreshes its finished state', async () => {
+  const running: SwitchJob = {
+    ID: 'job-current', ProposalID: 'proposal-current', Direction: 'switch', SourceUnit: 'llama-current.service', TargetUnit: 'llm-current.service',
+    InstanceID: 'inst-chatbot', SourceWasEnabled: true, ListenHost: '127.0.0.1', ListenPort: 8200,
+    State: 'running', Step: 'render', ErrorMessage: '', TailLogs: '', CreatedAt: 1800000000000, UpdatedAt: 1800000000000, FinishedAt: null,
+  };
+  const old: SwitchJob = {
+    ...running, ID: 'job-old', ProposalID: 'proposal-old', SourceUnit: 'llama-old.service', TargetUnit: 'llm-old.service',
+    State: 'succeeded', Step: 'enable', CreatedAt: 1799990000000, UpdatedAt: 1799990000000, FinishedAt: 1799990000000,
+  };
+  let current = running;
+  let polls = 0;
+  handlers['GET /api/takeover/jobs'] = () => ({ jobs: [current, old] });
+  handlers['GET /api/takeover/jobs/job-current'] = () => {
+    polls++;
+    current = polls === 1
+      ? { ...current, Step: 'stop', UpdatedAt: 1800000001000 }
+      : polls === 2
+        ? { ...current, Step: 'wait_port', UpdatedAt: 1800000002000 }
+        : { ...current, State: 'succeeded', Step: 'enable', UpdatedAt: 1800000003000, FinishedAt: 1800000003000 };
+    return current;
+  };
+
+  render(<TakeoverPage />);
+  await screen.findByRole('region', { name: '当前切换任务' });
+  fireEvent.click(screen.getByRole('button', { name: /切换记录/ }));
+  fireEvent.click(screen.getByRole('button', { name: '查看 llama-old.service → llm-old.service 的结果' }));
+  expect(document.body.textContent).toContain('llama-old.service → llm-old.service');
+  expect(screen.getByRole('button', { name: '查看方案' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: '恢复原服务' }).hasAttribute('disabled')).toBe(true);
+
+  await waitFor(() => expect(polls).toBeGreaterThanOrEqual(2), { timeout: 2800 });
+  expect(document.body.textContent).toContain('llama-old.service → llm-old.service');
+  await waitFor(() => expect(polls).toBeGreaterThanOrEqual(3), { timeout: 1800 });
+  await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
+  expect(document.body.textContent).toContain('llama-old.service → llm-old.service');
+  expect(screen.getByRole('button', { name: '查看方案' }).hasAttribute('disabled')).toBe(false);
+});

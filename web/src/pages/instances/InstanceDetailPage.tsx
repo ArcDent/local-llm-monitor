@@ -32,9 +32,14 @@ export interface InstanceDetailPageProps {
 }
 
 type Lifecycle = 'start' | 'stop' | 'restart';
+/** 正在确认的操作，连同打开确认时看到的情况。rev 是要回退到的修订。 */
+interface Asking { what: 'stop' | 'restart' | 'save' | 'rollback' | 'delete' | 'revision'; rev?: string; seen: InstanceDetail }
 type PendingWrite =
   | { kind: 'save'; config: InstanceConfig; summary: string; baseRevisionId?: string; then?: Lifecycle }
   | { kind: 'rollback'; body: Rollback };
+
+const changedSince = (seen: InstanceDetail, now: InstanceDetail) => now.status.State !== seen.status.State ? 'askStateChanged'
+  : now.instance.CurrentRevisionID !== seen.instance.CurrentRevisionID ? 'askRevisionChanged' : null;
 
 const POLL_BASE_MS = 2000;
 const POLL_BACKOFF_MAX_MS = 6000;
@@ -60,19 +65,17 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const [allInstances, setAllInstances] = useState<InstanceInfo[]>([]);
   const [instancesListError, setInstancesListError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<Lifecycle | 'save' | 'rollback' | 'delete' | null>(null);
+  const [busy, setBusy] = useState<Lifecycle | 'save' | 'rollback' | 'delete' | 'check' | null>(null);
   const [error, setError] = useState('');
   const [revisionConflict, setRevisionConflict] = useState(false);
   const notice = useNotice();
   const manualEdit = useSignal<{ detail: ApiFailure; pending: PendingWrite } | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
   const [oomDiagnosis, setOomDiagnosis] = useState<OOMDiagnosis | null>(null);
   const [oomApplied, setOomApplied] = useState(false);
   const [filled, setFilled] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const pendingArg = usePendingArg();
-  const [asking, setAsking] = useState<'stop' | 'restart' | 'save' | null>(null);
-  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [asking, setAsking] = useState<Asking | null>(null);
   const [summary, setSummary] = useState('');
   const [pollRestartNonce, setPollRestartNonce] = useState(0);
   const mountedRef = useRef(true);
@@ -247,9 +250,38 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   useLayoutEffect(() => {
     if (!refocus.current || busy || asking) return;
     const at = document.activeElement;
-    if (!at || at === document.body) (opSlot.current?.querySelector<HTMLElement>(`[data-op="${refocus.current}"]:not(:disabled)`) ?? opSlot.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({ preventScroll: true });
+    if (!at || at === document.body || at.matches(':disabled, [inert] *')) (opSlot.current?.closest('.detail')?.querySelector<HTMLElement>(`[data-op="${refocus.current}"]:not(:disabled)`) ?? opSlot.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({ preventScroll: true });
     refocus.current = '';
   });
+
+  const gone = asking && detail && !busy ? changedSince(asking.seen, detail) : null;
+  useEffect(() => { if (gone) { closeAsk(); notice.show(t(gone), { tone: 'warn' }); } }, [gone]);
+
+  function closeAsk() {
+    refocus.current = asking?.rev ?? asking?.what ?? '';
+    setAsking(null);
+  }
+
+  /** 点确认时再读一次，和页面上看到的不一样就撤回。没保存的参数留在草稿里。 */
+  async function confirm(run: () => void) {
+    if (!detail || busy) return;
+    setBusy('check');
+    try {
+      const now = await api.instance(instanceId), changed = changedSince(detail, now);
+      if (!mountedRef.current) return;
+      setBusy(null);
+      if (!changed) { run(); return; }
+      closeAsk();
+      setDetail(now);
+      notice.show(t(changed), { tone: 'warn' });
+      void loadAll(true);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setBusy(null);
+      closeAsk();
+      setError(reasonOf(err));
+    }
+  }
 
   function applyFix(changes: SuggestedParamDiff[]) {
     if (!changes.length) return;
@@ -270,7 +302,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
 
   function begin(what: NonNullable<typeof busy>) {
     setBusy(what);
-    setAsking(null);
+    // 删除期间弹窗还开着，只是按钮不能点。
+    if (what !== 'delete') setAsking(null);
     setError('');
     setRevisionConflict(false);
   }
@@ -281,6 +314,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     const { DisplayName } = await api.renameInstance(instanceId, name);
     if (!mountedRef.current) return;
     setDetail(prev => (prev ? { ...prev, instance: { ...prev.instance, DisplayName } } : prev));
+    // 改名前发出的读取还带着旧名称，重新读一次让它们作废。
+    void loadAll(true);
     notice.show(DisplayName ? t('renamed', { name: DisplayName }) : t('renameRestored', { name: detail?.instance.Config.Name ?? '' }),
       { undo: undoable ? () => { rename(before, false).catch(err => { if (mountedRef.current) setError(reasonOf(err)); }); } : undefined });
   }
@@ -362,7 +397,6 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
 
   async function executeRollback(body: Rollback, forceOverwrite = false) {
     begin('rollback');
-    setRollbackOpen(false);
     const before = detail?.instance.CurrentRevisionID;
     try {
       const written = await api.rollback(instanceId, forceOverwrite ? { ...body, force_overwrite: true } : body);
@@ -401,12 +435,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       await api.deleteInstance(instanceId);
       form.discard();
       setBusy(null);
-      setDeleteOpen(false);
+      setAsking(null);
       // 等离开保护撤掉再走，删掉的实例不需要再问草稿。
       window.setTimeout(() => navigateTo('/'));
     } catch (err) {
       setBusy(null);
-      setDeleteOpen(false);
+      setAsking(null);
       setError(reasonOf(err));
     }
   }
@@ -448,18 +482,19 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     if (!done) { notice.show(t('copyFailed'), { tone: 'warn' }); return; }
     done.then(() => notice.show(t('copiedValue', { value: address })), () => notice.show(t('copyFailed'), { tone: 'warn' }));
   };
-  const ask = (what: 'stop' | 'restart') => { refocus.current = ''; setAsking(what); };
-  const cancelAsk = () => { refocus.current = asking ?? ''; setAsking(null); };
+  const ask = (what: Asking['what'], rev?: string) => { refocus.current = ''; setAsking({ what, rev, seen: detail }); };
+  const cancelAsk = () => { if (!busy) closeAsk(); };
+  const sure = asking?.what === 'stop' || asking?.what === 'restart' ? asking.what : null;
 
   const more = <MenuButton label={t('moreActions')} text disabled={working} items={[
     { label: t('refreshState'), verb: 'refresh', disabled: loading, onSelect: () => { void loadAll(); } },
     { label: t('copyInstance'), hint: t('copyInstanceHint'), verb: 'add', onSelect: () => navigateTo(`/launch?copy=${path}`) },
-    { label: t('deleteInstance'), danger: true, onSelect: () => setDeleteOpen(true) },
+    { label: t('deleteInstance'), danger: true, onSelect: () => ask('delete') },
   ]} />;
   const stopBtn = <button type="button" class="btn" data-op="stop" data-verb="danger" disabled={working} onClick={() => (running ? ask('stop') : void runLifecycle('stop'))}>{t(busy === 'stop' ? 'stopping' : 'stop')}</button>;
-  const ops = asking === 'stop' || asking === 'restart'
-    ? <InlineConfirm note={asking === 'stop' ? t('stopNote') : t('restartNote', { num: currentNum })} confirmLabel={t(asking === 'stop' ? 'confirmStop' : 'confirmRestart')} danger={asking === 'stop'}
-      verb={asking === 'stop' ? 'danger' : 'refresh'} onCancel={cancelAsk} onConfirm={() => void runLifecycle(asking)} />
+  const ops = sure
+    ? <InlineConfirm note={sure === 'stop' ? t('stopNote') : t('restartNote', { num: currentNum })} confirmLabel={t(sure === 'stop' ? 'confirmStop' : 'confirmRestart')} danger={sure === 'stop'}
+      verb={sure === 'stop' ? 'danger' : 'refresh'} busy={working} onCancel={cancelAsk} onConfirm={() => void confirm(() => void runLifecycle(sure))} />
     : <div class="row">
       {unknown && <button type="button" class={primary('refresh')} data-op="main" data-verb="refresh" disabled={working || loading} onClick={() => void loadAll()}>{t('refreshState')}</button>}
       {idle && <button type="button" class={primary('start')} data-op="main" disabled={working} onClick={() => void runLifecycle('start')}>{t(busy === 'start' ? 'starting' : 'start')}</button>}
@@ -474,14 +509,14 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       <RenameTitle key={instance.ID} instance={instance} onRename={name => rename(name)}><span class="status-mark" role="status"><i class={`status-dot ${stateTone(state)}`} />{stateLabel(state)}</span></RenameTitle>
       <div class="meta-line"><span>{framework ? `${framework.framework} ${framework.version}` : cfg.FrameworkVersionID}</span>
         <button type="button" class="copy-line mono" data-verb="copy" aria-label={t('copyAddress', { address })} onClick={copyAddress}>{address}<Icon name="copy" size={13} /></button></div></div>
-      <div ref={opSlot} class="page-actions"><OpSlot mode={asking === 'stop' || asking === 'restart' ? `confirm-${asking}` : state}>{ops}</OpSlot></div></div>
+      <div ref={opSlot} class="page-actions"><OpSlot mode={sure ? `confirm-${sure}` : state}>{ops}</OpSlot></div></div>
 
     <div class="route-urgent-slot stack-sm">
       {conflict ? <div class="banner bad" role="alert"><div class="banner-title">{t('revisionConflictTitle')}</div><div class="banner-body">{t('revisionConflictHint')}</div>
         <div class="row"><button type="button" class="btn" data-verb="refresh" disabled={working || loading} onClick={() => void loadLatest()}>{t('loadLatestConfig')}</button></div></div>
         : error && <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>}
       {broken ? <FailurePanel status={status} diagnosis={state === 'failed' ? oomDiagnosis : null} applied={oomApplied} disabled={working} onApply={applyFix} also={blockedNote ? [blockedNote] : []}>
-        {canRollback && <button type="button" class={primary('rollback')} disabled={working} onClick={() => setRollbackOpen(true)}>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}</button>}</FailurePanel>
+        {canRollback && <button type="button" class={primary('rollback')} disabled={working} onClick={() => ask('rollback')}>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}</button>}</FailurePanel>
         : blockedNote && <div class="banner warn" role="alert"><div class="banner-title">{t('nextStartBlocked')}</div><div class="banner-body">{instance.NextStartBlockedReason}</div></div>}
       {unknown && <div class="banner warn" role="status"><div class="banner-title">{stateLabel(state)}</div><div class="banner-body">{status.Reason || t('stateUnknownNote')}</div></div>}
     </div>
@@ -505,32 +540,33 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
           <div class="kv-cell"><dt>{t('instanceUnit')}</dt><dd><span class="mono">{instance.UnitName}</span>{cfg.OriginalUnitName && <span class="soft">{t('takenOverFrom', { unit: cfg.OriginalUnitName })}</span>}</dd></div>
         </dl></section></div>
 
-    {revisions.length > 0 && <RevisionList instance={instance} revisions={revisions} frameworks={frameworks} busy={working} dirty={dirty} onOpen={() => void loadAll(true)} onRollback={rev => void executeRollback({ revision_id: rev.ID })} />}
+    {revisions.length > 0 && <RevisionList instance={instance} revisions={revisions} frameworks={frameworks} busy={working} dirty={dirty}
+      target={asking?.rev} onOpen={id => { ask('revision', id); void loadAll(true); }} onClose={cancelAsk} onRollback={rev => void confirm(() => void executeRollback({ revision_id: rev.ID }))} />}
 
     <SaveBar label={t('unsavedParams')} items={form.changes.length > 4 ? [...form.changes.slice(0, 3).map(changeText), t('moreChanges', { count: form.changes.length - 3 })] : form.changes.map(changeText)}
-      mode={asking === 'save' ? 'confirm-save' : `edit-${next}`}
+      mode={asking?.what === 'save' ? 'confirm-save' : `edit-${next}`}
       extra={<div class="field"><input id="change-summary" class="input" aria-label={t('changeSummary')} placeholder={t('changeSummaryPlaceholder')} value={summary} disabled={working} onInput={e => setSummary(e.currentTarget.value)} /></div>}>
-      {asking === 'save' ? <InlineConfirm note={t('stopNote')} confirmLabel={t('confirmSaveRestart')} verb="refresh" onCancel={() => setAsking(null)} onConfirm={() => submit('restart')} />
+      {asking?.what === 'save' ? <InlineConfirm note={t('stopNote')} confirmLabel={t('confirmSaveRestart')} verb="refresh" busy={working} onCancel={cancelAsk} onConfirm={() => void confirm(() => submit('restart'))} />
         : <div class="row"><button type="button" class="btn ghost" data-verb="cancel" disabled={working} onClick={() => { form.discard(); setSummary(''); setOomApplied(false); }}>{t('discard')}</button>
           <button type="button" class={next ? 'btn' : 'btn primary'} data-verb="commit" disabled={working || conflict} onClick={() => pendingArg.guard(() => submit())}>{t(busy === 'save' ? 'saving' : 'saveOnly')}</button>
-          {next && <button type="button" class="btn primary" data-verb="commit" disabled={working || conflict} onClick={() => pendingArg.guard(() => (next === 'restart' ? setAsking('save') : submit('start')))}>{t(next === 'restart' ? 'saveAndRestart' : 'saveAndStart')}</button>}</div>}
+          {next && <button type="button" class="btn primary" data-op="save" data-verb="commit" disabled={working || conflict} onClick={() => pendingArg.guard(() => (next === 'restart' ? ask('save') : submit('start')))}>{t(next === 'restart' ? 'saveAndRestart' : 'saveAndStart')}</button>}</div>}
     </SaveBar>
     {notice.node}
     {pendingArg.dialog}
 
     <ManualEditModal detail={manualEdit.value?.detail ?? null} busy={working} onOverwrite={() => void handleOverwriteConfirm()} onAbandon={() => { manualEdit.value = null; }} />
-    <ModalFrame open={rollbackOpen} label={t('rollbackAndStartTitle')}>
+    <ModalFrame open={asking?.what === 'rollback'} label={t('rollbackAndStartTitle')}>
       <h2>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}？</h2>
       {healthy && <ChangeList changes={diffConfig(cfg, healthy.Config, framework, { schedule: true, versionName })} notes={dirty ? [t('rollbackDropsDraft')] : []} />}
-      <div class="modal-actions"><button type="button" class="btn" disabled={working} onClick={() => setRollbackOpen(false)}>{t('cancel')}</button>
-        <button type="button" class="btn primary" disabled={working} onClick={() => void executeRollback({ last_healthy: true })}>{t('rollbackAndStartConfirm')}</button></div>
+      <div class="modal-actions"><button type="button" class="btn" disabled={working} onClick={cancelAsk}>{t('cancel')}</button>
+        <button type="button" class="btn primary" disabled={working} onClick={() => void confirm(() => void executeRollback({ last_healthy: true }))}>{t('rollbackAndStartConfirm')}</button></div>
     </ModalFrame>
-    <ModalFrame open={deleteOpen} label={t('deleteModalTitle')}>
+    <ModalFrame open={asking?.what === 'delete'} label={t('deleteModalTitle')}>
       <h2>{t('deleteModalAsk', { name: labelOf(instance) })}</h2>
       <p>{instance.DisplayName && t('deleteUnitNote', { unit: instance.UnitName })}{t('deleteModalBody')}</p>
       {cfg.OriginalUnitName && <div class="banner warn"><div class="banner-body">{t('deleteAdoptedNote', { unit: cfg.OriginalUnitName })}</div><div>{link('/takeover', t('goRestoreFirst'))}</div></div>}
-      <div class="modal-actions"><button type="button" class="btn" onClick={() => setDeleteOpen(false)} disabled={working}>{t('cancel')}</button>
-        <button type="button" class="btn danger-solid" onClick={() => void handleConfirmDelete()} disabled={working}>{t('confirmDelete')}</button></div>
+      <div class="modal-actions"><button type="button" class="btn" onClick={cancelAsk} disabled={working}>{t('cancel')}</button>
+        <button type="button" class="btn danger-solid" onClick={() => void confirm(() => void handleConfirmDelete())} disabled={working}>{t('confirmDelete')}</button></div>
     </ModalFrame>
   </div></main>;
 }

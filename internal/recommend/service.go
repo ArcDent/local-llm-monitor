@@ -369,7 +369,7 @@ func (s Service) Recommend(ctx context.Context, in RecommendInput) (Recommendati
 	}
 	reason := e.ineligible()
 	out := RecommendationResponse{SnapshotTS: in.Live.UpdatedAt, SnapshotStale: e.stale, IsWSL2: in.Host.System.IsWSL2,
-		Framework: e.fw, FrameworkVersionID: in.Version.ID, Eligible: reason == "", IneligibleReason: reason, Model: summary(e.model),
+		Framework: e.fw, FrameworkVersionID: in.Version.ID, Eligible: reason == "", IneligibleReason: reason, Model: summary(e.model, e.fw == kt),
 		UnmanagedVRAMBytes: e.unmanaged, Tiers: []RecommendationTier{}, Warnings: e.warnings}
 	if !out.Eligible {
 		return out, nil

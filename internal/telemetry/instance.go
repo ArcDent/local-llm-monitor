@@ -60,6 +60,7 @@ type InstanceSample struct {
 	Processing, Queued, KVRatio                             *float64 // KVRatio 取 0 到 1，仅 llama.cpp 包含空闲槽的提示缓存。
 	TTFTDelta, ITLDelta                                     *NativeHistogram
 	MemoryBytes, MemoryAnonBytes, VRAMBytes                 *uint64
+	KVCacheTokens                                           *int
 	CPUPct                                                  *float64 // 一个逻辑核占满为 100%。
 	Missing                                                 bool     // 框架指标不可用时，控制组数据仍可用。
 	Reason                                                  string

@@ -89,6 +89,11 @@ func (s *Service) SetDisplayName(ctx context.Context, id, name string) (Instance
 	if strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }) {
 		return Instance{}, errors.New("显示名称不能有换行等控制字符")
 	}
+	if name != "" && !strings.ContainsFunc(name, func(r rune) bool {
+		return unicode.Is(unicode.L, r) || unicode.Is(unicode.N, r) || unicode.Is(unicode.P, r) || unicode.Is(unicode.S, r)
+	}) {
+		return Instance{}, errors.New("显示名称不能全是看不见的字符")
+	}
 	err := s.d.Store.Write(ctx, func(tx *sql.Tx) error {
 		i, err := scanInstance(tx.QueryRowContext(ctx, instanceQuery+" WHERE id=? AND deleted_at IS NULL", id))
 		if err != nil {
@@ -98,12 +103,8 @@ func (s *Service) SetDisplayName(ctx context.Context, id, name string) (Instance
 		if name == i.Config.Name {
 			i.DisplayName = ""
 		}
-		var taken bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instances WHERE deleted_at IS NULL AND id<>? AND `+store.InstanceLabel+`=?)`, id, i.Label()).Scan(&taken); err != nil {
+		if err := checkLabel(ctx, tx, i); err != nil {
 			return err
-		}
-		if taken {
-			return &ConflictError{Owner: fmt.Sprintf("已经有生产实例显示为「%s」，请换一个名称", i.Label())}
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE instances SET display_name=? WHERE id=?", i.DisplayName, id)
 		return err
@@ -112,6 +113,17 @@ func (s *Service) SetDisplayName(ctx context.Context, id, name string) (Instance
 		return Instance{}, err
 	}
 	return s.Get(ctx, id)
+}
+
+func checkLabel(ctx context.Context, tx *sql.Tx, i Instance) error {
+	var taken bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instances WHERE deleted_at IS NULL AND id<>? AND `+store.InstanceLabel+`=?)`, i.ID, i.Label()).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		return &ConflictError{Owner: fmt.Sprintf("已经有生产实例显示为「%s」，请换一个名称", i.Label())}
+	}
+	return nil
 }
 
 func (s *Service) GetByName(ctx context.Context, name string) (Instance, error) {
@@ -213,6 +225,10 @@ func recordRevision(ctx context.Context, tx *sql.Tx, i Instance, summary string,
 		return errors.New("所选框架版本未就绪")
 	}
 	if i.LastUnitRev == 1 {
+		// 准备服务期间别的实例可能刚改成这个名字，写入前再查一次。
+		if err := checkLabel(ctx, tx, i); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO instances(id,name,unit_name,created_at) VALUES(?,?,?,?)", i.ID, c.Name, i.UnitName, i.CreatedAt); err != nil {
 			return err
 		}

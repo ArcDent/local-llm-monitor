@@ -44,14 +44,18 @@ export function Now({ data, model, alerts, focus, onFocus }: Props) {
           <span class="of">{focus ? t('partOf', { value: show(own(metric)) }) : partial(c) ? t('coverageShort', { valid: c.valid, total: c.list.length }) : ''}</span></div>;
       })}</div>
     <div class="caps">{caps.map(({ kind, used, total, state }) => {
-      const parts = model.parts[kind].map((s: Series) => ({ id: s.id, name: s.name, value: latest(s) ?? 0 })), known = used !== null && total > 0;
+      const parts = model.parts[kind].map((s: Series) => ({ id: s.id, name: s.name, value: latest(s) })), read = parts.filter((p): p is typeof p & { value: number } => p.id !== 'other' && p.value !== null);
+      const missing = model.running.filter(id => !read.some(p => p.id === id)).length;
+      // 读不到的实例不画分段，它占的那部分算进「其他」。
+      const rest = parts.find(p => p.id === 'other'), other = Math.max(rest?.value ?? 0, missing && used !== null ? used - read.reduce((sum, p) => sum + p.value, 0) : 0);
+      const known = used !== null && total > 0;
       return <div key={kind} data-kind={kind}><div class="cap-head" tabIndex={0} data-tip={kind}><span class="label">{t(kind)}</span>
-        <b>{known ? `${used.toFixed(1)} / ${+total.toFixed(1)} GB` : t(state ?? 'unavailable')}</b>
+        <b>{known ? `${used.toFixed(1)} / ${+total.toFixed(1)} GB${missing ? ` · ${t('coverageShort', { valid: model.running.length - missing, total: model.running.length })}` : ''}` : t(state ?? 'unavailable')}</b>
         {kind === 'vram' && model.gpuScopeChangedInWindow && <span class="badge warn">{t('gpuScopeChangedBadge')}</span>}
         <strong>{known ? t('leftOver', { value: gb(Math.max(0, total - used)) }) : ''}</strong></div>
-        <div class="track">{known && <>{parts.map(part => (part.id === 'other' ? <span key="other" class={`other${focus ? ' dim' : ''}`} style={{ flexGrow: Math.max(1e-4, part.value) }} />
-          : <button key={part.id} type="button" class={`seg${focus && focus !== part.id ? ' dim' : ''}`} aria-label={t('segLabel', { name: part.name, value: gb(part.value) })} data-tip={kind === 'vram' ? 'part' : 'memory'} data-id={part.id}
-            style={{ background: model.colorOf(part.id), flexGrow: Math.max(1e-4, part.value) }} onClick={() => onFocus(part.id)} />))}
+        <div class="track">{known && <>{read.map(part => <button key={part.id} type="button" class={`seg${focus && focus !== part.id ? ' dim' : ''}`} aria-label={t('segLabel', { name: part.name, value: gb(part.value) })} data-tip={kind === 'vram' ? 'part' : 'memory'} data-id={part.id}
+            style={{ background: model.colorOf(part.id), flexGrow: Math.max(1e-4, part.value) }} onClick={() => onFocus(part.id)} />)}
+          {(rest || other > 0) && <span key="other" class={`other${focus ? ' dim' : ''}`} style={{ flexGrow: Math.max(1e-4, other) }} />}
           <span key="free" class="free" style={{ flexGrow: Math.max(1e-4, total - used) }} /></>}</div></div>;
     })}</div>
   </section>;

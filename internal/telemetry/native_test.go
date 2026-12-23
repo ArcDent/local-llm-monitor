@@ -323,3 +323,23 @@ func TestNativePortOwnership(t *testing.T) {
 		t.Fatal(s, calls)
 	}
 }
+
+func TestVLLMKVCacheTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"sum", `vllm:cache_config_info{engine="a",kv_cache_size_tokens="1000"} 1` + "\n" + `vllm:cache_config_info{engine="b",kv_cache_size_tokens="2000"} 1`, 3000},
+		{"blocks", `vllm:cache_config_info{engine="a",num_gpu_blocks="12",block_size="16"} 1`, 192},
+		{"many_missing", `vllm:cache_config_info{engine="a",num_gpu_blocks="12",block_size="16"} 1` + "\n" + `vllm:cache_config_info{engine="b",num_gpu_blocks="12",block_size="16"} 1`, 0},
+		{"none", `vllm:cache_config_info{engine="a",kv_cache_size_tokens="None"} 1`, 0},
+		{"missing", `vllm:generation_tokens_total 1`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := vllmKVCacheTokens(parseProm([]byte(tc.body), "vllm"))
+			if tc.want == 0 && got != nil || tc.want != 0 && (got == nil || *got != tc.want) {
+				t.Fatal(got, tc.want)
+			}
+		})
+	}
+}

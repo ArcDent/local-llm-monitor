@@ -667,6 +667,7 @@ func (a *Server) breakdown(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	for n := range data {
+		data[n].KVCacheTokens = live.InstanceKVCacheTokens[data[n].InstanceID]
 		data[n].EstimateWithFramework(configs[n], frameworks[n])
 	}
 	result, err := q.ComputeResourceBreakdownWithLive(ctx, a.hostSnapshot(), &live, stale, prefs, data)

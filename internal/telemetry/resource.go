@@ -23,8 +23,9 @@ type ResourceEstimate struct {
 	kvRemainder                                               uint64 // 滑窗和每请求固定状态的总字节不一定能整除 token 数。
 }
 type InstanceResourceSummary struct {
-	InstanceID   string
-	Memory, VRAM ResourceEstimate
+	InstanceID    string
+	Memory, VRAM  ResourceEstimate
+	KVCacheTokens int // vLLM 实际分配的缓存池，读不到时为 0，按上下文和并发估算。
 }
 type ResourcePart struct {
 	Bytes     uint64
@@ -70,6 +71,9 @@ func (s *InstanceResourceSummary) EstimateWithFramework(cfg instance.InstanceCon
 	args := parseResourceArgs(cfg.Args)
 	python := frameworkName == framework.FrameworkVLLM || frameworkName == framework.FrameworkSGLang || kt ||
 		frameworkName == "" && meta.Format == modelmeta.FormatHF
+	if frameworkName == framework.FrameworkVLLM && s.KVCacheTokens > 0 {
+		args.totalTokens = s.KVCacheTokens
+	}
 	tokens, kv := args.cacheSize(meta, python)
 	gpuFraction := s.measuredGPUFraction()
 	weights := meta.TotalWeightBytes

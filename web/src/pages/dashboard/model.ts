@@ -176,10 +176,9 @@ export function dashboardModel(data: DashboardData, previousColors?: Map<string,
   const find = (id: string, metric: string) => all(metric).find(s => s.id === id);
   const speed = (id: string) => generationSpeed(id, find(id, 'generation_speed'), data);
   const running = instances.filter(i => i.status.State === 'running').map(i => i.instance.ID);
-  /** 各生产实例现在的读数加起来，连同有几个能读到。历史范围取每条曲线最后一个有效值。 */
+  /** 只统计仍在运行的实例，缺少最后读数的实例仍计入覆盖范围。 */
   const cover = (metric: string) => {
-    const list = isLive(range) ? running.map(id => ({ id, value: latest(find(id, metric)) }))
-      : all(metric).map(s => ({ id: s.id, value: latest(s) })).filter(item => item.value !== null);
+    const list = running.map(id => ({ id, value: latest(find(id, metric)) }));
     const valid = list.filter(item => item.value !== null);
     return { list, valid: valid.length, value: valid.length ? valid.reduce((sum, item) => sum + item.value!, 0) : isLive(range) && !list.length ? 0 : null };
   };
