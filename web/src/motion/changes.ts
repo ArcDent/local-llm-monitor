@@ -62,8 +62,8 @@ export function slideFrom(before: Map<string, DOMRect>, items: Iterable<[string,
   }
 }
 
-/** 要删掉的内容先在原位留一份不能操作的影子，淡完再撤，其余内容同时补位。 */
-export function fade(el: HTMLElement | null | undefined): void {
+/** 要删掉的内容先在原位留一份不能操作的影子，淡完再撤，其余内容同时补位。dy 让影子朝去向挪一小段。 */
+export function fade(el: HTMLElement | null | undefined, dy = 0): void {
   if (!el?.isConnected || still()) return;
   const r = el.getBoundingClientRect();
   if (!r.width || r.bottom < 0 || r.top > innerHeight) return;
@@ -71,13 +71,26 @@ export function fade(el: HTMLElement | null | undefined): void {
   for (const node of [ghost, ...ghost.querySelectorAll('[id]')]) node.removeAttribute('id');
   ghost.inert = true;
   ghost.setAttribute('aria-hidden', 'true');
+  ghost.dataset.fading = '';
   Object.assign(ghost.style, {
     position: 'fixed', left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`,
     margin: '0', zIndex: '5', pointerEvents: 'none', font: now.font, color: now.color, display: now.display, gridTemplateColumns: now.gridTemplateColumns,
   });
   document.body.append(ghost);
-  animate(ghost, [{ opacity: 1 }, { opacity: 0 }], { duration: TURN_MS * .4, easing: EXIT, fill: 'forwards' });
+  animate(ghost, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${dy}px)` }], { duration: TURN_MS * .4, easing: EXIT, fill: 'forwards' });
   schedule(TURN_MS * .4, () => ghost.remove());
+}
+
+/** 立即收掉 box 里还在走的高度、位移和淡入。新内容第一帧就要看清时用。 */
+export function settle(box: HTMLElement | null): void {
+  if (!box || still()) return;
+  for (const [el, handle] of [...moving]) if (box.contains(el)) handle.cancel();
+  for (const anim of box.getAnimations({ subtree: true })) anim.finish();
+}
+
+/** 立即撤掉所有正在淡出的影子，免得挡住要马上看清的内容。 */
+export function dropFading(): void {
+  for (const ghost of document.querySelectorAll('[data-fading]')) ghost.remove();
 }
 
 export function clearChanges(): void {

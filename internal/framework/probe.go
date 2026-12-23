@@ -338,12 +338,13 @@ func runProbe(ctx context.Context, binaryPath string, libPaths []string, args ..
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("探测 %s 超时或已取消: %w", binaryPath, ctx.Err())
 	}
+	output := out.buf.String()
 	if err != nil {
-		summary := strings.TrimSpace(out.buf.String())
+		summary := strings.TrimSpace(output)
 		if len(summary) > 2048 {
 			summary = summary[:2048] + "…"
 		}
-		return "", fmt.Errorf("运行 %s %s 失败: %w；%s；可配置运行库路径（LD_LIBRARY_PATH）后重试", binaryPath, args[0], err, summary)
+		return output, fmt.Errorf("运行 %s %s 失败: %w；%s；可配置运行库路径（LD_LIBRARY_PATH）后重试", binaryPath, args[0], err, summary)
 	}
-	return out.buf.String(), nil
+	return output, nil
 }

@@ -245,7 +245,7 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 	if a.InstallKind == "venv" {
 		if err := a.probeVenv(ctx, v.InstallRoot, &v); err != nil {
 			if job != nil {
-				return FrameworkVersion{}, errors.New("安装后的框架版本探测失败，请检查组件与专属参数")
+				return FrameworkVersion{}, fmt.Errorf("安装后的框架版本探测失败：%w", err)
 			}
 			return FrameworkVersion{}, err
 		}

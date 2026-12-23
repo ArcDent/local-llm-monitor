@@ -10,7 +10,7 @@
 
 ## Consequences
 
-- 四框架在 `internal/framework` 内以固定适配器分派版本发现、安装、探测、参数目录与文件指纹：`llama.cpp` 沿用二进制下载与 `llama-server --help`；`SGLang` 探测 `sglang serve --help`（旧版兼容 `python -I -m sglang.launch_server --help`）；`KTransformers` 将 `sglang-kt` 与 `kt-kernel` 共同记为一个框架版本并在 `components_json` 分别保存两包版本，禁止与普通 `sglang` 混装；`vLLM` 探测 `vllm serve --help=all`。本阶段仅 `llama.cpp` 允许创建、运行或接管生产实例，后端接口对非 `llama.cpp` 版本独立拦截。
+- 四框架在 `internal/framework` 内以固定适配器分派版本发现、安装、探测、参数目录与文件指纹：`llama.cpp` 沿用二进制下载与 `llama-server --help`；`SGLang` 探测 `sglang serve --help`（旧版兼容 `python -I -m sglang.launch_server --help`）；`KTransformers` 将 `sglang-kt` 与 `kt-kernel` 共同记为一个框架版本并在 `components_json` 分别保存两包版本，禁止与普通 `sglang` 混装，固定用 `python -I -m sglang.launch_server --help` 探测（2026-12-22 修订，原先用 `sglang serve --help`，0.7.3 会因缺少图像生成部分的可选依赖 `remote_pdb` 退出）；`vLLM` 探测 `vllm serve --help=all`。本阶段仅 `llama.cpp` 允许创建、运行或接管生产实例，后端接口对非 `llama.cpp` 版本独立拦截。
 - 网页端发起 Python 框架在线安装前必须先检测到可信绝对路径的本机 `uv` 与兼容 Python 解释器；缺 `uv` 时仅展示安装指引并禁止触发下载，不影响手工登记和 `llama.cpp` 下载。
 - `uv` 执行一律由后端构造固定参数数组直调，不经过 shell，固定 `--no-config --no-python-downloads --index-strategy first-index --only-binary :all:`，清洗宿主 `PIP_*`、`UV_*` 及代理环境变量，隔离 `HOME`，并将 `UV_CACHE_DIR` 与 `TMPDIR` 显式指向框架目录下的 `.uv-cache/`，避免撑爆 Fedora 等系统的内存盘 `/tmp`。临时 `HOME` 和工作目录放在同级的 `.uv-home/`，因为 `uv` 拒绝在自己的缓存目录里运行。
 - 包索引默认只用官方 PyPI（2026-12-22 修订，原先还附加 PyTorch 的 CUDA wheel 源）。那个源里也有 `torchao`、`flashinfer-python` 等包的副本，在 `first-index` 下会挡掉 PyPI 上的正确版本，KTransformers 0.7.3 因此解不出依赖；放宽成 `unsafe-best-match` 又会失去对依赖混淆的防护。PyPI 的 `torch` 自带 CUDA 运行库，代价是驱动太旧的机器可能装上用不了的版本。同时提供内置可信镜像预设与可选自定义 HTTPS 索引地址。索引 URL 强制使用 `https`，拒绝携带 `userinfo`、查询串、片段、非法端口或字面回环/私网地址；自定义索引须在界面展示常驻风险提示与显式确认，由操作者自行承担所选包源的内容信任责任，凭据与完整签名链接不得进入命令行参数、日志、数据库或事件流。

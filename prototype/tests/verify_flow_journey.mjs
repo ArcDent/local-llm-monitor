@@ -33,12 +33,12 @@ try {
     if (entry.getAttribute('aria-expanded') !== 'false' || fw.getClientRects().length) return false;
     entry.click();
     if (entry.textContent !== '收起' || entry.matches('.primary') || !fw.getClientRects().length) return false;
-    if (fw.value !== 'vllm' || idx.value !== 'official' || !box.hidden || find('安装 0.8.5').disabled) return false;
+    if (fw.value !== 'vllm' || idx.value !== 'official' || !box.hidden || find('安装 0.35.0').disabled) return false;
     idx.value = 'custom'; idx.dispatchEvent(new Event('change', {bubbles: true}));
-    if (box.hidden || !find('安装 0.8.5').disabled) return false;
+    if (box.hidden || !find('安装 0.35.0').disabled) return false;
     box.querySelector('input[type=checkbox]').click();
     input('#fw-cust-url', 'https://example.org/simple');
-    if (box.querySelector('input[type=checkbox]').checked || !find('安装 0.8.5').disabled) return false;
+    if (box.querySelector('input[type=checkbox]').checked || !find('安装 0.35.0').disabled) return false;
     click('开启生产', '[data-fw-id=fw-4] a');
     click('继续编辑');
     return $('#fw-cust-url').value === 'https://example.org/simple' && location.hash === '#/frameworks';

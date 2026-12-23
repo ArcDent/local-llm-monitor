@@ -36,10 +36,12 @@ type Lifecycle = 'start' | 'stop' | 'restart';
 interface Asking { what: 'stop' | 'restart' | 'save' | 'rollback' | 'delete' | 'revision'; rev?: string; seen: InstanceDetail }
 type PendingWrite =
   | { kind: 'save'; config: InstanceConfig; summary: string; baseRevisionId?: string; then?: Lifecycle }
-  | { kind: 'rollback'; body: Rollback };
+  | { kind: 'rollback'; body: Rollback; asked: Asking };
 
-const changedSince = (seen: InstanceDetail, now: InstanceDetail) => now.status.State !== seen.status.State ? 'askStateChanged'
-  : now.instance.CurrentRevisionID !== seen.instance.CurrentRevisionID ? 'askRevisionChanged' : null;
+const changedSince = ({ what, seen }: Asking, now: InstanceDetail) => now.status.State !== seen.status.State ? 'askStateChanged'
+  : now.instance.CurrentRevisionID !== seen.instance.CurrentRevisionID
+    // 「回退并启动」回到最近启动成功的修订，它变了就不是弹窗里写的那一份了。
+    || what === 'rollback' && now.instance.LastHealthyRevisionID !== seen.instance.LastHealthyRevisionID ? 'askRevisionChanged' : null;
 
 const POLL_BASE_MS = 2000;
 const POLL_BACKOFF_MAX_MS = 6000;
@@ -76,10 +78,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const [attempt, setAttempt] = useState(0);
   const pendingArg = usePendingArg();
   const [asking, setAsking] = useState<Asking | null>(null);
+  const askNow = useRef(asking);
   const [summary, setSummary] = useState('');
   const [pollRestartNonce, setPollRestartNonce] = useState(0);
   const mountedRef = useRef(true);
   const detailSeq = useRef(0);
+  const startSeq = useRef(0);
   const pollSeq = useRef(0);
   const opSlot = useRef<HTMLDivElement>(null);
   const refocus = useRef('');
@@ -88,7 +92,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   useUnsaved(form.dirty);
 
   const loadAll = useCallback(async (preserveError = false): Promise<InstanceDetail | null> => {
-    const seq = ++detailSeq.current;
+    const seq = ++detailSeq.current, started = startSeq.current;
     setLoading(true);
     if (!preserveError) {
       setError('');
@@ -121,7 +125,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
         setPollRestartNonce(n => n + 1);
         return null;
       }
-      setDetail(detRes.value);
+      // 读取途中点了启动的，状态以启动结果为准，其余照常更新。
+      setDetail(prev => (prev && started !== startSeq.current ? { ...detRes.value, status: prev.status } : detRes.value));
       if (isPollableState(detRes.value.status.State)) {
         setPollRestartNonce(n => n + 1);
       }
@@ -254,21 +259,29 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     refocus.current = '';
   });
 
-  const gone = asking && detail && !busy ? changedSince(asking.seen, detail) : null;
+  // 核对只是读一次，还没动手，这时照样可以撤回和取消。
+  const locked = busy !== null && busy !== 'check';
+  const gone = asking && detail && !locked ? changedSince(asking, detail) : null;
+  // 渲染时就作废，不等下面的副作用收起确认，免得迟到的核对正好赶在中间放行。
+  askNow.current = gone ? null : asking;
   useEffect(() => { if (gone) { closeAsk(); notice.show(t(gone), { tone: 'warn' }); } }, [gone]);
 
   function closeAsk() {
     refocus.current = asking?.rev ?? asking?.what ?? '';
     setAsking(null);
+    manualEdit.value = null;
+    setBusy(now => (now === 'check' ? null : now));
   }
 
-  /** 点确认时再读一次，和页面上看到的不一样就撤回。没保存的参数留在草稿里。 */
-  async function confirm(run: () => void) {
-    if (!detail || busy) return;
+  /** 点确认时再读一次，和打开确认时看到的不一样就撤回。没保存的参数留在草稿里。 */
+  async function confirm(run: () => void, asked = asking) {
+    if (!asked || busy) return;
+    // 等待期间可能已经撤回、取消，或者又打开了另一个确认。
+    const over = () => !mountedRef.current || askNow.current !== asking;
     setBusy('check');
     try {
-      const now = await api.instance(instanceId), changed = changedSince(detail, now);
-      if (!mountedRef.current) return;
+      const now = await api.instance(instanceId), changed = changedSince(asked, now);
+      if (over()) return;
       setBusy(null);
       if (!changed) { run(); return; }
       closeAsk();
@@ -276,7 +289,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       notice.show(t(changed), { tone: 'warn' });
       void loadAll(true);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (over()) return;
       setBusy(null);
       closeAsk();
       setError(reasonOf(err));
@@ -331,6 +344,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     try {
       if (action === 'start') {
         const nextStatus = await api.start(instanceId, { async: true });
+        startSeq.current++;
         setDetail(prev => (prev ? { ...prev, status: nextStatus } : prev));
         if (isPollableState(nextStatus.State)) {
           skipReload = true;
@@ -395,7 +409,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     }
   }
 
-  async function executeRollback(body: Rollback, forceOverwrite = false) {
+  async function executeRollback(body: Rollback, asked: Asking, forceOverwrite = false) {
     begin('rollback');
     const before = detail?.instance.CurrentRevisionID;
     try {
@@ -404,7 +418,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       notice.show(t('last_healthy' in body ? 'rolledBackAndStarted' : detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart', { num }));
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
-        manualEdit.value = { detail: err.detail, pending: { kind: 'rollback', body } };
+        manualEdit.value = { detail: err.detail, pending: { kind: 'rollback', body, asked } };
         return;
       }
       manualEdit.value = null;
@@ -426,7 +440,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     if (!manualEdit.value || busy) return;
     const { pending } = manualEdit.value;
     if (pending.kind === 'save') await executeSave(pending, true);
-    else await executeRollback(pending.body, true);
+    // 看差异期间别处可能换了配置，覆盖前按最初确认时看到的再核对一次。
+    else await confirm(() => void executeRollback(pending.body, pending.asked, true), pending.asked);
   }
 
   async function handleConfirmDelete() {
@@ -482,8 +497,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     if (!done) { notice.show(t('copyFailed'), { tone: 'warn' }); return; }
     done.then(() => notice.show(t('copiedValue', { value: address })), () => notice.show(t('copyFailed'), { tone: 'warn' }));
   };
-  const ask = (what: Asking['what'], rev?: string) => { refocus.current = ''; setAsking({ what, rev, seen: detail }); };
-  const cancelAsk = () => { if (!busy) closeAsk(); };
+  const ask = (what: Asking['what'], rev?: string) => { closeAsk(); refocus.current = ''; setAsking({ what, rev, seen: detail }); };
+  const cancelAsk = () => { if (!locked) closeAsk(); };
   const sure = asking?.what === 'stop' || asking?.what === 'restart' ? asking.what : null;
 
   const more = <MenuButton label={t('moreActions')} text disabled={working} items={[
@@ -494,7 +509,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const stopBtn = <button type="button" class="btn" data-op="stop" data-verb="danger" disabled={working} onClick={() => (running ? ask('stop') : void runLifecycle('stop'))}>{t(busy === 'stop' ? 'stopping' : 'stop')}</button>;
   const ops = sure
     ? <InlineConfirm note={sure === 'stop' ? t('stopNote') : t('restartNote', { num: currentNum })} confirmLabel={t(sure === 'stop' ? 'confirmStop' : 'confirmRestart')} danger={sure === 'stop'}
-      verb={sure === 'stop' ? 'danger' : 'refresh'} busy={working} onCancel={cancelAsk} onConfirm={() => void confirm(() => void runLifecycle(sure))} />
+      verb={sure === 'stop' ? 'danger' : 'refresh'} busy={locked} onCancel={cancelAsk} onConfirm={() => void confirm(() => void runLifecycle(sure))} />
     : <div class="row">
       {unknown && <button type="button" class={primary('refresh')} data-op="main" data-verb="refresh" disabled={working || loading} onClick={() => void loadAll()}>{t('refreshState')}</button>}
       {idle && <button type="button" class={primary('start')} data-op="main" disabled={working} onClick={() => void runLifecycle('start')}>{t(busy === 'start' ? 'starting' : 'start')}</button>}
@@ -540,13 +555,13 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
           <div class="kv-cell"><dt>{t('instanceUnit')}</dt><dd><span class="mono">{instance.UnitName}</span>{cfg.OriginalUnitName && <span class="soft">{t('takenOverFrom', { unit: cfg.OriginalUnitName })}</span>}</dd></div>
         </dl></section></div>
 
-    {revisions.length > 0 && <RevisionList instance={instance} revisions={revisions} frameworks={frameworks} busy={working} dirty={dirty}
-      target={asking?.rev} onOpen={id => { ask('revision', id); void loadAll(true); }} onClose={cancelAsk} onRollback={rev => void confirm(() => void executeRollback({ revision_id: rev.ID }))} />}
+    {revisions.length > 0 && <RevisionList instance={instance} revisions={revisions} frameworks={frameworks} busy={locked} dirty={dirty}
+      target={asking?.rev} onOpen={id => { ask('revision', id); void loadAll(true); }} onClose={cancelAsk} onRollback={rev => void confirm(() => void executeRollback({ revision_id: rev.ID }, asking!))} />}
 
     <SaveBar label={t('unsavedParams')} items={form.changes.length > 4 ? [...form.changes.slice(0, 3).map(changeText), t('moreChanges', { count: form.changes.length - 3 })] : form.changes.map(changeText)}
       mode={asking?.what === 'save' ? 'confirm-save' : `edit-${next}`}
       extra={<div class="field"><input id="change-summary" class="input" aria-label={t('changeSummary')} placeholder={t('changeSummaryPlaceholder')} value={summary} disabled={working} onInput={e => setSummary(e.currentTarget.value)} /></div>}>
-      {asking?.what === 'save' ? <InlineConfirm note={t('stopNote')} confirmLabel={t('confirmSaveRestart')} verb="refresh" busy={working} onCancel={cancelAsk} onConfirm={() => void confirm(() => submit('restart'))} />
+      {asking?.what === 'save' ? <InlineConfirm note={t('stopNote')} confirmLabel={t('confirmSaveRestart')} verb="refresh" busy={locked} onCancel={cancelAsk} onConfirm={() => void confirm(() => submit('restart'))} />
         : <div class="row"><button type="button" class="btn ghost" data-verb="cancel" disabled={working} onClick={() => { form.discard(); setSummary(''); setOomApplied(false); }}>{t('discard')}</button>
           <button type="button" class={next ? 'btn' : 'btn primary'} data-verb="commit" disabled={working || conflict} onClick={() => pendingArg.guard(() => submit())}>{t(busy === 'save' ? 'saving' : 'saveOnly')}</button>
           {next && <button type="button" class="btn primary" data-op="save" data-verb="commit" disabled={working || conflict} onClick={() => pendingArg.guard(() => (next === 'restart' ? ask('save') : submit('start')))}>{t(next === 'restart' ? 'saveAndRestart' : 'saveAndStart')}</button>}</div>}
@@ -558,15 +573,15 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     <ModalFrame open={asking?.what === 'rollback'} label={t('rollbackAndStartTitle')}>
       <h2>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}？</h2>
       {healthy && <ChangeList changes={diffConfig(cfg, healthy.Config, framework, { schedule: true, versionName })} notes={dirty ? [t('rollbackDropsDraft')] : []} />}
-      <div class="modal-actions"><button type="button" class="btn" disabled={working} onClick={cancelAsk}>{t('cancel')}</button>
-        <button type="button" class="btn primary" disabled={working} onClick={() => void confirm(() => void executeRollback({ last_healthy: true }))}>{t('rollbackAndStartConfirm')}</button></div>
+      <div class="modal-actions"><button type="button" class="btn" disabled={locked} onClick={cancelAsk}>{t('cancel')}</button>
+        <button type="button" class="btn primary" disabled={locked} onClick={() => void confirm(() => void executeRollback({ last_healthy: true }, asking!))}>{t('rollbackAndStartConfirm')}</button></div>
     </ModalFrame>
     <ModalFrame open={asking?.what === 'delete'} label={t('deleteModalTitle')}>
       <h2>{t('deleteModalAsk', { name: labelOf(instance) })}</h2>
       <p>{instance.DisplayName && t('deleteUnitNote', { unit: instance.UnitName })}{t('deleteModalBody')}</p>
       {cfg.OriginalUnitName && <div class="banner warn"><div class="banner-body">{t('deleteAdoptedNote', { unit: cfg.OriginalUnitName })}</div><div>{link('/takeover', t('goRestoreFirst'))}</div></div>}
-      <div class="modal-actions"><button type="button" class="btn" onClick={cancelAsk} disabled={working}>{t('cancel')}</button>
-        <button type="button" class="btn danger-solid" onClick={() => void confirm(() => void handleConfirmDelete())} disabled={working}>{t('confirmDelete')}</button></div>
+      <div class="modal-actions"><button type="button" class="btn" onClick={cancelAsk} disabled={locked}>{t('cancel')}</button>
+        <button type="button" class="btn danger-solid" onClick={() => void confirm(() => void handleConfirmDelete())} disabled={locked}>{t('confirmDelete')}</button></div>
     </ModalFrame>
   </div></main>;
 }

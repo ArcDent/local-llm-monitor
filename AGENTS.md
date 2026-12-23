@@ -17,7 +17,7 @@
 
 - 常用本地验证命令：
   - Go 全量竞态测试：`go test -race ./...`
-  - Linux 集成测试交叉编译检查：`for p in ./internal/systemd ./internal/unitgen ./internal/instance ./internal/takeover ./internal/telemetry ./cmd/local-llm-monitor; do GOOS=linux go test -tags linux_integration -c -o /dev/null "$p" || exit 1; done`
+  - Linux 集成测试交叉编译检查：`GOOS=linux go test -tags linux_integration -c -o /dev/null ./internal/{systemd,unitgen,instance,takeover,telemetry,platform} ./cmd/local-llm-monitor`
   - 前端类型检查、单测与构建：`npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build`
 - 禁止自动 `git commit` / `git push`，禁止写入明文凭证。
 - 生产机 `home-linux` 的部署、重启和实机操作：

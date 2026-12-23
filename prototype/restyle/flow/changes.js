@@ -123,8 +123,8 @@ const FlowChanges = (() => {
     }
   }
 
-  /* 要删掉的内容先在原位留一份不能操作的影子，淡完再撤，其余内容同时补位。 */
-  function fade(el) {
+  /* 要删掉的内容先在原位留一份不能操作的影子，淡完再撤，其余内容同时补位。dy 让影子朝去向挪一小段。 */
+  function fade(el, dy = 0) {
     if (!el?.isConnected || Kit.still()) return;
     const r = el.getBoundingClientRect();
     if (!r.width || r.bottom < 0 || r.top > innerHeight) return;
@@ -136,7 +136,7 @@ const FlowChanges = (() => {
     Object.assign(ghost.style, { position: 'fixed', left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`,
       margin: 0, zIndex: 5, pointerEvents: 'none', font: cs.font, color: cs.color, display: cs.display, gridTemplateColumns: cs.gridTemplateColumns });
     document.body.append(ghost);
-    Kit.animate(ghost, [{ opacity: 1 }, { opacity: 0 }], { duration: TURN_MS * .4, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' });
+    Kit.animate(ghost, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${dy}px)` }], { duration: TURN_MS * .4, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' });
     Kit.motion.schedule(TURN_MS * .4, () => ghost.remove());
   }
 

@@ -100,7 +100,7 @@ func TestVersionDigestTiers(t *testing.T) {
 	v := framework.FrameworkVersion{BinaryPath: bin, LibPaths: []string{"$ORIGIN/../cudart", external, root + "/other"}}
 	digest := func(force bool) string {
 		got, version, err := framework.ComputeVersionDigest(v, framework.DigestOptions{ForceDeep: force})
-		if err != nil || version != 2 || len(got) != 64 {
+		if err != nil || version != 3 || len(got) != 64 {
 			t.Fatal(got, version, err)
 		}
 		return got

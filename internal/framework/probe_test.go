@@ -83,9 +83,22 @@ func TestProbeReportsLibraryErrorsAndTimeouts(t *testing.T) {
 			}
 		})
 		t.Run(phase+" timeout", func(t *testing.T) {
-			binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), "if [ \"$1\" = '"+phase+"' ]; then sleep 30; fi\n"+scriptOutput("12977", fixtureHelp(t)))
+			binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), `if [ "$1" = "`+phase+`" ]; then
+  sleep 30 &
+  : > "$0.started"
+  wait
+fi
+`+scriptOutput("12977", fixtureHelp(t)))
+			ctx := newManualDeadline()
+			done := make(chan error, 1)
+			go func() {
+				_, err := framework.ProbeBinary(ctx, binary, nil, 10*time.Second)
+				done <- err
+			}()
+			waitForProbe(t, binary+".started")
 			started := time.Now()
-			_, err := framework.ProbeBinary(context.Background(), binary, nil, 100*time.Millisecond)
+			ctx.expire()
+			err := <-done
 			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "超时") {
 				t.Fatalf("timeout error = %v", err)
 			}

@@ -46,8 +46,10 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
   const restoreTarget = useSignal<InstanceInfo | null>(null);
   const page = useRef<HTMLDivElement>(null);
   const started = useRef(false);
+  const scanSeq = useRef(0);
 
   const loadAll = useCallback(async () => {
+    const seq = ++scanSeq.current;
     setLoading(true);
     setError('');
     setLoadError(false);
@@ -57,17 +59,21 @@ export function TakeoverPage({ onNavigate }: TakeoverPageProps) {
         api.instances(),
         api.jobs(),
       ]);
+      // 只认最近一次扫描，更早的迟到了就不要。
+      if (seq !== scanSeq.current) return;
       setServices(svcRes.services ?? []);
       setInstances(instRes.instances ?? []);
       const list = jobRes.jobs ?? [];
-      setJobs(list);
+      // 扫描期间刚开始的任务还不在这份列表里，留着继续跟进。
+      setJobs(prev => [...prev.filter(job => !isJobTerminal(job.State) && !list.some(item => item.ID === job.ID)), ...list]);
       setActiveJob(prev => prev ? list.find(j => j.ID === prev.ID) ?? prev : pickJob(list));
       setLoaded(true);
     } catch (err) {
+      if (seq !== scanSeq.current) return;
       setLoadError(true);
       setError(reasonOf(err));
     } finally {
-      setLoading(false);
+      if (seq === scanSeq.current) setLoading(false);
     }
   }, []);
 

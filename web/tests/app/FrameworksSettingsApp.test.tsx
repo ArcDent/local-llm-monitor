@@ -1020,11 +1020,121 @@ it('resumes recent downloads on entry, shows job errors, and cancels by escaped 
   }] });
   handlers['DELETE /api/frameworks/downloads/job%2F1'] = () => ({ ...download, state: 'cancelled', stage_detail: '' });
   render(<FrameworksPage />);
-  await screen.findByText('安装失败：配套包摘要不符');
+  await screen.findByText('配套包摘要不符');
+  expect(screen.getByText('安装失败')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '取消 llama.cpp b13001' }));
   await screen.findByText('已取消');
   expect(screen.queryByRole('button', { name: '取消 llama.cpp b13001' })).toBeNull();
   expect(requests.filter(r => r.method === 'DELETE').map(r => r.path)).toEqual(['/api/frameworks/downloads/job%2F1']);
+});
+
+const ktJob = { ...download, framework: 'ktransformers', tag: '0.7.3', asset_name: '', companion_asset_name: '', downloaded_bytes: 0, total_bytes: 0, source_summary: 'official' };
+const progress = { stage: 'download', done: 60, left: 3, left_bytes: 2099 * MiB, idle_minutes: 0, elapsed_minutes: 24, limit_minutes: 60 };
+const taskNames = () => [...document.querySelectorAll('.task-band > .task-item')].map(el => el.getAttribute('aria-label'));
+
+it('folds a failure once the same package is installed again and names the package source', async () => {
+  await login('local-token');
+  const failed = { ...ktJob, state: 'failed', stage_detail: '安装失败', created_at: 1 };
+  handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [
+    { ...ktJob, id: 'again', state: 'installing', progress, created_at: 5 },
+    { ...ktJob, id: 'tuna', tag: '0.7.2', state: 'installing', progress, source_summary: 'tuna', created_at: 4 },
+    { ...ktJob, id: 'custom', tag: '0.7.1', state: 'installing', progress, source_summary: 'https://index.example.org', created_at: 3 },
+    { ...download, id: 'cpu', asset_name: 'llama-b13001-bin-ubuntu-x64.tar.gz', state: 'done', stage_detail: '', created_at: 2 },
+    { ...failed, id: 'old', error: '旧的失败' },
+    { ...failed, id: 'dirty', error: '残留没清理完', cleanup_pending: true },
+    { ...failed, id: 'alone', tag: '0.7.0', error: '没重装过' },
+    { ...download, id: 'cuda', state: 'failed', stage_detail: '', error: '安装包不同', created_at: 1 },
+  ] });
+  render(<FrameworksPage />);
+  const fold = await screen.findByRole('button', { name: /以前的安装任务.*2 个/ });
+  expect(screen.queryByText('旧的失败')).toBeNull();
+  for (const kept of ['残留没清理完', '没重装过', '安装包不同']) expect(screen.getByText(kept)).toBeTruthy();
+  expect(screen.getByText(/残留目录还没清理完/)).toBeTruthy();
+  for (const [tag, source] of [['0.7.3', '官方源'], ['0.7.2', '清华镜像'], ['0.7.1', 'https://index.example.org']]) {
+    expect(screen.getAllByRole('group', { name: `KTransformers ${tag}` })[0].querySelector('.task-src')?.textContent).toBe(source);
+  }
+  expect(document.body.textContent).not.toMatch(/official|tuna|github/);
+  fireEvent.click(fold);
+  expect(await screen.findByText('旧的失败')).toBeTruthy();
+});
+
+it('writes each install stage, the two reminders and the failure time', async () => {
+  await login('local-token');
+  const at = (state: string, more = {}) => ({ ...ktJob, state, stage_detail: '后端的句子', ...more });
+  let job: Record<string, unknown> = at('queued');
+  handlers['GET /api/frameworks/downloads'] = () => ({ jobs: [job] });
+  render(<FrameworksPage />);
+  const row = await screen.findByRole('group', { name: 'KTransformers 0.7.3' });
+  const read = async (next: Record<string, unknown>) => {
+    job = next;
+    fireEvent(document, new Event('visibilitychange'));
+    const reads = requests.length;
+    await waitFor(() => expect(requests.length).toBeGreaterThan(reads - 1));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    return { line: row.querySelector('.task-line')!.textContent, source: row.querySelector('.task-src')?.textContent, hints: [...row.querySelectorAll('.task-hints span')].map(el => el.textContent) };
+  };
+  expect(row.querySelector('.task-line')?.textContent).toBe('等待安装');
+  expect(await read(at('installing', { progress: { ...progress, stage: 'venv' } }))).toEqual({ line: '正在创建虚拟环境', source: undefined, hints: [] });
+  expect(await read(at('installing', { progress: { ...progress, stage: 'resolve' } }))).toEqual({ line: '正在解析依赖', source: '官方源', hints: [] });
+  expect(await read(at('installing', { progress: { ...progress, idle_minutes: 2, elapsed_minutes: 49 } })))
+    .toEqual({ line: '下载中，已下完 60 个包，还有 3 个没下完，共约 2.0 GiB', source: '官方源', hints: [] });
+  expect([...row.querySelectorAll('.task-line b')].map(el => el.textContent)).toEqual(['3', '2.0 GiB']);
+  expect((await read(at('installing', { progress: { ...progress, left: 1, left_bytes: 567.4 * MiB, idle_minutes: 3, elapsed_minutes: 50 } }))))
+    .toEqual({ line: '下载中，已下完 60 个包，还有 1 个没下完，共约 567 MiB', source: '官方源', hints: ['上一个包在 3 分钟前下完', '已用 50 分钟，满 60 分钟会停止'] });
+  expect((await read(at('installing', { progress: { ...progress, done: 0, left: 50, idle_minutes: 9 } }))).hints).toEqual([]);
+  expect((await read(at('installing', { progress: { ...progress, done: 63, left: 0, left_bytes: 0 } }))).line).toBe('下载中，已下完 63 个包');
+  expect(await read(at('installing', { progress: { ...progress, stage: 'install', done: 0, left: 0 } }))).toEqual({ line: '正在安装到虚拟环境', source: undefined, hints: [] });
+  expect((await read(at('registering'))).line).toBe('正在探测并登记框架版本');
+  const finished = new Date(2026, 11, 22, 23, 48, 56).getTime();
+  expect((await read(at('failed', { error: '缺少 remote_pdb', finished_at: finished, cleanup_pending: true }))).line).toBe(`安装失败${new Date(finished).toLocaleString('zh-CN', { hour12: false })}`);
+  expect([...row.querySelectorAll('.task-tip, .task-why')].map(el => el.className)).toEqual(['task-tip warn-fg', 'task-why']);
+  // 只在任务刚失败时播报一次，进度数字和旧的失败都不播报。
+  const live = document.querySelector('.task-band > [aria-live]')!, spoken = live.firstElementChild;
+  expect(live.textContent).toBe('KTransformers 0.7.3 安装失败');
+  await read(at('failed', { error: '缺少 remote_pdb' }));
+  expect(live.firstElementChild).toBe(spoken);
+  // 重装又失败，文字一样也要换节点，读屏软件才会再念一次。
+  await read(at('installing', { id: 'again', progress }));
+  await read(at('failed', { id: 'again', error: '又失败了' }));
+  expect(live.textContent).toBe('KTransformers 0.7.3 安装失败');
+  expect(live.firstElementChild).not.toBe(spoken);
+});
+
+it('cancels tasks independently, keeps their order and brings back the failure a cancelled retry had folded', async () => {
+  await login('local-token');
+  const list = [
+    { ...ktJob, id: 'retry', state: 'installing', progress, created_at: 3 },
+    { ...ktJob, id: 'other', framework: 'vllm', tag: '0.35.0', state: 'installing', progress, created_at: 2 },
+    { ...ktJob, id: 'old', state: 'failed', error: '旧的失败', created_at: 1 },
+  ];
+  handlers['GET /api/frameworks/downloads'] = () => ({ jobs: list });
+  let finish!: (job: unknown) => void, refuse!: (reply: unknown) => void;
+  handlers['DELETE /api/frameworks/downloads/retry'] = () => new Promise(resolve => { finish = resolve; });
+  handlers['DELETE /api/frameworks/downloads/other'] = () => new Promise(resolve => { refuse = resolve; });
+  render(<FrameworksPage />);
+  const stop = await screen.findByRole('button', { name: '取消 KTransformers 0.7.3' }), other = screen.getByRole('button', { name: '取消 vLLM 0.35.0' });
+  expect(taskNames()).toEqual(['KTransformers 0.7.3', 'vLLM 0.35.0']);
+  stop.focus();
+  fireEvent.click(stop);
+  fireEvent.click(stop);
+  expect(screen.getByText('正在取消')).toBeTruthy();
+  expect([stop, other].map(el => el.getAttribute('aria-disabled'))).toEqual(['true', 'false']);
+  expect(document.activeElement).toBe(stop);
+  // 写操作按顺序发，第二个取消要等第一个返回，但两行各记各的状态。
+  fireEvent.click(other);
+  await waitFor(() => expect(finish).toBeTruthy());
+  list[0] = { ...list[0], state: 'cancelled' };
+  await act(async () => { finish(list[0]); });
+  await screen.findByText('旧的失败');
+  expect(taskNames()).toEqual(['KTransformers 0.7.3', 'vLLM 0.35.0', 'KTransformers 0.7.3']);
+  expect(document.activeElement?.textContent).toBe('已取消');
+  expect(other.getAttribute('aria-disabled')).toBe('true');
+  await waitFor(() => expect(refuse).toBeTruthy());
+  await act(async () => { refuse({ status: 500, body: { code: 'operation_failed', error: '取消没成功' } }); });
+  await screen.findByText('取消没成功');
+  expect(other.getAttribute('aria-disabled')).toBe('false');
+  expect(screen.queryByRole('button', { name: /以前的安装任务/ })).toBeNull();
+  expect(requests.filter(r => r.method === 'DELETE').map(r => r.path)).toEqual(['/api/frameworks/downloads/retry', '/api/frameworks/downloads/other']);
 });
 
 it('reads back a lost download response without resubmitting and finds newly registered jobs on refresh', async () => {
@@ -1347,8 +1457,9 @@ it('supports four-framework downloads, missing uv blocking, custom HTTPS index r
     total_bytes: 0,
     downloaded_bytes: 0,
     state: 'installing',
-    stage_detail: '正在使用 uv 安装 sglang-kt 与 kt-kernel',
-    source_summary: '自定义索引 https://mirror.example/simple',
+    stage_detail: '正在下载',
+    progress: { ...progress, left_bytes: 0 },
+    source_summary: 'https://mirror.example',
     cleanup_pending: true,
   });
 
@@ -1399,9 +1510,9 @@ it('supports four-framework downloads, missing uv blocking, custom HTTPS index r
 
   fireEvent.click(installBtn);
   const task = await screen.findByRole('group', { name: 'KTransformers 0.7.2' });
-  expect(task.textContent).toContain('正在使用 uv 安装 sglang-kt 与 kt-kernel');
+  expect(task.textContent).toContain('下载中，已下完 60 个包');
   expect(task.textContent).toContain('残留目录还没清理完');
-  expect(task.textContent).toContain('自定义索引 https://mirror.example/simple');
+  expect(task.textContent).toContain('https://mirror.example');
   // 不知道总量时不画进度条。
   expect(within(task).queryByRole('progressbar')).toBeNull();
   expect(requests.find(r => r.method === 'POST' && r.path === '/api/frameworks/downloads')?.body).toEqual({

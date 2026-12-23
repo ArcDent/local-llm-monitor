@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
 import type { DownloadJob, FrameworkProvider, FrameworkVersion, RefreshDiff } from '../../api/types';
 import { InlineConfirm, OpSlot } from '../../components/Confirm';
@@ -9,7 +9,7 @@ import { useNotice } from '../../components/Notice';
 import { ParamDirectory } from '../../components/ParamDirectory';
 import { Tabs } from '../../components/Tabs';
 import { t } from '../../i18n';
-import { fade } from '../../motion/changes';
+import { arrive, fade } from '../../motion/changes';
 import { useSlide, useSmoothHeight } from '../../motion/hooks';
 import { DEFAULT_FRAMEWORK_PROVIDERS } from '../instances/frameworkMeta';
 import { DirectoryFold } from './DirectoryFold';
@@ -133,6 +133,20 @@ export function FrameworksPage({ onNavigate }: FrameworksPageProps = {}) {
   const ids = frameworks.map(fw => fw.id).join('\n');
   useSmoothHeight(groups, ids);
   useSlide(groups, ids);
+  // 新装好的版本等原来的首行让开再显出来。第一次读到列表时不动。
+  const known = useRef<Set<string> | null>(null);
+  useLayoutEffect(() => {
+    if (!listReady) return;
+    const was = known.current;
+    known.current = new Set(frameworks.map(fw => fw.id));
+    if (!was) return;
+    for (const fw of frameworks) {
+      if (was.has(fw.id)) continue;
+      const row = [...groups.current?.querySelectorAll<HTMLElement>('.line-item') ?? []].find(el => el.dataset.key === fw.id);
+      const alone = frameworks.every(other => other.id === fw.id || other.framework !== fw.framework);
+      arrive(alone ? row?.closest<HTMLElement>('.fw-group') : row, 0, 0);
+    }
+  }, [ids, listReady]);
 
   async function refresh(fw: FrameworkVersion) {
     const name = `${frameworkName(fw.framework)} ${fw.version}`;

@@ -30,7 +30,7 @@ export function Disclosure({ open, id, keep = false, children }: { open: boolean
     const start = { opacity: css?.opacity ?? '0', transform: css && css.transform !== 'none' ? css.transform : `translateY(${css ? 0 : -6}px)` };
     for (const run of runs.current) run.cancel();
     runs.current = [];
-    box.inert = !open;
+    box.toggleAttribute('inert', !open);
     body.style.opacity = '';
     if (still()) {
       box.style.height = '';

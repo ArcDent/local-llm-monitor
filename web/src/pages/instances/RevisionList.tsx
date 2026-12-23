@@ -55,7 +55,9 @@ export function RevisionList({ instance, revisions, frameworks, busy, dirty, tar
         <span class="rev-no"><b class="num">#{rev.RevNum}</b>{current && <span class="badge accent">{t('revCurrent')}</span>}{rev.ID === instance.LastHealthyRevisionID && <span class="badge good">{t('revLastHealthy')}</span>}</span>
         <span class="line-main">{revisionNote(rev, revisions)}</span><span class="soft num">{new Date(rev.CreatedAt).toLocaleString('zh-CN', { hour12: false })}</span>
         {!current && <button type="button" class="btn ghost sm" aria-expanded={open} aria-controls={id} data-op={rev.ID} disabled={busy} onClick={() => (open ? onClose() : onOpen(rev.ID))}>{t(open ? 'collapse' : 'rollbackToRev')}</button>}</div>
-        <Disclosure open={open} id={id}><div class="rev-compare">
+        <Disclosure open={open} id={id}><div class="rev-compare" onKeyDown={e => {
+          if (e.key === 'Escape' && !busy) { e.preventDefault(); e.stopPropagation(); onClose(); }
+        }}>
           <ChangeList changes={diffConfig(instance.Config, rev.Config, framework, { schedule: true, versionName })}
             notes={[!rev.StartSucceeded && t('revStartUnverified'), dirty && t('rollbackDropsDraft')].filter((note): note is string => Boolean(note))} />
           <div class="row"><button type="button" class="btn" data-verb="cancel" disabled={busy} onClick={onClose}>{t('cancel')}</button>

@@ -1460,3 +1460,51 @@ it('keeps chart-title and point details pinned while total details stay live', a
   const summary = await detail(document.querySelector('.now .big[data-tip="total"]')!);
   expect(summary.textContent).toContain('50');
 });
+
+it('fills the capacity bar up to what is used when a reading is missing', async () => {
+  const twoRunning = instances.map((item, index) => index < 2 ? { ...item, status: { ...item.status, State: 'running' } } : item);
+  responses['/api/instances'] = { instances: twoRunning };
+  // 「其他」的读数和已用总量对不上时，以已用总量为准：12 GB 里 chatbot 占 10，剩下 2。
+  const series = history.Series!.filter(s => !(s.ObjectType === 'instance' && s.ObjectID === '1' && s.Metric === 'vram_bytes'));
+  responses['/api/telemetry/range'] = { ...history, Series: series.map(s => s.Metric === 'other_vram_bytes' ? { ...s, Points: s.Points.map(p => ({ ...p, Value: 6 * 1024 ** 3 })) } : s) };
+  show();
+  await ready();
+  const grow = (el: Element | null) => Number((el as HTMLElement).style.flexGrow);
+  expect(grow(cap('vram').querySelector('.seg')) + grow(cap('vram').querySelector('.other'))).toBeCloseTo(12, 1);
+});
+
+it('scales segments back to what is used when averaged readings add up to more', async () => {
+  const series = history.Series!.map(s => s.ObjectType === 'instance' && s.ObjectID === '0' && s.Metric === 'vram_bytes' ? { ...s, Points: s.Points.map(p => ({ ...p, Value: 20 * 1024 ** 3 })) } : s);
+  responses['/api/telemetry/range'] = { ...history, Series: series };
+  show();
+  await ready();
+  const grow = (el: Element) => Number((el as HTMLElement).style.flexGrow);
+  expect([...cap('vram').querySelectorAll('.seg, .other')].reduce((sum, el) => sum + grow(el), 0)).toBeCloseTo(12, 1);
+  expect(cap('vram').querySelector('.seg')!.getAttribute('aria-label')).toBe('chatbot，20.0 GB');
+});
+
+it('does not count a stopped instance as part of the total', async () => {
+  responses['/api/instances'] = { instances: instances.map((item, index) => ({ ...item, status: { ...item.status, State: index ? 'stopped' : 'running' } })) };
+  const own = history.Series!.find(s => s.ObjectType === 'instance' && s.ObjectID === '0' && s.Metric === 'generation_throughput')!;
+  responses['/api/telemetry/range'] = { ...history, Series: [...history.Series!.filter(s => !(s.ObjectID === '1' && s.Metric === 'generation_throughput')), { ...own, ObjectID: '1', Points: own.Points.map(p => ({ ...p, Value: 987 })) }] };
+  show();
+  await ready();
+  press('24 小时');
+  await waitFor(() => expect(screen.getByRole('button', { name: '24 小时' }).getAttribute('aria-pressed')).toBe('true'));
+  fireEvent.click(document.querySelectorAll('.inst')[1]!);
+  await waitFor(() => expect($('.now .big .aside').textContent).toContain('占'));
+  expect($('.now .big .aside').textContent).not.toContain('987');
+});
+
+it('names a pinned point the way its chart does after a rename', async () => {
+  responses['/api/telemetry/range'] = { ...history, Latency: [{ InstanceID: '0', TS: end - 2000, TTFTP50: 120, TTFTP95: 180, ITLP50: 20, ITLP95: 35, TTFTNoQueue: false }] };
+  show();
+  await ready();
+  await waitFor(() => expect(Stream.all).toHaveLength(1));
+  press('定格');
+  const name = (await detail(document.querySelector('[data-tip="point"][data-metric="ttft"]')!)).textContent!;
+  responses['/api/instances'] = { instances: instances.map((item, index) => index ? item : { ...item, instance: { ...item.instance, DisplayName: '改过的名字' } }) };
+  Stream.all[0]!.emit(update(end + 16000, 50));
+  await waitFor(() => expect($('.inst').textContent).toContain('改过的名字'));
+  expect((await detail(document.querySelector('[data-tip="point"][data-metric="ttft"]')!)).textContent).toBe(name);
+});

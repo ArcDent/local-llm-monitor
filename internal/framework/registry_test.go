@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func TestRegistryDefaultFrameworkMetadata(t *testing.T) {
 	r, _ := openRegistry(t)
 	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", fixtureHelp(t)))
 	v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{BinaryPath: binary, Source: map[string]any{"tag": "b12977"}})
-	if err != nil || v.Framework != framework.FrameworkLlamaCpp || v.InstallKind != "binary" || v.DigestVersion != 2 {
+	if err != nil || v.Framework != framework.FrameworkLlamaCpp || v.InstallKind != "binary" || v.DigestVersion != 3 {
 		t.Fatal(v, err)
 	}
 	got, err := r.Register(t.Context(), binary, nil)
@@ -261,11 +262,18 @@ func TestRefreshRecordsTimeoutWithoutChangingInstanceProcessSettings(t *testing.
 		t.Fatal(err)
 	}
 	addInstance(t, st, v.ID, "running", `[{"flag":"--ctx-size","value":"4096"}]`, "", nil)
-	writeBinary(t, binary, "sleep 30\n"+scriptOutput("12978", fixtureHelp(t)))
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	_, err = registry.RefreshIfChanged(ctx, v.ID)
-	if !errors.Is(err, context.DeadlineExceeded) {
+	writeBinary(t, binary, `test "$1" = "--version" || exit 1
+: > "$0.started"
+exec sleep 30`)
+	ctx := newManualDeadline()
+	done := make(chan error, 1)
+	go func() {
+		_, err := registry.RefreshIfChanged(ctx, v.ID)
+		done <- err
+	}()
+	waitForProbe(t, binary+".started")
+	ctx.expire()
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timeout error: %v", err)
 	}
 	failed, err := registry.Get(context.Background(), v.ID)
@@ -310,6 +318,28 @@ func TestRefreshCompanionAndRecovery(t *testing.T) {
 		if n < 2 && (strings.Count(reason, "--mmproj") != 1 || strings.Count(reason, "-c") != 1 || len(diff.AffectedInstances) != 1) || n == 2 && reason != "" {
 			t.Fatal(n, reason, diff.AffectedInstances)
 		}
+	}
+}
+
+// 由测试决定什么时候到期，不受机器快慢影响。
+type manualDeadline struct {
+	context.Context
+	done chan struct{}
+}
+
+func newManualDeadline() *manualDeadline {
+	return &manualDeadline{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (d *manualDeadline) Done() <-chan struct{} { return d.done }
+func (d *manualDeadline) expire()               { close(d.done) }
+
+func (d *manualDeadline) Err() error {
+	select {
+	case <-d.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
 }
 
@@ -442,18 +472,27 @@ func TestRefreshReprobesCatalogChangesAndForcedRefresh(t *testing.T) {
 		t.Fatalf("登记时未保存参数目录指纹: %s, %v", got, err)
 	}
 	for _, test := range []struct {
-		name         string
-		fingerprint  string
-		force, stale bool
+		name             string
+		fingerprint      string
+		force, stale, v2 bool
 	}{
 		{name: "missing fingerprint", stale: true},
 		{name: "old catalog", fingerprint: "old", stale: true},
+		{name: "v2 digest and old catalog", fingerprint: "old", v2: true},
 		{name: "matching catalog", fingerprint: framework.CatalogDigest()},
 		{name: "forced stale result", fingerprint: framework.CatalogDigest(), force: true, stale: true},
 		{name: "forced unchanged result", fingerprint: framework.CatalogDigest(), force: true},
 		{name: "new fingerprint with identical result", fingerprint: "old"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if test.v2 {
+				if err := db.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`UPDATE framework_version_meta SET digest_version=2 WHERE version_id=?`, v.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.fingerprint == "" {
 				if err := db.Write(ctx, func(tx *sql.Tx) error {
 					_, err := tx.Exec(`DELETE FROM settings WHERE key=?`, key)
@@ -694,10 +733,13 @@ func testVenv(t *testing.T, python string, packages map[string]string) string {
 const pythonEntry = `case "$1" in */bin/sglang|*/bin/vllm) exec /bin/sh "$@";; esac
 `
 
+const pythonWithKT = pythonEntry + `test "$*" = "-I -m sglang.launch_server --help" || exit 1
+exec /bin/sh "${0%/*}/sglang.launch_server"`
+
 func TestRegistryPythonInstallations(t *testing.T) {
 	r, _ := openRegistry(t)
 	ctx := t.Context()
-	python := writeBinary(t, filepath.Join(t.TempDir(), "python"), pythonEntry+"exit 1")
+	python := writeBinary(t, filepath.Join(t.TempDir(), "python"), pythonWithKT)
 	pkgs := map[string]string{"vllm": "0.12", "sglang": "0.5"}
 	root := testVenv(t, python, pkgs)
 	alias := filepath.Join(t.TempDir(), "current")
@@ -706,12 +748,14 @@ func TestRegistryPythonInstallations(t *testing.T) {
 	}
 	register := func(id, path string, components map[string]string, version string) string {
 		t.Helper()
+		mode := "script"
 		if id == "vllm" {
 			writeBinary(t, path+"/bin/vllm", `echo '  --model MODEL   model'`)
 		} else if id == "sglang" {
 			writeBinary(t, path+"/bin/sglang", `echo '  --model-path MODEL   model'`)
 		} else {
-			writeBinary(t, path+"/bin/sglang", `echo '  --kt-method NAME  method
+			mode = "module"
+			writeBinary(t, path+"/bin/sglang.launch_server", `echo '  --kt-method NAME  method
   --kt-weight-path PATH  weights'`)
 		}
 		v, err := r.RegisterVersion(ctx, framework.RegisterRequest{Framework: id, InstallRoot: path, Source: map[string]any{"index": "local"}})
@@ -720,7 +764,7 @@ func TestRegistryPythonInstallations(t *testing.T) {
 			t.Fatal(v, err)
 		}
 		got, err := r.Get(ctx, v.ID)
-		if err != nil || !reflect.DeepEqual(got, v) || got.Source["index"] != "local" || got.Source["launch_mode"] != "script" {
+		if err != nil || !reflect.DeepEqual(got, v) || got.Source["index"] != "local" || got.Source["launch_mode"] != mode {
 			t.Fatal(got, err)
 		}
 		return v.ID
@@ -828,13 +872,14 @@ HELP`)
 
 func TestRegistryPersistsPythonChoices(t *testing.T) {
 	r, _ := openRegistry(t)
-	python := writeBinary(t, t.TempDir()+"/python", pythonEntry+"exit 1")
+	python := writeBinary(t, t.TempDir()+"/python", pythonWithKT)
 	for _, id := range []string{framework.FrameworkSGLang, framework.FrameworkKTransformers, framework.FrameworkVLLM} {
 		t.Run(id, func(t *testing.T) {
 			packages := map[string]string{id: "1.0.0"}
 			entry, level := "sglang", "--log-level"
 			help := "  --kv-cache-dtype {auto,fp8_e5m2}  cache"
 			if id == framework.FrameworkKTransformers {
+				entry = "sglang.launch_server"
 				packages = map[string]string{"sglang-kt": "1.0.0", "kt-kernel": "1.0.0"}
 				help += "\n  --kt-method {LLAMAFILE,BF16}  method\n  --kt-weight-path PATH  weights"
 			} else if id == framework.FrameworkVLLM {
@@ -1014,26 +1059,72 @@ func TestDigestUpgradeOnlySetsBaseline(t *testing.T) {
 		t.Fatal(diff, err)
 	}
 	got, err := r.Get(ctx, v.ID)
-	if err != nil || got.DigestVersion != 2 || got.BinaryDigest == "v1" || got.ProbeStatus != "ready" {
+	if err != nil || got.DigestVersion != 3 || got.BinaryDigest == "v1" || got.ProbeStatus != "ready" {
 		t.Fatal(got, err)
 	}
 }
 
+func TestKTransformersRefreshLaunchMode(t *testing.T) {
+	ctx := t.Context()
+	r, db := openRegistry(t)
+	python := writeBinary(t, t.TempDir()+"/python", pythonWithKT)
+	root := testVenv(t, python, map[string]string{"sglang-kt": "0.7.3", "kt-kernel": "0.7.3"})
+	for _, entry := range []string{"sglang", "sglang.launch_server"} {
+		writeBinary(t, root+"/bin/"+entry, `echo '  --enable-metrics  metrics
+  --kt-method METHOD  method
+  --kt-weight-path PATH  weights'`)
+	}
+	v, err := r.RegisterVersion(ctx, framework.RegisterRequest{Framework: framework.FrameworkKTransformers, InstallRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addInstance(t, db, v.ID, "kt", "[]", "", nil)
+	addInstance(t, db, v.ID, "kt2", "[]", "", nil)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_version_meta SET digest_version=2,source_json='{"launch_mode":"script"}';
+ UPDATE framework_versions SET binary_digest='v2'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(force bool, mode, wantReason string, affected ...string) {
+		t.Helper()
+		diff, err := r.Refresh(ctx, v.ID, force)
+		if err != nil || diff.Changed != force || !slices.Equal(diff.AffectedInstances, affected) {
+			t.Fatal(diff, err)
+		}
+		got, err := r.Get(ctx, v.ID)
+		if err != nil || got.DigestVersion != 3 || got.BinaryDigest != v.BinaryDigest || got.Source["launch_mode"] != mode || !force && got.UpdatedAt != v.UpdatedAt {
+			t.Fatal(got, err)
+		}
+		var reason string
+		if err := db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='kt'`).Scan(&reason); err != nil || reason != wantReason {
+			t.Fatal(reason, err)
+		}
+	}
+	const blocked = "框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新"
+	refresh(false, "script", "")
+	refresh(true, "module", blocked, "kt", "kt2")
+	refresh(true, "module", blocked)
+}
+
 func TestSGLangRefreshFallsBackAfterEntryRemoval(t *testing.T) {
-	r, _ := openRegistry(t)
+	r, db := openRegistry(t)
 	python := writeBinary(t, t.TempDir()+"/python", pythonEntry+`test "$*" = "-I -m sglang.launch_server --help" || exit 1
- echo '  --model-path MODEL  model'`)
+ echo '  --model-path MODEL  model
+  --enable-metrics  metrics'`)
 	root := testVenv(t, python, map[string]string{"sglang": "1"})
 	writeBinary(t, root+"/bin/sglang", "echo '  --model-path MODEL  model'")
 	v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: "sglang", InstallRoot: root, Source: map[string]any{"installer": "uv"}})
 	if err != nil || v.BinaryPath != v.InstallRoot+"/bin/sglang" {
 		t.Fatal(v.BinaryPath, err)
 	}
+	addInstance(t, db, v.ID, "sg", "[]", "", nil)
 	if err := os.Remove(v.BinaryPath); err != nil {
 		t.Fatal(err)
 	}
 	diff, err := r.RefreshIfChanged(t.Context(), v.ID)
-	if err != nil || !diff.Changed || diff.Version.BinaryPath != v.InstallRoot+"/bin/python" || diff.Version.ProbeStatus != "ready" || diff.Version.BinaryDigest == v.BinaryDigest {
+	if err != nil || !diff.Changed || diff.Version.BinaryPath != v.InstallRoot+"/bin/python" || diff.Version.ProbeStatus != "ready" || diff.Version.BinaryDigest == v.BinaryDigest || !reflect.DeepEqual(diff.AffectedInstances, []string{"sg"}) {
 		t.Fatal(diff, err)
 	}
 	got, err := r.Get(t.Context(), v.ID)
@@ -1214,32 +1305,52 @@ func TestProbeUsesVenvPythonAndVerifiedEntry(t *testing.T) {
 	r, _ := openRegistry(t)
 	for _, id := range []string{"sglang", "ktransformers", "vllm"} {
 		t.Run(id, func(t *testing.T) {
-			entry, help := "sglang", "--help"
+			entry, help, mode := "sglang", "--help", "script"
 			pkgs := map[string]string{id: "1.0.0"}
 			if id == "ktransformers" {
-				pkgs = map[string]string{"sglang-kt": "1", "kt-kernel": "1"}
+				mode = "module"
+				pkgs = map[string]string{"sglang-kt": "0.7.3", "kt-kernel": "0.7.3"}
 			} else if id == "vllm" {
 				entry, help = "vllm", "--help=all"
 			}
-			python := writeBinary(t, t.TempDir()+"/python", `test "$1" = "${0%/*}/`+entry+`" && test "$2 $3" = "serve `+help+`" || exit 1
+			check := `test "$1" = "${0%/*}/` + entry + `" && test "$2 $3" = "serve ` + help + `"`
+			if mode == "module" {
+				check = `test "$*" = "-I -m sglang.launch_server --help"`
+			}
+			python := writeBinary(t, t.TempDir()+"/python", check+` || exit 1
 echo '  --host HOST   host
   --enable-metrics   metrics
   --kt-method METHOD   method
   --kt-weight-path PATH   weights'`)
 			root := testVenv(t, python, pkgs)
+			module := root + "/lib/python3.12/site-packages/sglang/launch_server.py"
+			if err := os.MkdirAll(filepath.Dir(module), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeBinary(t, module, "echo first")
 			script := root + "/bin/" + entry
 			if err := os.WriteFile(script, []byte("#!/bin/false\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			v, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: id, InstallRoot: root})
-			if err != nil || v.Source["launch_mode"] != "script" || !v.Capabilities["--host"].Protected {
+			if err != nil || v.Source["launch_mode"] != mode || !v.Capabilities["--host"].Protected {
 				t.Fatal(v, err)
+			}
+			writeBinary(t, module, "echo replaced")
+			diff, err := r.RefreshIfChanged(t.Context(), v.ID)
+			wantProbe := id == framework.FrameworkKTransformers
+			if err != nil || diff.Changed != wantProbe || (diff.Version.UpdatedAt != v.UpdatedAt) != wantProbe {
+				t.Fatal(id, diff, err)
 			}
 			if err := os.Remove(script); err != nil {
 				t.Fatal(err)
 			}
 			plan, err := framework.BuildLaunchPlan(v, nil, framework.LaunchInput{})
-			if err != nil || plan.BinaryPath != v.InstallRoot+"/bin/python" || plan.Args[0] != v.InstallRoot+"/bin/"+entry || plan.Args[1] != "serve" {
+			want := []string{v.InstallRoot + "/bin/" + entry, "serve"}
+			if mode == "module" {
+				want = []string{"-I", "-m", "sglang.launch_server"}
+			}
+			if err != nil || plan.BinaryPath != v.InstallRoot+"/bin/python" || !reflect.DeepEqual(plan.Args[:len(want)], want) {
 				t.Fatal("启动计划擅自改变探测入口", plan, err)
 			}
 		})
@@ -1258,14 +1369,18 @@ func TestProbeDoesNotHideScriptFailure(t *testing.T) {
 			} else if id == "vllm" {
 				entry, failure = "vllm", "No such command 'serve'"
 			}
-			python := writeBinary(t, t.TempDir()+"/python", pythonEntry+`test "$2" = "-m" || exit 1
-echo '  --host HOST  host
+			script := `echo "` + failure + `" >&2; exit 2`
+			module := `echo '  --host HOST  host
   --kt-method METHOD  method
-  --kt-weight-path PATH  path'`)
+  --kt-weight-path PATH  path'`
+			if id == "ktransformers" {
+				script, module = module, script
+			}
+			python := writeBinary(t, t.TempDir()+"/python", pythonEntry+"test \"$2\" = -m || exit 1\n"+module)
 			root := testVenv(t, python, pkgs)
-			writeBinary(t, root+"/bin/"+entry, `echo "`+failure+`" >&2; exit 2`)
+			writeBinary(t, root+"/bin/"+entry, script)
 			if _, err := r.RegisterVersion(t.Context(), framework.RegisterRequest{Framework: id, InstallRoot: root}); err == nil || !strings.Contains(err.Error(), failure) {
-				t.Fatal("入口脚本失败后不应回退到模块", err)
+				t.Fatal("探测失败后不应改用另一个入口", err)
 			}
 		})
 	}

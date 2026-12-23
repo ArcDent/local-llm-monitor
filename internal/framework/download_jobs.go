@@ -336,7 +336,7 @@ func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, er
 	}
 	if a.InstallKind == "venv" {
 		info, err := root.Lstat("venv")
-		if err != nil || !info.IsDir() || v.InstallRoot != filepath.Join(j.TargetDir, "venv") || v.DigestVersion != digestVersion {
+		if err != nil || !info.IsDir() || v.InstallRoot != filepath.Join(j.TargetDir, "venv") || v.DigestVersion < 2 || v.DigestVersion > digestVersion {
 			return true, errors.New("登记的虚拟环境与安装内容不符")
 		}
 		binary, err := a.venvBinary(v.InstallRoot)
@@ -355,7 +355,7 @@ func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, er
 			return true, errors.New("登记的程序或运行库路径与安装内容不符")
 		}
 	}
-	if v.DigestVersion < digestVersion {
+	if v.DigestVersion < 2 {
 		legacy, err := legacyBinaryDigest(v.BinaryPath)
 		if err != nil {
 			return true, err
@@ -368,7 +368,15 @@ func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, er
 	if err != nil {
 		return true, err
 	}
-	if v.DigestVersion >= digestVersion && digest != v.BinaryDigest {
+	// 第 2 版只有 KTransformers 的指纹与第 3 版不同，恢复任务仍须按登记时的算法核对。
+	registered := digest
+	if v.DigestVersion == 2 && v.Framework == FrameworkKTransformers {
+		registered, _, err = versionDigests(v, DigestOptions{ForceDeep: true}, 2)
+		if err != nil {
+			return true, err
+		}
+	}
+	if v.DigestVersion >= 2 && registered != v.BinaryDigest {
 		return true, errors.New("安装指纹与已登记框架版本不符")
 	}
 	if err := d.Dirs.Store.Write(ctx, func(tx *sql.Tx) error {
