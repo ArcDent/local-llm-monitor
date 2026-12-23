@@ -1696,6 +1696,169 @@ it('says nothing about a confirmation that was already cancelled', async () => {
   expect(document.body.textContent).not.toContain('刚才的确认已经取消');
 });
 
+/** 让点确认后的那次核对停住，返回放行它的函数。之后的读取照常返回最新情况。 */
+function holdCheck() {
+  const stale = currentDetail;
+  let release!: () => void;
+  handlers['GET /api/instances/inst-1'] = () => {
+    handlers['GET /api/instances/inst-1'] = () => currentDetail;
+    return new Promise(resolve => { release = () => resolve(stale); });
+  };
+  return async () => { await act(async () => { release(); }); };
+}
+
+it('drops a delete confirmation when polling sees a new state before the check returns', async () => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'starting' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  await pickMore(/删除生产实例/);
+  const release = holdCheck();
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '删除生产实例' })).getByRole('button', { name: '确认删除生产实例' }));
+  currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'running' } };
+  await screen.findByText('状态变了，刚才的确认已经取消', {}, { timeout: 3500 });
+  await release();
+  expect(requests.some(req => req.method === 'DELETE')).toBe(false);
+  // 迟到的旧响应也不能把按钮一直锁着。
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false);
+});
+
+it('drops a confirmation cancelled with Escape while the check is still running', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  await pickMore(/删除生产实例/);
+  const release = holdCheck();
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '删除生产实例' })).getByRole('button', { name: '确认删除生产实例' }));
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '删除生产实例' })).toBeNull());
+  await release();
+  expect(requests.some(req => req.method === 'DELETE')).toBe(false);
+  // 接着打开的另一个确认不受影响。
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认停止' }));
+  await waitFor(() => expect(requests.filter(req => req.method === 'POST' && req.path.endsWith('/stop'))).toHaveLength(1));
+});
+
+it('does not let a late check through between seeing a new state and withdrawing', async () => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'starting' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  await pickMore(/删除生产实例/);
+  const release = holdCheck();
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '删除生产实例' })).getByRole('button', { name: '确认删除生产实例' }));
+  currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'running' } };
+  // 页面刚换成新状态就放行，这时撤回提示还没出来。
+  await new Promise<void>(resolve => {
+    const watch = new MutationObserver(() => {
+      if (!document.querySelector('.status-mark')?.textContent?.includes('运行中')) return;
+      watch.disconnect();
+      expect(document.body.textContent).not.toContain('刚才的确认已经取消');
+      void release().then(resolve);
+    });
+    watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+  await screen.findByText('状态变了，刚才的确认已经取消');
+  expect(requests.some(req => req.method === 'DELETE')).toBe(false);
+});
+
+it('drops a revision rollback cancelled with Escape while the check is still running', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const row = within(within(screen.getByRole('region', { name: '修订历史' })).getByRole('group', { name: '修订 #1' }));
+  fireEvent.click(row.getByRole('button', { name: '回退到此修订' }));
+  await waitFor(() => expect(requests.filter(req => req.method === 'GET' && req.path.endsWith('/inst-1')).length).toBeGreaterThan(1));
+  const release = holdCheck(), confirm = row.getByRole('button', { name: '确认回退到此修订' });
+  confirm.focus();
+  fireEvent.click(confirm);
+  await act(async () => {});
+  fireEvent.keyDown(confirm, { key: 'Escape' });
+  await release();
+  expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/rollback'))).toBe(false);
+  expect(row.getByRole('button', { name: '回退到此修订' })).toBeTruthy();
+});
+
+it('still takes the latest configuration when start is pressed while it loads', async () => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'stopped' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const preview = Object.keys(handlers).find(key => key.startsWith('GET /api/instances/inst-1/') && key.includes('command'))!;
+  let release!: () => void;
+  handlers[preview] = () => new Promise(resolve => { release = () => resolve({ command: '最新的启动命令' }); });
+  await pickMore(/刷新状态/);
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  handlers['POST /api/instances/inst-1/start'] = () => {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'starting' } };
+    return currentDetail.status;
+  };
+  fireEvent.click(screen.getByRole('button', { name: '启动' }));
+  await screen.findByText('启动中');
+  await act(async () => { release(); });
+  await waitFor(() => expect(document.body.textContent).toContain('最新的启动命令'));
+  expect(screen.getByText('启动中')).toBeTruthy();
+});
+
+it('runs a confirmed operation once when confirm is pressed again during the check', async () => {
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '停止' }));
+  const release = holdCheck(), confirm = screen.getByRole('button', { name: '确认停止' });
+  fireEvent.click(confirm);
+  await act(async () => {});
+  fireEvent.click(confirm);
+  await release();
+  await waitFor(() => expect(requests.filter(req => req.method === 'POST' && req.path.endsWith('/stop'))).toHaveLength(1));
+});
+
+it('withdraws rollback-and-start when the last healthy revision is no longer the one shown', async () => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'failed' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '回退到修订 #1 并启动' }));
+  const confirm = within(await screen.findByRole('dialog', { name: '回退到最近启动成功的修订' })).getByRole('button', { name: '回退并启动' });
+  currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, LastHealthyRevisionID: currentDetail.instance.CurrentRevisionID } };
+  fireEvent.click(confirm);
+  await screen.findByText('配置变了，刚才的确认已经取消');
+  expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/rollback'))).toBe(false);
+});
+
+it.each([true, false])('checks again before overwriting an external edit during rollback (changed: %s)', async changed => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'failed' } });
+  handlers['POST /api/instances/inst-1/rollback'] = ({ body }) => (body as { force_overwrite?: boolean }).force_overwrite ? currentDetail.instance
+    : { status: 409, body: { code: 'manual_edit', error: '服务定义被改过', diff: '-a\n+b' } };
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: '回退到修订 #1 并启动' }));
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '回退到最近启动成功的修订' })).getByRole('button', { name: '回退并启动' }));
+  const dialog = await screen.findByRole('dialog', { name: '服务定义在别处被改过' });
+  if (changed) currentDetail = { ...currentDetail, instance: { ...currentDetail.instance, LastHealthyRevisionID: 'rev-other' } };
+  fireEvent.click([...dialog.querySelectorAll('button')].at(-1)!);
+  const forced = () => requests.filter(req => req.path.endsWith('/rollback') && (req.body as { force_overwrite?: boolean })?.force_overwrite).length;
+  if (!changed) { await waitFor(() => expect(forced()).toBe(1)); return; }
+  await screen.findByText('配置变了，刚才的确认已经取消');
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '服务定义在别处被改过' })).toBeNull());
+  expect(forced()).toBe(0);
+});
+
+it('keeps the starting state when a read sent before start finishes later', async () => {
+  currentDetail = makeDetail({ status: { ...makeDetail().status, State: 'stopped' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  const preview = Object.keys(handlers).find(key => key.startsWith('GET /api/instances/inst-1/') && key.includes('command'))!, answer = handlers[preview]!;
+  let release!: () => void;
+  handlers[preview] = req => new Promise(resolve => { release = () => { handlers[preview] = answer; resolve(answer(req)); }; });
+  await pickMore(/刷新状态/);
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  handlers['POST /api/instances/inst-1/start'] = () => {
+    currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'starting' } };
+    return currentDetail.status;
+  };
+  fireEvent.click(screen.getByRole('button', { name: '启动' }));
+  await screen.findByText('启动中');
+  await act(async () => { release(); });
+  expect(screen.getByText('启动中')).toBeTruthy();
+  currentDetail = { ...currentDetail, status: { ...currentDetail.status, State: 'running' } };
+  await screen.findByText('运行中', {}, { timeout: 3500 });
+});
+
 it('does not execute a confirmed operation when the latest detail read fails', async () => {
   render(<InstanceDetailPage instanceId="inst-1" />);
   await screen.findByRole('heading', { name: 'chatbot' });

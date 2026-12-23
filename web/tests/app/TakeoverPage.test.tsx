@@ -668,3 +668,57 @@ it('keeps polling a running job while a historical result is selected, then refr
   expect(document.body.textContent).toContain('llama-old.service → llm-old.service');
   expect(screen.getByRole('button', { name: '查看方案' }).hasAttribute('disabled')).toBe(false);
 });
+
+it('keeps following a job that started while an older scan was still loading', async () => {
+  const old: SwitchJob = {
+    ID: 'job-old', ProposalID: 'proposal-old', Direction: 'switch', SourceUnit: 'llama-old.service', TargetUnit: 'llm-old.service',
+    InstanceID: 'inst-chatbot', SourceWasEnabled: true, ListenHost: '127.0.0.1', ListenPort: 8200,
+    State: 'succeeded', Step: 'enable', ErrorMessage: '', TailLogs: '', CreatedAt: 1799990000000, UpdatedAt: 1799990000000, FinishedAt: 1799990000000,
+  };
+  const running: SwitchJob = { ...old, ID: 'job-restore', Direction: 'restore', SourceUnit: 'llm-chatbot.service', TargetUnit: 'llama-chatbot.service', State: 'running', Step: 'stop', CreatedAt: 1800000000000, UpdatedAt: 1800000000000, FinishedAt: null };
+  let polls = 0;
+  handlers['GET /api/takeover/jobs'] = () => ({ jobs: [old] });
+  handlers['GET /api/takeover/jobs/job-restore'] = () => { polls++; return running; };
+  handlers['POST /api/takeover/restore/inst-chatbot'] = () => running;
+  render(<TakeoverPage />);
+  fireEvent.click(await screen.findByRole('button', { name: '恢复原服务' }));
+  const scan = handlers['GET /api/takeover/services']!;
+  let release!: () => void;
+  handlers['GET /api/takeover/services'] = req => new Promise(resolve => { release = () => { handlers['GET /api/takeover/services'] = scan; resolve(scan(req)); }; });
+  fireEvent.click(screen.getByRole('button', { name: '重新扫描' }));
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  const dialog = screen.getByRole('dialog');
+  fireEvent.click([...dialog.querySelectorAll('button')].at(-1)!);
+  await waitFor(() => expect(polls).toBeGreaterThanOrEqual(1), { timeout: 2500 });
+  fireEvent.click(screen.getByRole('button', { name: /切换记录/ }));
+  fireEvent.click(screen.getByRole('button', { name: '查看 llama-old.service → llm-old.service 的结果' }));
+  await act(async () => { release(); });
+  const seen = polls;
+  await waitFor(() => expect(polls).toBeGreaterThan(seen), { timeout: 2500 });
+  expect(screen.getByRole('button', { name: '恢复原服务' }).hasAttribute('disabled')).toBe(true);
+});
+
+it('ignores an older scan that finishes after a newer one', async () => {
+  render(<TakeoverPage />);
+  await screen.findByRole('button', { name: '恢复原服务' });
+  const scan = handlers['GET /api/takeover/services']!;
+  let release!: () => void;
+  handlers['GET /api/takeover/services'] = req => new Promise(resolve => { release = () => resolve(scan(req)); });
+  fireEvent.click(screen.getByRole('button', { name: '重新扫描' }));
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  handlers['GET /api/takeover/services'] = scan;
+  const done: SwitchJob = {
+    ID: 'job-restored', ProposalID: '', Direction: 'restore', SourceUnit: 'llm-done.service', TargetUnit: 'llama-done.service',
+    InstanceID: 'inst-chatbot', SourceWasEnabled: true, ListenHost: '127.0.0.1', ListenPort: 8200,
+    State: 'succeeded', Step: 'enable', ErrorMessage: '', TailLogs: '', CreatedAt: 1800000000000, UpdatedAt: 1800000000000, FinishedAt: 1800000000000,
+  };
+  handlers['POST /api/takeover/restore/inst-chatbot'] = () => { handlers['GET /api/takeover/jobs'] = () => ({ jobs: [done] }); return done; };
+  fireEvent.click(screen.getByRole('button', { name: '恢复原服务' }));
+  fireEvent.click([...(await screen.findByRole('dialog')).querySelectorAll('button')].at(-1)!);
+  // 恢复完成后触发的新扫描先结束，旧扫描最后才返回。
+  await screen.findByRole('button', { name: '重新扫描' });
+  await act(async () => { release(); await new Promise(resolve => setTimeout(resolve, 30)); });
+  fireEvent.click(screen.getByRole('button', { name: /切换记录/ }));
+  expect(screen.getByRole('button', { name: '查看 llm-done.service → llama-done.service 的结果' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '重新扫描' }).hasAttribute('disabled')).toBe(false);
+});

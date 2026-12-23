@@ -3,6 +3,17 @@ import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { still } from '../motion/core';
 
 const CLOSE_MS = 150;
+/** 第一个弹窗打开前的焦点，最后一个关掉后还回去。 */
+let returnFocus: Element | null = null;
+
+/** 打开着的弹窗。几个叠着时，页面里排在最后的显示在最上面，只有它响应焦点和按键。 */
+const openDialogs = () => [...document.querySelectorAll<HTMLElement>('.modal-card[aria-modal]')];
+// Each confirmation puts cancel or abandon first. Never trigger a primary or destructive action on Escape.
+const cancelOf = (dialog: HTMLElement) => dialog.querySelector<HTMLButtonElement>('.modal-actions > button:first-child:not(.primary, .danger, :disabled)');
+const focusable = (dialog: HTMLElement) => [...dialog.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]')]
+  .filter(el => el.tabIndex >= 0 && !el.matches(':disabled, input[type="hidden"]') && !el.closest('[hidden], [inert]'));
+const focusInside = (dialog: HTMLElement) => (cancelOf(dialog) ?? focusable(dialog)[0] ?? dialog).focus();
+const giveBack = (el: Element | null) => { if (el instanceof HTMLElement && el.isConnected && !el.matches(':disabled')) el.focus(); };
 
 interface Props {
   open: boolean;
@@ -22,37 +33,37 @@ export function ModalFrame({ open, label, className = '', children }: Props) {
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!open || !dialog) return;
+    const others = () => openDialogs().filter(el => el !== dialog), onTop = () => openDialogs().at(-1) === dialog;
     const previousFocus = document.activeElement;
-    // Each confirmation puts cancel or abandon first. Never trigger a primary or destructive action on Escape.
-    const cancel = () => dialog.querySelector<HTMLButtonElement>('.modal-actions > button:first-child:not(.primary, .danger, :disabled)');
-    const focusable = () => [...dialog.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]')]
-      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled, input[type="hidden"]') && !el.closest('[hidden], [inert]'));
-    const focusInside = () => (cancel() ?? focusable()[0] ?? dialog).focus();
+    if (!others().length) returnFocus = previousFocus;
     const guardFocus = (e: FocusEvent) => {
-      if (!dialog.contains(e.target as Node)) focusInside();
+      if (onTop() && !dialog.contains(e.target as Node)) focusInside(dialog);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!onTop()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
-        cancel()?.click();
+        // 关掉上面的以后，下面那个的监听还会收到同一次按键，要一起拦住。
+        e.stopImmediatePropagation();
+        cancelOf(dialog)?.click();
       } else if (e.key === 'Tab') {
         e.preventDefault();
-        const items = focusable();
+        const items = focusable(dialog);
         const index = items.findIndex(el => el === document.activeElement);
         const next = e.shiftKey ? items[index - 1] ?? items.at(-1) : items[index + 1] ?? items[0];
         (next ?? dialog).focus();
       }
     };
-    focusInside();
+    if (onTop()) focusInside(dialog);
     document.addEventListener('focusin', guardFocus);
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('focusin', guardFocus);
       document.removeEventListener('keydown', onKeyDown, true);
-      if (previousFocus instanceof HTMLElement && previousFocus.isConnected && !previousFocus.matches(':disabled')) {
-        previousFocus.focus();
-      }
+      const top = others().at(-1);
+      if (!top) giveBack(returnFocus);
+      else if (top.contains(previousFocus)) giveBack(previousFocus);
+      else if (!top.contains(document.activeElement)) focusInside(top);
     };
   }, [open]);
 

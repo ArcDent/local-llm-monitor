@@ -75,7 +75,7 @@ function instanceDetail(id: string, { data, model }: Context): Detail | null {
 }
 
 function detailOf({ tip, id = '', metric, ts }: DOMStringMap, ctx: Context): Detail | null {
-  const { data, model, chart } = ctx, pinnedNote = chart.at === null ? '' : t('pinnedAt', { time: timeLabel(chart.at, chart.data.range) }), own = (key: string) => ({ label: model.names.get(key) ?? key, color: model.colorOf(key) });
+  const { data, model, chart } = ctx, pinnedNote = chart.at === null ? '' : t('pinnedAt', { time: timeLabel(chart.at, chart.data.range) }), own = (key: string, from = model) => ({ label: from.names.get(key) ?? key, color: from.colorOf(key) });
   switch (tip) {
     case 'vram': case 'memory': return resourceDetail(tip, ctx);
     case 'instance': return instanceDetail(id, ctx);
@@ -95,7 +95,7 @@ function detailOf({ tip, id = '', metric, ts }: DOMStringMap, ctx: Context): Det
     }
     case 'point': {
       const series = (metric === 'ttft' ? chart.model.ttft : chart.model.itl).filter(s => s.id === id), at = Number(ts), read = (kind: string) => series.find(s => s.kind === kind)?.points.find(p => p.ts === at), text = (p?: { value: number | null; lowerBound?: boolean }) => `${p?.lowerBound ? '≥' : ''}${ms(p?.value)}`;
-      const dot = read('scatter'), request = dot && chart.data.history.Requests?.find(r => r.InstanceID === id && r.FinishedTS === at), head = { ...own(id), title: own(id).label }, scope = series[0]?.scopeTag;
+      const dot = read('scatter'), request = dot && chart.data.history.Requests?.find(r => r.InstanceID === id && r.FinishedTS === at), who = own(id, chart.model), head = { ...who, title: who.label }, scope = series[0]?.scopeTag;
       if (dot) return { ...head, value: text(dot), unit: t(metric as MessageKey), note: [dot.noQueue ? t('noQueue') : '', pinnedNote].filter(Boolean).join('。'), rows: [{ label: t('finishedAt'), value: timeLabel(at, chart.data.range) },
         ...(request ? [{ label: t('promptTokens'), value: tok(request.PromptTokens) }, { label: t('generatedTokens'), value: tok(request.PredictedTokens) }, { label: t(metric === 'ttft' ? 'itl' : 'ttft'), value: ms(metric === 'ttft' ? request.ITLMs : request.TTFTMs) }] : [])] };
       return { ...head, value: text(read('P50')), unit: 'P50', note: [scope ?? (read('P50')?.noQueue ? t('noQueue') : ''), pinnedNote].filter(Boolean).join('。'), rows: [{ label: 'P95', value: text(read('P95')) }, { label: t('time'), value: timeLabel(at, chart.data.range) }] };
