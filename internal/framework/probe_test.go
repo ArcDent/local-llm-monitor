@@ -96,6 +96,14 @@ func TestProbeReportsLibraryErrorsAndTimeouts(t *testing.T) {
 	}
 }
 
+func TestProbeReportsTimeoutBeforeStart(t *testing.T) {
+	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", fixtureHelp(t)))
+	_, err := framework.ProbeBinary(context.Background(), binary, nil, time.Nanosecond)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "超时") {
+		t.Fatalf("程序启动前就到时，也应说明超时: %v", err)
+	}
+}
+
 func TestProbeKeepsPaddedAliasesAndDoesNotInventSupportedSpellings(t *testing.T) {
 	help := "-ngl,  --gpu-layers, --n-gpu-layers N     layers\n--no-jinja                              disable templates\n--fim-qwen-1.5b-default                 preset\n-future,    --future-option N             unknown\n"
 	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", help))
