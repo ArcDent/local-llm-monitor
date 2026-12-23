@@ -76,6 +76,8 @@
     ],
     frameworks: [
       { id: 'normal', label: '多框架 + 任务带' },
+      { id: 'install_play', label: '播放安装过程' },
+      { id: 'install_states', label: '任务的各种状态' },
       { id: 'empty', label: '首次空态' },
       { id: 'uv_missing', label: '缺 uv / 自定义源' },
       { id: 'refresh_diff', label: '刷新探测差异' },
@@ -2359,15 +2361,12 @@
       h('option', { value: 'official' }, '官方源'), h('option', { value: 'tuna' }, '清华镜像'), h('option', { value: 'custom' }, '自定义地址'));
     const idxField = h('div', { class: 'field' }, h('label', { for: 'fw-dl-idx' }, 'Python 包来源'), dlIdxSelect);
     const dlHint = h('p', { class: 'field-hint', style: 'margin:0' });
-    const NEW_VER = { 'llama.cpp': 'b13350', sglang: '0.5.0', ktransformers: '0.3.3', vllm: '0.8.5' };
+    const NEW_VER = { 'llama.cpp': 'b13360', sglang: '0.5.9', ktransformers: '0.7.3', vllm: '0.35.0' };
     const dlSubmitBtn = h('button', { type: 'button', class: 'btn primary', onclick: () => {
       const name = versions.find(v => v.fw.toLowerCase() === F.dlFw).fw;
-      const row = taskRow({ name: `${name} ${NEW_VER[F.dlFw]}`, note: '排队等待', cancel: true });
+      const isPy = F.dlFw !== 'llama.cpp', source = !isPy ? 'GitHub' : F.indexPreset === 'tuna' ? '清华镜像' : F.indexPreset === 'custom' ? new URL(F.customUrl).origin : '官方源';
+      if (!tasks.install({ fw: F.dlFw, name, ver: NEW_VER[F.dlFw], source }, .65)) return;
       setAcquire(false);
-      const rows = [...taskBox.querySelectorAll('.task-item')];
-      taskBox.hidden = false;
-      FlowChanges.resize(taskBox, () => Kit.flipY(rows, () => taskBox.prepend(row), FlowChanges.TURN_MS));
-      FlowChanges.arrive(row);
       state.dirty = false;
       stashDraft();
       showFlashNotice(`已开始安装 ${name} ${NEW_VER[F.dlFw]}。`);
@@ -2448,30 +2447,58 @@
       if (open && el?.isConnected) requestAnimationFrame(() => tabsGlider.moveTo(tabBtns.get(F.tab), true));
     }
 
-    /* ---------- 安装任务，一行一个 ---------- */
-    function taskRow({ name, note, pct, cancel, tone }) {
-      const noteEl = h('span', { class: `task-note${tone ? ` ${tone}-fg` : ''}` }, note);
-      const row = h('div', { class: 'task-item' }, h('strong', null, name),
-        h('div', { class: 'task-progress', role: 'progressbar', 'aria-label': name, 'aria-valuenow': pct ?? null, hidden: pct == null },
-          h('div', { class: 'task-progress-fill', style: `width:${pct ?? 0}%` })),
-        noteEl, cancel ? h('button', { 'data-verb': 'cancel', type: 'button', class: 'btn ghost sm', 'aria-label': `取消 ${name}`, onclick: e => {
-          const progress = row.querySelector('.task-progress');
-          text(noteEl, '已取消');
-          noteEl.tabIndex = -1;
-          noteEl.focus({ preventScroll: true });
-          const btn = e.currentTarget;
-          FlowChanges.fade(btn);
-          FlowChanges.fade(progress);
-          FlowChanges.resize(row, () => { progress.hidden = true; btn.remove(); });
-          FlowChanges.appear(noteEl, -8, 0);
-        } }, '取消') : null);
-      return row;
+    /* ---------- 安装任务，一行一个，实现在 tasks.js ---------- */
+    const KT = { fw: 'ktransformers', name: 'KTransformers', ver: '0.7.3' };
+    const KT_ERROR = "安装后的框架版本探测失败：KTransformers 没能列出启动参数：exit status 1，ModuleNotFoundError: No module named 'remote_pdb'";
+    const yesterday = new Date(Date.now() - 15 * 3600e3);
+    const tasks = FlowTasks.create({ createFold, notify: showFlashNotice, onDone: addVersion });
+    const vllmDown = { fw: 'vllm', name: 'vLLM', ver: '0.8.5', stage: 'down', done: 57, left: 9, mib: 3584 };
+    const llamaDown = { fw: 'llama.cpp', name: 'llama.cpp', ver: 'b13350', source: 'GitHub', stage: 'bytes', got: 428, total: 760 };
+    const ktFailed = { ...KT, stage: 'failed', at: yesterday, error: KT_ERROR };
+    // 从早到晚排，页面上新的在前。
+    tasks.load({
+      empty: [],
+      install_play: [ktFailed, vllmDown, llamaDown],
+      install_states: [
+        { fw: 'vllm', name: 'vLLM', ver: '0.8.4', stage: 'completed', earlier: true },
+        { ...ktFailed, ver: '0.7.2', earlier: true },
+        { fw: 'vllm', name: 'vLLM', ver: '0.34.1', stage: 'failed', at: yesterday, cleanup: true, source: 'https://index.example.org', error: 'uv pip 执行失败：exit status 2，error: Failed to write to `/var/lib/local-llm-monitor/frameworks/vllm-0.34.1-5OM63DILERRGODZHEEFGL5N35H/venv/lib/python3.12/site-packages/torch/lib/libtorch_cuda.so` cause: No space left on device (os error 28)' },
+        ktFailed,
+        { fw: 'sglang', name: 'SGLang', ver: '0.5.6', stage: 'cancelled' },
+        { fw: 'sglang', name: 'SGLang', ver: '0.5.7', stage: 'completed' },
+        { fw: 'sglang', name: 'SGLang', ver: '0.5.8', stage: 'cancelling' },
+        { fw: 'vllm', name: 'vLLM', ver: '0.34.2', stage: 'register' },
+        { fw: 'vllm', name: 'vLLM', ver: '0.34.3', stage: 'install' },
+        { ...KT, ver: '0.7.3.post1', source: '清华镜像', stage: 'down', done: 60, left: 3, mib: 2099, idle: 4, used: 110 },
+        { ...KT, ver: '0.7.4', stage: 'down', done: 60, left: 3, mib: 2099, idle: 4 },
+        vllmDown,
+        { fw: 'vllm', name: 'vLLM', ver: '0.35.0', stage: 'resolve' },
+        { fw: 'vllm', name: 'vLLM', ver: '0.35.1', stage: 'venv' },
+        { fw: 'sglang', name: 'SGLang', ver: '0.5.9', stage: 'queued' },
+        llamaDown,
+      ],
+    }[sc] || [{ fw: 'vllm', name: 'vLLM', ver: '0.8.4', stage: 'completed', earlier: true }, { fw: 'sglang', name: 'SGLang', ver: '0.4.8', stage: 'cancelled', cleanup: true }, vllmDown, llamaDown]);
+    const demoButton = (label, run) => h('button', { type: 'button', class: 'btn sm', onclick: run }, label);
+    const playRow = sc !== 'install_play' ? null : h('div', { class: 'row demo-row task-demo' }, h('span', { class: 'soft' }, '演示'),
+      demoButton('安装 KTransformers 0.7.3', () => tasks.install({ ...KT, source: '官方源' })),
+      demoButton('让它失败', () => { if (!tasks.fail('ktransformers', KT_ERROR)) showFlashNotice('KTransformers 没有在安装。'); }),
+      demoButton('从头来', () => applyScene('frameworks', 'install_play', { sample: true })));
+    // 装好的版本读到以后插到同组最前面，等原来的首行让开再显出来。
+    function addVersion(task) {
+      if ([...fwRows.values()].some(row => row.fw.fw === task.name && row.fw.ver === task.ver)) return;
+      const row = makeRow({ id: `fw-new-${task.fw}-${task.ver}`, fw: task.name, ver: task.ver, comp: task.source, known: 96, unk: 0,
+        path: `/var/lib/local-llm-monitor/frameworks/${task.fw}-${task.ver}` });
+      let group = [...listEl.children].find(node => node.getAttribute('aria-label') === task.name);
+      if (!group) {
+        group = h('section', { class: 'fw-group', 'aria-label': task.name }, h('h2', null, task.name), h('div', { class: 'line-list' }, row));
+        FlowChanges.resize(listEl, () => listEl.append(group));
+        FlowChanges.arrive(group, 0, 0);
+        return;
+      }
+      const rest = [...group.querySelectorAll('.line-item'), ...listEl.children].filter(node => node !== group);
+      FlowChanges.resize(listEl, () => Kit.flipY(rest, () => group.querySelector('.line-list').prepend(row), FlowChanges.TURN_MS));
+      FlowChanges.arrive(row, 0, 0);
     }
-    const taskBox = h('section', { class: 'task-band', hidden: isEmpty, 'aria-label': '安装任务' }, isEmpty ? null : [
-      taskRow({ name: 'llama.cpp b13350', note: '428 / 760 MiB，正在下载', pct: 56.4, cancel: true }),
-      taskRow({ name: 'vLLM 0.8.5', note: '正在虚拟环境里安装', cancel: true }),
-      taskRow({ name: 'SGLang 0.4.8', note: '已取消，等工作进程退出后清理残留目录', tone: 'warn' }),
-    ]);
 
     /* ---------- 刷新探测的差异 ---------- */
     const probeDisc = createDisclosure(h('div', { style: 'padding-bottom:20px' }, h('div', { class: 'banner warn' }, h('div', { class: 'banner-title' }, 'llama.cpp b13302 的参数有变化'),
@@ -2489,11 +2516,11 @@
     el = h('div', { class: 'frameworks' },
       h('div', { class: 'page-head' }, h('div', { class: 'page-head-main' }, h('h1', null, '框架版本'),
         isEmpty ? h('p', { class: 'page-sub' }, '本机还没有登记框架版本。先装一个，或者登记已有的。') : null), h('div', { class: 'page-actions' }, isEmpty ? null : acquireBtn)),
-      acquireDisc.shell, probeDisc.shell, taskBox, listEl);
+      acquireDisc.shell, probeDisc.shell, tasks.el, playRow, listEl);
     syncDlControls();
     queueMicrotask(() => switchTab(F.tab, true));
 
-    return { el, cleanup() { tabsGlider.destroy(); tabPages.destroy(); } };
+    return { el, cleanup() { tasks.destroy(); tabsGlider.destroy(); tabPages.destroy(); } };
   }
 
   /* ========================================================================
