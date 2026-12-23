@@ -55,6 +55,7 @@ func uvDownloader(t *testing.T, body string) *Downloader {
 set -eu
 log='` + d.UVPath + `.log'
 printf '%s\n' "$*" >> "$log"
+printf 'PWD=%s\nHOME=%s\n' "$PWD" "$HOME" >> "$log"
 if [ "$1" = venv ]; then
   mkdir -p "$6/bin"
   touch "$6/pyvenv.cfg"
@@ -127,6 +128,7 @@ func TestDownloadUVInstallation(t *testing.T) {
 			}
 			root := job.TargetDir + "/venv"
 			cache := d.Dirs.Paths.FrameworksDir + "/.uv-cache"
+			homeBase := d.Dirs.Paths.FrameworksDir + "/.uv-home"
 			v, err := d.Registry.Get(ctx, job.FrameworkVersionID)
 			if job.State != "completed" || err != nil || v.InstallRoot != root || v.Components["kt-kernel"] != "0.7.2" || v.Components["sglang-kt"] != "0.7.2" || v.Source["index_preset"] != preset || strings.Contains(fmt.Sprint(v.Source, job), "private-path") {
 				t.Fatal(job, v, err)
@@ -136,16 +138,32 @@ func TestDownloadUVInstallation(t *testing.T) {
 				t.Fatal(err)
 			}
 			log := string(data)
-			index := map[string]string{"official": "https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cu128", "tuna": "https://pypi.tuna.tsinghua.edu.cn/simple", "custom": in.CustomIndexURL}[preset]
-			for _, want := range []string{"venv --no-config --no-python-downloads --python " + d.PythonPath + " " + root, "pip install --no-config --no-python-downloads --index-strategy first-index --only-binary :all: --python " + root + "/bin/python --default-index " + index + " sglang-kt==0.7.2 kt-kernel==0.7.2", "HOME=" + cache + "/", "UV_CACHE_DIR=" + cache, "TMPDIR=" + cache + "/tmp"} {
+			index := map[string]string{"official": "https://pypi.org/simple", "tuna": "https://pypi.tuna.tsinghua.edu.cn/simple", "custom": in.CustomIndexURL}[preset]
+			for _, want := range []string{"venv --no-config --no-python-downloads --python " + d.PythonPath + " " + root, "pip install --no-config --no-python-downloads --index-strategy first-index --only-binary :all: --python " + root + "/bin/python --default-index " + index + " sglang-kt==0.7.2 kt-kernel==0.7.2", "UV_CACHE_DIR=" + cache, "TMPDIR=" + cache + "/tmp"} {
 				if !strings.Contains(log, want) || strings.Contains(log, "not-inherited") || strings.Contains(log, ".staging") {
 					t.Fatal(want, log)
 				}
 			}
-			for _, p := range []string{cache, cache + "/tmp"} {
+			if strings.Contains(log, "--extra-index-url") {
+				t.Fatal(log)
+			}
+			for _, key := range []string{"PWD=", "HOME="} {
+				for _, line := range strings.Split(log, "\n") {
+					if strings.HasPrefix(line, key) {
+						path := strings.TrimPrefix(line, key)
+						if !strings.HasPrefix(path, homeBase+"/home-") || strings.HasPrefix(path, cache) {
+							t.Fatal(line, log)
+						}
+					}
+				}
+			}
+			for _, p := range []string{cache, cache + "/tmp", homeBase} {
 				if st, e := os.Stat(p); e != nil || st.Mode().Perm() != 0700 {
 					t.Fatal(p, e)
 				}
+			}
+			if entries, e := os.ReadDir(homeBase); e != nil || len(entries) != 0 {
+				t.Fatal(entries, e)
 			}
 			if _, err := os.Stat(job.TargetDir + "/.llmmon-installing-" + job.ID); !os.IsNotExist(err) {
 				t.Fatal(err)
@@ -159,7 +177,8 @@ func TestDownloadUVInstallation(t *testing.T) {
 }
 
 func TestDownloadUVCancelWaitsAndRetriesCleanup(t *testing.T) {
-	d := uvDownloader(t, `echo $$ > "$log.leader.tmp" && mv "$log.leader.tmp" "$log.leader"
+	d := uvDownloader(t, `echo 'error: do not show after cancellation' >&2
+echo $$ > "$log.leader.tmp" && mv "$log.leader.tmp" "$log.leader"
 sleep 60 &
 echo $! > "$log.child.tmp" && mv "$log.child.tmp" "$log.child"
 wait
@@ -199,7 +218,7 @@ wait
 	}
 	defer os.Chmod(base, 0700)
 	j, err = d.Cancel(ctx, j.ID)
-	if err != nil || j.State != "cancelled" || !j.CleanupPending {
+	if err != nil || j.State != "cancelled" || !j.CleanupPending || strings.Contains(j.Error, "do not show") {
 		t.Fatal(j, err)
 	}
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
@@ -246,15 +265,89 @@ exit 0
 }
 
 func TestDownloadUVTimeout(t *testing.T) {
-	d := uvDownloader(t, `sleep 30`)
+	d := uvDownloader(t, `echo 'error: do not show after timeout' >&2
+sleep 30`)
 	d.installTimeout = 500 * time.Millisecond
 	j, err := d.StartFor(t.Context(), DownloadRequest{Framework: "sglang", Version: "0.7.2"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	j = waitDownload(t, d, j.ID)
-	if _, err := os.Stat(j.TargetDir); !os.IsNotExist(err) || j.State != "failed" || !strings.Contains(j.Error, "超时") {
+	if _, err := os.Stat(j.TargetDir); !os.IsNotExist(err) || j.State != "failed" || !strings.Contains(j.Error, "超时") || strings.Contains(j.Error, "do not show") {
 		t.Fatal(j, err)
+	}
+}
+
+func TestDownloadUVFailureShowsBoundedStderr(t *testing.T) {
+	body := fmt.Sprintf("printf 'warning: ignored\\nerror: first message\\nerror: latest %s\\nhint: ignored hint\\nignored after hint\\n' >&2\nexit 2\n", strings.Repeat("汉", 700))
+	d := uvDownloader(t, body)
+	j, err := d.StartFor(t.Context(), DownloadRequest{Framework: FrameworkSGLang, Tag: "0.7.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = waitDownload(t, d, j.ID)
+	message, ok := strings.CutPrefix(j.Error, "uv pip 执行失败：exit status 2，")
+	if j.State != "failed" || !ok || len([]rune(message)) != 600 || !strings.HasSuffix(message, "汉") || !strings.HasPrefix(message, "error: latest ") || strings.Contains(j.Error, "first message") || strings.Contains(j.Error, "hint:") || strings.Contains(j.Error, "ignored after hint") {
+		t.Fatal(j)
+	}
+}
+
+func TestDownloadUVFailureEmptyStderrKeepsExitStatus(t *testing.T) {
+	d := uvDownloader(t, "exit 2\n")
+	j, err := d.StartFor(t.Context(), DownloadRequest{Framework: FrameworkSGLang, Tag: "0.7.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = waitDownload(t, d, j.ID)
+	if j.State != "failed" || j.Error != "uv pip 执行失败：exit status 2" {
+		t.Fatal(j)
+	}
+}
+
+func TestDownloadUVFailureScrubsCustomIndexFromJobAndDatabase(t *testing.T) {
+	index := "https://index.example.org/private-path/simple"
+	stderrURL := "https://index.example.org/credential-path"
+	d := uvDownloader(t, "printf 'error: failed at `"+index+"?token=private#fragment` for url ("+stderrURL+")\\n  cause: https://user:pass@index.example.org/private-path.\\n' >&2\nexit 2\n")
+	j, err := d.StartFor(t.Context(), DownloadRequest{
+		Framework: FrameworkSGLang, Tag: "0.7.2", IndexPreset: "custom", CustomIndexURL: index, ConfirmCustomIndex: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = waitDownload(t, d, j.ID)
+	var stored, payload string
+	if err := d.Dirs.Store.DB().QueryRow(`SELECT error,payload_json FROM framework_download_jobs WHERE id=?`, j.ID).Scan(&stored, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if want := "uv pip 执行失败：exit status 2，error: failed at `https://index.example.org` for url (https://index.example.org) cause: https://index.example.org."; j.Error != want {
+		t.Fatal(j.Error)
+	}
+	for _, value := range []string{j.Error, stored, payload} {
+		if !strings.Contains(value, "https://index.example.org") || strings.Contains(value, "private-path") || strings.Contains(value, "token=private") || strings.Contains(value, "#fragment") || strings.Contains(value, "user:pass") || strings.Contains(value, "credential-path") {
+			t.Fatal(value)
+		}
+	}
+}
+
+func TestDownloadUVFailureWithChildHoldingStderrFinishes(t *testing.T) {
+	d := uvDownloader(t, `sleep 30 &
+echo $! > "$log.child"
+echo 'error: failed while child held stderr' >&2
+exit 2
+`)
+	j, err := d.StartFor(t.Context(), DownloadRequest{Framework: FrameworkSGLang, Tag: "0.7.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFile(t, d.UVPath+".log.child")
+	j = waitDownload(t, d, j.ID)
+	data, err := os.ReadFile(d.UVPath + ".log.child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || j.State != "failed" || !strings.Contains(j.Error, "error: failed while child held stderr") || syscall.Kill(pid, 0) != syscall.ESRCH {
+		t.Fatal(j, pid, err)
 	}
 }
 
