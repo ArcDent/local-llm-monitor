@@ -214,7 +214,7 @@ func TestDisplayName(t *testing.T) {
 	unit := read(t, path)
 	m.calls = nil
 	long := strings.Repeat("长", maxDisplayName)
-	for _, name := range []string{"  日常 聊天  ", long} {
+	for _, name := range []string{"  日常 聊天  ", "\U0001F469\u200d\U0001F4BB", "❤\ufe0f", long} {
 		got, err := s.SetDisplayName(ctx, a.ID, name)
 		check(t, err)
 		if got.DisplayName != strings.TrimSpace(name) || got.Label() != got.DisplayName || got.Config.Name != cfg.Name || got.CurrentRevisionID != a.CurrentRevisionID {
@@ -227,7 +227,7 @@ func TestDisplayName(t *testing.T) {
 		t.Fatal("改名不应产生修订、调用 systemd 或改动单元文件", len(revs), m.calls)
 	}
 	var conflict *ConflictError
-	for _, name := range []string{long + "长", "两\n行", "制\t表", "分\u2028行"} {
+	for _, name := range []string{long + "长", "两\n行", "制\t表", "分\u2028行", "\u200b", " \u200d\ufeff ", "\ufe0f", "\u0301"} {
 		if _, err := s.SetDisplayName(ctx, a.ID, name); err == nil || errors.As(err, &conflict) {
 			t.Fatalf("接受了不合法的显示名称 %q: %v", name, err)
 		}
@@ -272,6 +272,33 @@ func TestDisplayName(t *testing.T) {
 	check(t, err)
 	if again.DisplayName != "" {
 		t.Fatal("重新创建的实例带上了旧的显示名称", again.DisplayName)
+	}
+}
+
+func TestDisplayNameTakenWhileCreating(t *testing.T) {
+	ctx := t.Context()
+	d, _, cfg := setup(t)
+	s := NewService(d)
+	a, err := s.Create(ctx, cfg, "a")
+	check(t, err)
+	other := cfg
+	other.Name, other.ListenPort = "test-2", cfg.ListenPort+1
+	// 端口检查在重名检查之后、写库之前。
+	s.d.CheckPortFree = func(string, int) (bool, error) {
+		_, err := s.SetDisplayName(ctx, a.ID, other.Name)
+		return err == nil, err
+	}
+	var conflict *ConflictError
+	if _, err := s.Create(ctx, other, "b"); !errors.As(err, &conflict) || !strings.Contains(err.Error(), other.Name) {
+		t.Fatal("新建期间名字被占用却没有拒绝", err)
+	}
+	list, err := s.List(ctx, false)
+	check(t, err)
+	if len(list) != 1 || list[0].Label() != other.Name {
+		t.Fatal(list)
+	}
+	if _, err := os.Stat(filepath.Join(d.UnitDir, d.UnitPrefix+other.Name+".service")); !os.IsNotExist(err) {
+		t.Fatal("创建失败后留下了单元文件", err)
 	}
 }
 
