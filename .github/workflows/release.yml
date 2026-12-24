@@ -79,6 +79,9 @@ jobs:
     name: 建 GitHub Release
     needs: [race, dist]
     if: github.ref_type == 'tag'
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -88,27 +91,41 @@ jobs:
           name: dist
           path: dist
 
-      - name: 核对 tag 还指向这次测试的提交
+      - name: 建 Release
         run: |
-          git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" | grep "^$GITHUB_SHA" || {
+          check_tag() {
+            local ref="refs/tags/$GITHUB_REF_NAME" refs sha name
+            refs=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$ref" "$ref^{}")
+            # ls-remote 也会列出末尾同名的分支，得核对完整引用名
+            while read -r sha name; do
+              [[ $sha == "$GITHUB_SHA" && ( $name == "$ref" || $name == "$ref^{}" ) ]] && return 0
+            done <<< "$refs"
             echo "::error::$GITHUB_REF_NAME 已经指向别的提交，这次的构建不能发布"
             exit 1
           }
 
-      - name: 建 Release
-        run: |
-          drafts=$(gh release list --json tagName,isDraft --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")
-          case "$drafts" in
-          *false*)
-            echo "::error::$GITHUB_REF_NAME 已经发布过，请换新版本号"
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          draft_ids() {
+            gh api --paginate "$releases" --jq ".[] | select(.draft and .tag_name == \"$GITHUB_REF_NAME\") | .id"
+          }
+          if error=$(gh api "$releases/tags/$GITHUB_REF_NAME" --silent 2>&1); then
+            echo "::error::$GITHUB_REF_NAME 已经发布过。附件齐全就不用再处理，要发布别的内容请换新版本号"
             exit 1
-            ;;
+          fi
+          [[ $error == *"(HTTP 404)" ]] || { echo "$error" >&2; exit 1; }
           # 上次发布到一半留下的草稿，删掉重建
-          *true*) gh release delete "$GITHUB_REF_NAME" --yes ;;
-          esac
+          drafts=$(draft_ids)
+          check_tag
+          for id in $drafts; do gh api -X DELETE "$releases/$id"; done
           # 先建草稿再公开。一条命令做完时，公开请求出错会删掉 Release，可能把已经公开的也删了
           gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          if ! id=$(draft_ids) || [[ ! $id =~ ^[0-9]+$ ]]; then
+            echo "::error::没有找到刚建的草稿，请重跑这个任务"
+            exit 1
+          fi
+          check_tag
+          # 最新版由 GitHub 按版本号判断，晚些重跑旧版本时安装入口不会退回去
+          gh api -X PATCH "$releases/$id" -F draft=false -f make_latest=legacy
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
