@@ -31,6 +31,12 @@ type DownloadRequest struct {
 }
 
 func (d *Downloader) StartFor(ctx context.Context, in DownloadRequest) (DownloadJob, error) {
+	if in.Framework == FrameworkStrata {
+		if (in.Tag == "") == (in.Version == "") || in.CustomIndexURL != "" || in.IndexPreset != "" || in.ConfirmCustomIndex {
+			return DownloadJob{}, errors.New("请指定 Strata 的 Release，不要填写 Python 包源")
+		}
+		return d.startGitHub(ctx, FrameworkStrata, cmp.Or(in.Tag, in.Version), in.AssetID)
+	}
 	if in.Framework == "" || in.Framework == FrameworkLlamaCpp {
 		if in.AssetID == nil || *in.AssetID <= 0 || in.Tag == "" || in.Version != "" || in.IndexPreset != "" || in.CustomIndexURL != "" || in.ConfirmCustomIndex {
 			return DownloadJob{}, errors.New("下载 llama.cpp 只接受 tag 和 asset_id")

@@ -106,6 +106,7 @@ type Downloader struct {
 	cacheMu                         sync.Mutex
 	fetched                         time.Time
 	cache                           []githubRelease
+	strata                          strataCache
 	mu                              sync.Mutex
 	tasks                           []*downloadTask
 	closed                          bool
@@ -204,25 +205,33 @@ func (d *Downloader) get(ctx context.Context, raw string) (*http.Response, error
 	return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
 }
 
+func (d *Downloader) githubReleases(ctx context.Context, repo string) ([]githubRelease, error) {
+	base := d.APIBaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := d.get(ctx, strings.TrimSuffix(base, "/")+"/repos/"+repo+"/releases?per_page=20")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var releases []githubRelease
+	if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("无法读取 GitHub 发布列表：%w", err)
+	}
+	return releases, nil
+}
+
 func (d *Downloader) Releases(ctx context.Context, refresh bool) (ReleaseList, error) {
 	d.cacheMu.Lock()
 	defer d.cacheMu.Unlock()
 	cached := !refresh && time.Since(d.fetched) < 5*time.Minute
 	if !cached {
-		base := d.APIBaseURL
-		if base == "" {
-			base = "https://api.github.com"
-		}
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		resp, err := d.get(ctx, strings.TrimSuffix(base, "/")+"/repos/ggml-org/llama.cpp/releases?per_page=20")
+		releases, err := d.githubReleases(ctx, "ggml-org/llama.cpp")
 		if err != nil {
 			return ReleaseList{}, err
-		}
-		defer resp.Body.Close()
-		var releases []githubRelease
-		if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&releases); err != nil {
-			return ReleaseList{}, fmt.Errorf("无法读取 GitHub 发布列表：%w", err)
 		}
 		d.cache, d.fetched = releases, time.Now()
 	}
@@ -446,7 +455,11 @@ func (d *Downloader) Jobs() []DownloadJob {
 }
 
 func (d *Downloader) Start(ctx context.Context, tag string, id int64) (DownloadJob, error) {
-	list, err := d.Releases(ctx, false)
+	return d.startGitHub(ctx, FrameworkLlamaCpp, tag, &id)
+}
+
+func (d *Downloader) startGitHub(ctx context.Context, framework, tag string, id *int64) (DownloadJob, error) {
+	list, err := d.ReleasesFor(ctx, framework, false)
 	if err != nil {
 		return DownloadJob{}, err
 	}
@@ -455,8 +468,11 @@ func (d *Downloader) Start(ctx context.Context, tag string, id int64) (DownloadJ
 		if r.Tag != tag {
 			continue
 		}
+		if r.UnavailableReason != "" {
+			return DownloadJob{}, errors.New(r.UnavailableReason)
+		}
 		for _, a := range r.Assets {
-			if a.ID == id {
+			if id == nil || a.ID == *id {
 				asset = a
 				break
 			}
@@ -476,13 +492,18 @@ func (d *Downloader) Start(ctx context.Context, tag string, id int64) (DownloadJ
 	if err != nil {
 		return DownloadJob{}, err
 	}
-	target := filepath.Join(dir, installName(asset.Name))
-	repair, err := d.targetVersion(ctx, target)
-	if err != nil {
-		return DownloadJob{}, err
+	j := DownloadJob{ID: rand.Text(), Framework: framework, Tag: tag, AssetID: asset.ID,
+		AssetName: asset.Name, TotalBytes: asset.TotalSize, SourceSummary: "github"}
+	if framework == FrameworkStrata {
+		j.TargetDir = filepath.Join(dir, "strata-"+tag+"-"+j.ID)
+	} else {
+		j.TargetDir = filepath.Join(dir, installName(asset.Name))
+		repair, err := d.targetVersion(ctx, j.TargetDir)
+		if err != nil {
+			return DownloadJob{}, err
+		}
+		j.RepairVersionID = repair.ID
 	}
-	j := DownloadJob{ID: rand.Text(), Framework: FrameworkLlamaCpp, RepairVersionID: repair.ID,
-		Tag: tag, AssetID: id, AssetName: asset.Name, TargetDir: target, TotalBytes: asset.TotalSize, SourceSummary: "github"}
 	if asset.CompanionAsset != nil {
 		j.CompanionAssetName = asset.CompanionAsset.Name
 	}
@@ -627,8 +648,8 @@ type registeredVersion struct {
 }
 
 // 先取完登记路径并关闭查询，再解析符号链接或递归删除，避免占用数据库写锁。
-func (d *Downloader) registeredPaths(ctx context.Context) ([]registeredVersion, error) {
-	rows, err := d.Dirs.Store.DB().QueryContext(ctx, `SELECT fv.id,fv.binary_path,fv.lib_paths_json,fv.probe_status,COALESCE(m.install_root,''),
+func (r *Registry) registeredPaths(ctx context.Context) ([]registeredVersion, error) {
+	rows, err := r.st.DB().QueryContext(ctx, `SELECT fv.id,fv.binary_path,fv.lib_paths_json,fv.probe_status,COALESCE(m.install_root,''),
  CASE WHEN i.framework_version_id IS NOT NULL THEN COALESCE(i.working_dir,'') END
  FROM framework_versions fv LEFT JOIN framework_version_meta m ON m.version_id=fv.id
  LEFT JOIN instances i ON i.framework_version_id=fv.id AND i.deleted_at IS NULL
@@ -697,7 +718,7 @@ func registeredUnder(dir string, v registeredVersion) (bool, error) {
 
 // 只允许修复单个已失效的登记，不能覆盖其他框架版本正在使用的程序或运行库。
 func (d *Downloader) targetVersion(ctx context.Context, target string) (FrameworkVersion, error) {
-	versions, err := d.registeredPaths(ctx)
+	versions, err := d.Registry.registeredPaths(ctx)
 	if err != nil {
 		return FrameworkVersion{}, err
 	}
@@ -726,6 +747,9 @@ func (d *Downloader) validateJobDir(j DownloadJob) error {
 	valid := name == installName(j.AssetName) && strings.HasPrefix(name, "llama-")
 	if a, ok := LookupAdapter(j.Framework); ok && a.InstallKind == "venv" {
 		valid = stableVersion.MatchString(j.Tag) && name == j.Framework+"-"+j.Tag+"-"+j.ID
+	}
+	if j.Framework == FrameworkStrata {
+		valid = strataTag.MatchString(j.Tag) && name == "strata-"+j.Tag+"-"+j.ID
 	}
 	if j.ID == "" || filepath.Base(j.ID) != j.ID || !valid || j.StageMarker != "" && j.StageMarker != j.marker() {
 		return errors.New("下载任务目录无效")
@@ -785,7 +809,7 @@ func (d *Downloader) detach(ctx context.Context, root *os.Root, n string, j Down
 	}
 	d.Registry.pathsMu.Lock()
 	defer d.Registry.pathsMu.Unlock()
-	versions, err := d.registeredPaths(ctx)
+	versions, err := d.Registry.registeredPaths(ctx)
 	if err != nil {
 		return false, cleanupStoreError{err}
 	}
@@ -851,6 +875,12 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 		files = append(files, *a.CompanionAsset)
 	}
 	dirs := []string{"bin", "cudart"}
+	if j.Framework == FrameworkStrata {
+		dirs = []string{filepath.Join("components/engine", archiveStem(a.Name)), "control"}
+		if err = stage.MkdirAll("components/engine", 0755); err != nil {
+			return err
+		}
+	}
 	for index, file := range files {
 		if err = d.download(ctx, j, file, stage, dirs[index]+".archive", update); err != nil {
 			return err
@@ -861,13 +891,7 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 			j.CompanionSHA256OK = true
 		}
 	}
-	budget := extractBudget{bytes: 8 << 30, entries: 10000}
-	if d.maxBytes > 0 {
-		budget.bytes = min(budget.bytes, d.maxBytes)
-	}
-	if d.maxEntries > 0 {
-		budget.entries = min(budget.entries, d.maxEntries)
-	}
+	budget := d.extractBudget()
 	for index, file := range files {
 		if err = update("extracting", "正在解压 "+file.Name); err != nil {
 			return err
@@ -876,9 +900,15 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 			return err
 		}
 	}
-	binary, libs, err := installationPaths(stage, j.TargetDir)
-	if err != nil {
-		return err
+	req := RegisterRequest{Framework: j.Framework, Source: map[string]any{"source_summary": j.SourceSummary}}
+	if j.Framework == FrameworkStrata {
+		req.InstallRoot = j.TargetDir
+		req.Source["release"] = j.Tag
+	} else {
+		req.BinaryPath, req.LibPaths, err = installationPaths(stage, j.TargetDir)
+		if err != nil {
+			return err
+		}
 	}
 	if err = stage.WriteFile(j.marker(), nil, 0600); err != nil {
 		return err
@@ -886,14 +916,14 @@ func (d *Downloader) install(ctx context.Context, j *DownloadJob, a ReleaseAsset
 	if err = update("registering", "正在探测并登记框架版本"); err != nil {
 		return err
 	}
-	v, err := d.moveIntoPlace(ctx, root, *j, binary)
+	v, err := d.moveIntoPlace(ctx, root, *j, req.BinaryPath)
 	if err != nil {
 		return err
 	}
 	if v.ID == "" {
-		_, err = d.Registry.registerVersion(ctx, RegisterRequest{BinaryPath: binary, LibPaths: libs, Source: map[string]any{"source_summary": j.SourceSummary}}, j)
+		_, err = d.Registry.registerVersion(ctx, req, j)
 	} else {
-		err = d.repair(ctx, j, v, libs)
+		err = d.repair(ctx, j, v, req.LibPaths)
 	}
 	if err != nil {
 		return err
@@ -923,7 +953,7 @@ func (d *Downloader) moveIntoPlace(ctx context.Context, root *os.Root, j Downloa
 	if err != nil {
 		return v, err
 	}
-	if v.ID != j.RepairVersionID || v.ID != "" && (v.Framework != FrameworkLlamaCpp || v.ProbeStatus != "failed" || v.BinaryPath != binary) {
+	if v.ID != j.RepairVersionID || v.ID != "" && (v.Framework != j.Framework || v.ProbeStatus != "failed" || v.BinaryPath != binary) {
 		return v, errors.New("安装包与原框架版本的登记路径或状态不符，请先删除旧登记")
 	}
 	name := filepath.Base(j.TargetDir)
@@ -992,6 +1022,17 @@ func (d *Downloader) download(ctx context.Context, j *DownloadJob, file Companio
 type extractBudget struct {
 	bytes   int64
 	entries int
+}
+
+func (d *Downloader) extractBudget() extractBudget {
+	budget := extractBudget{bytes: 8 << 30, entries: 10000}
+	if d.maxBytes > 0 {
+		budget.bytes = min(budget.bytes, d.maxBytes)
+	}
+	if d.maxEntries > 0 {
+		budget.entries = min(budget.entries, d.maxEntries)
+	}
+	return budget
 }
 
 type archiveLink struct{ name, target string }

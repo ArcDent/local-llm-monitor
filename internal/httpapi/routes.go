@@ -16,6 +16,7 @@ import (
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/modelmeta"
+	"local-llm-monitor/internal/strata"
 	"local-llm-monitor/internal/systemd"
 	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/telemetry"
@@ -50,6 +51,7 @@ func (a *Server) routes() *http.ServeMux {
 		"GET /api/settings/gpus", "PUT /api/settings/gpus",
 		"GET /api/frameworks/providers", "GET /api/frameworks/dir", "PUT /api/frameworks/dir", "GET /api/frameworks/discover", "GET /api/frameworks/releases",
 		"GET /api/frameworks/downloads", "POST /api/frameworks/downloads", "DELETE /api/frameworks/downloads/{id}")
+	register("GET /api/strata/models", "POST /api/strata/scan", "GET /api/strata/jobs", "POST /api/strata/jobs", "POST /api/strata/jobs/{id}/retry", "DELETE /api/strata/jobs/{id}")
 	register("GET /api/models/dirs", "PUT /api/models/dirs", "GET /api/models/scan",
 		"POST /api/recommendations", "POST /api/recommendations/estimate", "GET /api/instances/{id}/oom-diagnosis")
 	return mux
@@ -237,6 +239,33 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		return diff, err
 	case "DELETE /api/frameworks/{id}":
 		return nil, a.Registry.Remove(ctx, id)
+	case "GET /api/strata/models":
+		versionID := r.URL.Query().Get("version_id")
+		if versionID == "" {
+			return nil, errBody
+		}
+		return a.Strata.Models(ctx, versionID)
+	case "POST /api/strata/scan":
+		var in struct {
+			VersionID string `json:"version_id"`
+			Path      string `json:"path"`
+		}
+		if decode(r, &in) != nil || in.VersionID == "" || in.Path == "" {
+			return nil, errBody
+		}
+		return a.Strata.Scan(ctx, in.VersionID, in.Path)
+	case "GET /api/strata/jobs":
+		return object{"jobs": a.Strata.Jobs()}, nil
+	case "POST /api/strata/jobs":
+		var in strata.Request
+		if decode(r, &in) != nil || in.VersionID == "" || in.Family == "" || in.Model == "" || in.TargetDir == "" {
+			return nil, errBody
+		}
+		return a.Strata.Submit(ctx, in)
+	case "POST /api/strata/jobs/{id}/retry":
+		return a.Strata.Retry(ctx, id)
+	case "DELETE /api/strata/jobs/{id}":
+		return a.Strata.Cancel(ctx, id)
 	case "GET /api/models/dirs", "GET /api/models/scan":
 		dirs, rev, err := a.ModelDirs.ListDirsWithRevision(ctx)
 		if err != nil {

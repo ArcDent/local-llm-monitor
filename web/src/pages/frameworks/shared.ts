@@ -2,11 +2,13 @@ import { ApiError } from '../../api/client';
 import type { FrameworkProvider } from '../../api/types';
 import { t } from '../../i18n';
 
-const NAMES: Record<string, string> = { 'llama.cpp': 'llama.cpp', sglang: 'SGLang', ktransformers: 'KTransformers', vllm: 'vLLM' };
+const NAMES: Record<string, string> = { 'llama.cpp': 'llama.cpp', sglang: 'SGLang', ktransformers: 'KTransformers', vllm: 'vLLM', strata: 'Strata' };
 
 export function frameworkName(id: string | undefined, providers: FrameworkProvider[] = []): string {
   return providers.find(p => p.id === id)?.name ?? NAMES[id || 'llama.cpp'] ?? id!;
 }
+/** llama.cpp 和 Strata 直接下载 GitHub 上的程序包，其余靠 uv。 */
+export const usesUV = (id: string | undefined) => Boolean(id) && id !== 'llama.cpp' && id !== 'strata';
 export function formatComponents(components?: Record<string, string>): string {
   return Object.entries(components ?? {}).filter(([, v]) => Boolean(v)).map(([k, v]) => `${k} ${v}`).join(' · ');
 }

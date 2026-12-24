@@ -170,10 +170,14 @@ func (h NativeHistogram) validate() error {
 }
 
 type latencyHistograms struct {
-	ttft, itl   NativeHistogram
-	nativeCount int64
-	requests    distribution
+	ttft, itl     NativeHistogram
+	nativeCount   int64
+	nativeNoQueue bool
+	requests      distribution
 }
+
+// 同一分钟切换框架时，短窗口会去掉逐请求摘要，仍需区分原生桶是否含排队。
+const combinedNativeNoQueue = "combined_native_no_queue"
 
 func decodeLatency(a, b string, noQueue bool, count int64) (latencyHistograms, error) {
 	ttft, err := decodeHistogram(a, TTFTBucketsMs, count)
@@ -185,13 +189,15 @@ func decodeLatency(a, b string, noQueue bool, count int64) (latencyHistograms, e
 		return latencyHistograms{}, err
 	}
 	requests := distribution{ttft: ttft.Requests, itl: itl.Requests, noQueue: noQueue, count: max(ttft.RequestCount, itl.RequestCount)}
-	return latencyHistograms{ttft: ttft.Native, itl: itl.Native, nativeCount: count - requests.count, requests: requests}, nil
+	nativeNoQueue := noQueue && (requests.count == 0 || ttft.Kind == combinedNativeNoQueue)
+	return latencyHistograms{ttft: ttft.Native, itl: itl.Native, nativeCount: count - requests.count, requests: requests, nativeNoQueue: nativeNoQueue}, nil
 }
 
 func (h *latencyHistograms) add(row latencyHistograms) {
 	h.ttft = MergeNativeHistogram(h.ttft, row.ttft)
 	h.itl = MergeNativeHistogram(h.itl, row.itl)
 	h.nativeCount += row.nativeCount
+	h.nativeNoQueue = h.nativeNoQueue || row.nativeNoQueue
 	addCounts := func(dst, src []int64) []int64 {
 		if dst == nil {
 			return src
@@ -222,7 +228,7 @@ func latencyPercentiles(native NativeHistogram, bounds []float64, counts []int64
 }
 
 func (h latencyHistograms) point(id string, ts int64) LatencyPoint {
-	p := LatencyPoint{InstanceID: id, TS: ts, TTFTNoQueue: h.requests.noQueue}
+	p := LatencyPoint{InstanceID: id, TS: ts, TTFTNoQueue: h.nativeNoQueue || h.requests.noQueue}
 	p.TTFTP50, p.TTFTP95, p.TTFTP50LowerBound, p.TTFTP95LowerBound = latencyPercentiles(h.ttft, TTFTBucketsMs, h.requests.ttft)
 	p.ITLP50, p.ITLP95, p.ITLP50LowerBound, p.ITLP95LowerBound = latencyPercentiles(h.itl, ITLBucketsMs, h.requests.itl)
 	return p

@@ -57,8 +57,9 @@ type InstanceSample struct {
 	InstanceID                                              string
 	TS                                                      int64
 	GenerationThroughput, PromptThroughput, GenerationSpeed *Rate
-	Processing, Queued, KVRatio                             *float64 // KVRatio 取 0 到 1，仅 llama.cpp 包含空闲槽的提示缓存。
+	Processing, Queued, KVRatio                             *float64 // KVRatio 取 0 到 1，llama.cpp 和 Strata 包含空闲槽的提示缓存。
 	TTFTDelta, ITLDelta                                     *NativeHistogram
+	ttftNoQueue                                             bool
 	MemoryBytes, MemoryAnonBytes, VRAMBytes                 *uint64
 	KVCacheTokens                                           *int
 	CPUPct                                                  *float64 // 一个逻辑核占满为 100%。
@@ -75,6 +76,7 @@ type instanceState struct {
 	cpuValid                                     bool
 	prev                                         *counters
 	native                                       *nativeCounters
+	strata                                       *strataCounters
 	effective                                    float64
 	kv                                           *float64
 }
@@ -164,6 +166,10 @@ func (c *InstanceCollector) framework(ctx context.Context, kind string, cfg inst
 		}
 		return b, nil
 	}
+	if kind == framework.FrameworkStrata {
+		return st.collectStrata(get, p.InvocationID, s)
+	}
+	st.strata = nil
 	switch kind {
 	case framework.FrameworkSGLang, framework.FrameworkKTransformers, framework.FrameworkVLLM:
 		body, err := get("/metrics")

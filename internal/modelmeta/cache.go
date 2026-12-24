@@ -88,6 +88,12 @@ func (p *Parser) load(ctx context.Context, key string, read func() (ModelMetadat
 }
 
 func (p *Parser) Parse(ctx context.Context, modelPath string, companions []string, opts ParseOptions) (ModelMetadata, error) {
+	if strings.EqualFold(filepath.Ext(modelPath), ".json") {
+		if info, err := os.Stat(modelPath); err == nil && info.Mode().IsRegular() {
+			m, _, err := ParseStrata(ctx, modelPath)
+			return m, err
+		}
+	}
 	var sources []*source
 	for i, path := range append([]string{modelPath}, companions...) {
 		if err := ctx.Err(); err != nil {

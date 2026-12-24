@@ -32,6 +32,7 @@ type LaunchInput struct {
 	RuntimeConfigPath string
 	Args              []LaunchArg
 	Env               []LaunchEnv
+	Strata            *StrataLaunch // 仅 Strata 使用。
 }
 
 type LaunchPlan struct {
@@ -39,6 +40,7 @@ type LaunchPlan struct {
 	Args                 []string
 	Env                  []LaunchEnv
 	UsesRuntimeConfigKey bool
+	RuntimeConfigBase    string // Strata 不含密钥的模型配置 JSON，启动前与密钥合并后写到运行时目录。
 	LogLevelWarning      bool
 }
 
@@ -173,6 +175,9 @@ func ValidateRequiredLaunchCapabilities(v FrameworkVersion, catalog *ParamCatalo
 func validateLaunchOptions(v FrameworkVersion, catalog *ParamCatalog, in LaunchInput) error {
 	if err := v.CheckInstanceSupport(); err != nil {
 		return err
+	}
+	if v.Framework == FrameworkStrata {
+		return validateStrataLaunch(v, catalog, in)
 	}
 	for _, e := range in.Env {
 		switch v.Framework {
@@ -339,6 +344,9 @@ func BuildLaunchPlan(v FrameworkVersion, catalog *ParamCatalog, in LaunchInput) 
 	}
 	if err := validateLaunchOptions(v, catalog, in); err != nil {
 		return LaunchPlan{}, err
+	}
+	if v.Framework == FrameworkStrata {
+		return buildStrataLaunchPlan(v, catalog, in)
 	}
 	var plan LaunchPlan
 	if v.Framework == FrameworkLlamaCpp {

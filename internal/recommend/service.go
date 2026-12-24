@@ -23,6 +23,7 @@ const (
 	sglang = framework.FrameworkSGLang
 	kt     = framework.FrameworkKTransformers
 	vllm   = framework.FrameworkVLLM
+	strata = framework.FrameworkStrata
 )
 
 type engine struct {
@@ -30,6 +31,7 @@ type engine struct {
 	version                  framework.FrameworkVersion
 	catalog                  *framework.ParamCatalog
 	model                    modelmeta.ModelMetadata
+	strataModel              framework.StrataModel
 	cpu                      hostprobe.CPUInfo
 	cards                    []gpu
 	concurrentFree           map[string]uint64
@@ -51,7 +53,13 @@ func (s Service) prepare(ctx context.Context, in RecommendInput) (*engine, error
 		return nil, err
 	}
 	m := in.Model
-	if m.TotalWeightBytes == 0 && m.NonExpertBytes == 0 && m.RoutedExpertBytes == 0 {
+	var sm framework.StrataModel
+	if in.Version.Framework == strata {
+		m, sm, err = modelmeta.ParseStrata(ctx, cmp.Or(in.ModelPath, m.ModelPath))
+		if err != nil {
+			return nil, err
+		}
+	} else if m.TotalWeightBytes == 0 && m.NonExpertBytes == 0 && m.RoutedExpertBytes == 0 {
 		parse := modelmeta.Parse
 		if s.Parser != nil {
 			parse = s.Parser.Parse
@@ -77,7 +85,7 @@ func (s Service) prepare(ctx context.Context, in RecommendInput) (*engine, error
 	}
 	h := in.Host
 	cards, missing := hardware(h, in.Live)
-	e := &engine{fw: in.Version.Framework, version: in.Version, catalog: cat, model: m, cpu: h.CPU, cards: cards,
+	e := &engine{fw: in.Version.Framework, version: in.Version, catalog: cat, model: m, strataModel: sm, cpu: h.CPU, cards: cards,
 		ram: h.Memory.AvailableBytes, ramTotal: h.Memory.TotalBytes, ramMargin: max(4*GiB, ceilDiv(h.Memory.TotalBytes, 10)),
 		concurrentFree: in.ConcurrentFreeVRAM,
 		stale:          in.SnapshotStale || len(in.Live.Cards) == 0 || in.Live.UpdatedAt == 0 || time.Now().UnixMilli()-in.Live.UpdatedAt > 6000}
@@ -104,7 +112,7 @@ func (s Service) prepare(ctx context.Context, in RecommendInput) (*engine, error
 	if in.Live.OwnershipIncomplete {
 		e.warnings = append(e.warnings, "部分进程无法确认归属，不计入可释放的显存。")
 	}
-	if s.Store != nil && in.Version.BinaryDigest != "" && m.Fingerprint != "" {
+	if e.fw != strata && s.Store != nil && in.Version.BinaryDigest != "" && m.Fingerprint != "" {
 		e.cal = &calibrationCache{ctx: ctx, store: s.Store, samples: make(map[string]calibration), query: CalibrationQuery{
 			HardwareKey: HardwareKey(h), Framework: e.fw, FrameworkDigest: in.Version.BinaryDigest, ModelFingerprint: m.Fingerprint, QuantKey: m.Quantization,
 		}}
@@ -132,6 +140,9 @@ func sameFilePath(a, b string) bool {
 }
 
 func (e *engine) ineligible() string {
+	if e.fw == strata {
+		return ""
+	}
 	if e.fw == llama {
 		if e.model.Format != modelmeta.FormatGGUF {
 			return "llama.cpp 仅支持 GGUF 格式主权重"
@@ -160,7 +171,7 @@ func (e *engine) ineligible() string {
 
 // 内部按参数目录的标准名计算，输出时只使用该版本实际公布的拼写。
 func (e *engine) spelling(flag string) string {
-	d, ok := e.catalog.Lookup(flag)
+	d, ok := e.definition(flag)
 	if !ok || d.Protected {
 		return ""
 	}
@@ -185,7 +196,7 @@ func (e *engine) supportsValue(flag, value string) bool {
 	if f == "" {
 		return false
 	}
-	d, _ := e.catalog.Lookup(f)
+	d, _ := e.definition(f)
 	if len(d.EnumValues) > 0 && !slices.Contains(d.EnumValues, value) {
 		return false
 	}
@@ -257,8 +268,13 @@ func (e *engine) draft(args []instance.ArgEntry) (params, []string, error) {
 	p := params{}
 	var warnings []string
 	for _, a := range args {
-		d, ok := e.catalog.Lookup(a.Flag)
+		d, ok := e.definition(a.Flag)
 		if !ok || d.Protected {
+			if e.fw == strata && a.Flag == "--parallel" && !e.strataEngineSupports(a.Flag) {
+				e.warnIncomplete("这个模型的引擎一次只处理一个请求，请删除 --parallel 后重新估算。")
+			} else if e.fw == strata && (a.Flag == "--parallel" || a.Flag == e.strataModel.ContextFlag()) {
+				e.warnIncomplete("当前框架版本不支持这个模型的 " + a.Flag + " 参数，请删除该参数后重新估算。")
+			}
 			continue
 		}
 		// 即使框架版本没有公布这些参数，也不能忽略未计入预算的权重。
@@ -314,6 +330,13 @@ func (s Service) EstimateCustom(ctx context.Context, in EstimateInput) (Estimate
 	if err != nil {
 		return EstimateResponse{}, err
 	}
+	if e.fw == strata {
+		tiers, err := s.strataTiers(ctx, e, p, in.Env)
+		if err != nil {
+			return EstimateResponse{}, err
+		}
+		return e.estimateResponse(ctx, in, tiers[0], warnings)
+	}
 	ctxFlag, parallel := e.contextFlags()
 	missingLimits := !p.enabled(ctxFlag) || p.integer(parallel, 0) <= 0
 	if missingLimits {
@@ -340,13 +363,8 @@ func (s Service) EstimateCustom(ctx context.Context, in EstimateInput) (Estimate
 		r.Confidence = modelmeta.ConfidenceLow
 		r.BudgetIncomplete = true
 	}
-	out := EstimateResponse{SnapshotTS: in.Live.UpdatedAt, SnapshotStale: e.stale, IsWSL2: in.Host.System.IsWSL2,
-		Fit: r.Fit, BudgetIncomplete: r.BudgetIncomplete, Confidence: r.Confidence, Usage: r.Usage,
-		SelectedGPUIDs: r.SelectedGPUIDs, PerGPU: r.PerGPU, UnmanagedVRAMBytes: e.unmanaged,
-		CalibrationApplied: r.CalibrationApplied, CalibrationSamples: r.CalibrationSamples,
-		Warnings: slices.Concat(e.warnings, e.model.Warnings, warnings, r.Warnings)}
-	if !out.Fit && out.Confidence != modelmeta.ConfidenceLow && ineligible == "" && required == "" {
-		out.Eviction = e.eviction(ctx, TierSpeed, r.RecommendationTier, nil, func(sim *engine) bool {
+	if !r.Fit && r.Confidence != modelmeta.ConfidenceLow && ineligible == "" && required == "" {
+		r.Eviction = e.eviction(ctx, TierSpeed, r.RecommendationTier, nil, func(sim *engine) bool {
 			selected, err := sim.visibleCards(p, in.Env)
 			return err == nil && sim.measure(selected, p).Fit
 		})
@@ -354,13 +372,27 @@ func (s Service) EstimateCustom(ctx context.Context, in EstimateInput) (Estimate
 	if e.cal != nil && e.cal.err != nil {
 		return EstimateResponse{}, e.cal.err
 	}
+	return e.estimateResponse(ctx, in, r.RecommendationTier, warnings)
+}
+
+func (e *engine) estimateResponse(ctx context.Context, in EstimateInput, r RecommendationTier, warnings []string) (EstimateResponse, error) {
+	out := EstimateResponse{SnapshotTS: in.Live.UpdatedAt, SnapshotStale: e.stale, IsWSL2: in.Host.System.IsWSL2,
+		Fit: r.Fit, BudgetIncomplete: r.BudgetIncomplete, Confidence: r.Confidence, Usage: r.Usage, Eviction: r.Eviction,
+		SelectedGPUIDs: r.SelectedGPUIDs, PerGPU: r.PerGPU, UnmanagedVRAMBytes: e.unmanaged,
+		CalibrationApplied: r.CalibrationApplied, CalibrationSamples: r.CalibrationSamples,
+		Warnings: slices.Concat(e.warnings, e.model.Warnings, warnings, r.Warnings)}
 	if !out.SnapshotStale && time.Now().UnixMilli()-out.SnapshotTS > 6000 {
 		out.BudgetIncomplete = true
-		out.SnapshotStale, out.Fit, out.Confidence, out.Eviction = true, false, modelmeta.ConfidenceLow, nil
+		out.SnapshotStale, out.Fit, out.Eviction = true, false, nil
+		if e.fw != strata {
+			out.Confidence = modelmeta.ConfidenceLow
+		}
 		out.Warnings = append(out.Warnings, "计算期间显卡快照已超过 6 秒，请刷新后复核。")
 	}
 	return out, ctx.Err()
 }
+
+var tierLabels = map[TierID]string{TierSpeed: "速度优先", TierLongContext: "长上下文", TierConcurrent: "多并发"}
 
 func (s Service) Recommend(ctx context.Context, in RecommendInput) (RecommendationResponse, error) {
 	e, err := s.prepare(ctx, in)
@@ -373,6 +405,13 @@ func (s Service) Recommend(ctx context.Context, in RecommendInput) (Recommendati
 		UnmanagedVRAMBytes: e.unmanaged, Tiers: []RecommendationTier{}, Warnings: e.warnings}
 	if !out.Eligible {
 		return out, nil
+	}
+	if e.fw == strata {
+		out.Tiers, err = s.strataTiers(ctx, e, nil, nil)
+		if err != nil {
+			return RecommendationResponse{}, err
+		}
+		return e.finishRecommendation(ctx, out)
 	}
 	var tool *fitTool
 	for i, id := range []TierID{TierSpeed, TierLongContext, TierConcurrent} {
@@ -394,8 +433,7 @@ func (s Service) Recommend(ctx context.Context, in RecommendInput) (Recommendati
 				t.Warnings = append(t.Warnings, "llama-fit-params 缺少登记摘要、校验未通过或执行失败，已改用 Go 张量估算。")
 			}
 		}
-		t.ID = id
-		t.Label = map[TierID]string{TierSpeed: "速度优先", TierLongContext: "长上下文", TierConcurrent: "多并发"}[id]
+		t.ID, t.Label = id, tierLabels[id]
 		if !t.Fit && required == "" && !e.budgetIncomplete {
 			t.Eviction = e.eviction(ctx, id, t, e.groups(), func(sim *engine) bool { return sim.choose(t.ContextLength, t.Concurrency, id == TierLongContext).Fit })
 		}
@@ -404,7 +442,11 @@ func (s Service) Recommend(ctx context.Context, in RecommendInput) (Recommendati
 		}
 		out.Tiers = append(out.Tiers, t)
 	}
-	if !e.stale && time.Now().UnixMilli()-in.Live.UpdatedAt > 6000 {
+	return e.finishRecommendation(ctx, out)
+}
+
+func (e *engine) finishRecommendation(ctx context.Context, out RecommendationResponse) (RecommendationResponse, error) {
+	if !e.stale && time.Now().UnixMilli()-out.SnapshotTS > 6000 {
 		e.warnIncomplete("计算期间显卡快照已超过 6 秒，请刷新后复核。")
 		out.SnapshotStale = true
 		out.Warnings = e.warnings
@@ -414,7 +456,9 @@ func (s Service) Recommend(ctx context.Context, in RecommendInput) (Recommendati
 			t := &out.Tiers[i]
 			t.Fit = false
 			t.BudgetIncomplete = true
-			t.Confidence = modelmeta.ConfidenceLow
+			if e.fw != strata {
+				t.Confidence = modelmeta.ConfidenceLow
+			}
 			t.Eviction = nil
 		}
 	} else if e.fw == vllm && e.has("--cpu-offload-gb") && !slices.ContainsFunc(out.Tiers, func(t RecommendationTier) bool { return t.Fit }) {

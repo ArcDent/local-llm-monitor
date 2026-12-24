@@ -182,7 +182,7 @@ func (e *engine) visibleCards(p params, env []unitgen.EnvPair) ([]gpu, error) {
 			cards = append(cards, e.cards[i])
 		}
 	}
-	if e.fw != llama {
+	if e.fw != llama && e.fw != strata {
 		n := p.integer(e.tpFlag(), 1)
 		if n < 1 || n > len(cards) {
 			return nil, fmt.Errorf("张量并行卡数与所选显卡不符")

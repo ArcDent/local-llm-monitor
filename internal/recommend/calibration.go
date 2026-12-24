@@ -127,6 +127,9 @@ func (w *IdleWindow) Observe(invocation string, stableIdle bool, vram, ram int64
 
 // 预计值应使用未校准的实际占用，不包含安全余量。实测值取同一次启动的空载中位数。
 func RecordCalibration(ctx context.Context, st *store.Store, r store.CalibrationRecord) error {
+	if r.Framework == strata {
+		return nil
+	}
 	if r.InstanceID == "" || r.InvocationID == "" {
 		return fmt.Errorf("校准记录缺少生产实例或本次启动标识")
 	}
@@ -196,6 +199,9 @@ func median(a []int64) int64 {
 }
 
 func loadCalibration(ctx context.Context, st *store.Store, q CalibrationQuery) (calibration, error) {
+	if q.Framework == strata {
+		return calibration{}, nil
+	}
 	rows, err := st.DB().QueryContext(ctx, `SELECT invocation_id,vram_delta_bytes,ram_delta_bytes
 		FROM recommendation_calibrations WHERE hardware_key=? AND framework=? AND framework_digest=? AND model_fingerprint=?
 		AND quant_key=? AND params_key=? ORDER BY id`,

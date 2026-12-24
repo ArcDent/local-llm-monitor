@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ var adapters = []Adapter{
 	{FrameworkSGLang, "SGLang", "venv"},
 	{FrameworkKTransformers, "KTransformers", "venv"},
 	{FrameworkVLLM, "vLLM", "venv"},
+	{FrameworkStrata, "Strata", InstallKindBundle},
 }
 
 func Adapters() []Adapter { return slices.Clone(adapters) }
@@ -66,7 +68,7 @@ func DefaultRestartPolicy(framework string) DefaultPolicy {
 	switch framework {
 	case FrameworkSGLang, FrameworkVLLM:
 		p.HealthTimeoutSec = 600
-	case FrameworkKTransformers:
+	case FrameworkKTransformers, FrameworkStrata:
 		p.HealthTimeoutSec = 1200
 	}
 	p.StartLimitIntervalSec = ComputeStartLimitInterval(p.StartLimitBurst, p.HealthTimeoutSec, p.TimeoutStopSec, p.RestartSec)
@@ -102,6 +104,9 @@ func DetectProviders(ctx context.Context) []ProviderInfo {
 			UVAvailable: uv != "", UVPath: uv, PythonAvailable: version != "", PythonVersion: version}
 		if a.InstallKind == "venv" && len(missing) > 0 {
 			p.UnavailableReason = "本机未检测到" + strings.Join(missing, "、") + "，暂不能在线安装"
+		}
+		if a.ID == FrameworkStrata && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
+			p.UnavailableReason = strataPlatformReason
 		}
 		providers = append(providers, p)
 	}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"local-llm-monitor/internal/framework"
@@ -320,6 +321,14 @@ func applyLaunchVRAM(req *recommend.RecommendInput, pending []*pendingLaunch, re
 	return reclaimIncomplete
 }
 
+func (a *Server) recommendationModel(ctx context.Context, fw, path string, companions []string) (modelmeta.ModelMetadata, error) {
+	if fw == framework.FrameworkStrata {
+		// 推荐配置会直接读取 Strata 模型配置，不把它当成 GGUF 权重。
+		return modelmeta.ModelMetadata{ModelPath: path}, nil
+	}
+	return a.ModelParser.Parse(ctx, path, companions, modelmeta.ParseOptions{KTransformersMode: fw == framework.FrameworkKTransformers})
+}
+
 func (a *Server) estimateConfig(ctx context.Context, req recommend.RecommendInput, cfg instance.InstanceConfig) (*recommend.EstimateResponse, error) {
 	est, err := a.Recommend.EstimateCustom(ctx, recommend.EstimateInput{RecommendInput: req, Args: cfg.Args, Env: cfg.Env})
 	if err != nil {
@@ -356,12 +365,12 @@ func (a *Server) checkAndReserveLaunchResources(ctx context.Context, in createIn
 	})
 	// 已有生产实例会在启动预检时重新探测框架版本，探测失败的旧记录不应阻止重试。
 	if prepErr == nil {
-		base.Model, prepErr = a.ModelParser.Parse(ctx, base.ModelPath, base.CompanionPaths, modelmeta.ParseOptions{KTransformersMode: base.Version.Framework == framework.FrameworkKTransformers})
+		base.Model, prepErr = a.recommendationModel(ctx, base.Version.Framework, base.ModelPath, base.CompanionPaths)
 	} else if in.retryID == "" || !in.IgnoreResourceWarning {
 		return nil, nil, prepErr
 	}
 	var restartID string
-	if in.isRestart && (base.Version.Framework == framework.FrameworkSGLang || base.Version.Framework == framework.FrameworkKTransformers) {
+	if in.isRestart && (base.Version.Framework == framework.FrameworkSGLang || base.Version.Framework == framework.FrameworkKTransformers || base.Version.Framework == framework.FrameworkStrata) {
 		restartID = in.retryID
 	}
 	for {
@@ -560,7 +569,7 @@ func (a *Server) diagnoseInstanceOOM(ctx context.Context, i instance.Instance, s
 		return d
 	}
 	path, companions := diagCfg.ModelPaths()
-	meta, err := a.ModelParser.Parse(ctx, path, companions, modelmeta.ParseOptions{KTransformersMode: in.FrameworkVersion.Framework == framework.FrameworkKTransformers})
+	meta, err := a.recommendationModel(ctx, in.FrameworkVersion.Framework, path, companions)
 	if err == nil && a.Recommend != nil && a.LiveGPU != nil {
 		live, stale := a.LiveGPU.Latest(time.Now())
 		if !stale && len(live.Cards) > 0 {
@@ -592,6 +601,11 @@ func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st insta
 	info := object{"instance": i, "status": status(st)}
 	if action != "" {
 		info["next_start_action"] = action
+	}
+	if strings.EqualFold(filepath.Ext(i.Config.ModelPath), ".json") {
+		if model, err := framework.LoadStrataModel(i.Config.ModelPath); err == nil {
+			info["strata"] = object{"engine": model.Engine, "context_flag": model.ContextFlag()}
+		}
 	}
 	return info
 }

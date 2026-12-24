@@ -15,9 +15,9 @@ export function ManualPane({ providers, onCreated, onDirty }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const box = useRef<HTMLFormElement>(null);
-  const isVenv = (providers.find(p => p.id === framework) ?? providers[0]).install_kind === 'venv';
+  const kind = (providers.find(p => p.id === framework) ?? providers[0]).install_kind, byRoot = kind !== 'binary';
   const dirty = Boolean(path.trim() || libs.trim());
-  useSmoothHeight(box, `${isVenv}|${error}`);
+  useSmoothHeight(box, `${byRoot}|${error}`);
   useEffect(() => { onDirty(dirty); }, [dirty]);
 
   async function submit(e: Event) {
@@ -27,12 +27,12 @@ export function ManualPane({ providers, onCreated, onDirty }: {
     setBusy(true);
     setError('');
     try {
-      const created = isVenv ? await api.registerFramework({ framework, install_root: trimmed }) : await api.registerFramework(trimmed, parsePathList(libs));
+      const created = byRoot ? await api.registerFramework({ framework, install_root: trimmed }) : await api.registerFramework(trimmed, parsePathList(libs));
       setPath('');
       setLibs('');
       await onCreated(created);
     } catch (err) {
-      setError(`${reasonOf(err)}${isVenv ? '' : `\n${t('registerLibPathHint')}`}`);
+      setError(`${reasonOf(err)}${byRoot ? '' : `\n${t('registerLibPathHint')}`}`);
     } finally {
       setBusy(false);
     }
@@ -42,10 +42,10 @@ export function ManualPane({ providers, onCreated, onDirty }: {
       <div class="field"><label for="fw-register-framework">{t('frameworkSelectLabel')}</label>
         <select id="fw-register-framework" class="select" disabled={busy} value={framework} onChange={e => { setFramework(e.currentTarget.value as FrameworkID); setError(''); }}>
           {providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>
-      <div class="field"><label for="fw-binary-path">{t(isVenv ? 'registerInstallRootLabel' : 'registerBinaryLabel')}</label>
-        <input id="fw-binary-path" class="input mono" type="text" value={path} disabled={busy} placeholder={t(isVenv ? 'registerInstallRootPlaceholder' : 'registerBinaryPlaceholder')}
+      <div class="field"><label for="fw-binary-path">{t(kind === 'bundle' ? 'registerBundleLabel' : byRoot ? 'registerInstallRootLabel' : 'registerBinaryLabel')}</label>
+        <input id="fw-binary-path" class="input mono" type="text" value={path} disabled={busy} placeholder={t(kind === 'bundle' ? 'registerBundlePlaceholder' : byRoot ? 'registerInstallRootPlaceholder' : 'registerBinaryPlaceholder')}
           onInput={e => setPath(e.currentTarget.value)} /></div>
-      {!isVenv && <div class="field"><label for="fw-lib-paths">{t('registerLibPathsLabel')}</label>
+      {!byRoot && <div class="field"><label for="fw-lib-paths">{t('registerLibPathsLabel')}</label>
         <input id="fw-lib-paths" class="input mono" type="text" value={libs} disabled={busy} placeholder={t('registerLibPathsPlaceholder')}
           onInput={e => setLibs(e.currentTarget.value)} /></div>}
     </div>

@@ -163,22 +163,7 @@ func TestRuntimeConfigExecStartPre(t *testing.T) {
 	if err != nil || strings.Contains(text, key) || !strings.Contains(text, "RuntimeDirectoryPreserve=no\nExecStartPre=") || strings.Count(text, "ExecStartPre=") != 1 {
 		t.Fatalf("运行时配置单元渲染失败: %v", err)
 	}
-	// 从单元文件还原真实参数，连同路径中的 systemd 转义一并验证。
-	_, tail, _ := strings.Cut(text, "\nExecStartPre=")
-	line, rest, _ := strings.Cut(tail, "\n")
-	var argv []string
-	for line != "" {
-		quoted, err := strconv.QuotedPrefix(line)
-		if err != nil {
-			t.Fatal(err)
-		}
-		word, err := strconv.Unquote(quoted)
-		if err != nil {
-			t.Fatal(err)
-		}
-		argv = append(argv, strings.NewReplacer("%%", "%", "$$", "$").Replace(word))
-		line = strings.TrimSpace(line[len(quoted):])
-	}
+	argv, rest := preCommand(t, text)
 	if !strings.HasPrefix(rest, "ExecStart=") || len(argv) != 7 || !slices.Equal(argv[:4], []string{python, "-I", "-S", "-c"}) || argv[5] != src || argv[6] != dst {
 		t.Fatal("ExecStartPre 程序、参数或顺序不符")
 	}
@@ -400,6 +385,77 @@ func TestRewriteManagedAfterBoundaries(t *testing.T) {
 	for _, bad := range []string{"a.service\nWants=b.service", `a.service\`} {
 		if _, _, _, err := RewriteManagedAfter([]byte(text), 3, []string{bad}); err == nil {
 			t.Errorf("接受了非法依赖 %q", bad)
+		}
+	}
+}
+
+func preCommand(t *testing.T, text string) ([]string, string) {
+	t.Helper()
+	// 从单元文件还原真实参数，连同路径中的 systemd 转义一并验证。
+	_, tail, _ := strings.Cut(text, "\nExecStartPre=")
+	line, rest, _ := strings.Cut(tail, "\n")
+	var argv []string
+	for line != "" {
+		quoted, err := strconv.QuotedPrefix(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		word, err := strconv.Unquote(quoted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv = append(argv, strings.NewReplacer("%%", "%", "$$", "$").Replace(word))
+		line = strings.TrimSpace(line[len(quoted):])
+	}
+	return argv, rest
+}
+
+func TestStrataRuntimeConfig(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("本机没有 python3")
+	}
+	rt := t.TempDir()
+	state := filepath.Join(t.TempDir(), `模型 "$HOME" %n\路径`)
+	log := filepath.Join(state, "engine.log")
+	base, _ := json.Marshal(map[string]string{"log": log})
+	spec := UnitSpec{BinaryPath: python, RuntimeConfigPython: python, RuntimeDirectory: "llm-monitor-runtime/llm-demo",
+		RuntimeConfigPath: filepath.Join(rt, "config.json"), RuntimeConfigBase: string(base)}
+	for _, key := range []string{"", "none", "one,two"} {
+		if key != "" {
+			spec.RuntimeConfigAPIKeyFile = filepath.Join(rt, "key")
+			if err := os.WriteFile(spec.RuntimeConfigAPIKeyFile, []byte(key), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		text, _, _, err := RenderInstanceUnit(spec)
+		if err != nil || !strings.Contains(text, "UnsetEnvironment=STRATA_API_KEY STRATA_TELEMETRY_KEY\n") || key != "" && strings.Contains(text, key) {
+			t.Fatal("生成服务定义失败或其中含有密钥", err)
+		}
+		argv, _ := preCommand(t, text)
+		if argv[len(argv)-1] != string(base) || !strings.Contains(text, "$$HOME") || !strings.Contains(text, "%%n") {
+			t.Fatal("模型配置转义错误")
+		}
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), "RUNTIME_DIRECTORY="+rt)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+		data, err := os.ReadFile(spec.RuntimeConfigPath)
+		var cfg struct {
+			Log  string
+			Keys []string `json:"api_key"`
+		}
+		if err != nil || json.Unmarshal(data, &cfg) != nil || cfg.Log != log || key == "" && strings.Contains(string(data), "api_key") || key != "" && !slices.Equal(cfg.Keys, []string{key}) {
+			t.Fatal("运行时配置应保留特殊字符，有密钥时只写一个数组元素")
+		}
+		for path, mode := range map[string]os.FileMode{state: 0700, log: 0600, spec.RuntimeConfigPath: 0600} {
+			if st, err := os.Stat(path); err != nil || st.Mode().Perm() != mode || path == log && st.Size() != 0 {
+				t.Fatal("启动前权限不符或没有清空引擎日志", path, err)
+			}
+		}
+		if err := os.WriteFile(log, []byte("上次启动失败"), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

@@ -761,7 +761,9 @@ a { color: inherit; text-decoration: none; }
 .pick-head .btn.ghost { margin-right: -6px; }
 .pick-head h2, .job-surface h2 { margin: 0; font-size: 15px; line-height: 22px; font-weight: 620; }
 .model-meta { margin: 8px 0 0; font-size: 13px; line-height: 20px; color: var(--soft); }
-.fw-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.model-foot { align-items: flex-start; gap: 4px 16px; }
+.model-foot .btn { flex: none; margin: 3px -6px 0 0; }
+.fw-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .fw-card {
   padding: 10px 14px 11px;
   border-radius: var(--r-ctrl);
@@ -781,7 +783,31 @@ a { color: inherit; text-decoration: none; }
 .fw-card-meta { font-size: 12.5px; line-height: 18px; color: var(--soft); }
 .inline-field { display: flex; align-items: center; gap: 12px; padding-top: 10px; font-size: 13px; color: var(--soft); }
 .inline-field label { flex: none; }
+@media (max-width: 860px) { .fw-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 640px) { .fw-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* 准备 Strata 模型：面板接在模型下拉下面，规格一行一个，选中的左侧有竖线。 */
+.prepare-wrap { padding-top: 12px; }
+.prepare-tasks .task-band { margin: 12px 0 0; }
+.prepare-tasks .task-band.is-empty { margin: 0; }
+.prepare-tasks .task-item { grid-template-columns: minmax(150px, 1.2fr) minmax(70px, 1fr) minmax(0, 1.7fr) 58px; }
+.spec-cols, .spec-row { display: grid; grid-template-columns: minmax(150px, 1.7fr) .8fr .8fr .8fr 72px; column-gap: 12px; align-items: center; }
+.spec-cols { padding: 0 12px 6px; font-size: 12.5px; color: var(--soft); }
+.spec-row { width: 100%; min-height: 52px; padding: 7px 12px; text-align: left; border-top: 1px solid var(--line); box-shadow: inset 0 0 0 0 var(--accent); transition: background-color var(--turn) var(--ease-flow), box-shadow var(--turn) var(--ease-flow); }
+.spec-row:last-child { border-bottom: 1px solid var(--line); }
+.spec-row:hover { background: var(--wash); }
+.spec-row[aria-checked="true"] { background: var(--selected-bg); box-shadow: inset 2px 0 0 0 var(--accent); }
+.spec-name strong { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.spec-name small { display: block; font-size: 12.5px; line-height: 18px; color: var(--soft); }
+.spec-list + .btn { margin: 6px 0 0 4px; }
+@media (max-width: 720px) {
+  .spec-cols { display: none; }
+  .spec-row { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 10px; }
+  .spec-name { flex: 1 1 60%; }
+}
+@media (max-width: 860px) {
+  .prepare-tasks .task-item { grid-template-columns: minmax(0, 1fr) auto; }
+}
 
 /* 三档并排成行，竖着就能比。选中的一行右侧接连线。 */
 .tier-cols, .tier-row {

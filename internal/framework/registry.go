@@ -56,12 +56,13 @@ func (v *FrameworkVersion) setSource(key, value string) {
 }
 
 type Registry struct {
-	st         *store.Store
-	catalog    *ParamCatalog
-	catalogMu  sync.Mutex
-	catalogs   map[string]*ParamCatalog
-	pathsMu    sync.RWMutex // 安装和清理期间，手工登记与刷新不能读取半成品。
-	refreshing sync.Map
+	st             *store.Store
+	catalog        *ParamCatalog
+	catalogMu      sync.Mutex
+	catalogs       map[string]*ParamCatalog
+	pathsMu        sync.RWMutex // 安装和清理期间，手工登记与刷新不能读取半成品。
+	refreshing     sync.Map
+	strataInstalls sync.Map
 }
 
 func NewRegistry(st *store.Store, catalog *ParamCatalog) *Registry {
@@ -202,8 +203,11 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 	v := FrameworkVersion{Framework: a.ID, InstallKind: a.InstallKind, DigestVersion: digestVersion, Source: req.Source, LibPaths: req.LibPaths}
 	var err error
 	query := selectVersion + " AND fv.framework=? AND fv.binary_path=?"
-	if a.InstallKind == "venv" {
+	if a.InstallKind == "venv" || a.InstallKind == InstallKindBundle {
 		if req.InstallRoot == "" || req.BinaryPath != "" || req.LibPaths != nil {
+			if a.InstallKind == InstallKindBundle {
+				return FrameworkVersion{}, errors.New("登记 Strata 只需填写含 control 和 components 的框架版本目录 install_root，不接受 binary_path 或 lib_paths")
+			}
 			return FrameworkVersion{}, fmt.Errorf("登记 %s 只需填写虚拟环境根目录 install_root，不接受 binary_path 或 lib_paths", a.Name)
 		}
 		query = selectVersion + " AND fv.framework=? AND m.install_root=?"
@@ -261,7 +265,11 @@ func (r *Registry) registerVersion(ctx context.Context, req RegisterRequest, job
 		if err != nil {
 			return FrameworkVersion{}, err
 		}
-		v.ProbeResult, err = v.probeLlama(ctx, catalog)
+		if a.InstallKind == InstallKindBundle {
+			err = v.probeStrata(ctx, catalog)
+		} else {
+			v.ProbeResult, err = v.probeLlama(ctx, catalog)
+		}
 		if err != nil {
 			return FrameworkVersion{}, err
 		}
@@ -363,6 +371,17 @@ func (r *Registry) Get(ctx context.Context, id string) (FrameworkVersion, error)
 }
 
 func (r *Registry) Remove(ctx context.Context, id string) error {
+	v, err := r.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if v.Framework == FrameworkStrata {
+		r.pathsMu.Lock()
+		defer r.pathsMu.Unlock()
+		if _, busy := r.strataInstalls.Load(id); busy {
+			return errors.New("正在安装 Strata 独立引擎包，请等安装结束后再删除框架版本")
+		}
+	}
 	return r.st.Write(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, "SELECT "+store.InstanceLabel+" FROM instances WHERE framework_version_id=? AND deleted_at IS NULL ORDER BY name", id)
 		if err != nil {

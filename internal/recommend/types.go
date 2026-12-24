@@ -18,6 +18,8 @@ type Service struct {
 	Parser        *modelmeta.Parser
 	RunTool       func(context.Context, framework.IsolatedRunOptions, ...string) (framework.IsolatedRunResult, error)
 	FrameworksDir func(context.Context) (string, error)
+	// StrataFit 用框架版本自带的官方估算判断放不放得下，仅 Strata 使用。
+	StrataFit func(context.Context, framework.StrataFitRequest) (framework.StrataFitResult, error)
 }
 
 type RunningInstanceInfo struct {

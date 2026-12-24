@@ -277,7 +277,7 @@ func (d *Downloader) recoverRepair(ctx context.Context, j *DownloadJob) error {
 
 // 返回 true 表示已有就绪登记，不能再按中断安装删除目录。
 func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, error) {
-	versions, err := d.registeredPaths(ctx)
+	versions, err := d.Registry.registeredPaths(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -334,7 +334,12 @@ func (d *Downloader) recoverReady(ctx context.Context, j *DownloadJob) (bool, er
 	if !ok || v.Framework != j.Framework || v.ProbeStatus != "ready" || v.InstallKind != a.InstallKind {
 		return true, errors.New("框架版本的登记与安装任务不符")
 	}
-	if a.InstallKind == "venv" {
+	if a.InstallKind == InstallKindBundle {
+		engine, _, err := NewStrataPaths(j.TargetDir).strataLayout()
+		if err != nil || v.InstallRoot != j.TargetDir || v.BinaryPath != engine.binary || v.Source["release"] != j.Tag {
+			return true, errors.New("登记的 Strata 目录或主引擎与安装内容不符")
+		}
+	} else if a.InstallKind == "venv" {
 		info, err := root.Lstat("venv")
 		if err != nil || !info.IsDir() || v.InstallRoot != filepath.Join(j.TargetDir, "venv") || v.DigestVersion < 2 || v.DigestVersion > digestVersion {
 			return true, errors.New("登记的虚拟环境与安装内容不符")

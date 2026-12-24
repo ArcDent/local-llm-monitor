@@ -14,8 +14,9 @@ import (
 type Format string
 
 const (
-	FormatGGUF Format = "gguf"
-	FormatHF   Format = "hf"
+	FormatGGUF   Format = "gguf"
+	FormatHF     Format = "hf"
+	FormatStrata Format = "strata"
 )
 
 type AttentionKind string
@@ -60,6 +61,7 @@ type TensorEntry struct {
 
 type ModelMetadata struct {
 	Format              Format     `json:"format"`
+	Name                string     `json:"name,omitempty"`
 	ModelPath           string     `json:"model_path"`
 	PrimaryShardPath    string     `json:"primary_shard_path,omitempty"` // 标准多片 GGUF 的首片路径。
 	CompanionPaths      []string   `json:"companion_paths,omitempty"`

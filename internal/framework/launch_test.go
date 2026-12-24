@@ -14,7 +14,7 @@ import (
 func TestInstanceProvidersAndPolicies(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	providers := DetectProviders(t.Context())
-	if len(providers) != 4 || (FrameworkVersion{Framework: "unknown"}).CheckInstanceSupport() == nil {
+	if len(providers) != 5 || (FrameworkVersion{Framework: "unknown"}).CheckInstanceSupport() == nil {
 		t.Fatal(providers)
 	}
 	for _, p := range providers {
@@ -23,7 +23,7 @@ func TestInstanceProvidersAndPolicies(t *testing.T) {
 		}
 	}
 	for id, want := range map[string][2]int{
-		FrameworkLlamaCpp: {180, 945}, FrameworkSGLang: {600, 2205}, FrameworkVLLM: {600, 2205}, FrameworkKTransformers: {1200, 4005}, "unknown": {180, 945},
+		FrameworkLlamaCpp: {180, 945}, FrameworkSGLang: {600, 2205}, FrameworkVLLM: {600, 2205}, FrameworkKTransformers: {1200, 4005}, FrameworkStrata: {1200, 4005}, "unknown": {180, 945},
 	} {
 		p := DefaultRestartPolicy(id)
 		if p.HealthTimeoutSec != want[0] || p.StartLimitIntervalSec != want[1] || p.RestartSec != 15 || p.StartLimitBurst != 3 || p.TimeoutStopSec != 60 || p.UMask != "0077" {

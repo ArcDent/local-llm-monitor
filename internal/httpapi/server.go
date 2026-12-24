@@ -23,6 +23,7 @@ import (
 	"local-llm-monitor/internal/modelmeta"
 	"local-llm-monitor/internal/recommend"
 	"local-llm-monitor/internal/store"
+	"local-llm-monitor/internal/strata"
 	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/telemetry"
 	"local-llm-monitor/web"
@@ -42,6 +43,7 @@ type Deps struct {
 	ReadCgroupOOMKill func(controlGroup string) (uint64, error)
 	FrameworksDir     *framework.FrameworkDirManager
 	Downloader        *framework.Downloader
+	Strata            *strata.Manager
 	Discoverer        *framework.Discoverer
 	Instances         *instance.Service
 	Switcher          *takeover.Switcher

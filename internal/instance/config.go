@@ -81,7 +81,7 @@ func (cfg *InstanceConfig) addInitialMetrics(v framework.FrameworkVersion) {
 	cfg.Args = append(slices.Clip(cfg.Args), ArgEntry{Flag: "--metrics"})
 }
 
-func (cfg InstanceConfig) launchInput() framework.LaunchInput {
+func (cfg InstanceConfig) launchInput(fw string) (framework.LaunchInput, error) {
 	in := framework.LaunchInput{
 		ModelPath: cfg.ModelPath, CompanionPaths: cfg.CompanionPaths, APIKeyFile: cfg.APIKeyFile,
 		ListenHost: cfg.ListenHost, ListenPort: cfg.ListenPort,
@@ -93,7 +93,17 @@ func (cfg InstanceConfig) launchInput() framework.LaunchInput {
 	for _, pair := range cfg.Env {
 		in.Env = append(in.Env, framework.LaunchEnv(pair))
 	}
-	return in
+	if fw == framework.FrameworkStrata {
+		if !filepath.IsAbs(cfg.ModelPath) {
+			return in, fmt.Errorf("请选择 Strata 模型配置的绝对路径")
+		}
+		model, err := framework.LoadStrataModel(cfg.ModelPath)
+		if err != nil {
+			return in, err
+		}
+		in.Strata = &framework.StrataLaunch{Model: model}
+	}
+	return in, nil
 }
 
 func (p RestartPolicy) validate() error {
@@ -153,7 +163,11 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		}
 	}
 	// 框架规则会调用 ValidateRequiredLaunchCapabilities 校验自动附加的参数。
-	if err := framework.ValidateFrameworkLaunchRules(v, catalog, cfg.launchInput()); err != nil {
+	in, err := cfg.launchInput(v.Framework)
+	if err != nil {
+		return err
+	}
+	if err := framework.ValidateFrameworkLaunchRules(v, catalog, in); err != nil {
 		return err
 	}
 	seen := map[string]string{}

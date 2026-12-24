@@ -1,17 +1,20 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState, type MutableRef } from 'preact/hooks';
 import type { ArgEntry, FrameworkVersion, RestartPolicy } from '../../api/types';
-import { describeParam, isNegatedFlag, useParamFilter } from '../../components/useParamFilter';
+import { describeParam, isNegatedFlag, useParamFilter, wrongEngine } from '../../components/useParamFilter';
 import { ModalFrame } from '../../components/ModalFrame';
 import { t, type MessageKey } from '../../i18n';
 import { entryDualValues, isDualArg, unsupportedArgReason, validateDualArg } from './frameworkMeta';
 
-/** 「上下文」和「并发」在各框架里对应的启动参数。 */
-export function sizeFlags(framework?: string): { context: string; parallel: string } {
+/** 「上下文」和「并发」在各框架里对应的启动参数。Strata 各引擎的上下文参数不同，由模型配置决定。 */
+export function sizeFlags(framework?: string, strataContext?: string): { context: string; parallel: string } {
   if (framework === 'vllm') return { context: '--max-model-len', parallel: '--max-num-seqs' };
   if (framework === 'sglang' || framework === 'ktransformers') return { context: '--context-length', parallel: '--max-running-requests' };
-  return { context: '--ctx-size', parallel: '--parallel' };
+  return { context: framework === 'strata' ? strataContext || '--max-context' : '--ctx-size', parallel: '--parallel' };
 }
+
+/** 参数里已经填了哪个 Strata 上下文参数，拿不到模型配置时用它。 */
+export const strataContextIn = (args: ArgEntry[]) => ['--max-context', '--ctx', '--context'].find(flag => args.some(entry => entry.flag === flag));
 
 export const argText = (entry: ArgEntry) => (entry.values?.length ? entry.values.join(' ') : entry.value ?? '');
 
@@ -57,6 +60,8 @@ interface ArgTableProps {
   prefix?: string;
   args: ArgEntry[];
   framework: FrameworkVersion | undefined;
+  /** 所选模型用的 Strata 引擎，只对别的引擎有效的参数不列出来。 */
+  engine?: string;
   disabled: boolean;
   /** 已经在别处单独编辑的参数，这里不重复列。 */
   hidden?: (entry: ArgEntry) => boolean;
@@ -68,12 +73,12 @@ interface ArgTableProps {
 }
 
 /** 启动参数清单：改值、换顺序、移除和添加。 */
-export function ArgTable({ prefix = '', args, framework, disabled, hidden, error, pending, onError, onChange }: ArgTableProps) {
+export function ArgTable({ prefix = '', args, framework, engine, disabled, hidden, error, pending, onError, onChange }: ArgTableProps) {
   const [newFlag, setNewFlag] = useState('');
   const [newValue, setNewValue] = useState('');
   const [newValues, setNewValues] = useState<[string, string]>(['', '']);
   const [touched, setTouched] = useState(false);
-  const { entries, definitions, unknownMap, searchBox, toggles, legacy, searching } = useParamFilter(framework, true);
+  const { entries, definitions, unknownMap, searchBox, toggles, legacy, searching } = useParamFilter(framework, true, false, engine);
   function reset() {
     setNewFlag('');
     setNewValue('');
@@ -86,7 +91,7 @@ export function ArgTable({ prefix = '', args, framework, disabled, hidden, error
   const chosen = (freeInput || entries.some(entry => entry.flag === newFlag) ? newFlag : '').trim();
   const def = definitions.get(chosen);
   const keyOf = (flag: string) => definitions.get(flag)?.canonical || flag;
-  const refused = (flag: string) => unsupportedArgReason(flag, keyOf(flag));
+  const refused = (flag: string) => unsupportedArgReason(flag, keyOf(flag)) ?? wrongEngine(definitions.get(flag), engine);
   const describe = (flag: string) => describeParam(flag, definitions.get(flag)) || unknownMap.get(flag)?.description || t('unknownParamDesc');
   const reason = refused(chosen);
   const rows = args.map((entry, index) => ({ entry, index })).filter(({ entry }) => !definitions.get(entry.flag)?.protected && !hidden?.(entry));

@@ -3,7 +3,7 @@ import { api, ApiError } from '../../api/client';
 import { labelOf } from '../../api/label';
 import type {
   ArgEntry, CommandPreviewResponse, CreateInstanceRequest, EstimateResponse, FrameworkID, FrameworkProvider, FrameworkVersion, InstanceConfig, InstanceInfo,
-  OOMDiagnosis, RecommendationResponse, RecommendationTier, RecommendationTierID, ResourceChangeDetail, RestartPolicy, ScannedModel, SuggestedParamDiff,
+  OOMDiagnosis, RecommendationResponse, RecommendationTier, RecommendationTierID, ResourceChangeDetail, RestartPolicy, ScannedModel, StrataJob, SuggestedParamDiff,
 } from '../../api/types';
 import { Disclosure, Fold } from '../../components/Disclosure';
 import { HelpTip } from '../../components/HelpTip';
@@ -27,7 +27,10 @@ import {
   baselineFromPerGpu, baselineFromRecommendation, buildConfigKey, buildKTWeightDirCandidates, cleanEnvEntries, configKeyFromInstanceConfig, defaultArgsForVersion,
   filterCompatibleArgs, findMaskedSecretField, formatKTDirOptionLabel, formatModelOptionLabel, MASKED_SECRET_VALUE, mergeProviders, restoreSubmittedSecrets, type SnapshotBaseline,
 } from './launchDraft';
+import { StrataPrepare } from './StrataPrepare';
+import { StrataTasks } from './StrataTasks';
 import { TierList } from './TierList';
+import { isRunning, usable, useStrataJobs, useStrataModels } from './useStrata';
 
 export interface LaunchPageProps {
   initialFramework?: string;
@@ -36,6 +39,8 @@ export interface LaunchPageProps {
   initialModelPath?: string;
   /** 照着哪个生产实例的配置再开一个。 */
   copyFrom?: string;
+  /** 打开页面就展开准备 Strata 模型的面板。 */
+  prepare?: boolean;
   onNavigate?: (path: string) => void;
 }
 
@@ -59,8 +64,16 @@ const contentOf = (tier: RecommendationTier) => JSON.stringify([tier.args, tier.
 type FoldID = 'args' | 'access' | 'companion' | 'other';
 type Switch = { framework: FrameworkID; versionId?: string; path?: string; dropped: string[] };
 
+/** prepared 是准备好的 Strata 模型，选的是它的模型配置文件。 */
+type Format = 'gguf' | 'hf' | 'prepared';
+const FORMATS: Format[] = ['gguf', 'hf', 'prepared'];
+const formatFor = (framework: string): Format => (framework === 'llama.cpp' ? 'gguf' : framework === 'strata' ? 'prepared' : 'hf');
 /** 这个框架装不装得了这种格式的权重。 */
-const loads = (framework: string, format: 'gguf' | 'hf') => (framework === 'llama.cpp') === (format === 'gguf');
+const loads = (framework: string, format: Format) => formatFor(framework) === format;
+const formatOfPath = (path: string): Format => (/\.gguf$/i.test(path) ? 'gguf' : /\.json$/i.test(path) ? 'prepared' : 'hf');
+const NEEDS = { gguf: 'needsGGUF', hf: 'needsHF', prepared: 'needsPrepared' } as const;
+const MUST = { gguf: 'launchNeedsGGUF', hf: 'launchNeedsHF', prepared: 'launchNeedsPrepared' } as const;
+const PATH_HINTS = { gguf: 'launchModelPathLlamaPlaceholder', hf: 'launchModelPathHFPlaceholder', prepared: 'launchModelPathPreparedPlaceholder' } as const;
 const fileName = (path: string) => path.split('/').filter(Boolean).at(-1) ?? '';
 const isLocal = (host: string) => /^(127\.|localhost$|::1$|\[::1\]$)/.test(host.trim());
 
@@ -75,7 +88,7 @@ function readQuerySelection(
   };
 }
 
-export function LaunchPage({ initialFramework, initialVersionId, initialModelPath, copyFrom, onNavigate }: LaunchPageProps = {}) {
+export function LaunchPage({ initialFramework, initialVersionId, initialModelPath, copyFrom, prepare = false, onNavigate }: LaunchPageProps = {}) {
   const [providers, setProviders] = useState<FrameworkProvider[]>(DEFAULT_FRAMEWORK_PROVIDERS);
   const [frameworks, setFrameworks] = useState<FrameworkVersion[]>([]);
   const [loadingMeta, setLoadingMeta] = useState(true);
@@ -161,6 +174,8 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const [switching, setSwitching] = useState<Switch | null>(null);
   const [copied, setCopied] = useState('');
   const [copyError, setCopyError] = useState('');
+  const [preparing, setPreparing] = useState(prepare);
+  const [strataError, setStrataError] = useState('');
   const { pending: pendingArg, dialog: pendingDialog, guard: guarded } = usePendingArg();
   const root = useRef<HTMLDivElement>(null), figure = useRef<HTMLDivElement>(null);
   const notice = useNotice();
@@ -311,7 +326,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
         chosenFw = query.framework;
         chosenVer = readyList.find(fw => fw.framework === chosenFw)?.id ?? '';
       } else {
-        const format = /\.gguf$/i.test(initialModelPath ?? '') ? 'gguf' : 'hf';
+        const format = formatOfPath(initialModelPath ?? '');
         const usable = mergedProviders.filter(p => readyList.some(fw => fw.framework === p.id));
         const firstReadyProvider = (initialModelPath && usable.find(p => loads(p.id, format))) || usable[0];
         if (firstReadyProvider && isKnownFrameworkID(firstReadyProvider.id)) {
@@ -416,6 +431,10 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const readyVersions = readyByFramework.get(selectedFramework) ?? [];
   const selectedVersion = readyVersions.find(fw => fw.id === selectedVersionId);
 
+  const strata = selectedFramework === 'strata', strataVersionId = (strata ? selectedVersion : (readyByFramework.get('strata') ?? [])[0])?.id ?? '';
+  const strataModels = useStrataModels(strataVersionId);
+  const strataJobs = useStrataJobs(Boolean(strataVersionId), job => void takePrepared(job.config_path));
+
   const showKeyLogWarning = Boolean(apiKeyFile.trim()) && (
     needsKeyLogWarning(selectedFramework, selectedVersion) || Boolean(previewResult?.log_level_warning)
   );
@@ -441,15 +460,16 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     const onlyMain = scannedModels.filter(m => m.role === 'model');
     return onlyMain.length > 0 ? onlyMain : scannedModels;
   }, [scannedModels]);
-  const preferredFormat: 'gguf' | 'hf' = selectedFramework === 'llama.cpp' ? 'gguf' : 'hf';
-  const preferredModels = useMemo(
-    () => mainModelCandidates.filter(m => m.format === preferredFormat),
-    [mainModelCandidates, preferredFormat],
-  );
-  const otherModels = useMemo(
-    () => mainModelCandidates.filter(m => m.format !== preferredFormat),
-    [mainModelCandidates, preferredFormat],
-  );
+  const preferredFormat = formatFor(selectedFramework);
+  /** 下拉里的模型权重，当前框架能装的排在前面。 */
+  const modelGroups = useMemo(() => {
+    const all = [
+      ...mainModelCandidates.map(m => ({ path: m.path, format: m.format as Format, label: formatModelOptionLabel(m), off: false })),
+      ...strataModels.prepared.map(m => ({ path: m.config_path, format: 'prepared' as Format, label: [m.title, m.files_missing && t('strataFilesMissing')].filter(Boolean).join(' · '), off: m.files_missing })),
+    ];
+    return [preferredFormat, ...FORMATS.filter(format => format !== preferredFormat)].map(format => ({ format, models: all.filter(m => m.format === format) })).filter(group => group.models.length > 0);
+  }, [mainModelCandidates, strataModels.prepared, preferredFormat]);
+  const pickedPrepared = strataModels.prepared.find(m => m.config_path === modelPath.trim());
   const mmprojCandidates = useMemo(
     () => scannedModels.filter(m => m.role === 'mmproj'),
     [scannedModels],
@@ -463,6 +483,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     () => scannedModels.find(m => m.path === modelPath.trim()),
     [scannedModels, modelPath],
   );
+  const pickedFormat: Format | undefined = matchedMainModel?.format ?? (pickedPrepared && 'prepared');
   const matchedCompanionMissing = useMemo(() => {
     if (!companionPaths?.length) return [];
     const missing: string[] = [];
@@ -800,24 +821,52 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   function commitSwitch({ framework, versionId, path }: Switch) {
     setSwitching(null);
     if (versionId !== undefined) { handleSelectVersion(versionId); return; }
-    const model = matchedMainModel;
     handleSelectFramework(framework);
     if (path !== undefined) {
       setModelPath(path);
       notice.show(t('launchSwitchedFor', { name: providerName(framework) }));
-    } else if (model && !loads(framework, model.format)) {
+    } else if (pickedFormat && !loads(framework, pickedFormat)) {
       // 原来那份权重新框架装不了，留着只会提交失败。
       setModelPath('');
       setManualModel(false);
-      notice.show(t(model.format === 'gguf' ? 'launchNeedsHF' : 'launchNeedsGGUF', { name: providerName(framework) }), { tone: 'warn' });
+      if (framework === 'strata') setSwapping(true);
+      else notice.show(t(MUST[formatFor(framework)], { name: providerName(framework) }), { tone: 'warn' });
     }
   }
+  /** 刚换到 Strata，等清单读完再换上一个准备好的模型。 */
+  const [swapping, setSwapping] = useState(false);
+  useLayoutEffect(() => {
+    if (!swapping || strataModels.loading) return;
+    setSwapping(false);
+    if (!strata || modelPath) return;
+    const next = strataModels.prepared.find(usable), name = providerName('strata');
+    if (next) { handleModelPathChange(next.config_path); notice.show(t('launchSwappedPrepared', { name, model: next.title })); }
+    else notice.show(t('launchNeedsPrepared', { name }), { tone: 'warn' });
+  }, [swapping, strataModels.loading]);
+  /** 模型准备好以后自动选中。这时已经换去别的框架，或者正在提交，就只更新下拉。 */
+  async function takePrepared(path: string) {
+    await strataModels.reload();
+    if (mountedRef.current) setTaken(path);
+  }
+  const [taken, setTaken] = useState('');
+  useEffect(() => {
+    if (!taken) return;
+    setTaken('');
+    if (!strata || formBusy || created) return;
+    setManualModel(false);
+    handleModelPathChange(taken);
+    setTouched(true);
+  }, [taken]);
+  // 刚选 Strata 时一个准备好的模型都没有，直接把准备面板打开；换去别的框架时收起来。
+  const strataRead = strata && strataModels.ready && strataJobs.ready;
+  useEffect(() => { if (strataRead && !strataModels.prepared.length && !modelPath && !strataJobs.jobs.some(isRunning)) setPreparing(true); }, [strataRead]);
+  useEffect(() => { if (!strata && !loadingMeta) setPreparing(false); }, [strata, loadingMeta]);
   function chooseModel(value: string) {
     if (formBusy) return;
     setManualModel(value === MANUAL);
     if (value === MANUAL) { window.setTimeout(() => document.getElementById('launch-model-path')?.focus({ preventScroll: true })); return; }
-    const model = mainModelCandidates.find(item => item.path === value);
-    const target = model && !loads(selectedFramework, model.format) ? FRAMEWORK_ORDER.find(id => loads(id, model.format) && readyByFramework.get(id)?.length) : undefined;
+    const format = modelGroups.find(group => group.models.some(item => item.path === value))?.format;
+    const target = format && !loads(selectedFramework, format) ? FRAMEWORK_ORDER.find(id => loads(id, format) && readyByFramework.get(id)?.length) : undefined;
     if (target) requestSwitch(target, { path: value });
     else handleModelPathChange(value);
   }
@@ -1488,7 +1537,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   });
   const badge = activeEstimate ? badgeOf(activeEstimate, estStale) : null;
   const selectedTier = activeRecommendation?.tiers.find(tier => tier.id === selectedTierId) ?? null;
-  const flags = sizeFlags(selectedFramework);
+  const flags = sizeFlags(selectedFramework, pickedPrepared?.context_flag);
   const argOf = (flag: string) => args.find(entry => canonicalOf(selectedVersion, entry.flag) === flag);
   const parallel = Number.parseInt(argOf(flags.parallel)?.value ?? '', 10) || selectedTier?.concurrency || 1;
   const lastFit = useRef<'good' | 'warn' | 'bad'>('good');
@@ -1527,6 +1576,15 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const failed = created?.status.State === 'failed';
   useUnsaved(touched && (!created || failed));
 
+  const panelOpen = preparing && strata && strataModels.families.length > 0;
+  const startPrepare = (request: () => Promise<StrataJob>) => {
+    setStrataError('');
+    return strataJobs.start(request, job => {
+      setPreparing(false);
+      notice.show(t('strataStarted', { name: job.title }));
+    });
+  };
+
   /* ---------- 提交区的按钮：第一个是主要的，窄屏时放进吸底条 ---------- */
   interface Action { id: string; label: string; primary: boolean; disabled: boolean; verb?: string; run: () => void }
   const warning = activeResourceWarning?.detail, warned = warning?.estimate;
@@ -1544,11 +1602,11 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     }
     actions.push({ id: 'submit', label: t(submitting ? 'launchSubmitting' : created ? 'launchAnother' : 'launchSubmit'), primary: !created, disabled: formBusy || !selectedVersion, run: () => guarded(() => void submitLaunch(false)) });
   }
-  const button = (action: Action, cls = '') => <button key={action.id} type={action.id === 'submit' && !created ? 'submit' : 'button'} class={`btn${action.primary ? ' primary' : ''}${cls}`}
+  const button = (action: Action, cls = '') => <button key={action.id} type={action.id === 'submit' && !created ? 'submit' : 'button'} class={`btn${action.primary && !panelOpen ? ' primary' : ''}${cls}`}
     data-verb={action.verb} disabled={action.disabled} onClick={action.id === 'submit' && !created ? undefined : action.run}>{action.label}</button>;
 
   /* ---------- 左边：模型权重、推理框架、推荐配置、其余配置 ---------- */
-  const scanning = !scanLoaded, hasModels = mainModelCandidates.length > 0, listed = mainModelCandidates.some(item => item.path === modelPath);
+  const scanning = !scanLoaded || strata && strataModels.loading, hasModels = modelGroups.length > 0, listed = modelGroups.some(group => group.models.some(item => item.path === modelPath));
   const byHand = !scanning && (!hasModels || manualModel || Boolean(modelPath) && !listed);
   const link = (path: string, label: string, cls = 'accent-link') => <a class={cls} href={path} onClick={e => { e.preventDefault(); navigateTo(path); }}>{label}</a>;
   const meta = activeRecommendation?.model;
@@ -1587,23 +1645,32 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
           {scannedDirs.length > 0 && <button type="button" class="btn ghost sm" data-verb="refresh" disabled={formBusy || rescanning} onClick={() => void loadScannedModels(true)}>{t(rescanning ? 'scanning' : 'launchModelRescan')}</button>}</div>
           {(scanning || hasModels) && <select id="launch-model-select" class="select" aria-label={t('launchModelSelectLabel')} value={byHand ? MANUAL : modelPath} disabled={formBusy || scanning} onChange={e => chooseModel(e.currentTarget.value)}>
             <option value="" disabled>{t(scanning ? 'launchModelScanning' : 'launchModelSelectPlaceholder')}</option>
-            {[preferredModels, otherModels].map((list, i) => list.length > 0 && <optgroup key={i} label={list[0].format === 'gguf' ? 'GGUF' : 'Hugging Face'}>
-              {list.map(model => <option key={model.path} value={model.path}>{formatModelOptionLabel(model)}</option>)}</optgroup>)}
+            {modelGroups.map(({ format, models }) => <optgroup key={format} label={format === 'gguf' ? 'GGUF' : format === 'hf' ? 'Hugging Face' : t('strataPreparedGroup')}>
+              {models.map(model => <option key={model.path} value={model.path} disabled={model.off && model.path !== modelPath}>{model.label}</option>)}</optgroup>)}
             {hasModels && <option value={MANUAL}>{t('launchModelManual')}</option>}</select>}
           <Disclosure open={byHand}><div class={hasModels ? 'by-hand' : undefined}><input id="launch-model-path" class="input mono" type="text" aria-label={t('launchModelPath')} value={modelPath} disabled={formBusy}
-            placeholder={t(llama ? 'launchModelPathLlamaPlaceholder' : 'launchModelPathHFPlaceholder')} onInput={e => handleModelPathChange(e.currentTarget.value)} /></div></Disclosure>
+            placeholder={t(PATH_HINTS[preferredFormat])} onInput={e => handleModelPathChange(e.currentTarget.value)} /></div></Disclosure>
           {scanLoaded && !scanFailed && scannedDirs.length === 0 && <p class="model-meta">{t('launchModelNoDirsHint')}{link('/settings#models', t('launchModelGoToSettings'))}</p>}
-          {meta && <p class="model-meta facts">{facts.map(fact => fact && <span key={fact}>{fact}</span>)}
+          <div class={strata ? 'row-between model-foot' : undefined}>{meta ? <p class="model-meta facts">{facts.map(fact => fact && <span key={fact}>{fact}</span>)}
             <HelpTip label={t('modelDetail')}><dl class="plain-kv">{meta.attention_kind && <div><dt>{t('recModelAttention')}</dt><dd>{meta.attention_kind}</dd></div>}
-              {parts.map(([label, bytes]) => bytes > 0 && <div key={label}><dt>{label}</dt><dd class="num">{formatBytes(bytes)}</dd></div>)}</dl></HelpTip></p>}
+              {parts.map(([label, bytes]) => bytes > 0 && <div key={label}><dt>{label}</dt><dd class="num">{formatBytes(bytes)}</dd></div>)}</dl></HelpTip></p>
+            : strata && <p class="model-meta">{pickedPrepared && t('strataModelFacts', { family: strataModels.families.find(item => item.id === pickedPrepared.family)?.title ?? pickedPrepared.family, engine: t(pickedPrepared.shape ? 'strataOwnEngine' : 'strataMainEngine') })}</p>}
+            {strata && Boolean(selectedVersion) && <button type="button" class="btn ghost sm" aria-expanded={panelOpen} aria-controls="strata-prepare" disabled={formBusy || strataModels.loading} onClick={() => setPreparing(!panelOpen)}>{t(panelOpen ? 'collapse' : 'strataPrepare')}</button>}</div>
+          {strata && pickedPrepared && !usable(pickedPrepared) && <div class="banner warn gap-top" role="status"><div class="banner-body">{t(pickedPrepared.files_missing ? 'strataFilesMissingWarn' : 'strataEngineMissingWarn')}</div></div>}
+          {strata && strataModels.loading && scanLoaded && <p class="model-meta" role="status">{t('strataLoading')}</p>}
+          {strata && (strataModels.error || strataError) && <div class="banner bad gap-top" role="alert"><div class="banner-head"><div class="banner-body">{strataError || strataModels.error}</div>
+            {!strataError && <button type="button" class="btn" data-verb="refresh" onClick={() => void strataModels.reload()}>{t('retry')}</button>}</div></div>}
+          <Disclosure open={panelOpen} id="strata-prepare">{panelOpen && <StrataPrepare version={strataVersionId} families={strataModels.families} prepared={strataModels.prepared} dirs={scannedDirs} busy={strataJobs.busy || formBusy}
+            settingsLink={link('/settings#models', t('launchModelGoToSettings'), 'btn')} onStart={startPrepare} />}</Disclosure>
+          <Disclosure open={strata && strataJobs.jobs.length > 0}><div class="prepare-tasks"><StrataTasks state={strataJobs} onError={setStrataError} /></div></Disclosure>
           {Boolean(matchedMainModel?.missing_shards?.length) && <div class="banner warn gap-top" role="status"><div class="banner-body">{t('launchModelMissingShardsWarn', { count: matchedMainModel!.missing_shards!.length, shards: matchedMainModel!.missing_shards!.join('、') })}</div></div>}
         </section>
 
         <section class="pick" aria-label={t('frameworkSelectLabel')}><div class="pick-head"><h2>{t('frameworkSelectLabel')}</h2>{link('/frameworks', t('launchManageFrameworks'), 'btn ghost sm')}</div>
           <div class="fw-grid" role="group" aria-label={t('launchFrameworkSection')}>{providers.map(provider => {
-            const own = readyByFramework.get(provider.id) ?? [], fits = !matchedMainModel || loads(provider.id, matchedMainModel.format);
+            const own = readyByFramework.get(provider.id) ?? [], fits = !pickedFormat || loads(provider.id, pickedFormat);
             return <button key={provider.id} type="button" class={`fw-card${own.length && fits ? '' : ' is-off'}`} aria-pressed={selectedFramework === provider.id} disabled={formBusy} onClick={() => { if (provider.id !== selectedFramework) requestSwitch(provider.id); }}>
-              <span class="fw-card-name">{provider.name}</span><span class="fw-card-meta">{loadingMeta ? ' ' : !own.length ? t('launchNoReadyShort') : !fits ? t(provider.id === 'llama.cpp' ? 'needsGGUF' : 'needsHF') : own.length > 1 ? t('launchReadyCount', { count: own.length }) : own[0].version}</span></button>;
+              <span class="fw-card-name">{provider.name}</span><span class="fw-card-meta">{loadingMeta ? ' ' : !own.length ? t('launchNoReadyShort') : !fits ? t(NEEDS[formatFor(provider.id)]) : own.length > 1 ? t('launchReadyCount', { count: own.length }) : own[0].version}</span></button>;
           })}</div>
           <Disclosure open={readyVersions.length > 1}><div class="inline-field"><label for="launch-framework-version">{t('framework')}</label>
             <select id="launch-framework-version" class="select" value={selectedVersionId} disabled={formBusy} onChange={e => requestSwitch(selectedFramework, { versionId: e.currentTarget.value })}>
@@ -1621,7 +1688,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
 
         <div class="fold-list">
           <Fold {...fold('args')} keep title={t('launchArgsSection')} summary={argSummary}><div class="fold-body">
-            <ArgTable prefix="launch-" args={args} framework={selectedVersion} disabled={formBusy} error={argError} onError={setArgError} onChange={changeArgs} pending={pendingArg} /></div></Fold>
+            <ArgTable prefix="launch-" args={args} framework={selectedVersion} engine={strata ? pickedPrepared?.engine : undefined} disabled={formBusy} error={argError} onError={setArgError} onChange={changeArgs} pending={pendingArg} /></div></Fold>
           <Fold {...fold('access')} title={t('address')} summary={<><span class="mono">{listenHost || t('none')}:{listenPort || t('none')}</span><span class={exposed ? 'warn-fg' : ''}>{` · ${t(apiKeyFile.trim() ? 'keyFileSet' : exposed ? 'keyFileExposed' : 'keyFileMissing')}`}</span></>}>
             <div class="fold-body field-grid">
               <TextField id="launch-listen-host" label={t('listenHost')} value={listenHost} disabled={formBusy} onInput={setListenHost} />

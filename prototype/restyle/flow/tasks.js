@@ -6,9 +6,12 @@ const FlowTasks = (() => {
     queued: '等待安装', venv: '正在创建虚拟环境', resolve: '正在解析依赖', install: '正在安装到虚拟环境', register: '正在探测并登记框架版本',
     verify: '正在校验 SHA-256', extract: '正在解压', cancelling: '正在取消', completed: '已装好并登记', cancelled: '已取消',
   };
-  const ENDED = ['completed', 'cancelled', 'failed'], QUIET = ['queued', 'cancelling', 'cancelled'];
+  // 准备模型和安装框架共用这套任务行，只有这几句话不同。下载过的部分留着，可以接着来。
+  const MODEL_STAGES = { queued: '等待前一个任务', config: '正在生成模型配置', completed: '已准备好', cancelled: '已取消，下载过的部分还在', interrupted: '服务重启时中断了，下载过的部分还在' };
+  const ENDED = ['completed', 'cancelled', 'failed', 'interrupted'], QUIET = ['queued', 'cancelling', 'cancelled'];
   const SOURCED = ['resolve', 'down', 'bytes', 'verify', 'extract', ...ENDED];
   const size = mib => mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.max(1, Math.round(mib))} MiB`;
+  const bytes = (got, total) => total >= 1024 ? `${(got / 1024).toFixed(1)} / ${(total / 1024).toFixed(1)} GiB` : `${got} MiB / ${total} MiB`;
   const stamp = date => date.toLocaleString('zh-CN', { hour12: false });
 
   // 每一步是停留的毫秒数和要改的内容。包数和大小取自一次真实安装，时间压缩过。
@@ -24,13 +27,13 @@ const FlowTasks = (() => {
     [500, { stage: 'verify' }], [700, { stage: 'extract' }], [800, { stage: 'register' }], [900, { stage: 'completed' }],
   ];
 
-  function create({ createFold, notify, onDone }) {
+  function create({ createFold, notify, onDone, label: bandLabel = '安装任务', past: pastTitle = '以前的安装任务' }) {
     let tasks = [], serial = 0;
     const timers = new Set();
     const spoken = h('span', { class: 'sr', role: 'alert' });
-    const box = h('section', { class: 'task-band is-empty', 'aria-label': '安装任务' });
+    const box = h('section', { class: 'task-band is-empty', 'aria-label': bandLabel });
     const pastBox = h('div', { class: 'task-past' });
-    const fold = createFold({ title: '以前的安装任务', content: pastBox });
+    const fold = createFold({ title: pastTitle, content: pastBox });
     const later = (ms, run) => { const id = setTimeout(() => { timers.delete(id); run(); }, ms); timers.add(id); return id; };
     const same = (a, b) => a.fw === b.fw && a.ver === b.ver && a.asset === b.asset;
     const retried = task => task.stage === 'failed' && tasks.some(other => other.created > task.created && other.stage !== 'cancelled' && same(other, task));
@@ -42,7 +45,9 @@ const FlowTasks = (() => {
       const hints = h('div', { class: 'task-hints' }, idle, used), note = h('div', { class: 'task-note' }, line, hints);
       const fill = h('div', { class: 'task-progress-fill' }), bar = h('div', { class: 'task-progress', role: 'progressbar', 'aria-label': label }, fill);
       const stop = h('button', { 'data-verb': 'cancel', type: 'button', class: 'btn ghost sm', 'aria-label': `取消 ${label}`, onclick: () => cancel(task) }, '取消');
-      const el = h('div', { class: 'task-item', role: 'group', 'aria-label': label }, h('div', { class: 'task-name' }, h('strong', null, label), src), bar, note, stop);
+      const again = h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn ghost sm', 'aria-label': `继续准备 ${label}`, hidden: true, onclick: () => resume(task) }, '继续');
+      const el = h('div', { class: 'task-item', role: 'group', 'aria-label': label }, h('div', { class: 'task-name' }, h('strong', null, label), src), bar, note, stop, again);
+      const words = task.kind === 'model' ? { ...STAGES, ...MODEL_STAGES } : STAGES;
       let shown = null;
       // quiet 表示这次直接到位。数字变化从不带动效，只有换阶段和提示第一次出现时由淡变实。
       function paint(quiet = false) {
@@ -56,10 +61,10 @@ const FlowTasks = (() => {
         text(src, task.source);
         src.hidden = !SOURCED.includes(stage);
         line.classList.toggle('soft', QUIET.includes(stage));
-        if (stage === 'failed') line.replaceChildren(h('b', { class: 'bad-fg' }, '安装失败'), h('span', { class: 'task-time num' }, stamp(task.at)));
-        else if (stage === 'bytes') line.replaceChildren(`${task.got} MiB / ${task.total} MiB，正在下载`);
+        if (stage === 'failed') line.replaceChildren(h('b', { class: 'bad-fg' }, task.kind === 'model' ? '准备失败' : '安装失败'), h('span', { class: 'task-time num' }, stamp(task.at)));
+        else if (stage === 'bytes') line.replaceChildren(`${bytes(task.got, task.total)}，${task.what || '正在下载'}`);
         else if (stage === 'down') line.replaceChildren(`下载中，已下完 ${task.done} 个包`, ...(task.left ? ['，还有 ', h('b', null, task.left), ' 个没下完，', h('span', { class: 'keep' }, '共约 ', h('b', null, size(task.mib)))] : []));
-        else line.replaceChildren(STAGES[stage]);
+        else line.replaceChildren(words[stage]);
         const live = !ended && stage !== 'cancelling';
         idle.hidden = !(stage === 'down' && task.done > 0 && task.left > 0 && task.idle >= 3);
         used.hidden = !(live && task.used >= 110);
@@ -71,6 +76,7 @@ const FlowTasks = (() => {
         if (stage === 'failed') note.append(h('div', { class: 'task-why' }, task.error));
         if (ended && document.activeElement === stop) { line.tabIndex = -1; line.focus({ preventScroll: true }); }
         stop.hidden = ended;
+        again.hidden = !(task.kind === 'model' && ended && stage !== 'completed');
         stop.setAttribute('aria-disabled', String(stage === 'cancelling'));
         // 上一次的淡入还没走完就要直接换字，先把它收掉，新字第一帧就是实的。
         if (quiet) for (const anim of note.getAnimations({ subtree: true })) anim.finish();
@@ -128,7 +134,7 @@ const FlowTasks = (() => {
         task.at = new Date();
         task.row.paint(true);
         layout({ quiet: true });
-        text(spoken, `${task.name} ${task.ver} 安装失败`);
+        text(spoken, `${task.name} ${task.ver} ${task.kind === 'model' ? '准备' : '安装'}失败`);
         return;
       }
       FlowChanges.resize(task.row.el, () => task.row.paint());
@@ -153,16 +159,23 @@ const FlowTasks = (() => {
       });
     }
 
+    // 从断开的地方接着下，已经走完的步骤不重来。
+    function resume(task) {
+      const from = task.steps.findIndex(([, patch]) => patch.stage === 'bytes' && patch.what === task.what && patch.got > task.got);
+      FlowChanges.resize(task.row.el, () => { task.stage = 'queued'; task.earlier = false; task.row.paint(true); });
+      play(task, task.steps.slice(Math.max(0, from)));
+    }
+
     return {
       el: box,
       load(list) { tasks = list.map(add).reverse(); layout({ quiet: true }); },
       /** wait 是新任务等多久再显出来：面板同时收起时要等它基本收完。 */
       install(data, wait = .4) {
-        if (tasks.some(task => same(task, { asset: '', ...data }) && !ENDED.includes(task.stage))) { notify('这个安装包正在安装。'); return false; }
+        if (tasks.some(task => same(task, { asset: '', ...data }) && !ENDED.includes(task.stage))) { notify(data.kind === 'model' ? '这个模型正在准备。' : '这个安装包正在安装。'); return false; }
         const task = add(data);
         tasks.unshift(task);
         layout({ lead: task, wait });
-        play(task, data.fw === 'llama.cpp' ? BINARY : PYTHON);
+        play(task, data.steps || (['llama.cpp', 'strata'].includes(data.fw) ? BINARY : PYTHON));
         return true;
       },
       fail(fw, error) {

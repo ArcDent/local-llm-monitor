@@ -58,6 +58,9 @@
       { id: 'needs_review', label: '待人工核对' },
       { id: 'resource_changed', label: '资源变动确认' },
       { id: 'pending_verify', label: '创建待核对' },
+      { id: 'strata', label: 'Strata 已准备好模型' },
+      { id: 'strata_prepare', label: 'Strata 准备新模型' },
+      { id: 'strata_jobs', label: 'Strata 准备任务的各种状态' },
     ],
     detail: [
       { id: 'running', label: '运行中' },
@@ -135,6 +138,7 @@
     dirty: false,
     pendingModelTransfer: null,
     pendingCopy: null,
+    pendingPrepare: false,
     instance: init.instance || null,
     autostartHighlightId: initScene === 'autostart_target' ? 'chatbot' : null,
     launch: {
@@ -1044,10 +1048,12 @@
     { id: 'fw-2', fw: 'SGLang', ver: '0.4.9', kind: '虚拟环境', path: '/var/lib/local-llm-monitor/frameworks/sglang-0.4.9', comp: 'sglang 0.4.9 · torch 2.6', known: 94, unk: 0 },
     { id: 'fw-3', fw: 'KTransformers', ver: '0.3.2', kind: '虚拟环境', path: '/var/lib/local-llm-monitor/frameworks/kt-0.3.2', comp: 'sglang-kt 0.3.2 · kt-kernel 0.2.1', known: 71, unk: 1 },
     { id: 'fw-4', fw: 'vLLM', ver: '0.8.4', kind: '虚拟环境', path: '/var/lib/local-llm-monitor/frameworks/vllm-0.8.4', comp: 'vllm 0.8.4 · flashinfer', known: 162, unk: 0 },
+    { id: 'fw-6', fw: 'Strata', ver: '0.2.41', kind: '程序包', path: '/var/lib/local-llm-monitor/frameworks/strata-0.2.41', comp: '引擎 0.1.93 · CUDA 13 · 另装了 Glimmer 引擎', known: 512, unk: 0 },
   ];
 
   const argNames = fw => fw === 'llama.cpp' ? ['--ctx-size', '--parallel', '--cache-type-k']
     : fw === 'vllm' ? ['--max-model-len', '--max-num-seqs', '--kv-cache-dtype']
+    : fw === 'strata' ? ['--max-context', '--parallel']
     : ['--context-length', '--max-running-requests', '--kv-cache-dtype'];
   const modelGGUF = example.launch.modelPath;
   const modelHF = '/srv/models/hf/Qwen3-32B-AWQ';
@@ -1058,17 +1064,26 @@
     { path: '/srv/models/gguf/demo_chatbot-9b-v3.2-cot-rl2-Q4_K_M.gguf', fmt: 'GGUF', size: '5.6 GiB', base: 5.4, meta: ['qwen3', '36 层', '最长上下文 40,960'] },
     { path: modelHF, fmt: 'Hugging Face', size: '17.8 GiB', base: 15.4, meta: ['qwen3', '64 层', 'AWQ 4 位', '最长上下文 131,072'] },
   ];
+  // Strata 只能用准备过的模型，选的是准备后得到的模型配置。
+  MODELS.push(FlowStrata.prepared('qwen36', 'UD-Q4_K_XL', 21.3), FlowStrata.prepared('glimmer', 'UD-Q4_K_XL', 18.1));
+  const modelName = m => m.label || fileName(m.path);
   const COMPANIONS = [{ path: '/srv/models/gguf/mmproj-Qwen3-VL-F16.gguf', fmt: 'GGUF', size: '1.1 GiB' }];
   const fileName = path => path.split('/').pop();
   const isGGUF = value => value.toLowerCase().endsWith('.gguf');
-  const canLoad = (fw, path) => (fw === 'llama.cpp') === isGGUF(path);
-  const defaultModel = fw => fw === 'llama.cpp' ? modelGGUF : modelHF;
+  const isPrepared = value => value.toLowerCase().endsWith('.json');
+  const kindOf = fw => fw === 'llama.cpp' ? 'gguf' : fw === 'strata' ? 'prepared' : 'hf';
+  const canLoad = (fw, path) => kindOf(fw) === (isGGUF(path) ? 'gguf' : isPrepared(path) ? 'prepared' : 'hf');
+  const defaultModel = fw => fw === 'llama.cpp' ? modelGGUF : fw === 'strata' ? MODELS.find(m => m.fmt === 'Strata')?.path || '' : modelHF;
   const findVersion = L => versions.find(v => v.id === L.version) || versions[0];
 
   function previewCommand(L) {
     const v = findVersion(L);
     const program = L.framework === 'llama.cpp' ? `${v.path} -m`
       : L.framework === 'vllm' ? `${v.path}/bin/vllm serve` : `${v.path}/bin/python -m sglang.launch_server --model-path`;
+    if (L.framework === 'strata') {
+      const engine = L.args.map(a => `${a.flag} ${a.desc === '自己添加的参数' ? '[已隐藏]' : a.value}`).join(' ');
+      return `${v.path}/control/python/bin/python3 ${v.path}/control/serve/server.py --engine strata \n  --config <运行时目录>/config.json --host ${L.host} --port ${L.port}\n\n写进运行时配置，由引擎读取：\n  ${engine}${L.apiKeyFile ? '\n  api_key [已隐藏]' : ''}`;
+    }
     const args = L.args.map(a => `${a.flag} ${a.desc === '自己添加的参数' ? '[已隐藏]' : a.value}`).join(' ');
     return [`${program} ${L.modelPath}`, `--host ${L.host} --port ${L.port}`,
       L.framework === 'llama.cpp' && L.mmproj && `--mmproj ${L.mmproj}`,
@@ -1084,10 +1099,12 @@
     const np = parseInt(argValue(args, 'arg-np', '4'), 10) || 4;
     const ctk = argValue(args, 'arg-ctk', 'q8_0');
     const kvFactor = ctk === 'f16' ? 1.35 : ctk === 'q4_0' ? 0.65 : 1.0;
-    const baseVram = MODELS.find(m => m.path === L.modelPath)?.base ?? 14.8;
+    const model = MODELS.find(m => m.path === L.modelPath), baseVram = model?.base ?? 14.8;
     const kvVram = (ctx / 16384) * (np / 2) * 1.4 * kvFactor;
     let vram = +(baseVram + kvVram).toFixed(2);
-    const ram = +(2.6 + (ctx / 32768) * 1.1 + np * 0.1).toFixed(2);
+    let ram = +(2.6 + (ctx / 32768) * 1.1 + np * 0.1).toFixed(2);
+    // Strata 会把放不下的专家挪到内存，显存总能留在预算以内。
+    if (L.framework === 'strata') { const over = Math.max(0, vram - 22); vram = +(vram - over).toFixed(2); ram = +((model?.ram ?? 0) + 2.6 + over).toFixed(2); }
     if (sc === 'oom' && ctx === 32768 && np === 4) vram = 26.10;
     const totalGpu0 = sc === 'resource_changed' ? 19.80 : 24.0;
     const freeGpu0 = +(totalGpu0 - vram).toFixed(2);
@@ -1108,14 +1125,15 @@
   function tierArgs(tier, fw) {
     const names = argNames(fw), llama = fw === 'llama.cpp';
     const row = (id, flag, value) => ({ id, flag, value, desc: ARG_TEXT[id] });
-    return [row('arg-ctx', names[0], tier.ctx), row('arg-np', names[1], tier.np), row('arg-ctk', names[2], llama ? tier.ctk : 'auto'),
+    return [row('arg-ctx', names[0], tier.ctx), row('arg-np', names[1], tier.np), names[2] && row('arg-ctk', names[2], llama ? tier.ctk : 'auto'),
       llama && tier.fa && row('arg-fa', '--flash-attn', 'on')].filter(Boolean);
   }
 
   function mountLaunchView() {
     const L = state.launch;
-    const transferred = state.pendingModelTransfer, copiedFrom = state.pendingCopy;
+    const transferred = state.pendingModelTransfer, copiedFrom = state.pendingCopy, wantPrepare = state.pendingPrepare || state.scene === 'strata_prepare';
     state.pendingModelTransfer = state.pendingCopy = null;
+    state.pendingPrepare = false;
     L.showPreview = L.oomApplied = L.verifyChecked = false;
     L.tierConfirmPending = null;
     const sc = state.scene;
@@ -1123,6 +1141,7 @@
     const isPendingVerify = sc === 'pending_verify';
     const isResChanged = sc === 'resource_changed';
     if (sc === 'oom') { L.adoptedTier = 'balanced'; L.manualEdited = false; }
+    if (sc.startsWith('strata') && L.framework !== 'strata') Object.assign(L, { framework: 'strata', version: 'fw-6', name: 'qwen36-35b', desc: 'Strata 样例' });
     if (!canLoad(L.framework, L.modelPath)) L.modelPath = defaultModel(L.framework);
     if (!L.manualEdited) L.args = tierArgs(TIERS.find(t => t.id === L.adoptedTier) || TIERS[1], L.framework);
 
@@ -1196,9 +1215,14 @@
 
     /* ---------- 模型权重 ---------- */
     const MANUAL = '__manual';
+    const modelOption = m => h('option', { value: m.path }, `${modelName(m)} · ${m.size}`);
     const modelSel = h('select', { id: 'l-model-pick', class: 'select', onchange: e => pickModel(e.target.value) },
-      ['GGUF', 'Hugging Face'].map(fmt => h('optgroup', { label: fmt }, MODELS.filter(m => m.fmt === fmt).map(m => h('option', { value: m.path }, `${fileName(m.path)} · ${m.size}`)))),
+      ['GGUF', 'Hugging Face'].map(fmt => h('optgroup', { label: fmt }, MODELS.filter(m => m.fmt === fmt).map(modelOption))),
       h('option', { value: MANUAL }, '手动填写路径'));
+    const strataGroup = h('optgroup', { label: 'Strata，已准备好' });
+    modelSel.insertBefore(strataGroup, modelSel.lastElementChild);
+    function syncPrepared() { strataGroup.replaceChildren(...MODELS.filter(m => m.fmt === 'Strata').map(modelOption)); }
+    syncPrepared();
     const modelInput = h('input', { id: 'l-model', required: true, class: 'input mono', type: 'text', value: L.modelPath, placeholder: '/srv/models/…', 'aria-label': '模型权重路径',
       oninput: e => { L.modelPath = e.target.value; syncAll(true); touch(); },
       onchange: () => settleModel(),
@@ -1218,12 +1242,12 @@
       if (!L.modelPath.trim() || canLoad(L.framework, L.modelPath)) { syncAll(true); return; }
       const path = L.modelPath;
       L.modelPath = fitPath;
-      swap(isGGUF(path) ? 'llama.cpp' : 'vllm', path, fw => `这份权重 ${findVersion({ version: fw }).fw} 装得了，已经换过去。`);
+      swap(isGGUF(path) ? 'llama.cpp' : isPrepared(path) ? 'strata' : 'vllm', path, fw => `这份权重 ${findVersion({ version: fw }).fw} 装得了，已经换过去。`);
     }
 
     /* ---------- 推理框架 ---------- */
     const fwBtns = new Map();
-    const FRAMEWORKS = ['llama.cpp', 'SGLang', 'KTransformers', 'vLLM'];
+    const FRAMEWORKS = ['llama.cpp', 'SGLang', 'KTransformers', 'vLLM', 'Strata'];
     const verSelect = h('select', { id: 'l-ver', class: 'select', 'aria-label': '框架版本', onchange: e => { L.version = e.target.value; syncAll(false); touch(); } });
     const verDisc = createDisclosure(h('div', { class: 'inline-field' }, h('label', { for: 'l-ver' }, '框架版本'), verSelect));
     const fwGrid = h('div', { class: 'fw-grid', role: 'group', 'aria-label': '选择推理框架' }, FRAMEWORKS.map(name => {
@@ -1235,7 +1259,43 @@
     function pickFramework(id) {
       if (id === L.framework) return;
       if (canLoad(id, L.modelPath)) return swap(id, L.modelPath);
-      swap(id, defaultModel(id), () => `${versions.find(v => v.fw.toLowerCase() === id).fw} 装不了刚才那份权重，已换成 ${fileName(defaultModel(id))}。`);
+      const next = MODELS.find(m => m.path === defaultModel(id));
+      swap(id, next.path, () => id === 'strata' ? `Strata 只能用准备过的模型，已换成 ${modelName(next)}。` : `${versions.find(v => v.fw.toLowerCase() === id).fw} 装不了刚才那份权重，已换成 ${modelName(next)}。`);
+    }
+
+    /* ---------- 准备 Strata 模型：面板在模型下拉下面展开，进度也留在这里 ---------- */
+    const prepareBtn = h('button', { type: 'button', class: 'btn ghost sm', 'aria-expanded': 'false', onclick: () => prepare.setOpen(!prepare.isOpen(), prepareBtn) }, '准备新模型');
+    const prepare = FlowStrata.create({ createDisclosure, dirs: state.settings.modelDirs, onToggle: syncPrepareOpen, onStart: ({ fam, spec, size, task }) => {
+      if (!prepTasks.install({ ...task, entry: FlowStrata.prepared(fam.id, spec, size) }, .65)) return;
+      prepare.setOpen(false, prepareBtn);
+      showFlashNotice(`已开始准备 ${fam.title} ${spec}，可以离开这一页。`);
+    } });
+    const prepTasks = FlowTasks.create({ createFold, notify: showFlashNotice, label: '准备模型的任务', past: '以前准备的模型', onDone: task => {
+      if (!MODELS.some(m => m.path === task.entry.path)) MODELS.push(task.entry);
+      syncPrepared();
+      if (L.framework !== 'strata' || !el.isConnected) { modelSel.value = manualModel ? MANUAL : L.modelPath; return; }
+      L.modelPath = task.entry.path;
+      manualModel = false;
+      state.dirty = true;
+      syncAll(true);
+      Kit.animate(modelSel, [{ backgroundColor: 'var(--selected-bg)' }, { backgroundColor: 'var(--surface)' }], { duration: 900, easing: FLOW_CSS });
+    } });
+    const prepDisc = createDisclosure(h('div', { class: 'prepare-tasks' }, prepTasks.el), true);
+    if (sc === 'strata_jobs') {
+      const at = new Date(Date.now() - 7200e3), model = (name, ver, more) => ({ fw: 'strata', name, ver, kind: 'model', source: 'Hugging Face', steps: [[600, { stage: 'bytes', got: 21811, total: 21811 }], [900, { stage: 'config' }], [1100, { stage: 'completed' }]], entry: MODELS.find(m => m.fmt === 'Strata'), ...more });
+      prepTasks.load([
+        model('Swift 1.5', 'IQ3_XXS', { stage: 'completed', earlier: true }),
+        model('Hy4-Flash', 'SQ-64', { stage: 'failed', at, error: '磁盘空间不够：/srv/models/gguf 还剩 96 GiB，这个模型要 122 GiB。换一个存放位置，或者先腾出空间再继续。' }),
+        model('Qwen4-35B-A3B', 'Balanced', { stage: 'interrupted', got: 18330, total: 45670, what: '正在下载权重' }),
+        model('Muse-Glimmer 1.5 30B', 'Q8_0', { stage: 'queued' }),
+        model('Qwen3.6-35B-A3B', 'Q8_0', { stage: 'bytes', got: 9216, total: 36045, what: '正在下载权重' }),
+      ]);
+    }
+    function syncPrepareOpen(open) {
+      prepareBtn.setAttribute('aria-expanded', String(open));
+      text(prepareBtn, open ? '收起' : '准备新模型');
+      // 面板里有自己的主按钮，这时提交区的退成描边。
+      if (el) { railPrimary.classList.toggle('primary', !open); mobPrimary.classList.toggle('primary', !open); }
     }
     // 换框架会同时换参数名。手改过参数先确认；换完给一次撤销。
     function swap(id, path, why) {
@@ -1566,7 +1626,7 @@
         const own = versions.filter(v => v.fw.toLowerCase() === id), fits = canLoad(id, L.modelPath);
         set(btn, { 'aria-pressed': String(L.framework === id) });
         btn.classList.toggle('is-off', !fits);
-        text(meta, fits ? (own.length > 1 ? `${own.length} 个版本` : own[0].ver) : id === 'llama.cpp' ? '要用 GGUF 权重' : '要用 Hugging Face 权重');
+        text(meta, fits ? (own.length > 1 ? `${own.length} 个版本` : own[0].ver) : id === 'llama.cpp' ? '要用 GGUF 权重' : id === 'strata' ? '要先准备模型' : '要用 Hugging Face 权重');
       }
       const own = versions.filter(v => v.fw.toLowerCase() === L.framework);
       if (!own.some(v => v.id === L.version)) L.version = own[0].id;
@@ -1582,7 +1642,11 @@
       modelSel.value = manualModel ? MANUAL : L.modelPath;
       if (modelInput.value !== L.modelPath) modelInput.value = L.modelPath;
       modelDisc.setOpen(manualModel, null, !el.isConnected);
-      text(modelMeta, known ? known.meta.join(' · ') : L.modelPath ? `按 ${isGGUF(L.modelPath) ? 'GGUF 单文件' : 'Hugging Face 目录'}处理，提交时核对文件` : '填写本机绝对路径');
+      const strata = L.framework === 'strata';
+      text(modelMeta, known ? known.meta.join(' · ') : L.modelPath ? `按 ${isGGUF(L.modelPath) ? 'GGUF 单文件' : isPrepared(L.modelPath) ? '准备好的 Strata 模型' : 'Hugging Face 目录'}处理，提交时核对文件` : '填写本机绝对路径');
+      prepareBtn.hidden = !strata;
+      if (!strata && prepare.isOpen()) prepare.setOpen(false, modelSel);
+      prepDisc.setOpen(strata, null, !el.isConnected);
       const gguf = L.framework === 'llama.cpp', kt = L.framework === 'ktransformers';
       companionDisc.setOpen(gguf || kt, companionFold.btn, !el.isConnected);
       // 收起途中不换里面的字段，免得内容先空掉。
@@ -1613,7 +1677,7 @@
       h('div', { class: 'launch-grid' },
         h('div', { class: 'launch-main' },
           block('模型权重', h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn ghost sm', onclick: () => showFlashNotice(`已重新扫描模型目录，共 ${MODELS.length} 份主权重。`) }, '重新扫描'),
-            h('label', { class: 'sr', for: 'l-model-pick' }, '选择模型权重'), modelSel, modelDisc.shell, modelMeta),
+            h('label', { class: 'sr', for: 'l-model-pick' }, '选择模型权重'), modelSel, modelDisc.shell, h('div', { class: 'row-between model-foot' }, modelMeta, prepareBtn), prepare.shell, prepDisc.shell),
           block('推理框架', h('a', { class: 'btn ghost sm', href: '#/frameworks', onclick: e => { e.preventDefault(); navigateTo('frameworks'); } }, '管理框架版本'), fwGrid, verDisc.shell),
           block('推荐配置', h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn ghost sm', onclick: () => { syncAll(true); link.pulse(); showFlashNotice('已按现在的空闲显存重新计算三档。'); } }, '重新计算'), tierList, tierDisc.shell),
           h('div', { class: 'fold-list' }, folds.map(f => f === companionFold ? companionDisc.shell : f.el))),
@@ -1624,6 +1688,7 @@
     syncArgsList();
     syncAll(false);
     if (copiedFrom) accessFold.setOpen(true, true);
+    if (wantPrepare) prepare.setOpen(true, null, true);
 
     /* 提交区粘住顶部，太高时改为随页面滚动；窄屏换成吸底条。 */
     let sticky = true;
@@ -1656,6 +1721,8 @@
       cleanup() {
         clearMarks();
         tierMark.destroy();
+        prepare.destroy();
+        prepTasks.destroy();
         link.destroy();
         ro.disconnect();
         cancelAnimationFrame(frame);
@@ -2358,12 +2425,13 @@
         }
         moreBtn = moreButton(`${fw.fw} ${fw.ver} 的更多操作`, `fw-${fw.id}`, () => [
           { label: F.expandedParamId === fw.id ? '收起参数目录' : '查看参数目录', hint: `${fw.known} 项`, verb: 'expand', run: () => toggleParam(fw.id) },
+          fw.fw === 'Strata' && { label: '准备新模型', hint: '下载或用本机权重', run: () => { state.pendingPrepare = true; navigateTo('launch', { framework: fw }); } },
           { label: '刷新探测', hint: '会运行一次框架程序', verb: 'refresh', run: () => refreshProbe(fw) },
           { label: '删除登记', danger: true, run: () => {
             const prev = F.confirmDelId; F.confirmDelId = fw.id;
             fwRows.get(prev)?.syncOps(); syncOps();
           } },
-        ]);
+        ].filter(Boolean));
         FlowChanges.replaceActions(opSlot, h('div', { class: 'row fw-ops' },
           h('a', { class: 'btn', href: '#/launch', onclick: e => { e.preventDefault(); navigateTo('launch', { framework: fw }); } }, '开启生产'), moreBtn));
         if (refocus) moreBtn.focus({ preventScroll: true });
@@ -2420,10 +2488,12 @@
       h('option', { value: 'official' }, '官方源'), h('option', { value: 'tuna' }, '清华镜像'), h('option', { value: 'custom' }, '自定义地址'));
     const idxField = h('div', { class: 'field' }, h('label', { for: 'fw-dl-idx' }, 'Python 包来源'), dlIdxSelect);
     const dlHint = h('p', { class: 'field-hint', style: 'margin:0' });
-    const NEW_VER = { 'llama.cpp': 'b13360', sglang: '0.5.9', ktransformers: '0.7.3', vllm: '0.35.0' };
+    // llama.cpp 和 Strata 直接下载 GitHub 上的程序包，其余靠 uv。
+    const isPacked = fw => fw === 'llama.cpp' || fw === 'strata';
+    const NEW_VER = { 'llama.cpp': 'b13360', strata: '0.2.42', sglang: '0.5.9', ktransformers: '0.7.3', vllm: '0.35.0' };
     const dlSubmitBtn = h('button', { type: 'button', class: 'btn primary', onclick: () => {
       const name = versions.find(v => v.fw.toLowerCase() === F.dlFw).fw;
-      const isPy = F.dlFw !== 'llama.cpp', source = !isPy ? 'GitHub' : F.indexPreset === 'tuna' ? '清华镜像' : F.indexPreset === 'custom' ? new URL(F.customUrl).origin : '官方源';
+      const isPy = !isPacked(F.dlFw), source = !isPy ? 'GitHub' : F.indexPreset === 'tuna' ? '清华镜像' : F.indexPreset === 'custom' ? new URL(F.customUrl).origin : '官方源';
       if (!tasks.install({ fw: F.dlFw, name, ver: NEW_VER[F.dlFw], source }, .65)) return;
       setAcquire(false);
       state.dirty = false;
@@ -2431,7 +2501,7 @@
       showFlashNotice(`已开始安装 ${name} ${NEW_VER[F.dlFw]}。`);
     } });
     function syncDlControls() {
-      const isPy = F.dlFw !== 'llama.cpp', custom = isPy && F.indexPreset === 'custom';
+      const isPy = !isPacked(F.dlFw), custom = isPy && F.indexPreset === 'custom';
       if (customBox.hidden === custom || idxField.hidden === isPy) {
         const added = [custom && customBox.hidden && customBox, isPy && idxField.hidden && idxField].filter(Boolean);
         FlowChanges.resize(paneDownload, () => { customBox.hidden = !custom; idxField.hidden = !isPy; });
@@ -2442,16 +2512,16 @@
       customUrlInput.setCustomValidity(valid ? '' : '请输入不含账号密码的 HTTPS 地址');
       dlSubmitBtn.disabled = isPy && (uvMissing || (custom && (!F.confirmCustom || !valid)));
       text(dlSubmitBtn, `安装 ${NEW_VER[F.dlFw]}`);
-      text(dlHint, isPy ? '用 uv 装进独立的虚拟环境，不影响系统里的 Python。' : '下载官方程序包，按 SHA-256 校验后解压。');
+      text(dlHint, isPy ? '用 uv 装进独立的虚拟环境，不影响系统里的 Python。' : F.dlFw === 'strata' ? '下载控制包和引擎包，共约 690 MiB，按 SHA-256 校验后解压。自带 Python，不用装 uv。' : '下载官方程序包，按 SHA-256 校验后解压。');
     }
     const paneDownload = h('div', { class: 'stack' },
       h('div', { class: 'field-grid' },
         h('div', { class: 'field' }, h('label', { for: 'fw-dl-sel' }, '推理框架'),
           h('select', { id: 'fw-dl-sel', class: 'select', value: F.dlFw, onchange: e => { F.dlFw = e.target.value; resetRisk(); syncDlControls(); } },
-            [['llama.cpp', 'llama.cpp'], ['vllm', 'vLLM'], ['sglang', 'SGLang'], ['ktransformers', 'KTransformers']].map(([v, l]) => h('option', { value: v }, l)))),
+            [['llama.cpp', 'llama.cpp'], ['vllm', 'vLLM'], ['sglang', 'SGLang'], ['ktransformers', 'KTransformers'], ['strata', 'Strata']].map(([v, l]) => h('option', { value: v }, l)))),
         idxField),
       uvMissing ? h('div', { class: 'banner warn' }, h('div', { class: 'banner-title' }, '本机没有可用的 uv 或 Python'),
-        h('div', { class: 'banner-body' }, 'SGLang、KTransformers 和 vLLM 要靠 uv 安装，装好 uv 后再来。llama.cpp 和手工登记不受影响。')) : null,
+        h('div', { class: 'banner-body' }, 'SGLang、KTransformers 和 vLLM 要靠 uv 安装，装好 uv 后再来。llama.cpp、Strata 和手工登记不受影响。')) : null,
       customBox, h('div', { class: 'row' }, dlSubmitBtn, dlHint));
     const paneScan = h('div', { class: 'stack' }, h('p', { class: 'page-sub' }, '只查看常见安装位置和正在运行的进程，不运行找到的程序。登记时才会运行它读取版本和参数。'),
       h('div', { class: 'row' }, h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn primary', onclick: () => showFlashNotice('扫描完成，找到 1 个可以登记的虚拟环境。') }, '开始扫描')));

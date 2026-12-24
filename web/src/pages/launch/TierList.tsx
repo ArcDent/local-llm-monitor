@@ -14,7 +14,7 @@ const contextText = (n: number) => (n >= 1024 && n % 1024 === 0 ? `${n / 1024}K`
 
 /** 估算是怎么来的，校准过几次。 */
 export function basisOf(item: { source?: string; calibration_applied: boolean; calibration_samples: number }): string {
-  const source = item.source === undefined ? '' : item.source === 'llama-fit-params' ? t('recSourceFramework')
+  const source = item.source === undefined ? '' : item.source === 'llama-fit-params' ? t('recSourceFramework') : item.source === 'strata' ? t('recSourceStrata')
     : !item.source || ['tensor', 'tensor_estimate', 'estimator'].includes(item.source) ? t('recSourceTensor') : item.source;
   const calibration = item.calibration_applied ? t('recCalibrationApplied', { samples: item.calibration_samples })
     : item.calibration_samples > 0 ? t('recCalibrationPending', { samples: item.calibration_samples }) : t('recNotCalibrated');

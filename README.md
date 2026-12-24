@@ -6,7 +6,7 @@
 
 每个模型跑得多快、有没有排队、占了多少显存，都在同一个看板上。
 
-支持 llama.cpp、SGLang、KTransformers 和 vLLM 四种推理框架。
+支持 llama.cpp、SGLang、KTransformers、vLLM 和 Strata 五种推理框架。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp">
@@ -98,6 +98,7 @@ local-llm-monitor open
 - **llama.cpp**：用 GGUF 格式的模型。
 - **SGLang、vLLM**：用 Hugging Face 格式的模型，在网页里安装前要先装好 [uv](https://docs.astral.sh/uv/)。
 - **KTransformers**：同样用 Hugging Face 格式并需要 uv。推荐配置只支持 MoE 模型，需要 RTX 30 系列或更新的 NVIDIA 显卡，处理器要支持 AVX2。
+- **Strata**：能让显存放不下的大模型借用内存和硬盘跑起来，不用装 uv。只能跑它官方清单里的 MoE 模型，要先在「开启生产」页里准备一次，可以联网下载，也可以用本机已有的权重。需要 x86_64 的 Linux 和独立显卡，AMD 显卡能安装，但还没有实测过。
 
 ## 从其他设备打开
 
