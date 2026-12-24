@@ -1868,3 +1868,132 @@ it('does not execute a confirmed operation when the latest detail read fails', a
   await screen.findByText('最新状态暂时读不到');
   expect(requests.some(req => req.method === 'POST' && req.path.endsWith('/stop'))).toBe(false);
 });
+
+const LIBS_MOVED = '框架版本的运行库路径已变化，重新保存配置后才能启动';
+const resaveButton = () => screen.queryByRole('button', { name: '重新保存配置' }) as HTMLButtonElement | null;
+const op = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+const solids = (container: Element) => [...container.querySelectorAll<HTMLButtonElement>('.btn.primary:not(:disabled)')].map(b => b.textContent);
+/** 下次启动会被拦下，原样重存就能解除。 */
+function needsResave(state: 'running' | 'stopped' | 'failed', action: InstanceDetail['next_start_action'] = 'resave') {
+  const base = makeDetail();
+  currentDetail = {
+    ...base, next_start_action: action,
+    instance: { ...base.instance, NextStartBlockedReason: LIBS_MOVED },
+    status: { ...base.status, State: state, ...(state === 'failed' ? { Reason: '进程退出，退出码 127' } : {}) },
+  };
+  handlers['PUT /api/instances/inst-1'] = () => {
+    const { next_start_action: _, ...rest } = currentDetail;
+    currentDetail = {
+      ...rest,
+      instance: { ...rest.instance, CurrentRevisionID: 'rev-3', NextStartBlockedReason: '' },
+      revisions: [...rest.revisions!, { ...rest.revisions![1], ID: 'rev-3', RevNum: 3, Summary: '重新保存配置' }],
+    };
+    return currentDetail.instance;
+  };
+}
+
+it('resaves the unchanged configuration from the blocked banner, then hands the main button to start', async () => {
+  needsResave('stopped');
+  const { container } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  expect(screen.getByText(LIBS_MOVED)).toBeTruthy();
+  expect(op('启动').disabled).toBe(true);
+  expect(solids(container)).toEqual(['重新保存配置']);
+
+  resaveButton()!.focus();
+  fireEvent.click(resaveButton()!);
+  const saving = op('保存中');
+  expect([saving.disabled, saving.getAttribute('aria-disabled')]).toEqual([false, 'true']);
+  fireEvent.click(saving);
+  await screen.findByText('修订 #3 已保存，下次启动时生效。');
+  const writes = requests.filter(r => r.method === 'PUT');
+  expect(writes).toHaveLength(1);
+  expect(writes[0].body).toMatchObject({ base_revision_id: 'rev-2', summary: '重新保存配置', config: { Args: makeDetail().instance.Config.Args } });
+  await waitFor(() => expect(solids(container)).toEqual(['启动']));
+  expect(document.activeElement).toBe(op('启动'));
+  await waitFor(() => expect(screen.queryByText(LIBS_MOVED)).toBeNull());
+});
+
+it.each(['edit', 'needs_review'])('gives no resave button when something else must be sorted out first: %s', async why => {
+  needsResave('stopped', why === 'edit' ? 'edit' : 'resave');
+  currentDetail.status.needs_review = why === 'needs_review';
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByText(LIBS_MOVED);
+  expect(resaveButton()).toBeNull();
+  expect(op('启动').disabled).toBe(false);
+});
+
+it('keeps restart waiting for the resave and swaps the button for a note while editing', async () => {
+  needsResave('running');
+  const { container } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  expect(op('重启').disabled).toBe(true);
+  expect(solids(container)).toEqual([]);
+  editContext('8192');
+  expect(resaveButton()).toBeNull();
+  expect(screen.getByText('保存下面的改动时会一起更新。')).toBeTruthy();
+  fireEvent.click(op('放弃'));
+  fireEvent.click(resaveButton()!);
+  await screen.findByText('修订 #3 已保存，重启后生效。');
+  await waitFor(() => expect(op('重启').disabled).toBe(false));
+});
+
+it('puts the resave button beside rollback in the failure panel', async () => {
+  needsResave('failed');
+  handlers['GET /api/instances/inst-1/oom-diagnosis'] = () => ({ kind: 'none' });
+  const { container } = render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  expect(solids(container)).toEqual(['回退到修订 #1 并启动']);
+  expect(resaveButton()!.closest('.row')!.textContent).toContain('回退到修订 #1 并启动');
+  expect(screen.getByText(`下次启动会被拦下：${LIBS_MOVED}`)).toBeTruthy();
+});
+
+it('keeps the resave button and focus when saving fails', async () => {
+  needsResave('stopped');
+  handlers['PUT /api/instances/inst-1'] = () => ({ status: 500, body: { error: '写入服务定义失败，磁盘已满' } });
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  resaveButton()!.focus();
+  fireEvent.click(resaveButton()!);
+  await screen.findByText('没存成：写入服务定义失败，磁盘已满');
+  expect(document.activeElement).toBe(resaveButton());
+  expect(resaveButton()!.getAttribute('aria-disabled')).toBe('false');
+  expect(op('启动').disabled).toBe(true);
+});
+
+/** 一个开关的两种写法。 */
+function withLogSwitch(flag: string) {
+  const def = { ...framework.capabilities!['--log-file'], canonical: '--log-prefix', negated: ['--no-log-prefix'], value_type: 'bool' as const, common: true };
+  handlers['GET /api/frameworks'] = () => ({ frameworks: [{ ...framework, capabilities: { ...framework.capabilities, '--log-file': { ...framework.capabilities!['--log-file'], common: true }, '--log-prefix': def, '--no-log-prefix': def } }] });
+  currentDetail.instance.Config.Args = [{ flag, value: '' }];
+}
+const rowOf = (flag: string) => screen.getByText(flag, { selector: 'code' }).closest('.arg-row') as HTMLElement;
+
+it('treats swapping a switch for its off spelling as a change, so a resave cannot carry it along', async () => {
+  needsResave('stopped');
+  withLogSwitch('--no-log-prefix');
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  openArgs();
+  fireEvent.click(within(rowOf('--no-log-prefix')).getByRole('button', { name: '删除' }));
+  fireEvent.change(screen.getByLabelText('参数名'), { target: { value: '--log-prefix' } });
+  fireEvent.click(op('添加参数'));
+  expect(screen.getByRole('region', { name: '未保存的参数' }).textContent).toContain('--log-prefix 已关闭 → 已开启');
+  expect(resaveButton()).toBeNull();
+});
+
+it('asks about a parameter that was filled in but not added before resaving', async () => {
+  needsResave('stopped');
+  withLogSwitch('--log-prefix');
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await waitFor(() => expect(resaveButton()).toBeTruthy());
+  openArgs();
+  fireEvent.change(screen.getByLabelText('参数名'), { target: { value: '--log-file' } });
+  fireEvent.input(screen.getByLabelText('参数值'), { target: { value: '/tmp/new.log' } });
+  fireEvent.click(resaveButton()!);
+  expect(await screen.findByRole('heading', { name: '有一个参数还没加入' })).toBeTruthy();
+  expect(requests.filter(r => r.method === 'PUT')).toHaveLength(0);
+  fireEvent.click(op('不加，继续提交'));
+  await screen.findByText('修订 #3 已保存，下次启动时生效。');
+  expect(requests.find(r => r.method === 'PUT')!.body).toMatchObject({ config: { Args: [{ flag: '--log-prefix', value: '' }] } });
+});

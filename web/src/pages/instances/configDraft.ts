@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useState } from 'preact/hooks';
 import type { ArgEntry, FrameworkVersion, Instance, InstanceConfig, RestartPolicy } from '../../api/types';
+import { isNegatedFlag } from '../../components/useParamFilter';
 import { t, type MessageKey } from '../../i18n';
 import { argText, canonicalOf, sizeFlags } from './ConfigFields';
 
@@ -29,13 +30,13 @@ const POLICY: [MessageKey, keyof RestartPolicy][] = [
   ['healthTimeoutSec', 'HealthTimeoutSec'], ['timeoutStopSec', 'TimeoutStopSec'], ['restartSec', 'RestartSec'],
   ['startLimitBurst', 'StartLimitBurst'], ['startLimitInterval', 'StartLimitIntervalSec'], ['umask', 'UMask'],
 ];
-const ON = '\u0001';
+const ON = '\u0001', OFF = '\u0002';
 
 /** 两份配置差在哪里，按人能看懂的名字列出来。schedule 为 true 时也比较开机自启和顺序。 */
 export function diffConfig(before: InstanceConfig, after: InstanceConfig, framework?: FrameworkVersion, { schedule = false, versionName = (id: string) => id } = {}): ConfigChange[] {
   const a = cleanConfig(before), b = cleanConfig(after), out: ConfigChange[] = [];
   const add = (label: string, from: string, to: string) => {
-    const show = (value: string) => value.replaceAll(ON, t('enabled')) || t('none');
+    const show = (value: string) => value.replaceAll(ON, t('enabled')).replaceAll(OFF, t('negatedFlagValue')) || t('none');
     if (from !== to) out.push({ label, from: show(from), to: show(to) });
   };
   if (a.FrameworkVersionID !== b.FrameworkVersionID) add(t('framework'), versionName(a.FrameworkVersionID), versionName(b.FrameworkVersionID));
@@ -44,7 +45,9 @@ export function diffConfig(before: InstanceConfig, after: InstanceConfig, framew
     const map = new Map<string, string[]>();
     for (const entry of args ?? []) {
       const key = canonicalOf(framework, entry.flag);
-      map.set(key, [...(map.get(key) ?? []), argText(entry) || ON]);
+      // 开启和关闭两种写法归在同一个名字下，要分开记，不然互换时看不出改过。
+      const off = Object.values(framework?.capabilities ?? {}).some(def => isNegatedFlag(entry.flag, def));
+      map.set(key, [...(map.get(key) ?? []), argText(entry) || (off ? OFF : ON)]);
     }
     return map;
   };

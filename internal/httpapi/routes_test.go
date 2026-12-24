@@ -68,6 +68,32 @@ func TestPreviewMetricsOnlyForNewInstanceHTTP(t *testing.T) {
 	}
 }
 
+func TestInstanceNextStartActionHTTP(t *testing.T) {
+	a, call, i, _ := managedAPI(t)
+	for _, tc := range []struct{ reason, want string }{
+		{"", ""},
+		{"框架版本的启动方式已变化，重新保存配置后才能启动", "resave"},
+		{`框架版本的运行库路径已变化，api_key="synthetic-value；其他限制"`, "edit"},
+	} {
+		if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(`UPDATE instances SET next_start_blocked_reason=? WHERE id=?`, tc.reason, i.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		info := call("GET", "/api/instances/"+i.ID, nil, 200)
+		if got, ok := info["next_start_action"]; ok != (tc.want != "") || ok && got != tc.want {
+			t.Errorf("启动限制 %q 返回 %v，期望 %q", tc.reason, got, tc.want)
+		}
+		if tc.want == "edit" {
+			reason := info["instance"].(object)["NextStartBlockedReason"].(string)
+			if !strings.Contains(reason, "[已隐藏]") || strings.Contains(reason, "；") {
+				t.Fatalf("此用例应在脱敏后看不到第二条限制，实际为 %q", reason)
+			}
+		}
+	}
+}
+
 func TestInstanceSensitiveEnvRoundTripHTTP(t *testing.T) {
 	a, call, i, _ := managedAPI(t)
 	cfg := i.Config

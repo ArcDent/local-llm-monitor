@@ -81,6 +81,8 @@ export interface RuntimeStatus {
   State: 'starting' | 'running' | 'stopped' | 'failed' | 'disconnected' | 'unavailable';
   Reason: string;
   TailLogs: string;
+  /** 不确定进程归谁，要人工核对。 */
+  needs_review?: boolean;
   CrashLoop: boolean;
   Name: string;
   ActiveState: string;
@@ -96,7 +98,12 @@ export interface RuntimeStatus {
   ExecStart: null;
   OOMDiagnosis?: OOMDiagnosis;
 }
-export interface InstanceInfo { instance: Instance; status: RuntimeStatus }
+export interface InstanceInfo {
+  instance: Instance;
+  status: RuntimeStatus;
+  /** 下次启动会被拦下时怎么解除：重新保存就行，或者必须先改参数。没有限制时不返回。 */
+  next_start_action?: 'resave' | 'edit';
+}
 export interface Revision {
   ID: string;
   InstanceID: string;
