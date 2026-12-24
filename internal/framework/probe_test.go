@@ -109,6 +109,21 @@ fi
 	}
 }
 
+func TestProbeBinaryHonorsTimeout(t *testing.T) {
+	for _, phase := range []string{"--version", "--help"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			body := `if [ "$1" = "` + phase + `" ]; then exec sleep 30; fi` + "\n" + scriptOutput("12977", fixtureHelp(t))
+			binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), body)
+			start := time.Now()
+			_, err := framework.ProbeBinary(context.Background(), binary, nil, time.Second)
+			if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed >= 10*time.Second {
+				t.Fatalf("探测应在 10 秒内返回超时错误，实际耗时 %v，错误 %v", elapsed, err)
+			}
+		})
+	}
+}
+
 func TestProbeReportsTimeoutBeforeStart(t *testing.T) {
 	binary := writeBinary(t, filepath.Join(t.TempDir(), "llama-server"), scriptOutput("12977", fixtureHelp(t)))
 	_, err := framework.ProbeBinary(context.Background(), binary, nil, time.Nanosecond)
