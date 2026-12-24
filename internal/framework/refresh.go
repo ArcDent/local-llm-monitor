@@ -246,9 +246,13 @@ func (r *Registry) refreshWithFiles(ctx context.Context, v FrameworkVersion, dig
 	var result ProbeResult
 	if a, ok := LookupAdapter(v.Framework); !ok {
 		return diff, fmt.Errorf("不支持的推理框架 %q", v.Framework)
-	} else if a.InstallKind == "venv" {
+	} else if a.InstallKind == "venv" || a.InstallKind == InstallKindBundle {
 		probed := v
-		err = a.probeVenv(ctx, v.InstallRoot, &probed)
+		if a.InstallKind == InstallKindBundle {
+			err = probed.probeStrata(ctx, catalog)
+		} else {
+			err = a.probeVenv(ctx, v.InstallRoot, &probed)
+		}
 		result, v.Components, v.Source = probed.ProbeResult, probed.Components, probed.Source
 		v.BinaryPath, v.RealPath = probed.BinaryPath, realBinaryPath(probed.BinaryPath)
 	} else {
@@ -375,8 +379,11 @@ func resultFlags(result ProbeResult) map[string]bool {
 const (
 	libraryPrefix = "框架版本的运行库路径已变化"
 	modePrefix    = "框架版本的启动方式已变化"
-	libraryReason = libraryPrefix + "，重新保存配置后才能启动"
-	modeReason    = modePrefix + "，重新保存配置后才能启动"
+	strataPrefix  = "Strata 模型配置已变化"
+
+	libraryReason     = libraryPrefix + "，重新保存配置后才能启动"
+	modeReason        = modePrefix + "，重新保存配置后才能启动"
+	StrataModelReason = strataPrefix + "，重新保存配置后才能启动"
 )
 
 func NextStartAction(reason string) string {
@@ -384,7 +391,7 @@ func NextStartAction(reason string) string {
 		return ""
 	}
 	for part := range strings.SplitSeq(reason, "；") {
-		if !strings.HasPrefix(part, libraryPrefix) && !strings.HasPrefix(part, modePrefix) {
+		if !strings.HasPrefix(part, libraryPrefix) && !strings.HasPrefix(part, modePrefix) && !strings.HasPrefix(part, strataPrefix) {
 			return "edit"
 		}
 	}

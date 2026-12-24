@@ -29,6 +29,8 @@ func (e *engine) contextFlags() (string, string) {
 	switch e.fw {
 	case llama:
 		return "--ctx-size", "--parallel"
+	case strata:
+		return e.strataModel.ContextFlag(), "--parallel"
 	case vllm:
 		return "--max-model-len", "--max-num-seqs"
 	default:

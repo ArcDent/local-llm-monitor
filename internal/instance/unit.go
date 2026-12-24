@@ -69,24 +69,35 @@ func (s *Service) runtimeSubdir(instanceName string) string {
 	return "llm-monitor-runtime/" + s.d.UnitPrefix + instanceName
 }
 
-func (s *Service) runtimeConfigPath(instanceName string) (string, error) {
+func (s *Service) runtimeConfigPath(instanceName, fw string) (string, error) {
 	root := s.d.RuntimeRootDir
 	if root == "" {
 		root = os.Getenv("XDG_RUNTIME_DIR")
 	}
 	if !filepath.IsAbs(root) {
-		return "", errors.New("带密钥启动时，XDG_RUNTIME_DIR 必须是绝对路径")
+		return "", errors.New("生成运行时配置时，XDG_RUNTIME_DIR 必须是绝对路径")
 	}
-	return filepath.Join(root, s.runtimeSubdir(instanceName), "config.yaml"), nil
+	name := "config.yaml"
+	if fw == framework.FrameworkStrata {
+		name = "config.json"
+	}
+	return filepath.Join(root, s.runtimeSubdir(instanceName), name), nil
 }
 
 func (s *Service) LaunchPlan(c InstanceConfig, v framework.FrameworkVersion) (framework.LaunchPlan, error) {
 	if v.Framework == "" && v.InstallKind == "" {
 		v.Framework = framework.FrameworkLlamaCpp
 	}
-	in := c.launchInput()
-	if v.Framework != framework.FrameworkLlamaCpp && c.APIKeyFile != "" {
-		path, err := s.runtimeConfigPath(c.Name)
+	in, err := c.launchInput(v.Framework)
+	if err != nil {
+		return framework.LaunchPlan{}, err
+	}
+	if in.Strata != nil {
+		in.Strata.HomeDir = s.d.StrataDirs.Home()
+		in.Strata.StateDir = s.d.StrataDirs.Instance(c.Name)
+	}
+	if in.Strata != nil || v.Framework != framework.FrameworkLlamaCpp && c.APIKeyFile != "" {
+		path, err := s.runtimeConfigPath(c.Name, v.Framework)
 		if err != nil {
 			return framework.LaunchPlan{}, err
 		}
@@ -116,7 +127,7 @@ func (s *Service) previewCommand(ctx context.Context, cfg InstanceConfig, create
 	if create {
 		cfg.addInitialMetrics(v)
 	}
-	if s.d.RuntimeRootDir == "" && os.Getenv("XDG_RUNTIME_DIR") == "" && cfg.APIKeyFile != "" && v.Framework != framework.FrameworkLlamaCpp {
+	if s.d.RuntimeRootDir == "" && os.Getenv("XDG_RUNTIME_DIR") == "" && (cfg.APIKeyFile != "" || v.Framework == framework.FrameworkStrata) && v.Framework != framework.FrameworkLlamaCpp {
 		// 占位路径只用于预览，不允许落入单元文件。
 		s = &Service{d: s.d}
 		s.d.RuntimeRootDir = "/run/user/runtime"
@@ -146,11 +157,12 @@ func (s *Service) unitSpec(i Instance, v framework.FrameworkVersion, after []str
 	for _, pair := range plan.Env {
 		spec.Env = append(spec.Env, unitgen.EnvPair(pair))
 	}
-	if plan.UsesRuntimeConfigKey {
+	if plan.UsesRuntimeConfigKey || plan.RuntimeConfigBase != "" {
 		spec.RuntimeDirectory = s.runtimeSubdir(c.Name)
 		spec.RuntimeConfigAPIKeyFile = c.APIKeyFile
 		spec.RuntimeConfigPython = plan.BinaryPath
-		spec.RuntimeConfigPath, err = s.runtimeConfigPath(c.Name)
+		spec.RuntimeConfigBase = plan.RuntimeConfigBase
+		spec.RuntimeConfigPath, err = s.runtimeConfigPath(c.Name, v.Framework)
 	}
 	return spec, err
 }

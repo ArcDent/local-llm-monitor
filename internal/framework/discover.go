@@ -130,7 +130,7 @@ func (d *Discoverer) scan(ctx context.Context, filter string, found chan<- Disco
 			return ctx.Err()
 		}
 		path := v.RealPath
-		if v.InstallKind == "venv" {
+		if v.InstallKind == "venv" || v.InstallKind == InstallKindBundle {
 			path = v.InstallRoot
 		}
 		registered[[2]string{v.Framework, path}] = v
@@ -239,6 +239,17 @@ func (d *Discoverer) scan(ctx context.Context, filter string, found chan<- Disco
 			return
 		}
 		visit(filepath.Join(dir, "llama-server"), source, 0, nil)
+		if (filter == "" || filter == FrameworkStrata) && filepath.IsAbs(dir) {
+			if engine, control, err := NewStrataPaths(dir).strataLayout(); err == nil {
+				real := realBinaryPath(dir)
+				if !installing(real) {
+					emit(DiscoveredFramework{Framework: FrameworkStrata, InstallKind: InstallKindBundle,
+						InstallRoot: real, RealPath: real, BinaryPath: engine.binary, Version: strataDisplayVersion(strataReleaseTag(real), engine.Version),
+						Components: map[string]string{"strata-control": control, engine.ID: engine.Version}, LibPaths: []string{}}, source, 0)
+				}
+				return
+			}
+		}
 		if visitVenv(dir, source, 0) || depth == 3 {
 			return
 		}

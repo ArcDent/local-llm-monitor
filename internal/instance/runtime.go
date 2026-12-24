@@ -1,9 +1,11 @@
 package instance
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -81,7 +83,7 @@ func (s *Service) tail(ctx context.Context, name string) string {
 	if err != nil {
 		logs = "读取日志失败: " + err.Error()
 	}
-	return auth.ScrubText(logs)
+	return auth.ScrubText(logs + s.engineTail(ctx, name, ""))
 }
 
 // InvocationLogsStrict 只返回指定启动批次的日志，不能用历史日志推断本次内存不足。
@@ -92,10 +94,11 @@ func (s *Service) InvocationLogsStrict(ctx context.Context, unitName, invocation
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	logs, err := s.d.TailInvocationLogs(ctx, unitName, invocationID)
+	engine := s.engineTail(ctx, unitName, invocationID)
 	if err != nil {
-		return "", false
+		return auth.ScrubText(engine), engine != ""
 	}
-	return auth.ScrubText(logs), true
+	return auth.ScrubText(logs + engine), true
 }
 
 func (s *Service) InvocationLogs(ctx context.Context, unitName, invocationID string) string {
@@ -412,9 +415,10 @@ func (s *Service) launch(ctx context.Context, i Instance, lease *OpLease, create
 }
 
 type startPlan struct {
-	instance Instance
-	spec     unitgen.UnitSpec
-	before   systemd.UnitProperties
+	instance      Instance
+	spec          unitgen.UnitSpec
+	before        systemd.UnitProperties
+	componentsDir string
 }
 
 func (s *Service) preflight(ctx context.Context, i Instance) (startPlan, error) {
@@ -443,13 +447,26 @@ func (s *Service) preflight(ctx context.Context, i Instance) (startPlan, error) 
 	if err != nil {
 		return startPlan{}, err
 	}
-	if _, err := inspect(filepath.Join(s.d.UnitDir, i.UnitName), i, p, ""); err != nil {
+	before, err := inspect(filepath.Join(s.d.UnitDir, i.UnitName), i, p, "")
+	if err != nil {
 		return startPlan{}, err
 	}
 	if err := compare(spec, p); err != nil {
 		return startPlan{}, err
 	}
-	return startPlan{i, spec, p}, nil
+	plan := startPlan{instance: i, spec: spec, before: p}
+	if spec.RuntimeConfigBase != "" {
+		// 模型配置可能已重新生成，主进程的 --config 路径却没变。
+		pre, err := spec.ExecStartPre()
+		if err != nil {
+			return startPlan{}, err
+		}
+		if !bytes.Contains(before, []byte("\nExecStartPre="+pre+"\n")) {
+			return startPlan{}, errors.New("Strata 模型配置已变化，请重新保存配置后再启动")
+		}
+		plan.componentsDir = v.StrataPaths().ComponentsDir
+	}
+	return plan, nil
 }
 
 func (s *Service) startLocked(ctx context.Context, i Instance, restart bool) (RuntimeStatus, error) {
@@ -691,7 +708,11 @@ func (s *Service) runStart(ctx context.Context, plan startPlan, restart bool, h 
 		st.NeedsReview = true
 		return st, fmt.Errorf("健康检查期间主进程已退出或重启")
 	}
-	if err = s.compareCmdline(st.MainPID, spec.BinaryPath, spec.Args); err != nil {
+	err = s.compareCmdline(st.MainPID, spec.BinaryPath, spec.Args)
+	if err == nil && spec.RuntimeConfigBase != "" {
+		err = s.compareStrataEngine(current, plan)
+	}
+	if err != nil {
 		stopOnFailure = owned && !errors.Is(err, ErrCmdlineVerifyUnavailable)
 		st.NeedsReview = !stopOnFailure
 		return st, err
@@ -730,9 +751,17 @@ func (s *Service) probeHealth(ctx context.Context, spec unitgen.UnitSpec) error 
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if spec.RuntimeConfigBase != "" {
+		var health struct {
+			Loaded bool `json:"loaded"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&health) != nil || !health.Loaded {
+			return errors.New("Strata 尚未确认模型已加载")
+		}
 	}
 	return nil
 }

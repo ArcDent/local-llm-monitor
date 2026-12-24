@@ -43,7 +43,7 @@ function VersionRow({ fw, provider, open, confirming, busy, onToggle, onRefresh,
   const name = `${frameworkName(fw.framework)} ${fw.version}`;
   const unknowns = fw.unknown_flags?.length ?? 0, known = fw.known_count ?? Object.keys(fw.capabilities ?? {}).length;
   const ready = fw.probe_status === 'ready', panel = `fw-params-${fw.id}`;
-  const path = fw.install_kind === 'venv' ? (fw.install_root || fw.binary_path) : fw.binary_path;
+  const path = fw.install_kind === 'venv' || fw.install_kind === 'bundle' ? (fw.install_root || fw.binary_path) : fw.binary_path;
   const parts = formatComponents(fw.components) || (fw.lib_paths ?? []).join('，');
   const launch = `/launch?framework=${encodeURIComponent(fw.framework)}&version=${encodeURIComponent(fw.id)}`;
   function ask(on: boolean) {
@@ -67,6 +67,7 @@ function VersionRow({ fw, provider, open, confirming, busy, onToggle, onRefresh,
           {ready && provider?.supports_instances !== false && <a class="btn" href={launch} onClick={e => { if (onNavigate) { e.preventDefault(); onNavigate(launch); } }}>{t('navLaunch')}</a>}
           <MenuButton label={t('moreActionsFor', { name })} disabled={busy} items={[
             { label: t(open ? 'hideParams' : 'viewParams'), hint: t('supportedParamCount', { count: known }), verb: 'expand', onSelect: () => { setUnknownFirst(false); onToggle(); } },
+            ready && fw.framework === 'strata' && { label: t('strataPrepare'), hint: t('strataPrepareHint'), onSelect: () => onNavigate?.(`${launch}&prepare=1`) },
             { label: t('refreshProbe'), hint: t('refreshProbeHint'), verb: 'refresh', onSelect: onRefresh },
             { label: t('deleteFramework'), danger: true, onSelect: () => ask(true) },
           ]} />

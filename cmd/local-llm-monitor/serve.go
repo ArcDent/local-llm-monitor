@@ -21,6 +21,7 @@ import (
 	"local-llm-monitor/internal/platform"
 	"local-llm-monitor/internal/recommend"
 	"local-llm-monitor/internal/store"
+	"local-llm-monitor/internal/strata"
 	"local-llm-monitor/internal/systemd"
 	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/telemetry"
@@ -28,6 +29,10 @@ import (
 
 func readCgroupOOMKill(cg string) (uint64, error) {
 	return telemetry.ReadCgroupOOMKill("/sys/fs/cgroup", cg)
+}
+
+func strataDirs(p platform.Paths) framework.StrataDirs {
+	return framework.StrataDirs{Base: filepath.Join(p.DataDir, "strata")}
 }
 
 func services(p platform.Paths, db *store.Store, m systemd.Manager, exe string) (*instance.Service, *takeover.Switcher, error) {
@@ -38,7 +43,7 @@ func services(p platform.Paths, db *store.Store, m systemd.Manager, exe string) 
 	registry := framework.NewRegistry(db, cat)
 	locker := instance.NewOpLocker()
 	instances := instance.NewService(instance.Deps{
-		Store: db, Registry: registry, Catalog: cat, Manager: m, Locker: locker,
+		Store: db, Registry: registry, Catalog: cat, Manager: m, Locker: locker, StrataDirs: strataDirs(p),
 		UnitDir: p.SystemdUserDir, ToolBinaryPath: exe, RuntimeRootDir: filepath.Dir(p.RuntimeDir),
 		ReadCgroupOOMKill: readCgroupOOMKill,
 		CheckPortFree: func(host string, port int) (bool, error) {
@@ -103,10 +108,16 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 		return fmt.Errorf("恢复数据库中的下载任务失败：%w", err)
 	}
 	defer downloader.Close()
+	models := &strata.Manager{Store: db, Dirs: strataDirs(p), Registry: sw.Registry, Host: probe, Engines: downloader}
+	if err = models.Start(parent); err != nil {
+		return fmt.Errorf("恢复 Strata 模型准备任务失败：%w", err)
+	}
+	defer models.Close()
 	liveGPU := &telemetry.LiveGPUStore{}
 	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, LiveGPU: liveGPU, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
 		ReadCgroupOOMKill: readCgroupOOMKill,
-		FrameworksDir:     dirs, Downloader: downloader, Discoverer: framework.NewDiscoverer(dirs, sw.Registry)})
+		FrameworksDir:     dirs, Downloader: downloader, Strata: models, Discoverer: framework.NewDiscoverer(dirs, sw.Registry)})
+	api.Recommend.StrataFit = models.Fit
 	if err = api.Start(parent, port); err != nil {
 		return err
 	}
@@ -199,6 +210,10 @@ func recordIdleCalibration(ctx context.Context, registry *framework.Registry, sv
 	v, err := registry.Get(ctx, cfg.FrameworkVersionID)
 	if err != nil {
 		return err
+	}
+	if v.Framework == framework.FrameworkStrata {
+		// Strata 使用控制包的估算，没有按张量计算的校准基线。
+		return nil
 	}
 	catalog, err := registry.CatalogFor(v.Framework)
 	if err != nil {

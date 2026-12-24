@@ -85,6 +85,9 @@ func (d *Downloader) packageFiles(ctx context.Context, name string, refresh bool
 }
 
 func (d *Downloader) ReleasesFor(ctx context.Context, id string, refresh bool) (ReleaseList, error) {
+	if id == FrameworkStrata {
+		return d.strataReleases(ctx, refresh)
+	}
 	if id == "" || id == FrameworkLlamaCpp {
 		return d.Releases(ctx, refresh)
 	}

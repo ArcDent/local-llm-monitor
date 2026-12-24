@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useState } from 'preact/hooks';
 import type { ArgEntry, FrameworkVersion, Instance, InstanceConfig, RestartPolicy } from '../../api/types';
 import { isNegatedFlag } from '../../components/useParamFilter';
 import { t, type MessageKey } from '../../i18n';
-import { argText, canonicalOf, sizeFlags } from './ConfigFields';
+import { argText, canonicalOf, sizeFlags, strataContextIn } from './ConfigFields';
 
 export interface ConfigChange { label: string; from: string; to: string }
 
@@ -40,7 +40,7 @@ export function diffConfig(before: InstanceConfig, after: InstanceConfig, framew
     if (from !== to) out.push({ label, from: show(from), to: show(to) });
   };
   if (a.FrameworkVersionID !== b.FrameworkVersionID) add(t('framework'), versionName(a.FrameworkVersionID), versionName(b.FrameworkVersionID));
-  const { context, parallel } = sizeFlags(framework?.framework);
+  const { context, parallel } = sizeFlags(framework?.framework, strataContextIn([...a.Args ?? [], ...b.Args ?? []]));
   const group = (args: ArgEntry[] | null) => {
     const map = new Map<string, string[]>();
     for (const entry of args ?? []) {

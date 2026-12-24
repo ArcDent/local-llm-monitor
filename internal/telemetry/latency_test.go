@@ -25,6 +25,58 @@ func useFramework(t *testing.T, db *store.Store, kind string) {
 	}))
 }
 
+func TestStrataLatencyNoQueue(t *testing.T) {
+	for _, kind := range []string{"strata", "vllm"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, db := t.Context(), openStore(t)
+			s := Scheduler{Store: db, Broker: NewEventBroker(db)}
+			ch, stop := s.Broker.Subscribe("s", "local", 1)
+			defer stop()
+			var st instanceState
+			for n := range 2 {
+				sample := InstanceSample{InstanceID: "i", TS: int64(n+1) * 2000}
+				body := nativeText("vllm:", n, false)
+				if kind == "strata" {
+					responses := map[string]string{
+						"/health": `{"loaded":true}`, "/slots": `[]`,
+						"/v1/telemetry":              `{"rates":{"output_tokens_server_counter":0}}`,
+						"/metrics?format=prometheus": body + "vllm:prefix_cache_hits_total 0\nstrata:totals_decode_seconds_total 0\n",
+					}
+					check(t, st.collectStrata(func(path string) ([]byte, error) { return []byte(responses[path]), nil }, "a", &sample))
+				} else {
+					check(t, st.collectNative([]byte(body), kind, "a", &sample))
+				}
+				if n == 1 {
+					check(t, s.record(ctx, HostSample{TS: sample.TS}, []InstanceSample{sample}, LiveGPUSnapshot{}))
+				}
+			}
+			want := kind == "strata"
+			if ev := <-ch; len(ev.Latency) != 1 || ev.Latency[0].TTFTP50 == nil || ev.Latency[0].TTFTNoQueue != want {
+				t.Fatal("实时延迟标记不符", ev.Latency)
+			}
+			var noQueue bool
+			check(t, db.DB().QueryRow(`SELECT ttft_no_queue FROM latency_1m WHERE instance_id='i' AND ts_min=0`).Scan(&noQueue))
+			if noQueue != want {
+				t.Fatal("分钟行的延迟标记不符", noQueue)
+			}
+			checkHistory := func(span string) {
+				t.Helper()
+				r, err := (&QueryService{Store: db}).QueryRange(ctx, RangeQuery{Range: span, EndTS: minuteMS, MaxPoints: 1})
+				check(t, err)
+				if len(r.Latency) != 1 || r.Latency[0].TTFTNoQueue != want {
+					t.Fatal(span, r.Latency)
+				}
+			}
+			checkHistory("15m")
+			checkHistory("24h")
+			// 同一分钟内换过框架，短窗口只显示原生桶，不能沿用逐请求记录的标记。
+			check(t, db.InsertRequest(ctx, store.Request{InstanceID: "i", InvocationID: "llama", TaskID: 1, FinishedTS: 1000, TTFTMs: new(8.0), TTFTNoQueue: true}))
+			check(t, (&Aggregator{Store: db}).RollupMinute(ctx, 0))
+			checkHistory("1h")
+		})
+	}
+}
+
 func TestNativeSchedulerLatency(t *testing.T) {
 	s, _ := gpuScheduler(t)
 	ctx, db := t.Context(), s.Store

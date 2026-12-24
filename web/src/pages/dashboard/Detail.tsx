@@ -19,7 +19,7 @@ interface Chart { data: DashboardData; model: Model; at: number | null }
 interface Context { data: DashboardData; model: Model; parts?: ResourceBreakdown; partsFailed: boolean; chart: Chart }
 
 const ARGS: Record<string, MessageKey> = {
-  '--ctx-size': 'context', '-c': 'context', '--context-length': 'context', '--max-model-len': 'context', '--parallel': 'parallel', '-np': 'parallel',
+  '--ctx-size': 'context', '-c': 'context', '--context-length': 'context', '--max-model-len': 'context', '--max-context': 'context', '--ctx': 'context', '--context': 'context', '--parallel': 'parallel', '-np': 'parallel',
   '--tp-size': 'tensorParallel', '--tensor-parallel-size': 'tensorParallel', '--n-gpu-layers': 'layers', '-ngl': 'layers', '--gpu-layers': 'layers',
 };
 

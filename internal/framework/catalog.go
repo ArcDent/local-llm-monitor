@@ -19,9 +19,12 @@ var ktParams []byte
 //go:embed vllm_params.json
 var vllmParams []byte
 
+//go:embed strata_params.json
+var strataParams []byte
+
 var catalogs = map[string][]byte{
 	FrameworkLlamaCpp: llamaParams, FrameworkSGLang: sglangParams,
-	FrameworkKTransformers: ktParams, FrameworkVLLM: vllmParams,
+	FrameworkKTransformers: ktParams, FrameworkVLLM: vllmParams, FrameworkStrata: strataParams,
 }
 
 func CatalogDigest() string { return CatalogDigestFor(FrameworkLlamaCpp) }
@@ -50,6 +53,8 @@ type ParamDef struct {
 	Conflicts      []string `json:"conflicts"`
 	HardwareReq    []string `json:"hardware_req"`
 	Description    string   `json:"description"`
+	Layer          string   `json:"layer,omitempty"`   // 仅 Strata 使用，取值见 Layer*。
+	Engines        []string `json:"engines,omitempty"` // 仅 Strata 使用，空表示对全部引擎有效。
 }
 
 type ParamCatalog struct {

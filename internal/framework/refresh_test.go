@@ -12,6 +12,8 @@ func TestNextStartAction(t *testing.T) {
 	for _, tc := range []struct{ reason, want string }{
 		{libraryReason, "resave"},
 		{modeReason, "resave"},
+		{StrataModelReason, "resave"},
+		{StrataModelReason + "；框架升级后缺失参数 --old，请修改实例参数后再启动", "edit"},
 		{libraryReason + "；" + modeReason, "resave"},
 		{libraryReason + "；框架升级后缺失参数 --old，请修改实例参数后再启动；" + modeReason, "edit"},
 		{"框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义；框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新", "resave"},
@@ -20,6 +22,32 @@ func TestNextStartAction(t *testing.T) {
 	} {
 		if got := NextStartAction(tc.reason); got != tc.want {
 			t.Errorf("启动限制 %q 的处理方式为 %q，期望 %q", tc.reason, got, tc.want)
+		}
+	}
+}
+
+func TestRefreshKeepsStrataModelReason(t *testing.T) {
+	r := testDownloader(t).Registry
+	bin := t.TempDir() + "/llama-server"
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'version: 1'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Register(t.Context(), bin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := r.st.DB()
+	if _, err := db.Exec(`INSERT INTO instances(id,name,framework_version_id,next_start_blocked_reason) VALUES('i','test',?,?)`,
+		v.ID, "框架升级后缺失参数 --old，请修改实例参数后再启动；"+StrataModelReason); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := r.Refresh(t.Context(), v.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='i'`).Scan(&got); err != nil || got != StrataModelReason {
+			t.Fatal(got, err)
 		}
 	}
 }

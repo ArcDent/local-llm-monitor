@@ -2,7 +2,7 @@ import { labelOf } from '../../api/label';
 import type { FrameworkVersion, GPUInfo, GPUScope, HostSnapshot, InstanceInfo, RangeResponse, TimeRange } from '../../api/types';
 import { assignInstanceColors, isLive, latencySeries, type Series } from '../../charts';
 import { t } from '../../i18n';
-import { kvScopeTagKey } from '../instances/frameworkMeta';
+import { keepsPromptCache, kvScopeTagKey } from '../instances/frameworkMeta';
 
 export interface DashboardData {
   range: TimeRange;
@@ -215,7 +215,7 @@ export function dashboardModel(data: DashboardData, previousColors?: Map<string,
   }
   const kvIds = all('kv_ratio').map(s => s.id);
   const kvCheckIds = kvIds.length ? kvIds : [...names.keys()];
-  const hasLlamaKv = kvCheckIds.some(id => instanceFramework.get(id) === 'llama.cpp');
+  const hasLlamaKv = kvCheckIds.some(id => keepsPromptCache(instanceFramework.get(id)));
   const hasActiveOnlyKv = kvCheckIds.some(id => {
     const fw = instanceFramework.get(id);
     return fw === 'sglang' || fw === 'ktransformers' || fw === 'vllm';

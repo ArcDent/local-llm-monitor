@@ -40,6 +40,13 @@ export const api = {
   discoverFrameworks: (framework?: string) => get<{ truncated: boolean; candidates: T.DiscoveredFramework[] }>(
     `frameworks/discover${framework ? `?framework=${id(framework)}` : ''}`),
 
+  strataModels: (version: string) => get<T.StrataModels>(`strata/models?version_id=${id(version)}`),
+  scanStrata: (version_id: string, path: string) => write<T.StrataScan>('strata/scan', 'POST', { version_id, path }),
+  strataJobs: () => get<{ jobs: T.StrataJob[] | null }>('strata/jobs'),
+  prepareStrata: (body: T.StrataJobRequest) => write<T.StrataJob>('strata/jobs', 'POST', body),
+  retryStrata: (key: string) => write<T.StrataJob>(`strata/jobs/${id(key)}/retry`),
+  cancelStrata: (key: string) => write<T.StrataJob>(`strata/jobs/${id(key)}`, 'DELETE'),
+
   instance: (key: string) => get<T.InstanceDetail>(instance(key)),
   revisions: (key: string) => get<T.Revisions>(`${instance(key)}/revisions`),
   commandPreview: (key: string) => get<{ command: string }>(`${instance(key)}/command-preview`),

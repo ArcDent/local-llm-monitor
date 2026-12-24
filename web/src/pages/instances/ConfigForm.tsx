@@ -1,10 +1,11 @@
 import type { ComponentProps } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { ArgEntry, FrameworkVersion, InstanceConfig, ParamDef } from '../../api/types';
+import type { ArgEntry, FrameworkVersion, InstanceConfig, InstanceDetail, ParamDef } from '../../api/types';
 import { Fold } from '../../components/Disclosure';
+import { wrongEngine } from '../../components/useParamFilter';
 import { t, type MessageKey } from '../../i18n';
 import { appear } from '../../motion/changes';
-import { argText, ArgTable, canonicalOf, checkArgs, EnvFields, PolicyFields, policySummary, sizeFlags, TextField } from './ConfigFields';
+import { argText, ArgTable, canonicalOf, checkArgs, EnvFields, PolicyFields, policySummary, sizeFlags, strataContextIn, TextField } from './ConfigFields';
 
 type TemplateID = 'speed' | 'long_context' | 'concurrent';
 const TEMPLATES: { id: TemplateID; title: MessageKey; desc: MessageKey; params: [string, string][] }[] = [
@@ -31,6 +32,7 @@ function publishedFlag(framework: FrameworkVersion | undefined, flag: string, ar
 interface Props {
   draft: InstanceConfig;
   framework: FrameworkVersion | undefined;
+  strata?: InstanceDetail['strata'];
   disabled: boolean;
   command: string;
   commandError: string;
@@ -43,7 +45,7 @@ interface Props {
 }
 
 /** 启动参数和其他配置。常改的两项直接摆出来，其余各收成一行。 */
-export function ConfigForm({ draft, framework, disabled, command, commandError, attempt, filled, pending, onEdit }: Props) {
+export function ConfigForm({ draft, framework, strata, disabled, command, commandError, attempt, filled, pending, onEdit }: Props) {
   const [open, setOpen] = useState<Partial<Record<FoldID, boolean>>>({});
   const [argError, setArgError] = useState('');
   const [template, setTemplate] = useState<{ id: TemplateID; skipped: string[] } | null>(null);
@@ -52,10 +54,10 @@ export function ConfigForm({ draft, framework, disabled, command, commandError, 
   const fold = (id: FoldID) => ({ id: `cfg-${id}`, open: Boolean(open[id]), onToggle: (next: boolean) => setOpen(now => ({ ...now, [id]: next })) });
 
   const args = draft.Args ?? [], kind = framework?.framework ?? '';
-  const flags = sizeFlags(kind), keyOf = (flag: string) => canonicalOf(framework, flag);
+  const flags = sizeFlags(kind, strata?.context_flag ?? strataContextIn(args)), keyOf = (flag: string) => canonicalOf(framework, flag);
   const quick = ([['context', flags.context, 'recTierContext'], ['parallel', flags.parallel, 'recTierConcurrency']] as const)
     .map(([id, flag, label]) => ({ id, flag, label, entry: args.find(entry => keyOf(entry.flag) === flag), published: publishedFlag(framework, flag, args) }))
-    .filter(item => item.entry || item.published);
+    .filter(item => item.entry || item.published && !wrongEngine(item.published.def, strata?.engine));
   const quickFlags = quick.map(item => item.flag);
   const rest = args.filter(entry => !quickFlags.includes(keyOf(entry.flag)));
   const strange = rest.filter(entry => framework?.capabilities && !Object.entries(framework.capabilities).some(([flag, def]) => flag === entry.flag || def.canonical === keyOf(entry.flag)));
@@ -113,7 +115,7 @@ export function ConfigForm({ draft, framework, disabled, command, commandError, 
     <div class="fold-list config-folds">
       <Fold {...fold('args')} title={t('otherArgsTitle')} mono={rest.length > 0}
         summary={strange.length ? t('unknownFlagCount', { count: strange.length }) : rest.map(entry => [entry.flag, argText(entry)].filter(Boolean).join(' ')).join('  ') || t('none')}>
-        <div class="fold-body"><ArgTable args={args} framework={framework} disabled={disabled} hidden={entry => quickFlags.includes(keyOf(entry.flag))}
+        <div class="fold-body"><ArgTable args={args} framework={framework} engine={strata?.engine} disabled={disabled} hidden={entry => quickFlags.includes(keyOf(entry.flag))}
           error={argError} onError={setArgError} pending={pending} onChange={next => { setTemplate(null); setArgs(next); }} /></div></Fold>
       <Fold {...fold('access')} title={t('address')} summary={<><span class="mono">{draft.ListenHost}:{draft.ListenPort}</span>{` · ${t(guarded ? 'keyFileSet' : 'keyFileMissing')}`}</>}>
         <div class="fold-body field-grid">

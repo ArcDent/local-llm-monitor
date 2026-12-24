@@ -25,6 +25,7 @@ type Deps struct {
 	RuntimeRootDir          string
 	LaunchFastFailWindow    time.Duration
 	ReadCmdline             func(uint32) ([]string, error)
+	ReadCgroupProcesses     func(string) ([]CgroupProcess, error)
 	TailLogs                func(context.Context, string) (string, error)
 	TailInvocationLogs      func(ctx context.Context, unitName, invocationID string) (string, error)
 	ReadCgroupOOMKill       func(controlGroup string) (uint64, error)
@@ -35,6 +36,7 @@ type Deps struct {
 	Locker                  *OpLocker
 	UnitDir, ToolBinaryPath string
 	UnitPrefix              string
+	StrataDirs              framework.StrataDirs
 }
 
 type Service struct {
@@ -58,6 +60,9 @@ func NewService(d Deps) *Service {
 	}
 	if d.ReadCmdline == nil {
 		d.ReadCmdline = readCmdline
+	}
+	if d.ReadCgroupProcesses == nil {
+		d.ReadCgroupProcesses = ReadCgroupProcesses
 	}
 	if d.TailLogs == nil {
 		d.TailLogs = journalTail

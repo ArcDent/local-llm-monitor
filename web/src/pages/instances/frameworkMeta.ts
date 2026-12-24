@@ -9,7 +9,7 @@ import type {
 } from '../../api/types';
 import { t, type MessageKey } from '../../i18n';
 
-export const FRAMEWORK_ORDER: FrameworkID[] = ['llama.cpp', 'sglang', 'ktransformers', 'vllm'];
+export const FRAMEWORK_ORDER: FrameworkID[] = ['llama.cpp', 'sglang', 'ktransformers', 'vllm', 'strata'];
 
 export const DEFAULT_FRAMEWORK_PROVIDERS: FrameworkProvider[] = [
   {
@@ -56,10 +56,21 @@ export const DEFAULT_FRAMEWORK_PROVIDERS: FrameworkProvider[] = [
     python_version: '',
     unavailable_reason: '',
   },
+  {
+    id: 'strata',
+    name: 'Strata',
+    install_kind: 'bundle',
+    supports_instances: true,
+    uv_available: false,
+    uv_path: '',
+    python_available: false,
+    python_version: '',
+    unavailable_reason: '',
+  },
 ];
 
 export function isKnownFrameworkID(value: string | undefined | null): value is FrameworkID {
-  return value === 'llama.cpp' || value === 'sglang' || value === 'ktransformers' || value === 'vllm';
+  return FRAMEWORK_ORDER.includes(value as FrameworkID);
 }
 
 export function defaultHealthTimeoutSec(framework: string): number {
@@ -68,6 +79,7 @@ export function defaultHealthTimeoutSec(framework: string): number {
     case 'vllm':
       return 600;
     case 'ktransformers':
+    case 'strata':
       return 1200;
     default:
       return 180;
@@ -172,12 +184,15 @@ export function validateDualArg(flag: string, pair: [string, string], def?: Para
   return '';
 }
 
+/** KV 缓存占用把留着复用的提示缓存也算进去的框架。 */
+export const keepsPromptCache = (framework: string | undefined) => framework === 'llama.cpp' || framework === 'strata';
+
 export function kvScopeDetailKey(framework: string | undefined): MessageKey {
-  return !framework || framework === 'llama.cpp' ? 'kvScopeLlamaDetail' : 'kvScopeActiveOnlyDetail';
+  return !framework || keepsPromptCache(framework) ? 'kvScopeLlamaDetail' : 'kvScopeActiveOnlyDetail';
 }
 
 export function kvScopeTagKey(framework: string | undefined): MessageKey | null {
-  if (framework === 'llama.cpp') return 'kvScopeTagLlama';
+  if (keepsPromptCache(framework)) return 'kvScopeTagLlama';
   if (framework === 'sglang' || framework === 'ktransformers' || framework === 'vllm') {
     return 'kvScopeTagActiveOnly';
   }

@@ -63,6 +63,9 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 	var lock, device string
 	for line := range strings.SplitSeq(in.Logs, "\n") {
 		gpuError := deviceFailure.FindString(line)
+		if fw == strata && gpuError == "" {
+			gpuError = strataDeviceFailure.FindString(line)
+		}
 		if op := lockOperation.FindStringSubmatch(line); op != nil {
 			if failure := lockFailure.FindString(line); failure != "" && (gpuError == "" || strings.EqualFold(op[1], "cudaHostAlloc")) {
 				lock = op[1] + ": " + failure
@@ -97,10 +100,21 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 		return d
 	}
 	e := engine{fw: fw, version: in.FrameworkVersion, catalog: cat}
+	defaultContext := 8192
+	if fw == strata {
+		e.strataModel, err = framework.LoadStrataModel(in.Config.ModelPath)
+		if err != nil {
+			for _, a := range in.Config.Args {
+				e.strataModel.Args = append(e.strataModel.Args, a.Flag)
+			}
+		} else {
+			defaultContext = e.strataModel.ContextLength(defaultContext)
+		}
+	}
 	p := params{}
 	spelling := map[string]string{}
 	for _, a := range in.Config.Args {
-		if def, ok := cat.Lookup(a.Flag); ok && !def.Protected {
+		if def, ok := e.definition(a.Flag); ok && !def.Protected {
 			p[def.Canonical] = a.Value
 			spelling[def.Canonical] = a.Flag
 		}
@@ -134,6 +148,12 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 	ctxFlag, parallel := e.contextFlags()
 	if d.Kind == OOMVRAM {
 		switch fw {
+		case strata:
+			d.Summary = "显存不足，请调小上下文长度 " + ctxFlag
+			if e.has(parallel) {
+				d.Summary += " 或并发数 " + parallel
+			}
+			d.Summary += "。"
 		case llama:
 			n := p.integer("--n-gpu-layers", 0)
 			hint := ""
@@ -158,7 +178,7 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 				change("--kt-num-gpu-experts", "set", strconv.Itoa(n-1), "每层少放一个专家到显卡，请复核锁页内存。")
 			}
 		}
-		if fw != llama {
+		if fw != llama && fw != strata {
 			flag := e.ratioFlag()
 			x := p.number(flag)
 			if !p.enabled(flag) {
@@ -181,7 +201,7 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 		}
 	}
 	if !strings.EqualFold(p[ctxFlag], "auto") {
-		reduce(ctxFlag, 8192, "缩短上下文，减少 KV 缓存。")
+		reduce(ctxFlag, defaultContext, "缩短上下文，减少 KV 缓存。")
 	}
 	if fw == sglang || fw == kt {
 		reduce("--max-total-tokens", 8192, "缩小静态 KV 缓存池。")

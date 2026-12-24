@@ -83,6 +83,9 @@ func (h minuteLatency) save(ctx context.Context, tx *sql.Tx, id string, ts int64
 		RequestMaxID int64 `json:"request_max_id"`
 		LiveMaxID    int64 `json:"request_live_max_id"`
 	}{latencyBuckets: buckets(h.ttft, h.requests.ttft), RequestMaxID: h.requestMaxID, LiveMaxID: h.liveMaxID}
+	if h.nativeNoQueue && h.requests.count > 0 {
+		first.Kind = combinedNativeNoQueue
+	}
 	ttft, err := json.Marshal(first)
 	if err != nil {
 		return err
@@ -92,7 +95,7 @@ func (h minuteLatency) save(ctx context.Context, tx *sql.Tx, id string, ts int64
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO latency_1m(instance_id,ts_min,ttft_buckets_json,itl_buckets_json,ttft_no_queue,count)
- VALUES(?,?,?,?,?,?)`, id, ts, string(ttft), string(itl), h.requests.noQueue, h.nativeCount+h.requests.count)
+ VALUES(?,?,?,?,?,?)`, id, ts, string(ttft), string(itl), h.nativeNoQueue || h.requests.noQueue, h.nativeCount+h.requests.count)
 	return err
 }
 
@@ -211,6 +214,7 @@ func recordLatency(ctx context.Context, tx *sql.Tx, instances []InstanceSample, 
 		h.ttft = MergeNativeHistogram(h.ttft, ttft)
 		h.itl = MergeNativeHistogram(h.itl, itl)
 		h.nativeCount += n
+		h.nativeNoQueue = h.nativeNoQueue || inst.ttftNoQueue
 		if err := h.save(ctx, tx, inst.InstanceID, ts); err != nil {
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -275,10 +276,17 @@ func TestFrameworkProviders(t *testing.T) {
 	t.Setenv("PATH", bin)
 	providers := func() []any {
 		p := remote("GET", "/api/frameworks/providers", nil, 200)["providers"].([]any)
-		if len(p) != 4 {
+		if len(p) != 5 {
 			t.Fatal(p)
 		}
-		return p
+		strata := p[4].(object)
+		reason, ok := strata["unavailable_reason"].(string)
+		available := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
+		if strata["id"] != "strata" || strata["name"] != "Strata" || strata["install_kind"] != "bundle" ||
+			strata["supports_instances"] != true || !ok || (reason == "") != available {
+			t.Fatal(strata)
+		}
+		return p[:4]
 	}
 	for i, raw := range providers() {
 		p := raw.(object)

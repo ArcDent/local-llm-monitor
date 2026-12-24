@@ -555,7 +555,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
 
     <div class="detail-cols">
       <div class="stack-sm">{frameworksError && <div class="banner warn" role="status">{t('frameworksAuxLoadFailed', { reason: frameworksError })}</div>}
-        <ConfigForm key={instance.ID} draft={draft} framework={framework} disabled={working} command={command} commandError={commandError} attempt={attempt} filled={filled} pending={pendingArg.pending} onEdit={form.edit} /></div>
+        <ConfigForm key={instance.ID} draft={draft} framework={framework} strata={draft.ModelPath === instance.Config.ModelPath ? detail.strata : undefined} disabled={working} command={command} commandError={commandError} attempt={attempt} filled={filled} pending={pendingArg.pending} onEdit={form.edit} /></div>
       <section aria-label={t('basicInfoTitle')}><div class="pick-head"><h2>{t('basicInfoTitle')}</h2>
         {framework && <HelpTip label={t('scopeHelp')}><p><strong>{t('kvScopeLabel')}</strong><br />{t(kvScopeDetailKey(framework.framework))}</p>
           {framework.framework === 'vllm' && <p><strong>{t('itlScopeLabel')}</strong><br />{t('itlScopeVllmDetail')}</p>}</HelpTip>}</div>

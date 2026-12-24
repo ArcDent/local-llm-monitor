@@ -20,14 +20,14 @@ function CandidateRow({ item, providers, registered, onCreated, reload }: RowPro
   const [error, setError] = useState('');
   const [libs, setLibs] = useState((item.lib_paths ?? []).join('\n'));
   const row = useRef<HTMLDivElement>(null);
-  const isVenv = item.install_kind === 'venv', path = isVenv ? (item.install_root || item.binary_path) : item.binary_path;
-  const parts = isVenv ? formatComponents(item.components) : (item.lib_paths ?? []).join('，');
+  const byRoot = item.install_kind === 'venv' || item.install_kind === 'bundle', path = byRoot ? (item.install_root || item.binary_path) : item.binary_path;
+  const parts = byRoot ? formatComponents(item.components) : (item.lib_paths ?? []).join('，');
   useSmoothHeight(row, error);
 
   async function register() {
     setBusy(true);
     try {
-      const created = isVenv
+      const created = byRoot
         ? await api.registerFramework({ framework: item.framework || 'llama.cpp', install_root: item.install_root || item.binary_path })
         : await api.registerFramework(item.binary_path, error ? parsePathList(libs) : item.lib_paths ?? []);
       setError('');
@@ -50,7 +50,7 @@ function CandidateRow({ item, providers, registered, onCreated, reload }: RowPro
     </div>
     {error && !registered && <div class="stack-sm row-alert">
       <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>
-      {!isVenv && <label class="field">{t('candidateLibPaths')}
+      {!byRoot && <label class="field">{t('candidateLibPaths')}
         <textarea class="textarea" disabled={busy} value={libs} onInput={e => setLibs(e.currentTarget.value)} /></label>}
       <div class="row"><button type="button" class="btn" disabled={busy} onClick={() => void register()}>{t('retryRegister')}</button></div>
     </div>}
@@ -92,7 +92,7 @@ export function ScanPane({ providers, frameworks, listReady, onCreated, reload }
       const paths = [item.binary_path, item.real_path, item.install_root].filter((p): p is string => Boolean(p));
       const registered = frameworks.find(fw => {
         if (item.registered_id && fw.id === item.registered_id) return true;
-        if (item.install_kind === 'venv') {
+        if (item.install_kind === 'venv' || item.install_kind === 'bundle') {
           return fw.framework === itemFw && Boolean(item.install_root) &&
             (fw.install_root === item.install_root || (Boolean(fw.real_path) && fw.real_path === item.real_path));
         }

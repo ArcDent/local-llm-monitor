@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"log/slog"
+	"os"
 	"slices"
 	"time"
 )
@@ -189,7 +191,17 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 	if len(changes) == 0 {
 		return nil
 	}
-	return s.publish(ctx, changes, func() error { return s.recordChanges(ctx, changes) })
+	if err := s.publish(ctx, changes, func() error { return s.recordChanges(ctx, changes) }); err != nil {
+		return err
+	}
+	// 删除失败可能恢复原服务，提交成功后才清理，且不能提前释放服务名锁。
+	if deletion != nil && s.d.StrataDirs.Base != "" && instanceName.MatchString(deletion.next.Config.Name) {
+		dir := s.d.StrataDirs.Instance(deletion.next.Config.Name)
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Warn("生产实例已删除，请手动清理 Strata 引擎日志目录", "目录", dir, "错误", err)
+		}
+	}
+	return nil
 }
 
 func (s *Service) checkListenPort(ctx context.Context, old Instance, cfg InstanceConfig) error {

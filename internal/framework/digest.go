@@ -185,7 +185,26 @@ func versionDigests(v FrameworkVersion, opts DigestOptions, format int) (string,
 		}
 		return nil
 	}
-	if v.InstallKind == "venv" || v.Framework != "" && v.Framework != FrameworkLlamaCpp {
+	if v.InstallKind == InstallKindBundle || v.Framework == FrameworkStrata {
+		p := v.StrataPaths()
+		for _, dir := range []string{p.ControlDir, p.MainEngineDir()} {
+			err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if entry.IsDir() {
+					if entry.Name() == "__pycache__" {
+						return fs.SkipDir
+					}
+					return nil
+				}
+				return add(path, true)
+			})
+			if err != nil {
+				return "", "", fmt.Errorf("请检查 Strata 控制包和主引擎包是否完整：%w", err)
+			}
+		}
+	} else if v.InstallKind == "venv" || v.Framework != "" && v.Framework != FrameworkLlamaCpp {
 		if err := digestVenv(v, format, h, add); err != nil {
 			return "", "", err
 		}

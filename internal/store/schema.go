@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS framework_download_jobs (
  cleanup_pending INTEGER NOT NULL DEFAULT 0, source_summary TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
  payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS strata_model_jobs (
+ id TEXT PRIMARY KEY, state TEXT NOT NULL, request_json TEXT NOT NULL, payload_json TEXT NOT NULL,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS instances ` + instanceColumns + `
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_name ON instances(name) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_unit ON instances(unit_name) WHERE deleted_at IS NULL;

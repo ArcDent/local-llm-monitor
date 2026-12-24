@@ -103,6 +103,8 @@ export interface InstanceInfo {
   status: RuntimeStatus;
   /** 下次启动会被拦下时怎么解除：重新保存就行，或者必须先改参数。没有限制时不返回。 */
   next_start_action?: 'resave' | 'edit';
+  /** 只有 Strata 的生产实例才有，取自它的模型配置。模型配置读不了时不返回。 */
+  strata?: { engine: string; context_flag: string };
 }
 export interface Revision {
   ID: string;
@@ -325,8 +327,9 @@ export interface HostSnapshot {
   gpu_scope?: GPUScope;
 }
 
-export type FrameworkID = 'llama.cpp' | 'sglang' | 'ktransformers' | 'vllm';
-export type FrameworkInstallKind = 'binary' | 'venv';
+export type FrameworkID = 'llama.cpp' | 'sglang' | 'ktransformers' | 'vllm' | 'strata';
+/** bundle 是解压即用的一整个目录，登记时填目录而不是程序。 */
+export type FrameworkInstallKind = 'binary' | 'venv' | 'bundle';
 export interface FrameworkProvider {
   id: FrameworkID;
   name: string;
@@ -362,6 +365,10 @@ export interface ParamDef {
   arity?: number;
   ordered?: boolean;
   deprecated?: boolean;
+  /** Strata 的参数由谁读取。 */
+  layer?: 'engine' | 'server' | 'config' | 'env';
+  /** 只对这几种引擎有效，不写表示都有效。 */
+  engines?: string[] | null;
 }
 export interface UnknownFlag { flag: string; remote_editable: boolean; description: string; takes_value?: boolean }
 export interface FrameworkVersion {
@@ -427,9 +434,9 @@ export interface FrameworkRelease {
   wheel_summary?: string;
 }
 export type DownloadFrameworkRequest =
-  | { framework?: 'llama.cpp'; tag: string; asset_id: number }
+  | { framework?: 'llama.cpp' | 'strata'; tag: string; asset_id: number }
   | {
-      framework: Exclude<FrameworkID, 'llama.cpp'>;
+      framework: Exclude<FrameworkID, 'llama.cpp' | 'strata'>;
       version: string;
       index_preset: IndexPresetID;
       custom_index_url?: string;
@@ -480,6 +487,98 @@ export interface DownloadJob {
   created_at: number;
   updated_at: number;
   finished_at: number | null;
+}
+export interface StrataSpec {
+  id: string;
+  about: string;
+  credit: string;
+  download_bytes: number;
+  vram_bytes: number;
+  ram_bytes: number;
+  /** 显存和内存都放不下，运行时从硬盘读的部分。 */
+  disk_read_bytes: number;
+  verdict: 'fits' | 'slower' | 'no';
+  recommended: boolean;
+  vision: boolean;
+  experimental: boolean;
+  /** 要用的独立引擎包，空字符串表示用主引擎。同一系列的规格可能不同。 */
+  engine_shape: string;
+}
+export interface StrataFamily {
+  id: string;
+  title: string;
+  by: string;
+  about: string;
+  license: string;
+  engine_shape: string;
+  engine_ready: boolean;
+  engine_bytes: number;
+  contexts: number[];
+  default_context: number;
+  models: StrataSpec[];
+}
+/** 准备好的模型。config_path 就是生产实例的模型路径。 */
+export interface StrataPrepared {
+  config_path: string;
+  name: string;
+  family: string;
+  model: string;
+  title: string;
+  custom: boolean;
+  engine: string;
+  shape: string;
+  engine_ready: boolean;
+  /** 这个模型的引擎用哪个参数设上下文，各引擎写法不同。 */
+  context_flag: string;
+  files_missing: boolean;
+  prepared_at: number;
+}
+export interface StrataModels { families: StrataFamily[] | null; prepared: StrataPrepared[] | null }
+export interface StrataBuild {
+  family: string;
+  model: string;
+  title: string;
+  custom: boolean;
+  ready: boolean;
+  download_bytes: number;
+  files: { name: string; path: string; bytes: number; role: string; verified: string }[] | null;
+  missing: { name: string; bytes: number; role: string }[] | null;
+}
+export interface StrataScan {
+  builds: StrataBuild[] | null;
+  unsupported: { path: string; arch: string; reason: string }[] | null;
+  problems: string[] | null;
+}
+export interface StrataJobRequest {
+  version_id: string;
+  family: string;
+  model: string;
+  target_dir: string;
+  source_dir: string;
+  label: string;
+  context: number;
+  vision: boolean;
+  mirror: 'official' | 'hf-mirror';
+}
+export interface StrataJob {
+  id: string;
+  version_id: string;
+  family: string;
+  model: string;
+  title: string;
+  state: 'queued' | 'engine' | 'preparing' | 'done' | 'failed' | 'cancelled' | 'interrupted';
+  step: number;
+  step_title: string;
+  label: string;
+  done_bytes: number;
+  total_bytes: number;
+  warnings: string[] | null;
+  error: string;
+  hint: string;
+  config_path: string;
+  created_at: number;
+  updated_at: number;
+  finished_at: number;
 }
 export interface DiscoveredFramework {
   framework?: string;

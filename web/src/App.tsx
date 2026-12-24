@@ -134,9 +134,9 @@ export function App() {
     case 'launch': {
       const params = new URLSearchParams(place.search);
       const framework = params.get('framework') || undefined, version = params.get('version') || undefined;
-      const model = params.get('model') || undefined, copyFrom = params.get('copy') || undefined;
-      page = <LaunchPage key={[framework, version, model, copyFrom].map(v => v ?? '').join('\0')}
-        initialFramework={framework} initialVersionId={version} initialModelPath={model} copyFrom={copyFrom} onNavigate={navigate} />;
+      const model = params.get('model') || undefined, copyFrom = params.get('copy') || undefined, prepare = params.has('prepare');
+      page = <LaunchPage key={[framework, version, model, copyFrom, prepare].map(v => v ?? '').join('\0')}
+        initialFramework={framework} initialVersionId={version} initialModelPath={model} copyFrom={copyFrom} prepare={prepare} onNavigate={navigate} />;
       break;
     }
     case 'takeover': page = <TakeoverPage onNavigate={navigate} />; break;

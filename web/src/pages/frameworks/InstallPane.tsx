@@ -21,7 +21,7 @@ export function InstallPane({ active, providers, state, onStarted, onDirty }: {
 }) {
   const [framework, setFramework] = useState<FrameworkID>('llama.cpp');
   const provider = providers.find(p => p.id === framework) ?? providers[0];
-  const isVenv = provider.install_kind === 'venv';
+  const isVenv = provider.install_kind === 'venv', bundle = provider.install_kind === 'bundle';
   const [releases, setReleases] = useState<FrameworkRelease[] | null>(null);
   const [indexPresets, setIndexPresets] = useState<IndexPreset[]>([]);
   const [fetching, setFetching] = useState(false);
@@ -94,9 +94,9 @@ export function InstallPane({ active, providers, state, onStarted, onDirty }: {
     setError('');
     try {
       await state.start(() => isVenv ? api.downloadFramework({
-        framework: framework as Exclude<FrameworkID, 'llama.cpp'>, version: release.tag, index_preset: indexPreset,
+        framework: framework as Exclude<FrameworkID, 'llama.cpp' | 'strata'>, version: release.tag, index_preset: indexPreset,
         ...(custom ? { custom_index_url: customUrl.trim(), confirm_custom_index: true } : {}),
-      }) : api.downloadFramework(tag, asset!.id), onStarted);
+      }) : api.downloadFramework(bundle ? { framework: 'strata', tag, asset_id: asset!.id } : { tag, asset_id: asset!.id }), onStarted);
       setCustomUrl('');
       setConfirmed(false);
       setIndexPreset('official');
@@ -134,6 +134,7 @@ export function InstallPane({ active, providers, state, onStarted, onDirty }: {
       ? <p class="field-hint">{[asset.recommend_reason, t('packageSize', { name: asset.name, size: formatSize(asset.size) }),
         companion && t('companionSize', { name: companion.name, size: formatSize(companion.size), total: formatSize(asset.total_size) })].filter(Boolean).join('，')}</p>
       : <div class="banner warn" role="status"><div class="banner-body">{asset.unavailable_reason}</div></div>
+      : bundle && release.unavailable_reason ? <div class="banner warn" role="status"><div class="banner-body">{release.unavailable_reason}</div></div>
       : <p class="soft">{t('noAssets')}</p>)}
     {release && isVenv && (release.installable === false
       ? <div class="banner warn" role="status"><div class="banner-body">{release.unavailable_reason || t('unavailable')}</div></div>
@@ -149,7 +150,7 @@ export function InstallPane({ active, providers, state, onStarted, onDirty }: {
     {error && <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>}
     {release && <div key="submit" class="row">
       <button type="button" class="btn primary" disabled={blocked} onClick={() => void submit()}>{t('installSubmit', { version: release.tag })}</button>
-      <span class="field-hint">{t(isVenv ? 'installHintVenv' : 'installHintBinary')}</span>
+      <span class="field-hint">{t(isVenv ? 'installHintVenv' : bundle ? 'installHintBundle' : 'installHintBinary')}</span>
       <button type="button" class="btn ghost sm push-end" data-verb="refresh" disabled={locked} onClick={() => void fetchReleases(framework, true)}>{t(fetching ? 'releasesLoading' : 'refreshReleases')}</button>
     </div>}
   </div>;
