@@ -35,7 +35,7 @@ type Lifecycle = 'start' | 'stop' | 'restart';
 /** 正在确认的操作，连同打开确认时看到的情况。rev 是要回退到的修订。 */
 interface Asking { what: 'stop' | 'restart' | 'save' | 'rollback' | 'delete' | 'revision'; rev?: string; seen: InstanceDetail }
 type PendingWrite =
-  | { kind: 'save'; config: InstanceConfig; summary: string; baseRevisionId?: string; then?: Lifecycle }
+  | { kind: 'save'; config: InstanceConfig; summary: string; baseRevisionId?: string; then?: Lifecycle; resave?: boolean }
   | { kind: 'rollback'; body: Rollback; asked: Asking };
 
 const changedSince = ({ what, seen }: Asking, now: InstanceDetail) => now.status.State !== seen.status.State ? 'askStateChanged'
@@ -67,7 +67,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const [allInstances, setAllInstances] = useState<InstanceInfo[]>([]);
   const [instancesListError, setInstancesListError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<Lifecycle | 'save' | 'rollback' | 'delete' | 'check' | null>(null);
+  const [busy, setBusy] = useState<Lifecycle | 'save' | 'resave' | 'rollback' | 'delete' | 'check' | null>(null);
   const [error, setError] = useState('');
   const [revisionConflict, setRevisionConflict] = useState(false);
   const notice = useNotice();
@@ -384,7 +384,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   }
 
   async function executeSave(write: Extract<PendingWrite, { kind: 'save' }>, forceOverwrite = false) {
-    begin('save');
+    begin(write.resave ? 'resave' : 'save');
     const { config, baseRevisionId } = write;
     try {
       const written = await api.saveInstance(instanceId, {
@@ -396,13 +396,14 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       const num = await settle(written);
       if (write.then) await runLifecycle(write.then, num);
       else notice.show(t(detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart', { num }));
+      if (write.resave) refocus.current = 'main';
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
         manualEdit.value = { detail: err.detail, pending: write };
       } else {
         manualEdit.value = null;
         setRevisionConflict(err instanceof ApiError && err.status === 409 && err.code === 'revision_conflict');
-        setError(reasonOf(err));
+        setError(write.resave ? t('resaveFailed', { reason: reasonOf(err) }) : reasonOf(err));
       }
     } finally {
       setBusy(null);
@@ -465,6 +466,12 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     if (checkArgs(form.draft.Args ?? [], framework)) { setAsking(null); setAttempt(n => n + 1); return; }
     void executeSave({ kind: 'save', config: cleanConfig(form.draft), summary: summary.trim(), baseRevisionId: form.base.revisionId, then });
   }
+  /** 配置一项不改，再存一次，服务定义会按新的框架版本重写。 */
+  function resave(btn: HTMLButtonElement) {
+    if (!form.base || busy) return;
+    btn.style.minWidth = `${btn.offsetWidth}px`;
+    void executeSave({ kind: 'save', config: form.base.config, summary: t('resaveConfig'), baseRevisionId: form.base.revisionId, resave: true });
+  }
   async function loadLatest() {
     const now = await loadAll();
     if (!now) return;
@@ -489,9 +496,15 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const versionName = (id: string) => { const found = frameworks.find(item => item.id === id); return found ? `${found.framework} ${found.version}` : id; };
   const address = `${cfg.ListenHost}:${cfg.ListenPort}`, path = encodeURIComponent(instance.ID), rank = bootRank(instance.ID, allInstances);
   // 每页同一时刻只有一个实心主按钮，保存条出来后其余都退成描边。
-  const main = dirty ? null : canRollback ? 'rollback' : idle ? 'start' : unknown ? 'refresh' : waiting ? 'pending' : null;
+  // 重存之前启动和重启一定会被拦下，不让点。待人工核对时先处理进程，不催着重存。
+  const needsResave = Boolean(instance.NextStartBlockedReason) && detail.next_start_action === 'resave' && !status.needs_review;
+  const main = dirty ? null : canRollback ? 'rollback' : idle ? (needsResave ? 'resave' : 'start') : unknown ? 'refresh' : waiting && !needsResave ? 'pending' : null;
   const primary = (id: string) => `btn${main === id ? ' primary' : ''}`;
   const blockedNote = instance.NextStartBlockedReason && `${t('nextStartBlocked')}：${instance.NextStartBlockedReason}`;
+  const conflict = revisionConflict || form.stale;
+  const resaveSlot = needsResave && (idle || running) && <div class="resave-slot">{dirty ? <span class="soft">{t('resaveWithEdits')}</span>
+    : <button type="button" class={primary('resave')} data-verb="commit" disabled={working && busy !== 'resave' || conflict} aria-disabled={busy === 'resave'}
+      onClick={e => { const btn = e.currentTarget; pendingArg.guard(() => resave(btn)); }}>{t(busy === 'resave' ? 'saving' : 'resaveConfig')}</button>}</div>;
   const copyAddress = () => {
     const done = navigator.clipboard?.writeText(address);
     if (!done) { notice.show(t('copyFailed'), { tone: 'warn' }); return; }
@@ -512,11 +525,10 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       verb={sure === 'stop' ? 'danger' : 'refresh'} busy={locked} onCancel={cancelAsk} onConfirm={() => void confirm(() => void runLifecycle(sure))} />
     : <div class="row">
       {unknown && <button type="button" class={primary('refresh')} data-op="main" data-verb="refresh" disabled={working || loading} onClick={() => void loadAll()}>{t('refreshState')}</button>}
-      {idle && <button type="button" class={primary('start')} data-op="main" disabled={working} onClick={() => void runLifecycle('start')}>{t(busy === 'start' ? 'starting' : 'start')}</button>}
-      {running && <button type="button" class="btn" data-op="restart" data-verb="refresh" disabled={working} onClick={() => ask('restart')}>{t(busy === 'restart' ? 'restarting' : 'restart')}</button>}
+      {idle && <button type="button" class={primary('start')} data-op="main" disabled={working || needsResave} onClick={() => void runLifecycle('start')}>{t(busy === 'start' ? 'starting' : 'start')}</button>}
+      {running && <button type="button" class="btn" data-op="restart" data-verb="refresh" disabled={working || needsResave} onClick={() => ask('restart')}>{t(busy === 'restart' ? 'restarting' : 'restart')}</button>}
       {!unknown && state !== 'stopped' && stopBtn}{more}</div>;
 
-  const conflict = revisionConflict || form.stale;
   const next: Lifecycle | null = running ? 'restart' : idle ? 'start' : null;
   return <main class="page-body" aria-label={t('instanceDetailTitle')}><div class="detail">
     {back}
@@ -531,12 +543,13 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
         <div class="row"><button type="button" class="btn" data-verb="refresh" disabled={working || loading} onClick={() => void loadLatest()}>{t('loadLatestConfig')}</button></div></div>
         : error && <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>}
       {broken ? <FailurePanel status={status} diagnosis={state === 'failed' ? oomDiagnosis : null} applied={oomApplied} disabled={working} onApply={applyFix} also={blockedNote ? [blockedNote] : []}>
-        {canRollback && <button type="button" class={primary('rollback')} disabled={working} onClick={() => ask('rollback')}>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}</button>}</FailurePanel>
-        : blockedNote && <div class="banner warn" role="alert"><div class="banner-title">{t('nextStartBlocked')}</div><div class="banner-body">{instance.NextStartBlockedReason}</div></div>}
+        {(canRollback || resaveSlot) && <>{canRollback && <button type="button" class={primary('rollback')} disabled={working} onClick={() => ask('rollback')}>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}</button>}{resaveSlot}</>}</FailurePanel> : null}
       {unknown && <div class="banner warn" role="status"><div class="banner-title">{stateLabel(state)}</div><div class="banner-body">{status.Reason || t('stateUnknownNote')}</div></div>}
     </div>
+    <Disclosure open={Boolean(blockedNote) && !broken}><div class="pending-pad"><div class="banner warn" role="alert"><div class="banner-head">
+      <div class="banner-text"><div class="banner-title">{t('nextStartBlocked')}</div><div class="banner-body">{instance.NextStartBlockedReason}</div></div>{resaveSlot}</div></div></div></Disclosure>
     <Disclosure open={waiting}><div class="pending-pad"><div class="banner accent" role="status"><div class="banner-head"><div class="banner-body">{t('savedNeedsRestart', { num: currentNum })}</div>
-      <button type="button" class={primary('pending')} data-verb="refresh" disabled={working} onClick={() => ask('restart')}>{t('restartToApply')}</button></div></div></div></Disclosure>
+      <button type="button" class={primary('pending')} data-verb="refresh" disabled={working || needsResave} onClick={() => ask('restart')}>{t('restartToApply')}</button></div></div></div></Disclosure>
 
     <RecentFlow id={instance.ID} live={running || state === 'starting'} />
 

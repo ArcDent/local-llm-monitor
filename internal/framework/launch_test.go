@@ -1,6 +1,8 @@
 package framework
 
 import (
+	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -105,6 +107,23 @@ func TestLlamaLaunchCompatibility(t *testing.T) {
 	}
 }
 
+func TestAppendUserArgsOptionalValue(t *testing.T) {
+	var optional ParamDef
+	if err := json.Unmarshal([]byte(`{"value_type":"string","optional_value":true}`), &optional); err != nil {
+		t.Fatal(err)
+	}
+	catalog := &ParamCatalog{byFlag: map[string]*ParamDef{
+		"--hf-token": &optional, "--plain": {ValueType: "string"}, "--shared": {ValueType: "string"},
+	}}
+	var v FrameworkVersion
+	v.Capabilities = map[string]ParamDef{"--probed": optional, "--shared": optional}
+	user := []LaunchArg{{Flag: "--hf-token"}, {Flag: "--hf-token", Value: "example"}, {Flag: "--plain"}, {Flag: "--probed"}, {Flag: "--shared"}}
+	want := []string{"--hf-token", "--hf-token", "example", "--plain", "", "--probed", "--shared"}
+	if got := appendUserArgs(nil, v, catalog, user); !slices.Equal(got, want) {
+		t.Fatalf("启动参数为 %q，期望 %q", got, want)
+	}
+}
+
 func TestPythonLaunchPlans(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(root+"/bin", 0700); err != nil {
@@ -174,6 +193,35 @@ func TestLaunchOptionRules(t *testing.T) {
 			}
 			if err := ValidateFrameworkLaunchRules(v, catalog, in); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "INFO") {
 				t.Error(tc.id, name, err)
+			}
+		}
+	}
+}
+
+func TestLaunchRequiresHTTPPort(t *testing.T) {
+	for flag, blocked := range map[string][]string{
+		"--uds":       {FrameworkVLLM},
+		"--grpc":      {FrameworkVLLM},
+		"--headless":  {FrameworkVLLM},
+		"--grpc-mode": {FrameworkSGLang, FrameworkKTransformers},
+	} {
+		want := flag + " 会让推理框架不在监听端口提供 HTTP 接口，健康检查和指标采集无法工作，不能设置"
+		for _, id := range []string{FrameworkLlamaCpp, FrameworkVLLM, FrameworkSGLang, FrameworkKTransformers} {
+			v := FrameworkVersion{Framework: id}
+			in := LaunchInput{Args: []LaunchArg{{Flag: flag}}}
+			err := ValidateFrameworkLaunchRules(v, nil, in)
+			if !slices.Contains(blocked, id) {
+				if err != nil {
+					t.Errorf("%s 误拦了 %s：%v", id, flag, err)
+				}
+				continue
+			}
+			if err == nil || err.Error() != want {
+				t.Errorf("%s 未按预期拒绝 %s：%v", id, flag, err)
+			}
+			in.Args[0].Flag += "-other"
+			if err := ValidateFrameworkLaunchRules(v, nil, in); err != nil {
+				t.Errorf("%s 误拦了 %s：%v", id, in.Args[0].Flag, err)
 			}
 		}
 	}
@@ -385,20 +433,71 @@ func TestKTNativeMethodWeights(t *testing.T) {
 	}
 }
 
+func TestArgparseHelpSkipsExamples(t *testing.T) {
+	help := "`sglang serve MODEL` with no other arguments runs the CLI Guide: ..." + `
+--dry-run prints the command without launching it.
+
+--- Help for Standard Language Model Server ---
+usage: sglang serve [-h] --model-path MODEL_PATH
+  -h, --help            show this help message and exit
+  --model-path MODEL_PATH
+  --hf-token [HF_TOKEN]
+                        passed individually. (default: None)
+
+When passing JSON CLI arguments, the following sets of arguments are equivalent:
+   --json-arg '{"key1": "value1", "key2": {"key3": "value2"}}'
+   --json-arg.key1 value1 --json-arg.key2.key3 value2
+
+Additionally, list elements can be passed individually using +:
+   --json-arg '{"key4": ["value3", "value4", "value5"]}'
+   --json-arg.key4+ value3 --json-arg.key4+='value4,value5'`
+	got := slices.Sorted(maps.Keys(argparseHelp(help, &ParamCatalog{})))
+	want := []string{"--help", "--hf-token", "--model-path", "-h"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("帮助中的参数为 %q，期望 %q", got, want)
+	}
+}
+
+func TestArgparseHelpChoices(t *testing.T) {
+	catalog, err := LoadParamCatalog(FrameworkVLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := argparseHelp(`  --tool-call-parser {apertus,beam,cohere_command3} or name registered in --tool-parser-plugin
+                        Select the tool call parser depending on the model
+  --plain {a,b}
+  --x {a,b}, -y {a,b}`, catalog)
+	entry := entries["--tool-call-parser"]
+	parser := mergeHelp("0.35.0", catalog, entries).Capabilities["--tool-call-parser"]
+	if !entry.takesValue || len(entry.enumValues) != 0 || parser.ValueType != "string" || len(parser.EnumValues) != 0 {
+		t.Error("--tool-call-parser 应允许插件注册的名称", parser)
+	}
+	for _, flag := range []string{"--plain", "--x", "-y"} {
+		if got := entries[flag]; !got.takesValue || !slices.Equal(got.enumValues, []string{"a", "b"}) {
+			t.Error("应保留参数及别名的可选值", flag, got)
+		}
+	}
+}
+
 func TestPythonProbeKeepsCatalogChoices(t *testing.T) {
 	for _, id := range []string{FrameworkKTransformers, FrameworkSGLang, FrameworkVLLM} {
 		catalog, err := LoadParamCatalog(id)
 		if err != nil {
 			t.Fatal(err)
 		}
+		def, ok := catalog.Lookup("--kv-cache-dtype")
+		if !ok {
+			t.Fatal(id, "目录缺少 --kv-cache-dtype")
+		}
+		want := slices.Clone(def.EnumValues)
 		entries := argparseHelp("  --kv-cache-dtype TYPE  cache\n  --kt-method {LLAMAFILE,FP8_PERCHANNEL}  method", catalog)
 		result := mergeHelp("1", catalog, entries)
 		d := result.Capabilities["--kv-cache-dtype"]
 		if id == FrameworkVLLM {
-			if d.ValueType != "string" {
+			if d.ValueType != "string" || len(d.EnumValues) != 0 {
 				t.Error("不应限制 vLLM 的 fp8 等缓存类型", d)
 			}
-		} else if d.ValueType != "enum" || !slices.Equal(d.EnumValues, []string{"auto", "fp8_e5m2", "fp8_e4m3", "bf16"}) {
+		} else if d.ValueType != "enum" || len(want) == 0 || !slices.Equal(d.EnumValues, want) {
 			t.Error(id, d)
 		}
 		if id == FrameworkKTransformers {

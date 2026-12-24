@@ -326,6 +326,24 @@ func TestDownloadUVProbeFailure(t *testing.T) {
 	}
 }
 
+// macOS 上已退出但尚未回收的进程仍查得到，只剩这类进程的进程组会返回 EPERM。
+func processAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	if err == syscall.ESRCH {
+		return false
+	}
+	if pid < 0 {
+		return err != syscall.EPERM
+	}
+	cmd := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid))
+	out, _ := cmd.Output()
+	if cmd.ProcessState == nil {
+		return true
+	}
+	stat := strings.TrimSpace(string(out))
+	return stat != "" && !strings.HasPrefix(stat, "Z")
+}
+
 func TestDownloadUVCancelWaitsAndRetriesCleanup(t *testing.T) {
 	d := uvDownloader(t, `echo 'error: do not show after cancellation' >&2
 echo $$ > "$log.leader.tmp" && mv "$log.leader.tmp" "$log.leader"
@@ -371,11 +389,11 @@ wait
 	if err != nil || j.State != "cancelled" || !j.CleanupPending || strings.Contains(j.Error, "do not show") {
 		t.Fatal(j, err)
 	}
-	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
-		t.Fatal("取消返回时子进程仍然存在", pid, err)
+	if processAlive(pid) {
+		t.Fatal("取消返回时子进程仍然存在", pid)
 	}
-	if err := syscall.Kill(-group, 0); err != syscall.ESRCH {
-		t.Fatal("取消后 uv 进程组仍存在", group, err)
+	if processAlive(-group) {
+		t.Fatal("取消后 uv 进程组仍存在", group)
 	}
 	if err = os.Chmod(base, 0700); err != nil {
 		t.Fatal(err)
@@ -501,7 +519,7 @@ exit 2
 		t.Fatal(err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || j.State != "failed" || !strings.Contains(j.Error, "error: failed while child held stderr") || syscall.Kill(pid, 0) != syscall.ESRCH {
+	if err != nil || j.State != "failed" || !strings.Contains(j.Error, "error: failed while child held stderr") || processAlive(pid) {
 		t.Fatal(j, pid, err)
 	}
 }
@@ -545,7 +563,7 @@ exit 0
 		t.Fatal(err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || job.State != "completed" || syscall.Kill(pid, 0) != syscall.ESRCH {
+	if err != nil || job.State != "completed" || processAlive(pid) {
 		t.Fatal(job, pid, err)
 	}
 	data, err = os.ReadFile(d.UVPath + ".log.leader")
@@ -553,7 +571,7 @@ exit 0
 		t.Fatal(err)
 	}
 	group, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || syscall.Kill(-group, 0) != syscall.ESRCH {
+	if err != nil || processAlive(-group) {
 		t.Fatal("正常退出后 uv 进程组仍存在", group, err)
 	}
 }

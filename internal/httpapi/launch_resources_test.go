@@ -55,8 +55,10 @@ func createLaunchInstance(t *testing.T, a *Server, v framework.FrameworkVersion,
 	}
 	m := &runningLaunchManager{launchAPIManager: launchAPIManager{argv: append([]string{plan.BinaryPath}, plan.Args...)}}
 	a.Instances = instance.NewService(instance.Deps{Store: a.Store, Registry: a.Registry, Manager: m, UnitDir: t.TempDir(), ToolBinaryPath: "/bin/tool",
-		ReadCmdline: func(uint32) ([]string, error) { return m.argv, nil },
-		HTTPClient:  &http.Client{Transport: apiReleaseTransport(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })},
+		TailLogs:           func(context.Context, string) (string, error) { return "", nil },
+		TailInvocationLogs: func(context.Context, string, string) (string, error) { return "", nil },
+		ReadCmdline:        func(uint32) ([]string, error) { return m.argv, nil },
+		HTTPClient:         &http.Client{Transport: apiReleaseTransport(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })},
 	})
 	i, err := a.Instances.Create(t.Context(), cfg, "首次保存")
 	if err != nil {
@@ -152,7 +154,9 @@ func TestRunningLaunchWaitsForPostStartSnapshotHTTP(t *testing.T) {
 	live.Cards[0].FreeVRAMBytes = 1800 * recommend.MiB
 	a.LiveGPU.Update(live)
 	a.Instances = instance.NewService(instance.Deps{Store: a.Store, Registry: a.Registry, Manager: m, UnitDir: t.TempDir(), ToolBinaryPath: "/bin/tool",
-		ReadCmdline: func(uint32) ([]string, error) { return m.argv, nil },
+		TailLogs:           func(context.Context, string) (string, error) { return "", nil },
+		TailInvocationLogs: func(context.Context, string, string) (string, error) { return "", nil },
+		ReadCmdline:        func(uint32) ([]string, error) { return m.argv, nil },
 		HTTPClient: &http.Client{Transport: apiReleaseTransport(func(w http.ResponseWriter, r *http.Request) {
 			live.UpdatedAt++ // 健康检查完成前已有一帧新快照。
 			a.LiveGPU.Update(live)
@@ -233,7 +237,10 @@ func TestLaunchReadsMemoryOnRetryAndOffsetsMeasuredRAM(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	a.Instances = instance.NewService(instance.Deps{Store: a.Store, Manager: &runningLaunchManager{running: true}})
+	a.Instances = instance.NewService(instance.Deps{Store: a.Store, Manager: &runningLaunchManager{running: true},
+		TailLogs:           func(context.Context, string) (string, error) { return "", nil },
+		TailInvocationLogs: func(context.Context, string, string) (string, error) { return "", nil },
+	})
 	a.ProbeMemory = func() (hostprobe.MemoryInfo, error) {
 		return hostprobe.MemoryInfo{TotalBytes: 32 * recommend.GiB, AvailableBytes: 4864 * recommend.MiB}, nil
 	}
@@ -287,7 +294,10 @@ func TestLaunchReservationsWhenWarningIgnoredHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := waitingLaunchManager{launchAPIManager{argv: append([]string{plan.BinaryPath}, plan.Args...)}, make(chan struct{})}
-			deps := instance.Deps{Store: a.Store, Registry: a.Registry, Manager: m, UnitDir: t.TempDir(), ToolBinaryPath: "/bin/tool", LaunchFastFailWindow: 10 * time.Millisecond}
+			deps := instance.Deps{Store: a.Store, Registry: a.Registry, Manager: m, UnitDir: t.TempDir(), ToolBinaryPath: "/bin/tool", LaunchFastFailWindow: 10 * time.Millisecond,
+				TailLogs:           func(context.Context, string) (string, error) { return "", nil },
+				TailInvocationLogs: func(context.Context, string, string) (string, error) { return "", nil },
+			}
 			a.Instances = instance.NewService(deps)
 			call := apiSession(t, a, auth.Local)
 			live.Cards[0].FreeVRAMBytes = 512 * recommend.MiB

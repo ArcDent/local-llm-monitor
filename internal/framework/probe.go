@@ -18,7 +18,7 @@ import (
 const DefaultProbeTimeout = 10 * time.Second
 
 // 修改帮助条目提取规则时递增，已登记的框架版本会在下次刷新时重探测。
-const helpParserVersion = "10"
+const helpParserVersion = "11"
 const versionParserVersion = "2"
 
 type UnknownFlag struct {

@@ -66,6 +66,10 @@
       { id: 'crash_oom', label: '多异常 + OOM' },
       { id: 'needs_review', label: '待人工核对' },
       { id: 'manual_diff', label: '409 外部修改' },
+      { id: 'resave', label: '要重存配置' },
+      { id: 'resave_running', label: '要重存配置，运行中' },
+      { id: 'resave_failed', label: '要重存配置，启动失败' },
+      { id: 'resave_error', label: '要重存配置，第一次没存成' },
     ],
     takeover: [
       { id: 'preview', label: '发现与预览' },
@@ -1688,8 +1692,10 @@
     const D = state.detail;
     const sc = state.scene;
     const isNeedsReview = sc === 'needs_review';
-    let isCrash = sc === 'crash_oom';
-    const item = state.instance || { name: 'chatbot', fw: 'llama.cpp', ver: 'b13302', port: '8200', boot: true, ctx: isCrash ? 65536 : 32768, par: 4,
+    let isCrash = sc === 'crash_oom' || sc === 'resave_failed';
+    // 框架版本变了，要把配置原样再存一次才能启动。
+    let needResave = sc.startsWith('resave');
+    const item = state.instance || { name: 'chatbot', fw: 'llama.cpp', ver: 'b13302', port: '8200', boot: true, ctx: sc === 'crash_oom' ? 65536 : 32768, par: 4,
       model: '/srv/models/gguf/demo_chatbot-9b-v3.2-cot-rl2-Q4_K_M.gguf', companion: '/srv/models/gguf/mmproj-chatbot-f16.gguf', key: '/etc/chatbot/api.key' };
     const { name, fw, ver, port, model } = item;
     const adoptedFrom = state.instance ? null : 'llama-chatbot.service';
@@ -1698,7 +1704,7 @@
     const orderRows = state.settings.autostartList;
     if (!orderRows.some(row => row.id === name)) orderRows.push({ id: name, name, enabled: !!item.boot, status: '运行中' });
     const rank = orderRows.filter(row => row.enabled).findIndex(row => row.id === name) + 1;
-    const stopped = () => state.scene === 'stopped';
+    const stopped = () => ['stopped', 'resave', 'resave_error'].includes(state.scene);
     const revisions = item.revisions || [{ num: item.created ? 1 : 18, ctx: String(item.ctx || 32768), par: String(item.par || 4), ts: item.created ? '刚刚' : '2026-12-21 14:12', note: item.created ? '开启生产' : '当前启动配置' }];
     if (!item.created) revisions.push(
       { num: 17, ctx: '16384', par: '2', ts: '2026-12-20 21:05', note: '调整并发与缓存精度' },
@@ -1766,17 +1772,26 @@
         next = h('div', { class: 'row' }, main('核对当前状态', () => { mountRoute('detail', 'running'); showFlashNotice('没有发现残留进程，可以正常操作。'); }, { 'data-verb': 'refresh' }), more);
       } else if (stopped()) {
         const start = main('启动', () => { changeStatus('running'); showFlashNotice(`已启动 ${shownName(name)}，正在使用修订 #${D.savedRevision}。`); });
+        blockUntilSaved(start);
         next = h('div', { class: 'row' }, start, more);
         focus = refocus ? start : null;
       } else {
         const restart = h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn', onclick: () => askFor('restart') }, '重启');
         const stop = h('button', { 'data-verb': 'danger', type: 'button', class: 'btn', onclick: () => askFor('stop') }, '停止');
+        blockUntilSaved(restart);
         next = h('div', { class: 'row' }, restart, stop, more);
         focus = refocus ? (lastTrigger === 'stop' ? stop : restart) : null;
       }
       FlowChanges.replaceActions(opSlot, next);
       focus?.focus({ preventScroll: true });
       syncMain();
+    }
+    /* 重存之前启动和重启一定会被拦下，先不让点，主按钮让给「重新保存配置」。 */
+    function blockUntilSaved(btn) {
+      if (!needResave) return;
+      btn.disabled = true;
+      btn.classList.remove('primary');
+      btn.removeAttribute('data-main');
     }
     function askDelete() {
       openModal({
@@ -1798,22 +1813,64 @@
         urgentSlot.append(h('div', { class: 'banner warn' }, h('div', { class: 'banner-title' }, '停止作业超时，不确定进程归谁'),
           h('div', { class: 'banner-body' }, '先核对当前状态，再决定要不要重试。在这之前参数暂时不能改。上一次用修订 #18 启动也失败了。')));
       } else if (isCrash) {
+        const oom = sc === 'crash_oom';
         urgentSlot.append(h('div', { class: 'stack-sm' }, h('div', { class: 'banner bad' },
-          h('div', { class: 'banner-title' }, '启动失败，显存不足'),
-          h('div', { class: 'banner-body' }, '修订 #18 把上下文提高到 65536 后放不下。10 分钟内连续失败 3 次，已暂停自动重启。'),
+          h('div', { class: 'banner-title' }, oom ? '启动失败，显存不足' : '启动失败'),
+          h('div', { class: 'banner-body' }, oom ? '修订 #18 把上下文提高到 65536 后放不下。10 分钟内连续失败 3 次，已暂停自动重启。' : '进程退出，退出码 127。'),
+          needResave ? h('ul', { class: 'banner-sublist' }, h('li', null, `下次启动会被拦下：${blockedWhy}`)) : null,
           h('div', { class: 'row' },
             main('回退到修订 #17 并启动', () => openModal({
               title: '回退到修订 #17 并启动？', urgent: true, body: renderRollbackCompare(revisions[0], revisions.find(r => r.num === 17)),
               confirmLabel: '回退并启动',
               onConfirm: () => { saveRevision('回退到修订 #17', 17); changeStatus('running'); showFlashNotice('已回退到修订 #17 的配置并启动成功。'); },
             })),
-            D.oomApplied ? null : h('button', { type: 'button', class: 'btn', onclick: () => {
+            needResave ? resaveSlot : null,
+            D.oomApplied || !oom ? null : h('button', { type: 'button', class: 'btn', onclick: () => {
               D.oomApplied = true; D.ctxVal = ctxInput.value = '16384';
               FlowChanges.appear(ctxInput, 0, -6); syncUrgent(); syncSave();
             } }, '应用建议参数'))),
-        h('pre', { class: 'well err' }, 'llama_kv_cache_unified: failed to allocate 4096.00 MiB on CUDA0 (free 1940.12 MiB)\nmain: error: failed to create context')));
+        h('pre', { class: 'well err' }, !oom ? 'llama-server: error while loading shared libraries: libggml-cuda.so: cannot open shared object file' : 'llama_kv_cache_unified: failed to allocate 4096.00 MiB on CUDA0 (free 1940.12 MiB)\nmain: error: failed to create context')));
       }
       syncMain();
+    }
+    /* ---------- 重新保存配置：把现有配置原样再存一次，服务定义按新的框架版本重写 ---------- */
+    const blockedWhy = '框架版本的运行库路径已变化，重新保存配置后才能启动';
+    let saving = false, failOnce = sc === 'resave_error';
+    const resaveBtn = h('button', { type: 'button', class: stopped() ? 'btn primary' : 'btn', 'data-main': stopped() ? '1' : null, 'data-verb': 'commit', onclick: resave }, '重新保存配置');
+    const resaveNote = h('span', { class: 'soft' }, '保存下面的改动时会一起更新。');
+    const resaveSlot = h('div', { class: 'resave-slot' }, resaveBtn, resaveNote);
+    const saveProblem = h('div', { class: 'banner bad', role: 'alert' }, h('div', { class: 'banner-body' }, '没存成：写入服务定义失败，磁盘已满。'));
+    const blockedDisc = createDisclosure(h('div', { class: 'pending-pad' }, h('div', { class: 'banner warn', role: 'alert' }, h('div', { class: 'banner-head' },
+      h('div', { class: 'banner-text' }, h('div', { class: 'banner-title' }, '下次启动会被拦下'), h('div', { class: 'banner-body' }, blockedWhy)), isCrash ? null : resaveSlot))), needResave && !isCrash);
+    function syncResave() { resaveBtn.hidden = state.dirty; resaveNote.hidden = !state.dirty; }
+    function resave() {
+      if (saving) return;
+      saving = true;
+      resaveBtn.style.minWidth = `${resaveBtn.offsetWidth}px`;
+      resaveBtn.setAttribute('aria-disabled', 'true');
+      text(resaveBtn, '保存中');
+      if (saveProblem.isConnected) FlowChanges.resize(urgentSlot, () => saveProblem.remove());
+      setTimeout(() => {
+        if (!el.isConnected) return;
+        saving = false;
+        resaveBtn.removeAttribute('aria-disabled');
+        text(resaveBtn, '重新保存配置');
+        if (failOnce) { failOnce = false; FlowChanges.resize(urgentSlot, () => urgentSlot.append(saveProblem)); return; }
+        const num = ++D.savedRevision;
+        revisions.unshift({ num, ts: '刚刚', note: '重新保存配置', ctx: revisions[0].ctx, par: revisions[0].par });
+        FlowChanges.resize(revList, syncHistory);
+        FlowChanges.appear(revList.firstElementChild, 0, -7);
+        clearBlock();
+        showFlashNotice(`修订 #${num} 已保存，${stopped() || isCrash ? '下次启动时' : '重启后'}生效。`);
+      }, 700);
+    }
+    function clearBlock() {
+      if (!needResave) return;
+      needResave = false;
+      // 焦点还在按钮上才跟着主按钮走，用户已经移开就不抢。
+      const follow = resaveSlot.contains(document.activeElement);
+      if (isCrash) FlowChanges.resize(urgentSlot, syncUrgent); else blockedDisc.setOpen(false);
+      syncOps(follow);
     }
     const pendingText = h('div', { class: 'banner-body' });
     const pendingDisc = createDisclosure(h('div', { class: 'pending-pad' }, h('div', { class: 'banner accent' }, h('div', { class: 'banner-head' }, pendingText,
@@ -1882,6 +1939,7 @@
       for (const input of [ctxInput, parallelInput]) input.setCustomValidity('');
       const list = changes(), was = state.dirty;
       state.dirty = list.length > 0;
+      if (needResave) syncResave();
       if (state.dirty) saveBar.show(list, !was || redraw ? saveActions : null);
       else { asking = false; if (saveBar.el.contains(document.activeElement)) ctxInput.focus({ preventScroll: true }); saveBar.hide(); }
       syncMain();
@@ -1911,6 +1969,7 @@
         pendingDisc.setOpen(true);
         syncAddress(); syncDemoBarActive();
       }
+      clearBlock();
       syncPending(); syncCommand();
       FlowChanges.resize(revList, syncHistory);
       FlowChanges.appear(revList.firstElementChild, 0, -7);
@@ -2044,7 +2103,7 @@
             if (copied) copied.then(() => showFlashNotice(`已复制 ${address}`)).catch(() => showFlashNotice('浏览器不允许复制，请手动选中地址。', 'warn'));
           } }, address, ico('copy', 13)))),
         h('div', { class: 'page-actions' }, opSlot)),
-      urgentSlot, pendingDisc.shell, flowPart,
+      urgentSlot, blockedDisc.shell, pendingDisc.shell, flowPart,
       h('div', { class: 'detail-cols' },
         h('section', { 'aria-label': '启动参数' }, h('div', { class: 'pick-head' }, h('h2', null, '启动参数')),
           fw === 'llama.cpp' ? h('div', { class: 'template-strip', role: 'group', 'aria-label': '固定参数模板' }, h('span', { class: 'soft' }, '套用模板'), [...tplBtns.values()]) : null,
@@ -2063,7 +2122,7 @@
       h('section', { class: 'detail-revs', 'aria-label': '修订历史' }, h('div', { class: 'pick-head' }, h('h2', null, '修订历史')), revList),
       saveBar.el);
 
-    syncTemplates(); syncStatus(); syncPending(); syncCommand(); syncHistory(); syncOps(); syncUrgent();
+    syncResave(); syncTemplates(); syncStatus(); syncPending(); syncCommand(); syncHistory(); syncOps(); syncUrgent();
     return { el, cleanup() { saveCurrentDetail = null; flow?.destroy(); saveBar.destroy(); } };
   }
 

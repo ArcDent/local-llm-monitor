@@ -1078,8 +1078,12 @@ func TestKTransformersRefreshLaunchMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const blocked = "框架版本的启动方式已变化，重新保存配置后才能启动"
+	const library = "框架版本的运行库路径已变化，重新保存配置后才能启动"
+	const oldMode = "框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新"
+	const oldLibrary = "框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义"
 	addInstance(t, db, v.ID, "kt", "[]", "", nil)
-	addInstance(t, db, v.ID, "kt2", "[]", "", nil)
+	addInstance(t, db, v.ID, "kt2", "[]", "限制一；"+oldMode+"；限制二；"+oldLibrary+"；限制三；"+blocked+"；"+library, nil)
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE framework_version_meta SET digest_version=2,source_json='{"launch_mode":"script"}';
  UPDATE framework_versions SET binary_digest='v2'`)
@@ -1102,10 +1106,14 @@ func TestKTransformersRefreshLaunchMode(t *testing.T) {
 			t.Fatal(reason, err)
 		}
 	}
-	const blocked = "框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新"
 	refresh(false, "script", "")
 	refresh(true, "module", blocked, "kt", "kt2")
 	refresh(true, "module", blocked)
+	var reason string
+	want := "限制一；" + blocked + "；限制二；" + library + "；限制三"
+	if err := db.DB().QueryRow(`SELECT next_start_blocked_reason FROM instances WHERE id='kt2'`).Scan(&reason); err != nil || reason != want {
+		t.Fatal("刷新后应原位替换旧提示并去重", reason, err)
+	}
 }
 
 func TestSGLangRefreshFallsBackAfterEntryRemoval(t *testing.T) {

@@ -125,7 +125,6 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 	if listener == nil {
 		handshakeTimeout = 100 * time.Millisecond
 		closeTimeout = time.Second
-		maxElapsed = 500 * time.Millisecond
 	}
 	for _, stall := range []string{"Auth", "AddMatch", "reject", "success"} {
 		t.Run(stall, func(t *testing.T) {
@@ -184,6 +183,9 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 						t.Fatalf("未保留首条匹配错误: %v", err)
 					}
 				default:
+					if listener == nil && elapsed != handshakeTimeout {
+						t.Fatalf("握手耗时 %v，期望 %v", elapsed, handshakeTimeout)
+					}
 					if m != nil || !errors.Is(err, context.DeadlineExceeded) || elapsed > maxElapsed {
 						t.Fatalf("未按时返回: %v, %v", elapsed, err)
 					}

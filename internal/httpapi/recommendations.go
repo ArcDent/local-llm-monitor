@@ -587,6 +587,11 @@ func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st insta
 		}
 	}
 	clean(&i.Config)
+	action := framework.NextStartAction(i.NextStartBlockedReason)
 	i.NextStartBlockedReason = safeReason(i.NextStartBlockedReason)
-	return object{"instance": i, "status": status(st)}
+	info := object{"instance": i, "status": status(st)}
+	if action != "" {
+		info["next_start_action"] = action
+	}
+	return info
 }

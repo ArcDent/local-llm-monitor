@@ -8,6 +8,22 @@ import (
 	"time"
 )
 
+func TestNextStartAction(t *testing.T) {
+	for _, tc := range []struct{ reason, want string }{
+		{libraryReason, "resave"},
+		{modeReason, "resave"},
+		{libraryReason + "；" + modeReason, "resave"},
+		{libraryReason + "；框架升级后缺失参数 --old，请修改实例参数后再启动；" + modeReason, "edit"},
+		{"框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义；框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新", "resave"},
+		{"其他启动限制", "edit"},
+		{"", ""},
+	} {
+		if got := NextStartAction(tc.reason); got != tc.want {
+			t.Errorf("启动限制 %q 的处理方式为 %q，期望 %q", tc.reason, got, tc.want)
+		}
+	}
+}
+
 func TestRunRefreshRejectsReplacementAfterSnapshot(t *testing.T) {
 	for _, scenario := range []struct{ name, command string }{
 		{"success", "echo 'version: 2'"},

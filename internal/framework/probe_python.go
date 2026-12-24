@@ -175,7 +175,7 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 	entries := map[string]helpEntry{}
 	var flags, parts, choices []string
 	var takesValue bool
-	indent := -1
+	const indent = "  "
 	finish := func() {
 		desc := strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
 		var known *ParamDef
@@ -196,15 +196,14 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 	for line := range strings.SplitSeq(help, "\n") {
 		text := strings.TrimLeft(line, " \t")
 		depth := len(line) - len(text)
-		if len(flags) > 0 && depth > indent && text != "" {
+		if len(flags) > 0 && depth > len(indent) && text != "" {
 			parts = append(parts, text)
 			continue
 		}
 		finish()
-		if flagPattern.FindStringIndex(text) == nil || !strings.HasPrefix(text, "-") {
+		if !strings.HasPrefix(line, indent+"-") || flagPattern.FindStringIndex(text) == nil {
 			continue
 		}
-		indent = depth
 		heading := text
 		if gap := helpColumnGap.FindStringIndex(text); gap != nil {
 			heading = text[:gap[0]]
@@ -216,7 +215,11 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 				flags = append(flags, name)
 				takesValue = takesValue || len(item) > len(name)
 				if len(choices) == 0 {
-					choices = helpChoices(item[len(name):])
+					hint := item[len(name):]
+					// 花括号后还有文字时，列出的值并不完整。
+					if _, tail, found := strings.Cut(hint, "}"); !found || strings.TrimSpace(tail) == "" {
+						choices = helpChoices(hint)
+					}
 				}
 			}
 		}

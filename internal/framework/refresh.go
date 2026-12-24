@@ -372,6 +372,25 @@ func resultFlags(result ProbeResult) map[string]bool {
 	return flags
 }
 
+const (
+	libraryPrefix = "框架版本的运行库路径已变化"
+	modePrefix    = "框架版本的启动方式已变化"
+	libraryReason = libraryPrefix + "，重新保存配置后才能启动"
+	modeReason    = modePrefix + "，重新保存配置后才能启动"
+)
+
+func NextStartAction(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	for part := range strings.SplitSeq(reason, "；") {
+		if !strings.HasPrefix(part, libraryPrefix) && !strings.HasPrefix(part, modePrefix) {
+			return "edit"
+		}
+	}
+	return "resave"
+}
+
 func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion, catalog *ParamCatalog, supported map[string]bool, libsChanged, modeChanged bool) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,`+store.InstanceLabel+`,COALESCE(args_json,'[]'),COALESCE(companion_paths_json,'[]'),
  COALESCE(next_start_blocked_reason,''),COALESCE(env_json,'[]'),COALESCE(api_key_file,''),COALESCE(model_path,''),COALESCE(working_dir,'')
@@ -419,10 +438,16 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		const prefix = "框架升级后缺失参数 "
 		const valuePrefix = "框架升级后参数取值不兼容 "
 		const requiredPrefix = "框架升级后启动校验失败，"
-		const libraryReason = "框架版本的运行库路径已变化，请在实例详情页重新保存配置以更新服务定义"
-		const modeReason = "框架版本的启动方式已变化，请在实例详情页改动任意一项并保存，服务定义会随之更新"
 		var reasons []string
 		for part := range strings.SplitSeq(previous, "；") {
+			if strings.HasPrefix(part, libraryPrefix) {
+				part = libraryReason
+			} else if strings.HasPrefix(part, modePrefix) {
+				part = modeReason
+			}
+			if (part == libraryReason || part == modeReason) && slices.Contains(reasons, part) {
+				continue
+			}
 			if part != "" && !strings.HasPrefix(part, prefix) && !strings.HasPrefix(part, valuePrefix) && !strings.HasPrefix(part, requiredPrefix) && !(strings.HasPrefix(part, "实例环境变量 ") && strings.Contains(part, " 对应新版本已移除的参数 ")) {
 				reasons = append(reasons, part)
 			}
