@@ -36,6 +36,7 @@ type ParamDef struct {
 	Aliases        []string `json:"aliases"`
 	Negated        []string `json:"negated"`
 	ValueType      string   `json:"value_type"`
+	OptionalValue  bool     `json:"optional_value,omitempty"`
 	Arity          int      `json:"arity,omitempty"`
 	Ordered        bool     `json:"ordered,omitempty"`
 	Deprecated     bool     `json:"deprecated,omitempty"`

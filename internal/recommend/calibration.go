@@ -50,7 +50,11 @@ func CalibrationParamsKeyWithCards(fw string, args []instance.ArgEntry, env []un
 		}
 		for _, a := range args {
 			if d, ok := cat.Lookup(a.Flag); ok && !d.Protected {
-				p[d.Canonical] = a.Value
+				key := d.Canonical
+				if slices.Contains(d.Negated, a.Flag) {
+					key = a.Flag
+				}
+				p[key] = a.Value
 			}
 		}
 	}

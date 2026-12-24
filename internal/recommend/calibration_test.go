@@ -137,6 +137,25 @@ func TestCalibrationParamsKey(t *testing.T) {
 	if CalibrationParamsKey(sglang, nil, nil) == CalibrationParamsKey(sglang, []instance.ArgEntry{{Flag: "--enable-paged-experts"}}, nil) {
 		t.Fatal("分页专家开关未分组")
 	}
+	eager := []instance.ArgEntry{{Flag: "--enforce-eager"}}
+	noEager := []instance.ArgEntry{{Flag: "--no-enforce-eager"}}
+	key = CalibrationParamsKeyWithCards(vllm, noEager, nil, 1)
+	if key != CalibrationParamsKeyWithCards(vllm, nil, nil, 1) || key == CalibrationParamsKeyWithCards(vllm, eager, nil, 1) {
+		t.Fatal("--no-enforce-eager 应与未设置时同组，与 --enforce-eager 不同组")
+	}
+	e, err := (Service{}).prepare(t.Context(), fixture(t, vllm, 22*GiB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range [][]instance.ArgEntry{nil, eager, noEager} {
+		p, _, err := e.draft(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if CalibrationParamsKeyWithCards(vllm, draft, nil, 1) != calibrationKey(p, 1) {
+			t.Fatal("实测和估算的校准分组不一致", draft)
+		}
+	}
 }
 
 func TestLlamaCalibrationWithoutVisibleDevices(t *testing.T) {

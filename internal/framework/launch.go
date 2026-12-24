@@ -207,6 +207,9 @@ func validateLaunchOptions(v FrameworkVersion, catalog *ParamCatalog, in LaunchI
 		switch {
 		case v.Framework == FrameworkLlamaCpp && flag == "--api-prefix", v.Framework == FrameworkVLLM && flag == "--root-path":
 			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀 %s", flag)
+		case v.Framework == FrameworkVLLM && (flag == "--uds" || flag == "--grpc" || flag == "--headless"),
+			(v.Framework == FrameworkSGLang || v.Framework == FrameworkKTransformers) && flag == "--grpc-mode":
+			return fmt.Errorf("%s 会让推理框架不在监听端口提供 HTTP 接口，健康检查和指标采集无法工作，不能设置", flag)
 		case v.Framework == FrameworkLlamaCpp && (flag == "--ssl-key-file" || flag == "--ssl-cert-file"),
 			v.Framework != FrameworkLlamaCpp && (flag == "--ssl-keyfile" || flag == "--ssl-certfile"):
 			return fmt.Errorf("当前健康检查和指标采集暂不支持推理接口 HTTPS，不能设置 %s", flag)
@@ -314,11 +317,14 @@ func appendUserArgs(args []string, v FrameworkVersion, catalog *ParamCatalog, us
 			def, _ = catalog.Lookup(a.Flag)
 		}
 		// 多值参数以目录为准；同一拼写在旧版本中可能是无值开关。
-		if probed, ok := v.Capabilities[a.Flag]; ok && probed.ValueType != "" && (def == nil || def.Arity <= 1 && def.ValueType != probed.ValueType) {
+		if probed, ok := v.Capabilities[a.Flag]; ok && probed.ValueType != "" &&
+			(def == nil || def.Arity <= 1 && (def.ValueType != probed.ValueType || probed.OptionalValue)) {
 			def = &probed
 		}
 		if def != nil && def.Arity > 1 {
 			args = append(args, a.Values...)
+		} else if def != nil && def.OptionalValue && a.Value == "" {
+			continue
 		} else if def != nil && def.ValueType != "bool" || def == nil && a.Value != "" {
 			args = append(args, a.Value)
 		}
