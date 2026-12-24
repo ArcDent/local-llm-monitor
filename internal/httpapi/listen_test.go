@@ -18,10 +18,12 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"local-llm-monitor/internal/auth"
@@ -63,44 +65,48 @@ type idleListener struct {
 
 func (l idleListener) Accept() (net.Conn, error) { <-l.ctx.Done(); return nil, net.ErrClosed }
 func (l idleListener) Close() error              { l.cancel(); return nil }
+
 func TestRetry(t *testing.T) {
-	var calls, checks atomic.Int32
-	var local context.Context
-	d := &DualListener{retry: 10 * time.Millisecond, lookup: func(netip.Addr) (string, error) {
-		if checks.Add(1) == 1 {
-			return "", syscall.EADDRNOTAVAIL
-		}
-		return "tailscale0", nil
-	}, bind: func(addr, dev string) (net.Listener, error) {
-		n := calls.Add(1)
-		if n == 2 {
-			return nil, syscall.EADDRNOTAVAIL
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		if n == 1 {
-			if addr != "127.0.0.1:8765" || dev != "" {
-				t.Error(addr)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var calls, checks []time.Duration
+		var local context.Context
+		d := &DualListener{retry: 10 * time.Millisecond, lookup: func(netip.Addr) (string, error) {
+			checks = append(checks, time.Since(start))
+			if len(checks) == 1 {
+				return "", syscall.EADDRNOTAVAIL
 			}
-			local = ctx
-		} else if dev != "tailscale0" {
-			t.Error(dev)
+			return "tailscale0", nil
+		}, bind: func(addr, dev string) (net.Listener, error) {
+			calls = append(calls, time.Since(start))
+			if len(calls) == 2 {
+				return nil, syscall.EADDRNOTAVAIL
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			if len(calls) == 1 {
+				if addr != "127.0.0.1:8765" || dev != "" {
+					t.Error(addr)
+				}
+				local = ctx
+			} else if dev != "tailscale0" {
+				t.Error(dev)
+			}
+			return idleListener{nil, ctx, cancel}, nil
+		}}
+		defer d.Close()
+		if err := d.Start(8765, http.NotFoundHandler()); err != nil {
+			t.Fatal(err)
 		}
-		return idleListener{nil, ctx, cancel}, nil
-	}}
-	defer d.Close()
-	if err := d.Start(8765, http.NotFoundHandler()); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetRemote(RemoteConfig{Enabled: true, Listen: "100.64.0.10:8765"}, http.NotFoundHandler()); err != nil || d.Status() != "waiting_for_address" {
-		t.Fatal(err, d.Status())
-	}
-	deadline := time.Now().Add(time.Second)
-	for d.Status() != "listening" && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if checks.Load() < 3 || calls.Load() != 3 || local.Err() != nil || d.Status() != "listening" {
-		t.Fatal(checks.Load(), calls.Load(), d.Status())
-	}
+		if err := d.SetRemote(RemoteConfig{Enabled: true, Listen: "100.64.0.10:8765"}, http.NotFoundHandler()); err != nil || d.Status() != "waiting_for_address" {
+			t.Fatal(err, d.Status())
+		}
+		time.Sleep(30 * time.Millisecond)
+		synctest.Wait()
+		want := []time.Duration{0, 10 * time.Millisecond, 30 * time.Millisecond}
+		if !slices.Equal(checks, want) || !slices.Equal(calls, want) || local.Err() != nil || d.Status() != "listening" {
+			t.Fatal(checks, calls, d.Status())
+		}
+	})
 }
 
 func testRemoteTLS(t *testing.T) RemoteConfig {
@@ -263,6 +269,7 @@ func checkRemoteChanges(t *testing.T, tcp bool) {
 	}
 	defer a.Close()
 	if tcp {
+		client.Timeout = 30 * time.Second
 		first := loopbackListener(t)
 		addr = first.Addr().String()
 		first.Close()
@@ -358,7 +365,7 @@ func checkRemoteChanges(t *testing.T, tcp bool) {
 		if !tcp {
 			return
 		}
-		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		if c, err := net.DialTimeout("tcp", addr, 10*time.Second); err == nil {
 			c.Close()
 			t.Fatal("旧端口仍在接收连接")
 		}

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -58,12 +60,29 @@ func TestRunIsolatedToolRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func processAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	if err == syscall.ESRCH {
+		return false
+	}
+	if pid < 0 {
+		return err != syscall.EPERM
+	}
+	cmd := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid))
+	out, _ := cmd.Output()
+	if cmd.ProcessState == nil {
+		return true
+	}
+	stat := strings.TrimSpace(string(out))
+	return stat != "" && !strings.HasPrefix(stat, "Z")
+}
+
 func TestRunIsolatedToolStopsProcessGroup(t *testing.T) {
 	tool := writeBinary(t, t.TempDir()+"/tool", `
 sleep 30 &
 echo "$$ $!" > "$1"
 case "$2" in
-  cancel) : > "$1.ready" ;;
+  timeout|cancel) : > "$1.ready" ;;
   stdout) printf 12345 ;;
   stderr) printf 12345 >&2 ;;
 esac
@@ -72,20 +91,25 @@ wait`)
 		t.Run(mode, func(t *testing.T) {
 			pidFile := t.TempDir() + "/pids"
 			opts := framework.IsolatedRunOptions{BinaryPath: tool, Timeout: 5 * time.Second, MaxOutput: 4}
-			if mode == "timeout" {
-				opts.Timeout = 1200 * time.Millisecond
+			ctx := t.Context()
+			var stop func()
+			switch mode {
+			case "timeout":
+				deadline := newManualDeadline()
+				ctx, stop = deadline, deadline.expire
+			case "cancel":
+				ctx, stop = context.WithCancel(ctx)
+				defer stop()
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
 			started := time.Now()
 			done := make(chan error, 1)
 			go func() {
 				_, err := framework.RunIsolatedTool(ctx, opts, pidFile, mode)
 				done <- err
 			}()
-			if mode == "cancel" {
+			if stop != nil {
 				waitForProbe(t, pidFile+".ready")
-				cancel()
+				stop()
 			}
 			err := <-done
 			switch mode {
@@ -113,10 +137,14 @@ wait`)
 			if _, err := fmt.Sscan(string(pids), &leader, &child); err != nil {
 				t.Fatal(err)
 			}
-			if syscall.Kill(-leader, 0) != syscall.ESRCH || syscall.Kill(child, 0) != syscall.ESRCH {
+			if processAlive(-leader) || processAlive(child) {
 				t.Fatalf("进程组 %d 或子进程 %d 仍存在", leader, child)
 			}
 		})
+	}
+	opts := framework.IsolatedRunOptions{BinaryPath: "/bin/sleep", Timeout: time.Millisecond}
+	if _, err := framework.RunIsolatedTool(t.Context(), opts, "1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
 	}
 }
 
