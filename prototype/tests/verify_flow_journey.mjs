@@ -45,13 +45,13 @@ try {
   });
   await check('确认离开后带入正确框架版本，预览与模型权重一致', () => {
     click('开启生产', '[data-fw-id=fw-4] a'); click('放弃修改并离开');
-    click('预览启动命令');
+    input('#l-key', '/etc/llm/journey.key'); click('预览启动命令');
     return location.hash === '#/launch' && $('#l-ver').selectedOptions[0].textContent.includes('vLLM 0.8.4') &&
       $('#launch-rail pre').textContent.includes('vllm serve') && $('#launch-rail pre').textContent.includes($('#l-model').value) &&
-      !$('#launch-rail pre').textContent.includes($('#l-key').value);
+      !$('#launch-rail pre').textContent.includes('/etc/llm/journey.key');
   });
   await check('模拟提交后进入同名实例，不会重复创建', () => {
-    input('#l-name', 'journey-local'); input('#l-port', '8711');
+    input('#l-name', 'journey-local'); $('#l-auto-port').click(); input('#l-port', '8711');
     const submit = $('#launch-rail button.primary'); submit.click(); submit.click();
     return $('h1').innerText === 'journey-local' && $('.page-head').innerText.includes(':8711') && !$('#launch-rail') &&
       !location.href.includes('journey-local') && !location.href.includes('/srv/');

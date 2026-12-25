@@ -5,6 +5,7 @@ import { labelOf } from '../../api/label';
 import type {
   ApiFailure, FrameworkVersion, Instance, InstanceConfig, InstanceDetail, InstanceInfo, OOMDiagnosis, Rollback, SuggestedParamDiff,
 } from '../../api/types';
+import { copyText } from '../../components/copyText';
 import { InlineConfirm, OpSlot } from '../../components/Confirm';
 import { Disclosure } from '../../components/Disclosure';
 import { HelpTip } from '../../components/HelpTip';
@@ -14,7 +15,10 @@ import { MenuButton } from '../../components/Menu';
 import { ModalFrame } from '../../components/ModalFrame';
 import { useNotice } from '../../components/Notice';
 import { SaveBar } from '../../components/SaveBar';
-import { t } from '../../i18n';
+import { t, type MessageKey } from '../../i18n';
+import { AdoptDialog, AdoptPanel } from '../entry/Adopt';
+import { addressOf, isLoopback, useForward } from '../entry/forward';
+import { ModelLine } from '../entry/ModelLine';
 import { stateLabel, stateTone } from '../settings/HardwareSection';
 import { changeText, cleanConfig, diffConfig, useConfigDraft } from './configDraft';
 import { checkArgs, usePendingArg } from './ConfigFields';
@@ -67,7 +71,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const [allInstances, setAllInstances] = useState<InstanceInfo[]>([]);
   const [instancesListError, setInstancesListError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<Lifecycle | 'save' | 'resave' | 'rollback' | 'delete' | 'check' | null>(null);
+  const [busy, setBusy] = useState<Lifecycle | 'save' | 'resave' | 'rollback' | 'delete' | 'check' | 'port' | null>(null);
   const [error, setError] = useState('');
   const [revisionConflict, setRevisionConflict] = useState(false);
   const notice = useNotice();
@@ -81,6 +85,10 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const askNow = useRef(asking);
   const [summary, setSummary] = useState('');
   const [pollRestartNonce, setPollRestartNonce] = useState(0);
+  const forward = useForward();
+  const [adopting, setAdopting] = useState<Instance | null>(null);
+  const [portRefused, setPortRefused] = useState(false);
+  const grabAdopt = useRef(false);
   const mountedRef = useRef(true);
   const detailSeq = useRef(0);
   const startSeq = useRef(0);
@@ -226,6 +234,15 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     };
   }, [instanceId, pollMode, pollRestartNonce]);
 
+  // 接过地址会换掉直连地址，每走一步都重新读一次。
+  const adopt = forward.info?.adopt, adoptMark = adopt?.instance_id === instanceId ? `${adopt.started_at}|${adopt.state}|${adopt.step}` : '', lastAdopt = useRef<string | null>(null);
+  useEffect(() => {
+    if (!forward.info) return;
+    const was = lastAdopt.current;
+    lastAdopt.current = adoptMark;
+    if (was !== null && was !== adoptMark) void loadAll(true);
+  }, [adoptMark, Boolean(forward.info)]);
+
   const statusState = detail?.status.State;
   const statusInvocationId = detail?.status.InvocationID ?? '';
   const inlineOom = detail?.status.OOMDiagnosis;
@@ -317,6 +334,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     setBusy(what);
     // 删除期间弹窗还开着，只是按钮不能点。
     if (what !== 'delete') setAsking(null);
+    setPortRefused(false);
     setError('');
     setRevisionConflict(false);
   }
@@ -362,7 +380,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       }
     } catch (err) {
       hadError = true;
-      fail(reasonOf(err));
+      if (err instanceof ApiError && err.code === 'port_in_use') setPortRefused(true);
+      else fail(reasonOf(err));
     } finally {
       refocus.current = 'main';
       setBusy(null);
@@ -372,15 +391,38 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     }
   }
 
+  /** 直连端口被别的进程占着时换一个空闲的，存成新修订并启动。 */
+  async function changePort() {
+    begin('port');
+    try {
+      const next = await api.changePort(instanceId);
+      startSeq.current++;
+      setDetail(prev => (prev ? { ...prev, ...next } : prev));
+      notice.show(t('portChanged', { port: next.instance.Config.ListenPort }));
+      refocus.current = 'main';
+      setPollRestartNonce(n => n + 1);
+      await loadAll();
+    } catch (err) {
+      setError(reasonOf(err));
+      await loadAll(true);
+    } finally { setBusy(null); }
+  }
+
   const revisionNumber = (now: InstanceDetail | null) => now?.revisions?.find(rev => rev.ID === now.instance.CurrentRevisionID)?.RevNum ?? 0;
-  /** 写入成功后读回最新配置，草稿换到新的修订上。 */
+  /** 写入成功后读回最新配置，草稿换到新的修订上。读不回来时返回 0，页面先换成写入接口给的配置。 */
   async function settle(written: Instance): Promise<number> {
     manualEdit.value = null;
     setSummary('');
     setOomApplied(false);
     const now = await loadAll();
+    if (!now) setDetail(prev => (prev ? { ...prev, instance: written } : prev));
     form.adopt(now?.instance ?? written);
     return revisionNumber(now);
+  }
+
+  function tellSaved(num: number, message: MessageKey) {
+    if (num) notice.show(t(message, { num }));
+    else notice.show(t('savedNotRefreshed'), { tone: 'warn' });
   }
 
   async function executeSave(write: Extract<PendingWrite, { kind: 'save' }>, forceOverwrite = false) {
@@ -395,7 +437,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
       });
       const num = await settle(written);
       if (write.then) await runLifecycle(write.then, num);
-      else notice.show(t(detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart', { num }));
+      else tellSaved(num, detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart');
       if (write.resave) refocus.current = 'main';
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
@@ -416,7 +458,7 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     try {
       const written = await api.rollback(instanceId, forceOverwrite ? { ...body, force_overwrite: true } : body);
       const num = await settle(written);
-      notice.show(t('last_healthy' in body ? 'rolledBackAndStarted' : detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart', { num }));
+      tellSaved(num, 'last_healthy' in body ? 'rolledBackAndStarted' : detail?.status.State === 'running' ? 'savedNeedsRestart' : 'savedForNextStart');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'manual_edit') {
         manualEdit.value = { detail: err.detail, pending: { kind: 'rollback', body, asked } };
@@ -492,30 +534,31 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
   const broken = !unknown && (state === 'failed' || status.CrashLoop || Boolean(status.TailLogs) || Boolean(status.Reason));
   const canRollback = broken && Boolean(instance.LastHealthyRevisionID);
   // 正在运行的还是上一份配置。只改过开机自启时不用重启，不算。
-  const waiting = running && !broken && healthy !== undefined && healthy.ID !== instance.CurrentRevisionID && diffConfig(healthy.Config, cfg, framework).length > 0;
+  const waiting = running && !broken && currentNum > 0 && healthy !== undefined && healthy.ID !== instance.CurrentRevisionID && diffConfig(healthy.Config, cfg, framework).length > 0;
   const versionName = (id: string) => { const found = frameworks.find(item => item.id === id); return found ? `${found.framework} ${found.version}` : id; };
-  const address = `${cfg.ListenHost}:${cfg.ListenPort}`, path = encodeURIComponent(instance.ID), rank = bootRank(instance.ID, allInstances);
+  const address = addressOf(cfg), path = encodeURIComponent(instance.ID), rank = bootRank(instance.ID, allInstances);
+  const portTaken = !running && !unknown && (portRefused || Boolean(status.port_in_use));
   // 每页同一时刻只有一个实心主按钮，保存条出来后其余都退成描边。
   // 重存之前启动和重启一定会被拦下，不让点。待人工核对时先处理进程，不催着重存。
   const needsResave = Boolean(instance.NextStartBlockedReason) && detail.next_start_action === 'resave' && !status.needs_review;
-  const main = dirty ? null : canRollback ? 'rollback' : idle ? (needsResave ? 'resave' : 'start') : unknown ? 'refresh' : waiting && !needsResave ? 'pending' : null;
+  const main = dirty ? null : portTaken ? 'port' : canRollback ? 'rollback' : idle ? (needsResave ? 'resave' : 'start') : unknown ? 'refresh' : waiting && !needsResave ? 'pending' : null;
   const primary = (id: string) => `btn${main === id ? ' primary' : ''}`;
   const blockedNote = instance.NextStartBlockedReason && `${t('nextStartBlocked')}：${instance.NextStartBlockedReason}`;
   const conflict = revisionConflict || form.stale;
   const resaveSlot = needsResave && (idle || running) && <div class="resave-slot">{dirty ? <span class="soft">{t('resaveWithEdits')}</span>
     : <button type="button" class={primary('resave')} data-verb="commit" disabled={working && busy !== 'resave' || conflict} aria-disabled={busy === 'resave'}
       onClick={e => { const btn = e.currentTarget; pendingArg.guard(() => resave(btn)); }}>{t(busy === 'resave' ? 'saving' : 'resaveConfig')}</button>}</div>;
-  const copyAddress = () => {
-    const done = navigator.clipboard?.writeText(address);
-    if (!done) { notice.show(t('copyFailed'), { tone: 'warn' }); return; }
-    done.then(() => notice.show(t('copiedValue', { value: address })), () => notice.show(t('copyFailed'), { tone: 'warn' }));
-  };
+  const nameOf = (id: string) => { const found = id === instance.ID ? instance : allInstances.find(item => item.instance.ID === id)?.instance; return found ? labelOf(found) : id; };
+  const canAdopt = running && !status.needs_review && forward.info !== null && !forward.error && forward.info.adopt?.state !== 'running' && !isLoopback(cfg.ListenHost)
+    && !(forward.info.config.enabled && forward.info.config.listen === address);
+  const copyAddress = () => void copyText(address).then(() => notice.show(t('copiedValue', { value: address })), () => notice.show(t('copyFailedSelect'), { tone: 'warn' }));
   const ask = (what: Asking['what'], rev?: string) => { closeAsk(); refocus.current = ''; setAsking({ what, rev, seen: detail }); };
   const cancelAsk = () => { if (!locked) closeAsk(); };
   const sure = asking?.what === 'stop' || asking?.what === 'restart' ? asking.what : null;
 
   const more = <MenuButton label={t('moreActions')} text disabled={working} items={[
     { label: t('refreshState'), verb: 'refresh', disabled: loading, onSelect: () => { void loadAll(); } },
+    canAdopt && { label: t('adoptMenu'), hint: t('adoptMenuHint'), onSelect: () => setAdopting(instance) },
     { label: t('copyInstance'), hint: t('copyInstanceHint'), verb: 'add', onSelect: () => navigateTo(`/launch?copy=${path}`) },
     { label: t('deleteInstance'), danger: true, onSelect: () => ask('delete') },
   ]} />;
@@ -534,20 +577,27 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     {back}
     <div class="page-head"><div class="page-head-main">
       <RenameTitle key={instance.ID} instance={instance} onRename={name => rename(name)}><span class="status-mark" role="status"><i class={`status-dot ${stateTone(state)}`} />{stateLabel(state)}</span></RenameTitle>
+      <ModelLine instance={instance} running={running} forward={forward} nameOf={nameOf} notice={notice} disabled={working} onNavigate={navigateTo} />
       <div class="meta-line"><span>{framework ? `${framework.framework} ${framework.version}` : cfg.FrameworkVersionID}</span>
-        <button type="button" class="copy-line mono" data-verb="copy" aria-label={t('copyAddress', { address })} onClick={copyAddress}>{address}<Icon name="copy" size={13} /></button></div></div>
+        <button type="button" class="copy-line mono" data-verb="copy" aria-label={t('copyAddress', { address })} onClick={copyAddress}>{address}<Icon name="copy" size={13} /></button>{isLoopback(cfg.ListenHost) && <span>{t('localOnly')}</span>}</div></div>
       <div ref={opSlot} class="page-actions"><OpSlot mode={sure ? `confirm-${sure}` : state}>{ops}</OpSlot></div></div>
+
+    <AdoptPanel forward={forward} only={instance.ID} nameOf={nameOf} addressFor={() => address} grab={grabAdopt} onNavigate={navigateTo}
+      home={() => opSlot.current?.closest('.detail')?.querySelector<HTMLElement>('.title-tail button')} />
 
     <div class="route-urgent-slot stack-sm">
       {conflict ? <div class="banner bad" role="alert"><div class="banner-title">{t('revisionConflictTitle')}</div><div class="banner-body">{t('revisionConflictHint')}</div>
         <div class="row"><button type="button" class="btn" data-verb="refresh" disabled={working || loading} onClick={() => void loadLatest()}>{t('loadLatestConfig')}</button></div></div>
         : error && <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>}
-      {broken ? <FailurePanel status={status} diagnosis={state === 'failed' ? oomDiagnosis : null} applied={oomApplied} disabled={working} onApply={applyFix} also={blockedNote ? [blockedNote] : []}>
+      {portTaken ? <div class="banner bad" role="alert"><div class="banner-title">{t('portTakenTitle')}</div><div class="banner-body">{t('portTakenBody', { port: cfg.ListenPort })}</div>
+        <div class="row"><button type="button" class={primary('port')} data-verb="commit" disabled={working || dirty} onClick={() => void changePort()}>{t(busy === 'port' ? 'portChanging' : 'portChange')}</button></div></div>
+        : broken ? <FailurePanel status={status} diagnosis={state === 'failed' ? oomDiagnosis : null} applied={oomApplied} disabled={working} onApply={applyFix} also={blockedNote ? [blockedNote] : []}>
         {(canRollback || resaveSlot) && <>{canRollback && <button type="button" class={primary('rollback')} disabled={working} onClick={() => ask('rollback')}>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}</button>}{resaveSlot}</>}</FailurePanel> : null}
       {unknown && <div class="banner warn" role="status"><div class="banner-title">{stateLabel(state)}</div><div class="banner-body">{status.Reason || t('stateUnknownNote')}</div></div>}
     </div>
     <Disclosure open={Boolean(blockedNote) && !broken}><div class="pending-pad"><div class="banner warn" role="alert"><div class="banner-head">
       <div class="banner-text"><div class="banner-title">{t('nextStartBlocked')}</div><div class="banner-body">{instance.NextStartBlockedReason}</div></div>{resaveSlot}</div></div></div></Disclosure>
+    <Disclosure open={running && Boolean(status.start_warning)}><div class="pending-pad"><div class="banner accent" role="status"><div class="banner-body">{status.start_warning}</div></div></div></Disclosure>
     <Disclosure open={waiting}><div class="pending-pad"><div class="banner accent" role="status"><div class="banner-head"><div class="banner-body">{t('savedNeedsRestart', { num: currentNum })}</div>
       <button type="button" class={primary('pending')} data-verb="refresh" disabled={working || needsResave} onClick={() => ask('restart')}>{t('restartToApply')}</button></div></div></div></Disclosure>
 
@@ -582,6 +632,8 @@ export function InstanceDetailPage({ instanceId, onNavigate }: InstanceDetailPag
     {notice.node}
     {pendingArg.dialog}
 
+    <AdoptDialog target={adopting} info={forward.info} nameOf={nameOf} draft={dirty} onClose={() => setAdopting(null)}
+      onAccepted={info => { grabAdopt.current = true; setAdopting(null); forward.accept(info); }} />
     <ManualEditModal detail={manualEdit.value?.detail ?? null} busy={working} onOverwrite={() => void handleOverwriteConfirm()} onAbandon={() => { manualEdit.value = null; }} />
     <ModalFrame open={asking?.what === 'rollback'} label={t('rollbackAndStartTitle')}>
       <h2>{healthy ? t('rollbackAndStart', { num: healthy.RevNum }) : t('rollbackLastHealthy')}？</h2>

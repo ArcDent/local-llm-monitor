@@ -74,8 +74,10 @@
   };
   const icon = name => s('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, s('path', { d: ICON[name] }));
 
+  let entryMode = new URLSearchParams(location.search).get('entry') || 'on';
   const qLink = () => {
     const p = new URLSearchParams({ from: 'dashboard' });
+    if (entryMode !== 'on') p.set('entry', entryMode);
     if (new URLSearchParams(location.search).has('nodemo')) p.set('nodemo', '1');
     const dt = document.documentElement.dataset.theme;
     if (dt === 'light' || dt === 'dark') p.set('theme', dt);
@@ -139,10 +141,11 @@
           h('div', null, h('h2', null, '还没有生产实例'), h('p', null, h('a', { class: 'act', href: `site.html${qLink()}#/launch`, 'data-site': 'launch' }, '开启生产'), h('a', { class: 'act', href: `site.html${qLink()}#/takeover`, 'data-site': 'takeover' }, '接管已有服务'))))
         : [
           h('div', { class: 'tools' }, ui.rangeBox = h('span', { class: 'seg-set has-glider', role: 'group', 'aria-label': '时间范围' }, ui.ranges), h('span', { class: 'gap' }), h('span', { class: 'seg-set presets', role: 'group', 'aria-label': '按问题看' }, h('span', { class: 'tools-label', 'aria-hidden': 'true' }, '按问题看'), ui.presets), ui.note, ui.pause, ui.table),
-          h('div', { class: 'heads', 'aria-hidden': 'true' }, h('span'), h('span', { class: 'ttft' }, '首 token 延迟'), h('span', { class: 'vram' }, '显存'), h('span', { class: 'gen' }, '生成吞吐'), h('span')),
+          h('div', { class: 'heads-box' }, ui.entry = h('div', { class: 'entry-caption', hidden: true }), h('div', { class: 'heads', 'aria-hidden': 'true' }, h('span'), h('span', { class: 'ttft' }, '首 token 延迟'), h('span', { class: 'vram' }, '显存'), h('span', { class: 'gen' }, '生成吞吐'), h('span'))),
           ui.stream, ui.rowsBox, ui.mainsBox, ui.tables, ui.smallsBox, ui.cursor,
         ]));
     if (!none) {
+      drawEntry();
       ui.rangeGlider = Kit.glider(ui.rangeBox, { axis: 'x', duration: FlowChanges.TURN_MS });
       const toTime = e => { const r = ui.stream.getBoundingClientRect(), d = board.view().data; return clamp(d.t0 + (e.clientX - r.left) / timeWidth() * (d.t1 - d.t0), d.t0, d.t1); };
       board.track(ui.stream, toTime); board.track(ui.mainsBox, toTime, '[data-time]');
@@ -151,6 +154,30 @@
   }
   const narrow = matchMedia('(max-width: 860px)');
   const timeWidth = () => narrow.matches ? ui.stream.clientWidth - 58 : ui.mainsBox.parentElement.clientWidth * (ui.stream.clientWidth ? parseFloat(getComputedStyle(ui.mainsBox.parentElement).gridTemplateColumns) / ui.mainsBox.parentElement.clientWidth : .5);
+
+  /* ---------- 统一端口的链接 ---------- */
+  const ENTRY = {
+    off: null, on: ['统一端口 · 3 个标识可调用', ''], unknown: ['统一端口状态未知', ''],
+    error: ['统一端口出错，查看', 'warn'], missing: ['有请求用了没添加的标识 Chat-v2，查看', 'warn'],
+  };
+  /** 首次读到的结果直接排好，停在看板时开关变了才展开或收起。换字不动。 */
+  let entryAnim = null, shutting = false;
+  function drawEntry(animated = false) {
+    const box = ui.entry, now = ENTRY[entryMode] ?? null, open = !box.hidden;
+    const fill = () => {
+      box.hidden = !now;
+      if (now) box.replaceChildren(h('a', { class: now[1], 'data-site': 'settings#entry', href: `site.html${qLink()}#/settings#entry` }, now[0]));
+    };
+    if (!animated || Boolean(now) === (open && !shutting)) { fill(); return; }
+    shutting = !now;
+    if (Kit.still()) { fill(); return; }
+    const from = open ? box.getBoundingClientRect().height : 0, op = open ? getComputedStyle(box).opacity : 0;
+    if (now) fill();
+    entryAnim?.cancel();
+    const to = now ? box.scrollHeight : 0;
+    entryAnim = Kit.animate(box, [{ height: `${from}px`, opacity: op }, { height: `${to}px`, opacity: now ? 1 : 0 }], { duration: FlowChanges.TURN_MS, easing: 'cubic-bezier(.32,.16,.24,1)', fill: now ? 'none' : 'forwards' });
+    if (!now) Kit.motion.schedule(FlowChanges.TURN_MS, () => { if (!ENTRY[entryMode]) { fill(); entryAnim?.cancel(); } });
+  }
 
   /* ---------- 现在 ---------- */
   function drawNow(v) {
@@ -896,4 +923,6 @@
   let entering = sourceIndex >= 0;
   board.start();
   Board.demo(board, 'flow', e => FlowTheme.change(e, board.theme, 'toggle'));
+  document.querySelector('.demo')?.append(h('span', null, '统一端口'), ...[['on', '开着'], ['off', '没开'], ['unknown', '读不到'], ['error', '出错'], ['missing', '有没添加的标识']].map(([mode, label]) =>
+    h('button', { type: 'button', onclick: () => { entryMode = mode; syncSiteLinks(); if (ui.entry?.isConnected) drawEntry(true); } }, label)));
 })();

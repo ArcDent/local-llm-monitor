@@ -74,8 +74,9 @@
   --ease: var(--ease-touch);
   /* 一次点击带动的变化共用这一档时长，和 changes.js 里的 TURN_MS 一致 */
   --turn: 260ms;
-  --shadow-pop: light-dark(0 12px 32px rgba(21, 27, 43, .12), 0 16px 40px rgba(7, 5, 16, .52));
-  --shadow-modal: light-dark(0 22px 54px rgba(17, 23, 39, .24), 0 24px 60px rgba(6, 4, 15, .64));
+  /* light-dark() 只能放颜色，明暗各写一层，用不上的那层透明 */
+  --shadow-pop: 0 12px 32px light-dark(rgba(21, 27, 43, .12), transparent), 0 16px 40px light-dark(transparent, rgba(7, 5, 16, .52));
+  --shadow-modal: 0 22px 54px light-dark(rgba(17, 23, 39, .24), transparent), 0 24px 60px light-dark(transparent, rgba(6, 4, 15, .64));
   --backdrop: light-dark(rgba(17, 23, 39, .38), rgba(8, 6, 18, .66));
 }
 

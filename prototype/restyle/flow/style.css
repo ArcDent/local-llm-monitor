@@ -96,7 +96,13 @@ a { color: inherit; text-decoration: none; }
 .fresh[hidden] { display: none; }
 
 .heads, .row { display: grid; grid-template-columns: minmax(0, 1fr) 92px 78px 88px 66px; align-items: center; column-gap: 10px; }
-.heads { grid-area: 1 / 3; align-self: end; font-weight: 500; color: var(--soft); min-height: 34px; padding-left: 14px; }
+.heads-box { grid-area: 1 / 3; align-self: end; }
+/* 统一端口的链接在列头上面单独一行，关着时不占地方。 */
+.entry-caption { overflow: clip; text-align: right; }
+.entry-caption a { display: inline-flex; align-items: center; gap: 7px; min-height: 24px; font-size: 13px; line-height: 20px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+.entry-caption a:hover { color: var(--ink); }
+.entry-caption a.warn { color: var(--warn); }
+.heads { font-weight: 500; color: var(--soft); min-height: 34px; padding-left: 14px; }
 .heads span { text-align: right; white-space: nowrap; }
 .rows { grid-area: 2 / 3; align-self: center; display: grid; }
 .row { position: relative; min-height: clamp(58px, 7.1vh, 84px); padding-left: 14px; cursor: pointer; transition: color calc(160ms * var(--motion-mul, 1)); }
@@ -293,7 +299,9 @@ a { color: inherit; text-decoration: none; }
   .flow { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; min-height: 0; padding: 22px 0 64px; }
   .stream { grid-area: 1 / 1; height: 150px; }
   .heads { display: none; }
-  .rows { grid-area: 2 / 1; padding: 10px var(--edge) 0; }
+  .heads-box { grid-area: 2 / 1; padding: 0 var(--edge); }
+  .entry-caption a { min-height: 44px; }
+  .rows { grid-area: 3 / 1; padding: 10px var(--edge) 0; }
   .row, .compact .row { min-height: 72px; padding: 10px 0 10px 18px; grid-template-columns: minmax(0, 1fr) auto auto; row-gap: 2px; border-top: 1px solid var(--line); }
   .row::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px; border-radius: 2px; background: var(--c); transition: background-color calc(140ms * var(--motion-mul, 1)); }
   .row.off::before { background: var(--line); }
@@ -308,16 +316,16 @@ a { color: inherit; text-decoration: none; }
   .row .sure { gap: 8px; }
   .row.asking .who { grid-column: 1 / -1; }
   .act { padding: 12px 18px; }
-  .tools { grid-area: 3 / 1; padding: 22px var(--edge) 0; }
+  .tools { grid-area: 4 / 1; padding: 22px var(--edge) 0; }
   .seg-set { flex-wrap: wrap; gap: 0 16px; }
   .seg-set .flow-glider { bottom: 8px; }
   .seg-set button, .word { padding: 12px 0; background-position: 0 calc(100% - 8px); }
-  .mains { grid-area: 4 / 1; }
+  .mains { grid-area: 5 / 1; }
   .main { flex: none; height: 220px; }
   .main .x { right: var(--edge); }
-  .tables { grid-area: 4 / 1; padding-right: var(--edge); }
-  .cursor { grid-area: 4 / 1; }
-  .smalls { grid-area: 5 / 1; padding: 24px var(--edge) 0; }
+  .tables { grid-area: 5 / 1; padding-right: var(--edge); }
+  .cursor { grid-area: 5 / 1; }
+  .smalls { grid-area: 6 / 1; padding: 24px var(--edge) 0; }
   .small { padding: 8px 0; }
   /* 指标名独占一行，读数和对比按钮放在下一行，窄屏也不截断。 */
   .small .k { grid-column: 1 / -1; }

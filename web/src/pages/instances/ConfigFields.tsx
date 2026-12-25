@@ -3,8 +3,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type MutableRef } from 'p
 import type { ArgEntry, FrameworkVersion, RestartPolicy } from '../../api/types';
 import { describeParam, isNegatedFlag, useParamFilter, wrongEngine } from '../../components/useParamFilter';
 import { ModalFrame } from '../../components/ModalFrame';
+import { ValueList } from '../../components/ValueList';
 import { t, type MessageKey } from '../../i18n';
-import { entryDualValues, isDualArg, unsupportedArgReason, validateDualArg } from './frameworkMeta';
+import { entryDualValues, isDualArg, unsupportedArgReason, validateDualArg, valueProblem, valuesOf } from './frameworkMeta';
 
 /** 「上下文」和「并发」在各框架里对应的启动参数。Strata 各引擎的上下文参数不同，由模型配置决定。 */
 export function sizeFlags(framework?: string, strataContext?: string): { context: string; parallel: string } {
@@ -26,10 +27,15 @@ export function canonicalOf(framework: FrameworkVersion | undefined, flag: strin
   return def?.canonical || flag;
 }
 
-/** 提交前检查成对的层号，返回第一条错误。 */
+/** 提交前检查成对的层号和一个参数的几个值，返回第一条错误。 */
 export function checkArgs(args: ArgEntry[], framework?: FrameworkVersion): string {
   for (const entry of args) {
     const def = framework?.capabilities?.[entry.flag];
+    if (def?.variadic) {
+      const wrong = valuesOf(entry).map(value => valueProblem(def, value)).find(Boolean);
+      if (wrong) return `${entry.flag} ${wrong}`;
+      continue;
+    }
     if (!isDualArg(def, entry)) continue;
     const error = validateDualArg(entry.flag, entryDualValues(entry), def);
     if (error) return error;
@@ -78,6 +84,8 @@ export function ArgTable({ prefix = '', args, framework, engine, disabled, hidde
   const [newValue, setNewValue] = useState('');
   const [newValues, setNewValues] = useState<[string, string]>(['', '']);
   const [touched, setTouched] = useState(false);
+  /** 哪几个值已经填过一遍，离开输入框后才报错。 */
+  const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
   const { entries, definitions, unknownMap, searchBox, toggles, legacy, searching } = useParamFilter(framework, true, false, engine);
   function reset() {
     setNewFlag('');
@@ -112,6 +120,10 @@ export function ArgTable({ prefix = '', args, framework, engine, disabled, hidde
       const wrong = validateDualArg(chosen, newValues, def);
       if (wrong) { onError(wrong); return; }
       entry = { flag: chosen, value: '', values: [newValues[0].trim(), newValues[1].trim()] };
+    } else if (def?.variadic) {
+      const wrong = valueProblem(def, newValue);
+      if (wrong) { onError(`${chosen} ${wrong}`); return; }
+      entry = { flag: chosen, value: '', values: [newValue.trim()] };
     }
     setNewValue('');
     setNewValues(['', '']);
@@ -129,11 +141,14 @@ export function ArgTable({ prefix = '', args, framework, engine, disabled, hidde
   return <div class="stack-sm">
     {!rows.length ? <p key="empty" class="soft">{t('noConfiguredArgs')}</p> : <div key="rows">{rows.map(({ entry, index }, at) => {
       const { flag } = entry, spec = definitions.get(flag), blocked = refused(flag), pair = entryDualValues(entry), label = `${flag} ${t('argValue')}`;
-      return <div key={`${flag}-${index}`} class="arg-row" data-arg-flag={flag}>
+      const many = !blocked && spec?.variadic, values = many ? valuesOf(entry) : [];
+      return <div key={`${flag}-${index}`} class={`arg-row${many ? ' is-multi' : ''}`} data-arg-flag={flag}>
         <div class="arg-name"><code class="mono">{flag}</code>
           {!spec && <span class="badge warn">{t('unknownFlagBadge')}</span>}{blocked && <span class="badge bad">{t('unsupportedBadge')}</span>}
           {blocked ? <small class="bad-fg" role="status">{t('unsupportedRowDeleteHint', { reason: blocked })}</small> : <small class="soft">{describe(flag)}</small>}</div>
         {blocked ? <input class="input mono" aria-label={label} value={argText(entry)} disabled />
+          : many ? <ValueList values={values} errors={values.map((value, at) => (left.has(`${flag}|${at}`) || error ? valueProblem(spec, value) : ''))} label={label} removeLabel={t('argValueRemove')} addLabel={t('argValuesAdd')} min={1} disabled={disabled}
+            onChange={next => { setLeft(now => new Set([...now].filter(key => !key.startsWith(`${flag}|`)))); replace(index, { flag, value: '', values: next }); }} onBlur={at => setLeft(now => new Set(now).add(`${flag}|${at}`))} />
           : isDualArg(spec, entry) ? <div class="arg-pair">{([0, 1] as const).map(slot => <input key={slot} class="input mono" type="number" disabled={disabled}
             aria-label={`${flag} ${t(slot ? 'argRangeEnd' : 'argRangeStart')}`} placeholder={t(slot ? 'argRangeEnd' : 'argRangeStart')} value={pair[slot]}
             onInput={e => { const next: [string, string] = [...pair]; next[slot] = e.currentTarget.value; replace(index, { flag, value: '', values: next }); }} />)}</div>

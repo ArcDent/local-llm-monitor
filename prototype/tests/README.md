@@ -11,7 +11,7 @@
 3. 打开「开启生产」，在三个档位之间来回点，看右侧占用和中间的连线。手改一个启动参数再换档位，会先问一次。提交后进入详情，改上下文，底部出现保存条，再试停止和启动，看吞吐带的线尾。
 4. 在「框架版本」点「获取新版本」，切换三个标签，安装一个版本，看新任务怎么插进来。「演示」里的[播放安装过程](http://127.0.0.1:8765/flow/site.html?route=frameworks&scene=install_play)可以从头看到装好，也可以中途取消、让它失败再重装；[任务的各种状态](http://127.0.0.1:8765/flow/site.html?route=frameworks&scene=install_states)一次列出全部状态。每个版本右边的菜单里有参数目录、刷新探测和删除登记。
 5. 在「本机与设置」切换分区，拨一个开关再点「撤销」。开机自启里连续上移、下移，底部出现保存条，不保存就切到别的分区，目录上会留一个圆点。
-6. 在全站「演示」里切换[接管推进](http://127.0.0.1:8765/flow/site.html?route=takeover&scene=switching&motion=slow)、[显存不足](http://127.0.0.1:8765/flow/site.html?route=launch&scene=oom)、[外部修改](http://127.0.0.1:8765/flow/site.html?route=detail&scene=manual_diff)、[要重存配置](http://127.0.0.1:8765/flow/site.html?route=detail&scene=resave)或[登录失效](http://127.0.0.1:8765/flow/site.html?route=login&scene=error)。Strata 有三个场景：[已准备好模型](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata)、[准备新模型](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata_prepare)、[任务的各种状态](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata_jobs)。`nodemo=1` 可隐藏演示条。选择样例场景会载入对应示例，不能用它保存草稿。
+6. 在全站「演示」里切换[接管推进](http://127.0.0.1:8765/flow/site.html?route=takeover&scene=switching&motion=slow)、[显存不足](http://127.0.0.1:8765/flow/site.html?route=launch&scene=oom)、[外部修改](http://127.0.0.1:8765/flow/site.html?route=detail&scene=manual_diff)、[要重存配置](http://127.0.0.1:8765/flow/site.html?route=detail&scene=resave)或[登录失效](http://127.0.0.1:8765/flow/site.html?route=login&scene=error)。Strata 有三个场景：[已准备好模型](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata)、[准备新模型](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata_prepare)、[任务的各种状态](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata_jobs)。统一端口从[第一次开启](http://127.0.0.1:8765/flow/site.html?route=settings&scene=entry_first)看起，再看[日常清单](http://127.0.0.1:8765/flow/site.html?route=settings&scene=entry_list)、[5 个标识](http://127.0.0.1:8765/flow/site.html?route=detail&scene=entry_ids)、[接过地址](http://127.0.0.1:8765/flow/site.html?route=detail&scene=entry_adopt)、[接过失败后恢复](http://127.0.0.1:8765/flow/site.html?route=detail&scene=entry_adopt_back)和[端口被占](http://127.0.0.1:8765/flow/site.html?route=detail&scene=entry_port)。管理 API 从[第一次用](http://127.0.0.1:8765/flow/site.html?route=settings&scene=keys_first)看起，再看[日常](http://127.0.0.1:8765/flow/site.html?route=settings&scene=keys_list)，顶上两排「演示」可以切换状态、让下一次操作失败。开启生产页看[标识被占](http://127.0.0.1:8765/flow/site.html?route=launch&scene=entry_taken)、[一个参数填多个值](http://127.0.0.1:8765/flow/site.html?route=launch&scene=args_multi)和[Strata 不能在线准备](http://127.0.0.1:8765/flow/site.html?route=launch&scene=strata_offline)。看板底部的「演示」里可以切换统一端口链接的五种状态。`nodemo=1` 可隐藏演示条。选择样例场景会载入对应示例，不能用它保存草稿。
 
 ## 浏览器验收
 
@@ -20,7 +20,7 @@
 ```sh
 export FLOW_SHOTS="$(mktemp -d)"
 for task in regression_test verify_flow_site verify_flow_motion verify_flow_journey \
-  verify_flow_panels verify_flow_actions verify_flow_continuity verify_flow_theme verify_flow_sync verify_flow_tasks verify_flow_resave verify_flow_strata; do
+  verify_flow_panels verify_flow_actions verify_flow_continuity verify_flow_theme verify_flow_sync verify_flow_tasks verify_flow_resave verify_flow_strata verify_flow_entry verify_flow_keys; do
   node "prototype/tests/$task.mjs" || exit 1
 done
 node prototype/tests/verify_restyle.mjs --full
@@ -30,7 +30,7 @@ node prototype/tests/verify_restyle.mjs --full
 | --- | --- |
 | `regression_test` | 共享层和四套看板 84 项行为，包括定格、告警、回退与键盘焦点。 |
 | `verify_restyle --full` | 4 套看板各 15 张截图与 `boards/report.json`。 |
-| `verify_flow_site` | 分区、断点、窄屏和操作确认 14 项，保存 18 张截图。其中 31 个场景各测 320 到 1440px 十种宽度，核对不溢出、只有一个实心主按钮、按钮不裁字。 |
+| `verify_flow_site` | 分区、断点、窄屏和操作确认 14 项，保存 18 张截图。其中 33 个场景各测 320 到 1440px 十种宽度，核对不溢出、只有一个实心主按钮、按钮不裁字。 |
 | `verify_flow_motion` | 14 项动效过程与脚本异常检查，含 3 组 5 帧截图及 8 种宽度的顶栏坐标。 |
 | `verify_flow_journey` | 19 项跨分区行为，含保存并重启、换档位确认、开关撤销，以及保留演示条时真实点击手机吸底按钮。 |
 | `verify_flow_panels` | 桌面和手机的设置分区切换、旧令牌地址、草稿保留、各页过渡和快速切页，共 10 组。其中 4 组逐帧核对目录标记和内容的进度、方向和停下的时刻。 |
@@ -40,6 +40,8 @@ node prototype/tests/verify_restyle.mjs --full
 | `verify_flow_tasks` | 8 项安装任务检查：各状态的文字和行高、手机换行、完整安装过程、重装和取消、失败第一帧可读、从面板开始安装、第一个任务、关闭动效。每项各开一个浏览器，最多同时 4 个。 |
 | `verify_flow_resave` | 9 项重新保存配置检查：已停止、运行中、启动失败时的主按钮和焦点，提示条收起，没存成，中途改参数，手机换行，关闭动效。每项各开一个浏览器，最多同时 4 个。 |
 | `verify_flow_strata` | 27 项 Strata 检查：选已准备好的模型、准备新模型、取消后继续、不支持的权重、在线安装，以及三个场景在六种宽度下不溢出。每项各开一个浏览器，最多同时 4 个。 |
+| `verify_flow_entry` | 78 项统一端口检查：第一次开启和第二行没存成、清单增删改和换归属、五种服务状态、设置冲突和关闭、怎么调用、标识编辑、接过地址的成功、失败、拒绝和恢复失败、端口被占、标识跟随服务名、多值参数、Strata 不能在线准备、看板链接，以及十个场景在五种宽度下不溢出。可传一段名字只跑对得上的。每项各开一个浏览器，最多同时 4 个。 |
+| `verify_flow_keys` | 46 项管理 API 检查：第一次用的五种情况、新建密钥、只显示一次的弹窗、复制失败、没复制就关、放弃和吊销失败、后退和切分区先拦住、二维码在五种窗口和像素比下的尺寸和放大、清单编辑和查找、监听设置的四种确认、各种服务状态，以及窄屏和深色不溢出。可传一段正则只跑对得上的。每项各开一个浏览器，最多同时 4 个。 |
 | `verify_flow_theme` | 三种外观的轮换、图标和保存，真实点击明暗、折返、编辑草稿与确认保留、关闭动效、登录和浏览器降级。测试动画本身需要支持原生视图过渡的 Chrome。 |
 
 正式页面另跑 `npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build`。不要把原型的模拟登录、测试钩子、演示地址和样例数据接到正式页面。

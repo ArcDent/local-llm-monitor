@@ -51,6 +51,7 @@ export const api = {
   revisions: (key: string) => get<T.Revisions>(`${instance(key)}/revisions`),
   commandPreview: (key: string) => get<{ command: string }>(`${instance(key)}/command-preview`),
   instances: () => get<{ instances: T.InstanceInfo[] }>('instances'),
+  alerts: () => get<T.InstanceAlerts>('alerts'),
   createInstance: (body: T.CreateInstanceRequest) => write<T.InstanceInfo>('instances', 'POST', body),
   previewLaunchCommand: (config: T.InstanceConfig) => write<T.CommandPreviewResponse>('instances/preview', 'POST', { config }),
   start: (key: string, opts?: { async?: boolean }) =>
@@ -92,4 +93,22 @@ export const api = {
   remote: () => get<T.RemoteStatus>('settings/remote'),
   setRemote: (body: T.RemoteConfig) => write<T.RemoteStatus>('settings/remote', 'POST', body),
   resetToken,
+
+  apiAccess: () => get<T.ApiAccess>('settings/api', 15000),
+  setApiAccess: (config: T.ApiConfig) => write<T.ApiAccess>('settings/api', 'PUT', { config }, 15000),
+  /** secret 是密钥原文，只有这一次。 */
+  createApiKey: (body: T.ApiKeyInput) => write<{ key: T.ApiKey; secret: string }>('settings/api/keys', 'POST', body, 15000),
+  updateApiKey: (key: string, body: T.ApiKeyInput) => write<{ key: T.ApiKey }>(`settings/api/keys/${id(key)}`, 'PUT', body, 15000),
+  revokeApiKey: (key: string) => write<T.OK>(`settings/api/keys/${id(key)}`, 'DELETE', undefined, 15000),
+
+  forward: () => get<T.ForwardInfo>('forward'),
+  setForward: (config: T.ForwardConfig) => write<T.ForwardInfo>('forward', 'PUT', { config }),
+  restartForward: () => write<T.ForwardInfo>('forward/restart'),
+  /** base 是确认时看到的修订，配置在别处改过就不接过。 */
+  adoptAddress: (instance_id: string, model_ids: string[], base_revision_id: string) => write<T.ForwardInfo>('forward/adopt', 'POST', { instance_id, model_ids, base_revision_id }),
+  /** 整组替换。base 是改之前读到的那一组，move 写明每个要换过来的标识现在归谁，和实际不一致时什么都不改。 */
+  setModelIDs: (key: string, model_ids: string[], base_model_ids: string[], move?: Record<string, string>) =>
+    write<{ model_ids: string[] }>(`${instance(key)}/models`, 'PUT', { model_ids, base_model_ids, ...(move ? { move } : {}) }),
+  /** 换一个空闲端口并启动。 */
+  changePort: (key: string) => write<T.InstanceInfo>(`${instance(key)}/port`, 'POST', { start: true }),
 };

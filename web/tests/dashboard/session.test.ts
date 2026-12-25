@@ -94,6 +94,33 @@ it('recovers a lost CSRF response via me and the protected csrf endpoint, never 
   expect([3, 4, 6, 7].map(i => headers(i).get('X-CSRF-Token'))).toEqual(['seed', 'c2', 'seed2', 'c3']);
 });
 
+it('counts the limit from the click, covers the token renewal and never sends a write that already timed out in the queue', async () => {
+  const { api } = await import('../../src/api/client');
+  fetchMock.mockResolvedValueOnce(json(loggedIn));
+  await api.login('manual');
+  let release = (_: Response) => {};
+  const hang = (_: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_, no) => init?.signal?.addEventListener('abort', () => no(init.signal!.reason)));
+  fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve; }));
+  const limit = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort(new DOMException('timed out', 'TimeoutError')));
+  vi.useFakeTimers();
+  const slow = api.restart('a'), key = api.createApiKey({ name: 'x', scope: 'read', domains: [] }), said = expect(key).rejects.toMatchObject({ status: 0 });
+  await vi.advanceTimersByTimeAsync(15000);
+  await said;
+  release(json({ ok: true }));
+  await slow;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/auth/login', '/api/instances/a/restart']);
+
+  // 上一次断网后要先补领凭证，补领也算在时限里。
+  vi.useRealTimers();
+  fetchMock.mockRejectedValueOnce(new TypeError('offline')).mockImplementation(hang);
+  await expect(api.revokeApiKey('k')).rejects.toMatchObject({ status: 0 });
+  limit.mockImplementation(ms => { expect(ms).toBeLessThanOrEqual(15000); const c = new AbortController(); setTimeout(() => c.abort(new DOMException('timed out', 'TimeoutError')), 20); return c.signal; });
+  await expect(api.revokeApiKey('k')).rejects.toMatchObject({ status: 0 });
+  expect(fetchMock.mock.calls.at(-1)![0]).toBe('/api/auth/me');
+  limit.mockRestore();
+});
+
 it('replaces single-use tickets with backoff and deduplicates overlapping samples and completed requests', async () => {
   const { connectTelemetryStream, login } = await import('../../src/auth/session');
   fetchMock.mockResolvedValueOnce(json(loggedIn))
@@ -199,4 +226,19 @@ it('preserves network details and HTTP status for non-JSON and empty errors', as
     message: expect.stringMatching(/无法连接服务端.*Failed to fetch/) });
   await expect(api.frameworks()).rejects.toMatchObject({ status: 502, code: 'http_error', message: 'HTTP 502 Bad gateway' });
   await expect(api.frameworks()).rejects.toMatchObject({ status: 503, code: 'http_error', message: 'HTTP 503' });
+});
+
+it('keeps the page while a one-time key is still on screen, then goes back to login', async () => {
+  const { api } = await import('../../src/api/client');
+  const { session } = await import('../../src/auth/session');
+  const { hold } = await import('../../src/components/leaveGuard');
+  fetchMock.mockResolvedValueOnce(json(loggedIn));
+  fetchMock.mockImplementation(async () => json({ code: 'unauthorized', error: '请重新登录' }, 401));
+  await api.login('manual');
+  hold.value = { ask: () => {} };
+  await expect(api.frameworks()).rejects.toMatchObject({ status: 401 });
+  await expect(api.frameworks()).rejects.toMatchObject({ status: 401 });
+  expect(session.value).not.toBeNull();
+  hold.value = null;
+  expect(session.value).toBeNull();
 });

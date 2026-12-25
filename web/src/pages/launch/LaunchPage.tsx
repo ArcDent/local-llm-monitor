@@ -12,6 +12,8 @@ import { ModalFrame } from '../../components/ModalFrame';
 import { useNotice } from '../../components/Notice';
 import { LaunchLink } from '../../components/Strands';
 import { t } from '../../i18n';
+import { idProblem, idsOf, isLoopback, ownerOf, reasonOf, takenOf, useForward } from '../entry/forward';
+import { type Move, MoveDialog } from '../entry/MoveDialog';
 import { useNarrow } from '../../motion/hooks';
 import { argText, ArgTable, canonicalOf, checkArgs, EnvFields, PolicyFields, policySummary, sizeFlags, TextField, usePendingArg } from '../instances/ConfigFields';
 import { EvictionNote } from '../instances/FailurePanel';
@@ -75,7 +77,6 @@ const NEEDS = { gguf: 'needsGGUF', hf: 'needsHF', prepared: 'needsPrepared' } as
 const MUST = { gguf: 'launchNeedsGGUF', hf: 'launchNeedsHF', prepared: 'launchNeedsPrepared' } as const;
 const PATH_HINTS = { gguf: 'launchModelPathLlamaPlaceholder', hf: 'launchModelPathHFPlaceholder', prepared: 'launchModelPathPreparedPlaceholder' } as const;
 const fileName = (path: string) => path.split('/').filter(Boolean).at(-1) ?? '';
-const isLocal = (host: string) => /^(127\.|localhost$|::1$|\[::1\]$)/.test(host.trim());
 
 function readQuerySelection(
   initialFramework?: string,
@@ -109,7 +110,17 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const [llamaCompanionsText, setLlamaCompanionsText] = useState('');
   const [ktWeightPath, setKtWeightPath] = useState('');
   const [listenHost, setListenHost] = useState('127.0.0.1');
-  const [listenPort, setListenPort] = useState(8000);
+  const [listenPort, setListenPort] = useState(0);
+  /** 直连地址默认由工具选端口，只在本机可用。 */
+  const [autoPort, setAutoPort] = useState(true);
+  /** 模型标识，null 表示跟着服务名走。 */
+  const [modelID, setModelID] = useState<string | null>(null);
+  /** 被占时先留空的那个标识，启动成功后可以换过来。 */
+  const [wantedID, setWantedID] = useState('');
+  const [move, setMove] = useState<Move | null>(null);
+  const [moving, setMoving] = useState(false);
+  const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map());
+  const forward = useForward(5000);
   const [apiKeyFile, setApiKeyFile] = useState('');
   const [workingDir, setWorkingDir] = useState('');
   const [autostart, setAutostart] = useState(false);
@@ -196,6 +207,8 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const writeActionSeqRef = useRef(0);
   const statusOpSeqRef = useRef(0);
   const createdIdRef = useRef('');
+  /** 失败的那个生产实例，端口是不是自动分的。 */
+  const assigned = useRef(true);
   const recommendSeqRef = useRef(0);
   const recommendTimerRef = useRef<number | undefined>(undefined);
   const estimateSeqRef = useRef(0);
@@ -524,14 +537,17 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     ? resourceWarning
     : null;
 
+  // 自动选端口时提交 0，由服务端分配。启动失败后再存，沿用已经分到的那个。原来是手填的就重新分。
+  const keptAddress = created?.status.State === 'failed' && assigned.current ? created.instance.Config : null;
+  const direct = autoPort ? { host: keptAddress?.ListenHost ?? '127.0.0.1', port: keptAddress?.ListenPort ?? 0 } : { host: listenHost.trim() || '127.0.0.1', port: listenPort };
   const previewConfigKey = useMemo(
     () => buildConfigKey({
       selectedVersionId,
       name: name.trim(),
       modelPath: trimmedModelPath,
       companionPathsKey,
-      listenHost: listenHost.trim() || '127.0.0.1',
-      listenPort,
+      listenHost: direct.host,
+      listenPort: direct.port,
       apiKeyFile: apiKeyFile.trim(),
       workingDir: trimmedWorkingDir,
       autostart,
@@ -542,7 +558,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     }),
     [
       selectedVersionId, name, trimmedModelPath, companionPathsKey,
-      listenHost, listenPort, apiKeyFile, trimmedWorkingDir, autostart,
+      direct.host, direct.port, apiKeyFile, trimmedWorkingDir, autostart,
       description, restartPolicy, argsKey, envKey,
     ],
   );
@@ -1047,14 +1063,16 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     setRestartPolicy(prev => ({ ...prev, UMask: raw }));
   }
 
-  function buildConfig(): InstanceConfig {
+  /** another 表示另开一个，不沿用失败的那个分到的端口。 */
+  function buildConfig(another = false): InstanceConfig {
+    const fresh = another && autoPort;
     return {
       Name: name.trim(),
       FrameworkVersionID: selectedVersionId,
       ModelPath: modelPath.trim(),
       CompanionPaths: companionPaths,
-      ListenHost: listenHost.trim() || '127.0.0.1',
-      ListenPort: listenPort,
+      ListenHost: fresh ? '127.0.0.1' : direct.host,
+      ListenPort: fresh ? 0 : direct.port,
       APIKeyFile: apiKeyFile.trim(),
       Args: args.length ? args : null,
       Env: cleanedEnv.length ? cleanedEnv : null,
@@ -1143,6 +1161,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       setLlamaCompanionsText('');
       setKtWeightPath('');
     }
+    if (cfg.ListenPort && !opts?.preserveRecommendations) setAutoPort(false);
     setListenHost(cfg.ListenHost || '127.0.0.1');
     setListenPort(cfg.ListenPort);
     setApiKeyFile(cfg.APIKeyFile ?? '');
@@ -1177,12 +1196,37 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       field?.focus({ preventScroll: true });
     });
   }
+  function toggleAutoPort(on: boolean) {
+    if (formBusy) return;
+    setAutoPort(on);
+    if (on || listenPort) return;
+    // 改成自己填时先给一个能用的起点。
+    setListenHost('127.0.0.1');
+    setListenPort(created?.instance.Config.ListenPort || 18000);
+  }
   function checkBasics(): boolean {
     if (!selectedVersion) { setSubmitError(t('launchFrameworkRequired')); return false; }
     if (!name.trim()) { refuse(t('launchNameRequired'), 'launch-name'); return false; }
     if (!modelPath.trim()) { refuse(t('launchModelPathRequired'), document.getElementById('launch-model-path') ? 'launch-model-path' : 'launch-model-select'); return false; }
-    if (listenPort < 1 || listenPort > 65535) { refuse(t('launchPortInvalid'), 'launch-listen-port', 'access'); return false; }
+    if (!autoPort && (listenPort < 1 || listenPort > 65535)) { refuse(t('launchPortInvalid'), 'launch-listen-port', 'access'); return false; }
+    if (!failed && idWrong) { refuse(idOwner ? t('launchModelTaken', { name: idOwner }) : `${t('modelIds')}：${idWrong}`, 'launch-model-id'); return false; }
     return validateArgsBeforeWrite();
+  }
+
+  /** 新实例跑起来以后，把先前被占的标识换过来。 */
+  async function takeModel() {
+    if (!move || !created) return;
+    const id = created.instance.ID, [item] = move.from;
+    setMoving(true);
+    try {
+      const now = idsOf(forward.info?.models ?? [], id), saved = await api.setModelIDs(id, [...now, item.model_id], now, { [item.model_id]: item.instance_id });
+      forward.setIDs(id, saved.model_ids);
+      setWantedID('');
+      notice.show(t('modelMoved', { id: item.model_id, name: labelOf(created.instance) }));
+    } catch (err) {
+      notice.show(reasonOf(err), { tone: 'warn' });
+      void forward.reload();
+    } finally { setMoving(false); setMove(null); }
   }
 
   async function handlePreview() {
@@ -1238,13 +1282,16 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     const submittedInputKey = inputKey;
     const submittedDraftKey = draftKey;
     const seq = ++writeActionSeqRef.current;
+    // 启动失败后不显示标识栏，另开一个时跟着服务名走，被占就先空着。
+    const newID = !failed ? shownID : idProblem(name.trim(), [name.trim()], 0) || ownerOf(models, name.trim()) ? '' : name.trim();
 
     setWriteAction('submit');
     pollSeq.current++;
     try {
       const payload: CreateInstanceRequest = {
-        config: buildConfig(),
+        config: buildConfig(true),
         summary: t('launchSummaryDefault'),
+        model_ids: newID ? [newID] : [],
         ...(snapshotBaseline ? { expected_snapshot_ts: Math.max(snapshotBaseline.snapshotTs, baselineUntil.current) } : {}),
         ...(snapshotBaseline?.freeVramBytes !== undefined
           ? { expected_free_vram_bytes: snapshotBaseline.freeVramBytes }
@@ -1261,6 +1308,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       if (!mountedRef.current || seq !== writeActionSeqRef.current) return;
       const syncedConfig = restoreSubmittedSecrets(info.instance.Config ?? payload.config, payload.config);
       createdIdRef.current = info.instance.ID;
+      assigned.current = autoPort;
       setResourceWarning(null);
       applyConfigToForm(syncedConfig, { preserveRecommendations: true });
       setCreated(info);
@@ -1291,8 +1339,10 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
           });
         }
       } else {
+        const taken = takenOf(err)?.[0];
         setResourceWarning(null);
-        setSubmitError(err instanceof ApiError ? err.message : t('requestFailed'));
+        if (taken) void forward.reload();
+        setSubmitError(taken ? t('launchModelTaken', { name: taken.label || nameOfID(taken.instance_id) }) : reasonOf(err));
       }
       if (prevWasPollable && prevCreated) {
         try {
@@ -1351,7 +1401,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     }
   }
 
-  async function handleRestartCreated() {
+  async function handleRestartCreated(changePort = false) {
     if (!created || formBusy || statusActionBusy) return;
     const targetId = created.instance.ID;
     const seq = ++statusOpSeqRef.current;
@@ -1359,9 +1409,17 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     setStatusOpBusy(true);
     setStatusError('');
     try {
-      const nextStatus = await api.start(targetId, { async: true });
+      // 直连端口被占时换一个空闲的再启动，会存成新修订。
+      const next = changePort ? await api.changePort(targetId) : { status: await api.start(targetId, { async: true }) };
       if (!mountedRef.current || seq !== statusOpSeqRef.current || createdIdRef.current !== targetId) return;
-      setCreated(prev => (prev && prev.instance.ID === targetId ? { ...prev, status: nextStatus } : prev));
+      setCreated(prev => (prev && prev.instance.ID === targetId ? { ...prev, ...next } : prev));
+      if ('instance' in next) {
+        // 只换端口，下面没保存的改动留着。
+        setListenHost(next.instance.Config.ListenHost);
+        setListenPort(next.instance.Config.ListenPort);
+        setDraftBaseRevisionId(next.instance.CurrentRevisionID);
+        setCreatedConfigKey(configKeyFromInstanceConfig(next.instance.Config));
+      }
       setPollRestartNonce(n => n + 1);
     } catch (err) {
       if (!mountedRef.current || seq !== statusOpSeqRef.current || createdIdRef.current !== targetId) return;
@@ -1431,8 +1489,8 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       FrameworkVersionID: selectedVersionId,
       ModelPath: modelPath.trim(),
       CompanionPaths: companionPaths,
-      ListenHost: listenHost.trim() || '127.0.0.1',
-      ListenPort: listenPort,
+      ListenHost: direct.host,
+      ListenPort: direct.port,
       APIKeyFile: apiKeyFile.trim(),
       Args: args.length ? args : null,
       Env: cleanedEnv,
@@ -1453,6 +1511,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       });
       if (!mountedRef.current || seq !== writeActionSeqRef.current || createdIdRef.current !== targetId) return;
       const syncedConfig = restoreSubmittedSecrets(updatedInstance.Config ?? savePayloadConfig, savePayloadConfig);
+      assigned.current = autoPort;
       applyConfigToForm(syncedConfig, { preserveRecommendations: true });
       setCreatedConfigKey(configKeyFromInstanceConfig(syncedConfig));
       setDraftBaseRevisionId(updatedInstance.CurrentRevisionID);
@@ -1505,12 +1564,11 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       if (!mountedRef.current) return;
       const cfg = detail.instance.Config, others = (list.instances ?? []).map(item => item.instance.Config).concat(cfg);
       const stem = cfg.Name.replace(/-\d+$/, '');
-      let port = cfg.ListenPort + 1, index = 2;
-      while (others.some(item => item.ListenPort === port)) port++;
+      let index = 2;
       while (others.some(item => item.Name === `${stem}-${index}`)) index++;
-      applyConfigToForm({ ...cfg, Name: `${stem}-${index}`, ListenPort: Math.min(65535, port), APIKeyFile: '', Autostart: false });
+      applyConfigToForm({ ...cfg, Name: `${stem}-${index}`, ListenHost: '127.0.0.1', ListenPort: 0, APIKeyFile: '', Autostart: false });
+      setAutoPort(true);
       setCopied(labelOf(detail.instance));
-      reveal('access');
     }).catch(err => { if (mountedRef.current) setCopyError(err instanceof ApiError ? err.message : t('requestFailed')); });
   }, [copyFrom, loadingMeta]);
 
@@ -1574,6 +1632,16 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
     };
   }, [narrow]);
   const failed = created?.status.State === 'failed';
+  /* 模型标识：默认跟着服务名变。被占时先留空，启动成功后再换。 */
+  const shownID = modelID ?? name.trim(), models = forward.info?.models ?? [];
+  const ownedBy = (id: string) => { const own = id ? ownerOf(models, id) : undefined; return own && own.instance_id !== created?.instance.ID ? own : undefined; };
+  const nameOfID = (id: string) => names.get(id) ?? t('otherInstance');
+  const own = ownedBy(shownID), idOwner = own && nameOfID(own.instance_id), idWrong = idOwner ?? (shownID ? idProblem(shownID, [shownID], 0) : '');
+  const takeable = created?.status.State === 'running' ? ownedBy(wantedID) : undefined;
+  const unnamed = [own, takeable].some(item => item && !names.has(item.instance_id));
+  useEffect(() => {
+    if (unnamed) void api.instances().then(({ instances }) => { if (mountedRef.current) setNames(new Map(instances.map(({ instance }) => [instance.ID, labelOf(instance)]))); }, () => {});
+  }, [unnamed]);
   useUnsaved(touched && (!created || failed));
 
   const panelOpen = preparing && strata && strataModels.families.length > 0;
@@ -1620,7 +1688,7 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
   const fold = (id: FoldID) => ({ id: `launch-${id}`, open: Boolean(folds[id]), onToggle: (open: boolean) => setFolds(now => ({ ...now, [id]: open })) });
   const context = argOf(flags.context), slots = argOf(flags.parallel), extra = args.length - (context ? 1 : 0) - (slots ? 1 : 0);
   const argSummary = [context && `${t('recTierContext')} ${argText(context)}`, slots && `${t('recTierConcurrency')} ${argText(slots)}`, extra > 0 && t(context || slots ? 'moreArgs' : 'someArgs', { count: extra })].filter(Boolean).join(' · ') || t('none');
-  const exposed = !apiKeyFile.trim() && !isLocal(listenHost), llama = selectedFramework === 'llama.cpp', kt = selectedFramework === 'ktransformers';
+  const exposed = !apiKeyFile.trim() && !isLoopback(direct.host), llama = selectedFramework === 'llama.cpp', kt = selectedFramework === 'ktransformers';
   const setCompanions = (text: string) => {
     if (formBusy) return;
     if (text.split('\n').map(line => line.trim()).filter(Boolean).join('\n') !== companionPathsKey) invalidateRecommendationsForInputChange();
@@ -1637,7 +1705,8 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
       {copyError && <div class="banner warn" role="status"><div class="banner-body">{t('launchCopyFailed', { reason: copyError })}</div></div>}
       {copied && <div class="banner accent" role="status"><div class="banner-title">{t('launchCopied', { name: copied })}</div><div class="banner-body">{t('launchCopiedNote')}</div></div>}
       {created && <CreatedPanel created={created} diagnosis={oomDiagnosis} applied={oomApplied} busy={statusActionBusy || formBusy} conflict={revisionConflictBlocked} reloading={reloadingLatestConfig} error={statusError}
-        onStop={() => void handleStopLoading()} onRestart={() => void handleRestartCreated()} onReload={() => void handleReloadLatestCreatedConfig()} onApply={handleApplyOomSuggestions} onNavigate={navigateTo} />}
+        onStop={() => void handleStopLoading()} onRestart={() => void handleRestartCreated()} onReload={() => void handleReloadLatestCreatedConfig()} onApply={handleApplyOomSuggestions} onNavigate={navigateTo}
+        onChangePort={() => void handleRestartCreated(true)} take={takeable ? { id: takeable.model_id, run: () => setMove({ from: [takeable], to: labelOf(created.instance), idle: false }) } : undefined} />}
     </div>
     <form class="launch-grid" noValidate onSubmit={handleSubmit} onInput={() => setTouched(true)} onChange={() => setTouched(true)}>
       <div class="launch-main">
@@ -1689,10 +1758,12 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
         <div class="fold-list">
           <Fold {...fold('args')} keep title={t('launchArgsSection')} summary={argSummary}><div class="fold-body">
             <ArgTable prefix="launch-" args={args} framework={selectedVersion} engine={strata ? pickedPrepared?.engine : undefined} disabled={formBusy} error={argError} onError={setArgError} onChange={changeArgs} pending={pendingArg} /></div></Fold>
-          <Fold {...fold('access')} title={t('address')} summary={<><span class="mono">{listenHost || t('none')}:{listenPort || t('none')}</span><span class={exposed ? 'warn-fg' : ''}>{` · ${t(apiKeyFile.trim() ? 'keyFileSet' : exposed ? 'keyFileExposed' : 'keyFileMissing')}`}</span></>}>
+          <Fold {...fold('access')} title={t('address')} summary={<>{autoPort ? t('autoPort') : <span class="mono">{listenHost || t('none')}:{listenPort || t('none')}</span>}<span class={exposed ? 'warn-fg' : ''}>{apiKeyFile.trim() ? ` · ${t('keyFileSet')}` : exposed ? ` · ${t('keyFileExposed')}` : ''}</span></>}>
             <div class="fold-body field-grid">
-              <TextField id="launch-listen-host" label={t('listenHost')} value={listenHost} disabled={formBusy} onInput={setListenHost} />
-              <TextField id="launch-listen-port" label={t('listenPort')} type="number" min={1} max={65535} value={listenPort} disabled={formBusy} onInput={value => setListenPort(Number.parseInt(value, 10) || 0)} />
+              <div class="span-full"><label class="check-row"><input id="launch-auto-port" type="checkbox" checked={autoPort} disabled={formBusy} onChange={e => toggleAutoPort(e.currentTarget.checked)} />{t('autoPort')}</label>
+                <Disclosure open={!autoPort}><div class="field-grid own-addr">
+                  <TextField id="launch-listen-host" label={t('listenHost')} value={listenHost} disabled={formBusy} onInput={setListenHost} />
+                  <TextField id="launch-listen-port" label={t('listenPort')} type="number" min={1} max={65535} value={listenPort || ''} disabled={formBusy} onInput={value => setListenPort(Number.parseInt(value, 10) || 0)} /></div></Disclosure></div>
               <TextField id="launch-api-key-file" label={t('keyFilePath')} wide value={apiKeyFile} placeholder={t('launchApiKeyFilePlaceholder')} hint={t('keyFileHint')} disabled={formBusy} onInput={setApiKeyFile} />
               {showKeyLogWarning && <div class="banner warn span-full" role="status"><div class="banner-body">{t('launchApiKeyLogWarning')}</div></div>}</div></Fold>
           {(llama || kt) && <Fold {...fold('companion')} title={t('companionPaths')} mono={Boolean(companionPaths)} summary={companionPaths?.map(fileName).join('、') || t(kt ? 'companionFollowsMain' : 'companionNone')}>
@@ -1727,6 +1798,11 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
 
       <aside ref={rail} class="estimate-rail" aria-label={t('launchRail')}>
         <TextField id="launch-name" label={t('launchInstanceName')} value={name} placeholder={t('launchInstanceNameHint')} disabled={formBusy} onInput={setName} />
+        {!failed && <div class="field"><label for="launch-model-id">{t('modelIdsOptional')}</label>
+          <input id="launch-model-id" class="input mono" value={shownID} placeholder={t('launchModelPlaceholder')} autocomplete="off" spellcheck={false} disabled={formBusy} aria-invalid={idWrong ? true : undefined} aria-describedby="launch-model-id-hint"
+            onInput={e => { setModelID(e.currentTarget.value.trim()); setWantedID(''); }} />
+          <span id="launch-model-id-hint" class={`field-hint${idWrong ? ' warn-fg' : ''}`}>{idOwner ? t('launchModelTaken', { name: idOwner }) : idWrong || t(shownID ? 'launchModelHint' : 'launchModelEmpty')}</span>
+          {idOwner && <div><button type="button" class="btn ghost sm" data-verb="cancel" disabled={formBusy} onClick={() => { setWantedID(shownID); setModelID(''); document.getElementById('launch-model-id')?.focus({ preventScroll: true }); }}>{t('launchModelClear')}</button></div>}</div>}
         <EstimateFigure figure={figure} estimate={activeEstimate} badge={badge} busy={estimateBusy} error={estimateError} tier={selectedTier} />
         {activeResourceWarning && <div class="banner warn" role="alert">
           <div class="banner-title">{diff && warning.delta_bytes < 0 ? t('launchFreeDropped', { size: formatBytes(-warning.delta_bytes) }) : t('launchResourceChangedTitle')}</div>
@@ -1757,5 +1833,6 @@ export function LaunchPage({ initialFramework, initialVersionId, initialModelPat
         <button type="button" class="btn primary" onClick={() => commitSwitch(switching)}>{t(switching.versionId ? 'launchSwitchVersion' : 'launchSwitchFramework')}</button></div></>}
     </ModalFrame>
     {pendingDialog}
+    <MoveDialog move={move} nameOf={nameOfID} busy={moving} onCancel={() => setMove(null)} onConfirm={() => void takeModel()} />
   </div></main>;
 }

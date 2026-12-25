@@ -603,6 +603,24 @@ it('keeps the draft when another revision arrives, blocks saving, and never over
   await waitFor(() => expect(context().value).toBe('8192'));
 });
 
+it('says saved without a revision number when the detail cannot be read back', async () => {
+  handlers['PUT /api/instances/inst-1'] = ({ body }) => {
+    const { config } = body as { config: InstanceDetail['instance']['Config'] };
+    handlers['GET /api/instances/inst-1'] = () => ({ status: 503, body: { code: 'unavailable', error: '读取失败' } });
+    return { ...currentDetail.instance, Config: config, CurrentRevisionID: 'rev-3' };
+  };
+  render(<InstanceDetailPage instanceId="inst-1" />);
+  await screen.findByRole('heading', { name: 'chatbot' });
+  editContext('24576');
+  saveOnly();
+  await screen.findByText('已保存，刷新状态失败');
+  expect(document.body.textContent).not.toContain('修订 #0');
+  expect(context().value).toBe('24576');
+  // 草稿已经对上新修订，接着改不会被当成别处改过。
+  editContext('32768');
+  expect(screen.queryByText('配置已在其他地方更新')).toBeNull();
+});
+
 it('saves and restarts after one confirmation, and says the config was saved when only the restart failed', async () => {
   handlers['PUT /api/instances/inst-1'] = ({ body }) => {
     const { config } = body as { config: InstanceDetail['instance']['Config'] };
@@ -718,7 +736,7 @@ it('allows remote editing, with common flags first, searchable advanced and unkn
   expect(screen.queryByText(/仅本机可改|仅限本机/)).toBeNull();
   openArgs();
   openFold(/^模型权重/);
-  openFold(/^访问地址/);
+  openFold(/^直连地址/);
   openFold(/^其他(?!参数)/);
   for (const label of [/模型权重路径/, /监听地址/, /工作目录/, '变量名 1', /^上下文/, '--log-file 参数值', '--mystery-flag 参数值']) {
     expect((screen.getByLabelText(label) as HTMLInputElement).disabled).toBe(false);

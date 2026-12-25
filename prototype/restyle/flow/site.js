@@ -35,6 +35,7 @@
     down: 'M8 3v9.5M4 8.8l4 4 4-4',
     alert: 'M8 2.8v6.4M8 12.8v.1',
     check: 'M3 8.6l3.2 3.2L13 4.6',
+    plus: 'M8 3.2v9.6M3.2 8h9.6',
     refresh: 'M13 8a5 5 0 1 1-1.6-3.7M13.2 2.2v2.6h-2.6',
   };
   const ico = (name, size = 15, cls = '') => s('svg', {
@@ -61,6 +62,9 @@
       { id: 'strata', label: 'Strata 已准备好模型' },
       { id: 'strata_prepare', label: 'Strata 准备新模型' },
       { id: 'strata_jobs', label: 'Strata 准备任务的各种状态' },
+      { id: 'strata_offline', label: 'Strata 全部不能在线准备' },
+      { id: 'entry_taken', label: '模型标识被占' },
+      { id: 'args_multi', label: '一个参数填多个值' },
     ],
     detail: [
       { id: 'running', label: '运行中' },
@@ -73,6 +77,15 @@
       { id: 'resave_running', label: '要重存配置，运行中' },
       { id: 'resave_failed', label: '要重存配置，启动失败' },
       { id: 'resave_error', label: '要重存配置，第一次没存成' },
+      { id: 'entry_ids', label: '标识：5 个' },
+      { id: 'entry_none', label: '标识：没有' },
+      { id: 'entry_adopt', label: '接过地址：成功' },
+      { id: 'entry_adopt_back', label: '接过地址：失败后恢复' },
+      { id: 'entry_adopt_broken', label: '接过地址：恢复失败' },
+      { id: 'entry_adopt_refused', label: '接过地址：第一次被拒绝' },
+      { id: 'entry_adopt_nokey', label: '接过地址：原来没有密钥' },
+      { id: 'entry_port', label: '端口被占，启动不了' },
+      { id: 'strata_args', label: 'Strata 有参数没生效' },
     ],
     takeover: [
       { id: 'preview', label: '发现与预览' },
@@ -93,6 +106,19 @@
       { id: 'normal', label: '实时正常 4 卡' },
       { id: 'stale', label: '显卡实时过期' },
       { id: 'autostart_target', label: '自启定位高亮' },
+      { id: 'entry_first', label: '统一端口：第一次开启' },
+      { id: 'entry_fail', label: '统一端口：第二行没存成' },
+      { id: 'entry_nohost', label: '统一端口：没有候选地址' },
+      { id: 'entry_empty', label: '统一端口：没有实例' },
+      { id: 'entry_list', label: '统一端口：日常清单' },
+      { id: 'entry_adopt', label: '统一端口：接过 8200' },
+      { id: 'keys_first', label: '管理 API：第一次用' },
+      { id: 'keys_first_ts', label: '管理 API：两个 Tailscale 地址' },
+      { id: 'keys_first_none', label: '管理 API：只有本机地址' },
+      { id: 'keys_first_clash', label: '管理 API：地址都没监听上' },
+      { id: 'keys_first_half', label: '管理 API：开了但密钥没建成' },
+      { id: 'keys_list', label: '管理 API：日常，可切换各种状态' },
+      { id: 'keys_off', label: '管理 API：已关闭，留着密钥' },
     ],
     login: [
       { id: 'default', label: '正常输入' },
@@ -131,7 +157,7 @@
   const state = {
     route: init.route,
     scene: (initScene && SCENES[init.route]?.some(x => x.id === initScene)) ? initScene : SCENES[init.route][0].id,
-    settingsAnchor: init.anchor || (initScene === 'autostart_target' ? 'autostart' : 'hardware'),
+    settingsAnchor: init.anchor || (initScene === 'autostart_target' ? 'autostart' : initScene.startsWith('entry_') ? 'entry' : initScene.startsWith('keys_') ? 'api' : 'hardware'),
     theme: document.documentElement.dataset.theme || 'auto',
     scope: 'remote',
     logoutErr: '',
@@ -148,9 +174,11 @@
       modelPath: '/srv/models/gguf/Qwen3-30B-A3B-Q4_K_M.gguf',
       mmproj: '',
       ktDir: '/srv/models/kt-experts/DeepSeek-V3-GGUF',
-      host: '100.64.0.10',
-      port: '8204',
-      apiKeyFile: '/etc/llm/chatbot.key',
+      autoPort: true, // 直连地址默认由工具选
+      host: '127.0.0.1',
+      port: '18006',
+      modelId: null, // null 表示跟着服务名走
+      apiKeyFile: '',
       autostart: true,
       adoptedTier: 'balanced',
       manualEdited: false,
@@ -586,8 +614,10 @@
     if (prevFocus && prevFocus.isConnected && !prevFocus.disabled) prevFocus.focus({ preventScroll: true });
   }
 
-  function closeModal(immediate = false) {
+  /** focusTo 是关掉以后焦点去的地方，不写就还给原来的按钮。 */
+  function closeModal(immediate = false, focusTo = null) {
     if (!modalState) return;
+    if (focusTo) modalState.prevFocus = focusTo;
     if (modalState.closing) {
       if (immediate) finalizeModalUnmount();
       return;
@@ -616,21 +646,23 @@
     modalState.closeHandle = Kit.motion.schedule(outMs, finalizeModalUnmount);
   }
 
-  function openModal({ title, wide = false, urgent = false, body, cancelLabel = '取消', confirmLabel, confirmCls = 'btn primary', onConfirm }) {
+  function openModal({ title, wide = false, urgent = false, cls = '', body, foot = null, locked = false, cancelLabel = '取消', confirmLabel, confirmCls = 'btn primary', onConfirm }) {
     closeModal(true);
     const prevFocus = document.activeElement;
     const cancelBtn = h('button', { type: 'button', class: 'btn', onclick: () => closeModal(false) }, cancelLabel);
     const confirmBtn = confirmLabel ? h('button', {
       type: 'button', class: confirmCls,
-      onclick: () => { if (onConfirm) onConfirm(); closeModal(false); },
+      onclick: () => { const next = onConfirm?.(); if (next === false) return; if (next instanceof Element && modalState) modalState.prevFocus = next; closeModal(false); },
     }, confirmLabel) : null;
     const card = h('div', {
-      class: `modal-card${wide ? ' wide' : ''}`,
+      class: `modal-card${wide ? ' wide' : ''}${cls ? ` ${cls}` : ''}`,
       role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: -1,
-    }, h('h2', null, title), body, h('div', { class: 'modal-actions' }, cancelBtn, confirmBtn));
+    }, h('h2', { tabindex: -1 }, title), body, foot || h('div', { class: 'modal-actions' }, cancelBtn, confirmBtn));
+    // 锁定的弹窗不能按 Esc 或点外面关掉，焦点先落在标题上。
+    const home = locked ? card.querySelector('h2') : cancelBtn;
     const backdrop = h('div', {
       class: 'modal-backdrop',
-      onclick: e => { if (e.target === backdrop && !modalState?.closing) closeModal(false); },
+      onclick: e => { if (e.target === backdrop && !locked && !modalState?.closing) closeModal(false); },
     }, card);
     portalRoot.append(backdrop);
 
@@ -641,31 +673,35 @@
       cardAnim = urgent
         ? Kit.animate(card, [{ transform: 'translateY(6px)' }, { transform: 'translateY(0)' }], { duration: 200, easing: FLOW_CSS })
         : Kit.animate(card, [
-          { opacity: 0, transform: wide ? 'translateY(6px)' : 'translateY(8px) scale(.992)' },
+          { opacity: 0, transform: wide ? 'translateY(6px)' : locked ? 'translateY(8px)' : 'translateY(8px) scale(.992)' },
           { opacity: 1, transform: 'translateY(0) scale(1)' },
         ], { duration: 220, easing: FLOW_CSS });
     }
 
     const focusables = () => [...card.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')]
-      .filter(el => el.tabIndex >= 0 && !el.disabled);
-    const onFocus = e => { if (!card.contains(e.target)) cancelBtn.focus(); };
+      .filter(el => el.tabIndex >= 0 && !el.disabled && !el.closest('[inert],[hidden]'));
+    const onFocus = e => { if (!card.contains(e.target)) home.focus(); };
     const onKey = e => {
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(false); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!locked) closeModal(false); }
       else if (e.key === 'Tab') {
         e.preventDefault();
         const list = focusables();
         const idx = list.indexOf(document.activeElement);
         const next = e.shiftKey ? (list[idx - 1] || list[list.length - 1]) : (list[idx + 1] || list[0]);
-        (next || cancelBtn).focus();
+        (next || home).focus();
       }
     };
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('focusin', onFocus, true);
     modalState = { backdrop, card, wide, prevFocus, onKey, onFocus, bdAnim, cardAnim, closeHandle: null, closing: false };
-    cancelBtn.focus();
+    home.focus({ preventScroll: true });
   }
 
   let saveCurrentDetail;
+
+  /* 统一端口的数据整份文档共用，换场景才重新载入。 */
+  const entry = FlowEntry.create({ ico, createDisclosure, createSaveBar, openModal, closeModal, notice: (...a) => showFlashNotice(...a), moreButton, navigateTo: (...a) => navigateTo(...a), shownName: id => shownName(id), lookupInstance });
+  const keys = FlowKeys.create({ ico, createDisclosure, createSaveBar, openModal, closeModal, notice: (...a) => showFlashNotice(...a), moreButton, swap: entry.swap, values: entry.values });
   function openManualDiffModal(isRollback = false) {
     openModal({
       title: '检测到外部手工修改服务定义',
@@ -892,6 +928,7 @@
 
   /* ========== 未保存离开保护与带方向感路由交接 ========== */
   function guardLeave(go) {
+    if (keys.hold()) return keys.hold().ask(go); // 密钥只显示这一次，先问再走
     if (!state.dirty) return go();
     openModal({
       title: '离开当前页面？',
@@ -925,7 +962,7 @@
         const from = opts.copy, L = state.launch = structuredClone(example.launch), names = argNames(from.fw.toLowerCase());
         const same = versions.filter(v => v.fw === from.fw);
         Object.assign(L, { framework: from.fw.toLowerCase(), version: (same.find(v => v.ver === from.ver) || same[0]).id, modelPath: from.model,
-          name: `${from.name}-2`, port: String(Number(from.port) + 1), apiKeyFile: '', autostart: false, adoptedTier: null, manualEdited: true, desc: '' });
+          name: `${from.name}-2`, apiKeyFile: '', autostart: false, adoptedTier: null, manualEdited: true, desc: '' });
         L.args = [
           { id: 'arg-ctx', flag: names[0], value: String(from.ctx), desc: '上下文窗口长度' },
           { id: 'arg-np', flag: names[1], value: String(from.par), desc: '并发处理槽数' },
@@ -959,6 +996,7 @@
     return false;
   }
 
+  let entryLoaded = false;
   function mountRoute(nextRoute, nextScene, opts = {}) {
     FlowTheme.finish();
     const prevRoute = state.route;
@@ -977,6 +1015,10 @@
     else if (nextRoute === 'settings' && nextScene === 'autostart_target') {
       state.settingsAnchor = 'autostart';
       state.autostartHighlightId = 'chatbot';
+    } else if (nextRoute === 'settings' && nextScene.startsWith('entry_')) {
+      state.settingsAnchor = 'entry';
+    } else if (nextRoute === 'settings' && nextScene.startsWith('keys_')) {
+      state.settingsAnchor = 'api';
     } else if (nextRoute === 'settings' && !opts.anchor) {
       state.settingsAnchor = 'hardware';
       state.autostartHighlightId = null;
@@ -991,6 +1033,7 @@
     closeModal(true);
     FlowChanges.clear();
     if (activeCleanup) { activeCleanup(); activeCleanup = null; }
+    if (opts.sample || !isRouteChange || !entryLoaded) { entryLoaded = true; if (FlowEntry.load(nextScene)) entry.stop(); else if (opts.sample) { entry.stop(); FlowEntry.reset(); } if (!FlowKeys.load(nextScene) && opts.sample) FlowKeys.reset(); }
     showFlashNotice(null);
     shell.urgentSlot.replaceChildren();
     document.documentElement.style.setProperty('--sticky-bar-h', '0px');
@@ -1131,7 +1174,7 @@
 
   function mountLaunchView() {
     const L = state.launch;
-    const transferred = state.pendingModelTransfer, copiedFrom = state.pendingCopy, wantPrepare = state.pendingPrepare || state.scene === 'strata_prepare';
+    const transferred = state.pendingModelTransfer, copiedFrom = state.pendingCopy, wantPrepare = state.pendingPrepare || ['strata_prepare', 'strata_offline'].includes(state.scene);
     state.pendingModelTransfer = state.pendingCopy = null;
     state.pendingPrepare = false;
     L.showPreview = L.oomApplied = L.verifyChecked = false;
@@ -1142,8 +1185,13 @@
     const isResChanged = sc === 'resource_changed';
     if (sc === 'oom') { L.adoptedTier = 'balanced'; L.manualEdited = false; }
     if (sc.startsWith('strata') && L.framework !== 'strata') Object.assign(L, { framework: 'strata', version: 'fw-6', name: 'qwen36-35b', desc: 'Strata 样例' });
+    if (sc === 'args_multi') Object.assign(L, { framework: 'vllm', version: 'fw-4', name: 'qwen3-32b-awq' });
     if (!canLoad(L.framework, L.modelPath)) L.modelPath = defaultModel(L.framework);
     if (!L.manualEdited) L.args = tierArgs(TIERS.find(t => t.id === L.adoptedTier) || TIERS[1], L.framework);
+
+    if (sc === 'args_multi') L.args.push(
+      { id: 'arg-numa', flag: '--numa-bind-nodes', values: ['0', '1'], value: '0 1', desc: '绑定的 NUMA 节点，可以填多个值' },
+      { id: 'arg-batch', flag: '--max-num-batched-tokens', value: '32k', desc: '每批最多处理的 token，可以写 32k 或 32K' });
 
     function touch() {
       state.dirty = true;
@@ -1160,6 +1208,9 @@
         if (!rows.some(item => item.id === L.name)) rows.push({ id: L.name, name: L.name, enabled: L.autostart, status: '运行中' });
       }
       createdInstances.set(instance.catalogId, instance);
+      const callId = shownId();
+      FlowEntry.ensure(L.name, { direct: `${L.host}:${L.port}`, key: L.apiKeyFile, alias: callId });
+      if (callId && !FlowEntry.ownerOf(callId)) FlowEntry.E.ids.push({ id: callId, inst: L.name });
       navigateTo('detail', { instance, scene, force: true });
       if (scene === 'running') showFlashNotice(`演示中已${isTracking ? '保存配置并重新启动' : '创建并启动'}生产实例 ${L.name}。`);
       state.launch = structuredClone(example.launch);
@@ -1193,7 +1244,7 @@
         banner('accent', `已带入 ${copiedFrom} 的框架、模型权重和启动参数`, '名称和端口是建议值。API 密钥文件没有带过来，对外监听前请重新填写。');
       } else if (isPendingVerify) {
         banner('warn', '不确定刚才有没有创建成功',
-          L.verifyChecked ? '找到 1 个同名生产实例 qwen3-30b-coder，地址 100.64.0.10:8204，核对编号 K7D4M2 也对得上。确认后会按服务端的实际配置打开。'
+          L.verifyChecked ? '找到 1 个同名生产实例 qwen3-30b-coder，直连地址 127.0.0.1:18006，核对编号 K7D4M2 也对得上。确认后会按服务端的实际配置打开。'
             : '提交时网络断了，服务端可能已经创建了这个生产实例。先核对结果，避免重复创建。',
           L.verifyChecked ? h('button', { type: 'button', class: 'btn primary', onclick: () => viewSubmitted() }, '确认追踪并查看详情')
             : h('button', { 'data-verb': 'refresh', type: 'button', class: 'btn primary', onclick: () => { L.verifyChecked = true; syncUrgentSlot(); } }, '核对当前结果'),
@@ -1265,7 +1316,7 @@
 
     /* ---------- 准备 Strata 模型：面板在模型下拉下面展开，进度也留在这里 ---------- */
     const prepareBtn = h('button', { type: 'button', class: 'btn ghost sm', 'aria-expanded': 'false', onclick: () => prepare.setOpen(!prepare.isOpen(), prepareBtn) }, '准备新模型');
-    const prepare = FlowStrata.create({ createDisclosure, dirs: state.settings.modelDirs, onToggle: syncPrepareOpen, onStart: ({ fam, spec, size, task }) => {
+    const prepare = FlowStrata.create({ createDisclosure, family: sc === 'strata_offline' ? 'dsv41' : null, dirs: state.settings.modelDirs, onToggle: syncPrepareOpen, onStart: ({ fam, spec, size, task }) => {
       if (!prepTasks.install({ ...task, entry: FlowStrata.prepared(fam.id, spec, size) }, .65)) return;
       prepare.setOpen(false, prepareBtn);
       showFlashNotice(`已开始准备 ${fam.title} ${spec}，可以离开这一页。`);
@@ -1316,7 +1367,7 @@
       syncAll(false);
       openModal({
         title: '替换手改过的启动参数？', confirmLabel: '换框架并替换参数', onConfirm: commit,
-        body: h('p', { style: 'margin:0' }, '不同框架的参数名不一样。换过去后会按当前档位重新填写参数，名称和访问地址不变。'),
+        body: h('p', { style: 'margin:0' }, '不同框架的参数名不一样。换过去后会按当前档位重新填写参数，名称和直连地址不变。'),
       });
     }
 
@@ -1360,7 +1411,7 @@
       const pending = TIERS.find(t => t.id === L.tierConfirmPending);
       if (pending) {
         tierConfirmSlot.replaceChildren(h('div', { class: 'banner warn' }, h('div', { class: 'banner-head' },
-          h('span', { class: 'banner-body' }, `采用「${pending.name}」会覆盖手改过的启动参数，访问地址和密钥文件不变。`),
+          h('span', { class: 'banner-body' }, `采用「${pending.name}」会覆盖手改过的启动参数，直连地址和密钥文件不变。`),
           h('div', { class: 'inline-confirm' }, h('span', { class: 'inline-confirm-btns' },
             h('button', { 'data-verb': 'cancel', type: 'button', class: 'pill-btn cancel', onclick: () => { L.tierConfirmPending = null; syncTiers(); } }, '取消'),
             h('button', { type: 'button', class: 'pill-btn solid', onclick: () => adopt(pending) }, '覆盖并采用'))))));
@@ -1386,7 +1437,21 @@
       syncAll(true);
       touch();
     }
+    /* 能填多个值的参数：一个值一个框，命令行里是几个独立的值。 */
+    function makeValuesRow(arg) {
+      const box = entry.values({ list: arg.values, label: `${arg.flag} 的值`, remove: '删值', add: '添加值', min: 1,
+        check: v => (/^\d+$/.test(v) ? '' : v ? '要填整数' : '不能留空'),
+        onChange: list => { const cur = L.args.find(x => x.id === arg.id); if (cur) { cur.values = list; cur.value = list.join(' '); } edited(); } });
+      for (const row of box.rows) row.input.addEventListener('blur', () => box.say(row, /^\d+$/.test(row.input.value.trim()) ? '' : row.input.value.trim() ? '要填整数' : '不能留空'));
+      const rowEl = h('div', { class: 'arg-row is-multi', 'data-flag': arg.flag },
+        h('div', { class: 'arg-name' }, h('code', { class: 'mono' }, arg.flag), h('span', { class: 'field-hint' }, arg.desc)), box.el,
+        h('button', { 'data-verb': 'remove', type: 'button', class: 'btn ghost sm', onclick: () => removeArgRow(arg.id) }, '移除'));
+      const wrap = h('div', { class: 'reveal-shell' }, rowEl);
+      argRowMap.set(arg.id, { wrap, rowEl, input: box.rows[0].input, arg, box });
+      return wrap;
+    }
     function makeArgRow(arg) {
+      if (arg.values) return makeValuesRow(arg);
       const input = h('input', { class: 'input mono', value: arg.value, 'aria-label': `${arg.flag} 的值`,
         oninput: e => { const cur = L.args.find(x => x.id === arg.id); if (cur) cur.value = e.target.value; edited(); } });
       const rowEl = h('div', { class: 'arg-row', 'data-flag': arg.flag },
@@ -1420,7 +1485,7 @@
         let ref = argRowMap.get(arg.id);
         if (ref && ref.arg.flag !== arg.flag) { ref.wrap.remove(); argRowMap.delete(arg.id); ref = null; }
         if (!ref) argsBox.append(makeArgRow(arg));
-        else { ref.arg = arg; argsBox.append(ref.wrap); if (ref.input.value !== arg.value) ref.input.value = arg.value; }
+        else { ref.arg = arg; argsBox.append(ref.wrap); if (!arg.values && ref.input.value !== arg.value) ref.input.value = arg.value; }
       }
       if (Kit.still()) return;
       L.args.filter(a => changed.includes(a.flag)).slice(0, 3).forEach((arg, i) => argMarks.push(Kit.motion.schedule(i * 24, () => {
@@ -1443,7 +1508,7 @@
       if (!flag) return;
       if (!/^--[a-z0-9][a-z0-9-]*$/.test(name) || /(?:key|secret|token|password)/.test(name) ||
         ['--host', '--port', '--model', '--model-path', '--config', '--mmproj', '--kt-weight-path'].includes(name)) {
-        refuse('参数名要以 -- 开头。模型权重、访问地址和密钥请在各自的位置填写。'); return;
+        refuse('参数名要以 -- 开头。模型权重、直连地址和密钥请在各自的位置填写。'); return;
       }
       if (L.args.some(a => a.flag === flag)) { refuse('已经有这个参数，直接改上面那一行。'); return; }
       const arg = { id: `arg-${++argIdSeq}`, flag, value: L.pendingVal.trim(), desc: '自己添加的参数' };
@@ -1463,13 +1528,19 @@
     const argsFold = createFold({ title: '启动参数', content: h('div', { class: 'fold-body' }, argsBox,
       h('div', { class: 'arg-add' }, addFlagInput, addValInput, addArgBtn), pendingWarn) });
 
-    /* ---------- 访问地址、配套权重、其他 ---------- */
+    /* ---------- 直连地址、配套权重、其他 ---------- */
     const field = (label, control, hint) => h('div', { class: 'field' }, h('label', { for: control.id || null }, label), control, hint ? h('span', { class: 'field-hint' }, hint) : null);
     const bind = (key, props) => h('input', { class: 'input', value: L[key], ...props, oninput: e => { L[key] = e.target.value; touch(); } });
     const ktKeyWarn = h('div', { class: 'banner warn span-full', hidden: true }, h('div', { class: 'banner-body' }, 'KTransformers 带密钥启动时会把日志级别调到 warning，避免密钥写进系统日志。'));
-    const accessFold = createFold({ title: '访问地址', content: h('div', { class: 'fold-body field-grid' },
-      field('监听地址', bind('host', { id: 'l-host', required: true, class: 'input mono' })),
-      field('端口', bind('port', { id: 'l-port', required: true, type: 'number', min: 1, max: 65535, class: 'input mono' })),
+    const hostIn = bind('host', { id: 'l-host', required: true, class: 'input mono' }), portIn = bind('port', { id: 'l-port', required: true, type: 'number', min: 1, max: 65535, class: 'input mono' });
+    const ownDisc = createDisclosure(h('div', { class: 'field-grid own-addr' }, field('监听地址', hostIn), field('端口', portIn)), !L.autoPort);
+    const autoChk = h('input', { id: 'l-auto-port', type: 'checkbox', checked: L.autoPort, onchange: e => {
+      L.autoPort = e.target.checked;
+      if (L.autoPort) { L.host = hostIn.value = '127.0.0.1'; L.port = portIn.value = '18006'; }
+      ownDisc.setOpen(!L.autoPort); touch();
+    } });
+    const accessFold = createFold({ title: '直连地址', content: h('div', { class: 'fold-body field-grid' },
+      h('div', { class: 'span-full' }, h('label', { class: 'check-row' }, autoChk, '自动选一个端口，只在本机可用'), ownDisc.shell),
       h('div', { class: 'span-full' }, field('API 密钥文件', bind('apiKeyFile', { id: 'l-key', class: 'input mono', placeholder: '/etc/llm/实例名.key' }), '文件权限须为 0600。留空就不校验密钥，只适合本机自用。')),
       ktKeyWarn) });
     const mmprojSel = h('select', { id: 'l-mmproj', class: 'select', value: L.mmproj, onchange: e => { L.mmproj = e.target.value; touch(); } },
@@ -1487,13 +1558,14 @@
       h('div', { class: 'span-full stack-xs' }, h('span', { class: 'field-label' }, '环境变量'),
         h('code', { class: 'mono' }, 'CUDA_VISIBLE_DEVICES=0'), h('span', { class: 'field-hint' }, '由推荐配置填写。密钥不能放在环境变量里。'))) });
     const folds = [argsFold, accessFold, companionFold, moreFold];
+    if (sc === 'args_multi') argsFold.setOpen(true, true);
 
     function syncSummaries() {
       const val = id => argValue(L.args, id, '未设');
       const extra = L.args.filter(a => a.desc === '自己添加的参数').length;
       text(argsFold.sum, [`上下文 ${val('arg-ctx')}`, `并发 ${val('arg-np')}`, L.args.some(a => a.id === 'arg-ctk') && `KV ${val('arg-ctk')}`, extra && `另加 ${extra} 项`].filter(Boolean).join(' · '));
       const local = /^(127\.|localhost|::1)/.test(L.host), open = !L.apiKeyFile.trim() && !local;
-      accessFold.sum.replaceChildren(h('span', { class: 'mono' }, `${L.host || '未填地址'}:${L.port || '未填端口'}`), h('span', { class: open ? 'warn-fg' : '' }, L.apiKeyFile.trim() ? ' · 已设密钥文件' : open ? ' · 没有密钥，同网段都能访问' : ' · 不校验密钥'));
+      accessFold.sum.replaceChildren(L.autoPort ? '自动选一个端口，只在本机可用' : h('span', { class: 'mono' }, `${L.host || '未填地址'}:${L.port || '未填端口'}`), h('span', { class: open ? 'warn-fg' : '' }, L.apiKeyFile.trim() ? ' · 已设密钥文件' : open ? ' · 没有密钥，同网段都能访问' : ''));
       text(companionFold.sum, L.framework === 'ktransformers' ? L.ktDir || '沿用主权重目录' : L.mmproj ? fileName(L.mmproj) : '不使用');
       text(moreFold.sum, [L.desc, `健康检查 ${L.health || '—'} 秒`].filter(Boolean).join(' · '));
       ktKeyWarn.hidden = !(L.framework === 'ktransformers' && L.apiKeyFile.trim());
@@ -1592,9 +1664,25 @@
       text(mobPrimary, preferRecalc ? '重新计算推荐' : isResChanged ? '继续开启' : label);
     }
 
-    const nameInput = h('input', { id: 'l-name', required: true, pattern: '[a-z0-9][a-z0-9\\-]*', title: '只用小写字母、数字和连字符', class: 'input mono', type: 'text', value: L.name, placeholder: '小写字母、数字和连字符', readonly: isTracking, oninput: e => { L.name = e.target.value; touch(); } });
+    const nameInput = h('input', { id: 'l-name', required: true, pattern: '[a-z0-9][a-z0-9\\-]*', title: '只用小写字母、数字和连字符', class: 'input mono', type: 'text', value: L.name, placeholder: '小写字母、数字和连字符', readonly: isTracking, oninput: e => { L.name = e.target.value; touch(); syncId(); } });
+    /* 模型标识：默认跟着服务名变，改过就不再跟。被占时只能先留空，启动成功后再换。 */
+    const shownId = () => L.modelId ?? L.name;
+    const idInput = h('input', { id: 'l-model-id', class: 'input mono', type: 'text', value: shownId(), placeholder: '留空只能用直连地址', autocomplete: 'off', spellcheck: 'false', readonly: isTracking, oninput: e => { L.modelId = e.target.value.trim(); touch(); syncId(true); } });
+    const idHint = h('span', { class: 'field-hint' }), idClear = h('button', { type: 'button', class: 'btn ghost sm', hidden: true, onclick: () => { L.wanted = shownId(); L.modelId = idInput.value = ''; syncId(true); idInput.focus({ preventScroll: true }); } }, '留空');
+    function syncId(own = false) {
+      const id = shownId(), taken = id && FlowEntry.ownerOf(id), bad = id && FlowEntry.problem(id, '');
+      if (!own && L.modelId === null) idInput.value = id;
+      idInput.setCustomValidity(bad ? '这个标识不能用，先换一个或者留空' : '');
+      idHint.className = `field-hint ${bad ? 'warn-fg' : ''}`;
+      text(idHint, taken ? `现在归 ${taken.inst}，先留空，启动成功后可以换过来。` : bad || (id ? '从统一端口调用时，填在 model 里。清空就不挂上去。' : '只能用直连地址调用，之后随时能加。'));
+      idClear.hidden = !taken;
+    }
+    const idField = h('div', { class: 'field' }, h('label', { for: 'l-model-id' }, '模型标识，选填'), idInput, idHint, h('div', null, idClear));
+    if (sc === 'entry_taken' && L.modelId === null) L.modelId = idInput.value = 'chat';
+    syncId();
     const railEl = h('aside', { id: 'launch-rail', class: 'estimate-rail is-sticky', 'aria-label': '核对并提交' },
       field(isTracking ? '正在修改的生产实例' : '生产实例名称', nameInput),
+      isTracking ? null : idField,
       figure,
       h('div', null, cardBtn, cardDisc.shell),
       isResChanged ? h('div', { class: 'banner warn' }, h('div', { class: 'banner-title' }, '空闲显存少了 4.20 GiB'),
@@ -1742,7 +1830,7 @@
     const rows = [['上下文', current.ctx, target.ctx], ['并发', current.par, target.par]].filter(([, a, b]) => a !== b);
     return h('div', { class: 'change-list' },
       rows.map(([k, a, b]) => h('div', null, h('span', null, k), h('span', { class: 'mono' }, a), h('span', { 'aria-label': '改为' }, '→'), h('strong', { class: 'mono' }, b))),
-      h('p', { class: 'field-hint' }, '访问地址、密钥文件和开机自启不变。'));
+      h('p', { class: 'field-hint' }, '直连地址、密钥文件和开机自启不变。'));
   }
 
   /* 显示名称只影响界面，服务名不变。没有设置时显示服务名。 */
@@ -1759,7 +1847,7 @@
     const D = state.detail;
     const sc = state.scene;
     const isNeedsReview = sc === 'needs_review';
-    let isCrash = sc === 'crash_oom' || sc === 'resave_failed';
+    let isCrash = sc === 'crash_oom' || sc === 'resave_failed' || sc === 'entry_port';
     // 框架版本变了，要把配置原样再存一次才能启动。
     let needResave = sc.startsWith('resave');
     const item = state.instance || { name: 'chatbot', fw: 'llama.cpp', ver: 'b13302', port: '8200', boot: true, ctx: sc === 'crash_oom' ? 65536 : 32768, par: 4,
@@ -1768,6 +1856,17 @@
     const adoptedFrom = state.instance ? null : 'llama-chatbot.service';
     const address = `${item.host || '100.64.0.10'}:${port}`;
     const args = argNames(fw.toLowerCase());
+    // 接过地址以后直连地址会变，跟着当前数据走。
+    const nowAddr = () => FlowEntry.E.insts[name]?.direct || address;
+    const addrText = h('span'), addrNote = h('span');
+    const addrBtn = h('button', { type: 'button', class: 'copy-line mono', 'data-verb': 'copy', onclick: () => {
+      const value = nowAddr(), copied = navigator.clipboard?.writeText(value);
+      if (copied) copied.then(() => showFlashNotice(`已复制 ${value}`)).catch(() => showFlashNotice('浏览器不允许复制，请手动选中地址。', 'warn'));
+    } }, addrText, ico('copy', 13));
+    function syncAddr() {
+      text(addrText, nowAddr()); text(addrNote, /^127\./.test(nowAddr()) ? '只在本机可用' : '');
+      addrBtn.setAttribute('aria-label', `复制直连地址 ${nowAddr()}`);
+    }
     const orderRows = state.settings.autostartList;
     if (!orderRows.some(row => row.id === name)) orderRows.push({ id: name, name, enabled: !!item.boot, status: '运行中' });
     const rank = orderRows.filter(row => row.enabled).findIndex(row => row.id === name) + 1;
@@ -1823,6 +1922,8 @@
     function syncOps(refocus = false) {
       const more = moreButton('更多操作', 'detail-more', () => [
         { label: '刷新状态', verb: 'refresh', run: () => showFlashNotice('已读取最新状态。') },
+        stopped() || isCrash || isNeedsReview || FlowEntry.E.adopt || (FlowEntry.E.on && FlowEntry.E.listen === nowAddr()) || /^127\./.test(nowAddr()) ? null
+          : { label: '让统一端口接过这个地址', hint: '调用方不用改地址，会重启一次', verb: 'link', run: () => entry.openAdopt(name, { draft: state.dirty }) },
         { label: '用这份配置再开一个', hint: '名称、端口和密钥文件重新填写', verb: 'add', run: () => navigateTo('launch', { copy: { ...item, ctx: revisions[0].ctx, par: revisions[0].par } }) },
         { label: '删除生产实例', danger: true, run: askDelete },
       ], true);
@@ -1881,6 +1982,23 @@
           h('div', { class: 'banner-body' }, '先核对当前状态，再决定要不要重试。在这之前参数暂时不能改。上一次用修订 #18 启动也失败了。')));
       } else if (isCrash) {
         const oom = sc === 'crash_oom';
+        if (sc === 'entry_port') {
+          urgentSlot.append(h('div', { class: 'banner bad' }, h('div', { class: 'banner-title' }, '启动失败，直连端口被占用'),
+            h('div', { class: 'banner-body' }, `${nowAddr().split(':').pop()} 正被别的进程使用。换端口会存成新修订，从统一端口调用的不受影响。`),
+            h('div', { class: 'row' }, main('换个端口并启动', e => {
+              // 点下只锁按钮，地址和状态等结果回来再换。
+              const b = e.currentTarget;
+              b.disabled = true; text(b, '正在换端口');
+              Kit.motion.schedule(900, () => {
+                if (!el?.isConnected) return;
+                FlowEntry.E.insts[name].direct = '127.0.0.1:18007'; FlowEntry.E.insts[name].run = 'running';
+                saveRevision('换到端口 18007'); changeStatus('running'); syncAddr();
+                showFlashNotice('已换到端口 18007 并启动成功。');
+              });
+            }))));
+          syncMain();
+          return;
+        }
         urgentSlot.append(h('div', { class: 'stack-sm' }, h('div', { class: 'banner bad' },
           h('div', { class: 'banner-title' }, oom ? '启动失败，显存不足' : '启动失败'),
           h('div', { class: 'banner-body' }, oom ? '修订 #18 把上下文提高到 65536 后放不下。10 分钟内连续失败 3 次，已暂停自动重启。' : '进程退出，退出码 127。'),
@@ -2160,17 +2278,19 @@
     }
 
     const fact = (label, ...value) => h('div', { class: 'kv-cell' }, h('dt', null, label), h('dd', null, value));
+    /* ---------- 统一端口：标识行，以及接过地址的进度 ---------- */
+    FlowEntry.ensure(name, { direct: address, run: stopped() || isCrash ? 'stopped' : 'running', key: item.key || '' });
+    const idLine = entry.detailLine(name), adoptBox = entry.adoptPanel(name, () => titleBlock.querySelector('h1,button') || titleBlock);
+    const unwatch = entry.watch(() => { adoptBox.sync(); idLine.paint(); syncAddr(); });
     let el = null;
     el = h('div', { class: 'detail' },
       h('nav', { class: 'breadcrumb', 'aria-label': '返回' }, h('a', { href: buildDashHref(), 'data-dash-link': '1' }, ico('chevRight', 12, 'back'), '看板')),
       h('div', { class: 'page-head' },
-        h('div', { class: 'page-head-main' }, titleBlock,
-          h('div', { class: 'meta-line' }, h('span', null, `${fw} ${ver}`), h('button', { type: 'button', class: 'copy-line mono', 'data-verb': 'copy', 'aria-label': `复制访问地址 ${address}`, onclick: () => {
-            const copied = navigator.clipboard?.writeText(address);
-            if (copied) copied.then(() => showFlashNotice(`已复制 ${address}`)).catch(() => showFlashNotice('浏览器不允许复制，请手动选中地址。', 'warn'));
-          } }, address, ico('copy', 13)))),
+        h('div', { class: 'page-head-main' }, titleBlock, idLine.el,
+          h('div', { class: 'meta-line' }, h('span', null, `${fw} ${ver}`), addrBtn, addrNote)),
         h('div', { class: 'page-actions' }, opSlot)),
-      urgentSlot, blockedDisc.shell, pendingDisc.shell, flowPart,
+      adoptBox.el, urgentSlot, blockedDisc.shell, pendingDisc.shell, sc === 'strata_args' ? h('div', { class: 'pending-pad' }, h('div', { class: 'banner accent', role: 'status' }, h('div', { class: 'banner-body' },
+        '这次启动有 2 个参数没按设置生效：', h('code', { class: 'mono' }, '--spec-min-p'), '、', h('code', { class: 'mono' }, '--vram-reserve-mib'), '。实例正常运行。'))) : null, flowPart,
       h('div', { class: 'detail-cols' },
         h('section', { 'aria-label': '启动参数' }, h('div', { class: 'pick-head' }, h('h2', null, '启动参数')),
           fw === 'llama.cpp' ? h('div', { class: 'template-strip', role: 'group', 'aria-label': '固定参数模板' }, h('span', { class: 'soft' }, '套用模板'), [...tplBtns.values()]) : null,
@@ -2190,7 +2310,8 @@
       saveBar.el);
 
     syncResave(); syncTemplates(); syncStatus(); syncPending(); syncCommand(); syncHistory(); syncOps(); syncUrgent();
-    return { el, cleanup() { saveCurrentDetail = null; flow?.destroy(); saveBar.destroy(); } };
+    syncAddr(); adoptBox.sync();
+    return { el, cleanup() { unwatch(); saveCurrentDetail = null; flow?.destroy(); saveBar.destroy(); } };
   }
 
   /* ========================================================================
@@ -2401,7 +2522,7 @@
     const fwRows = new Map();
     const paramTable = fw => {
       const [ctx, parallel] = argNames(fw.fw.toLowerCase());
-      const rows = [[ctx, 'int', '上下文长度'], [parallel, 'int', '并发请求数'], ['--port', 'int', '监听端口，在访问地址里填写']];
+      const rows = [[ctx, 'int', '上下文长度'], [parallel, 'int', '并发请求数'], ['--port', 'int', '监听端口，在直连地址里填写']];
       const items = h('div', { class: 'param-list' }, rows.map(([flag, type, desc]) => h('div', { class: 'param-row' }, h('code', { class: 'mono' }, flag), h('span', { class: 'mono soft' }, type), h('span', null, desc))));
       return h('div', { class: 'param-box' },
         h('div', { class: 'row-between' }, h('span', null, `${fw.fw} ${fw.ver} 有 ${fw.known} 项已知参数`, fw.unk ? `，另有 ${fw.unk} 项这份参数目录里没有` : '', '。样例只列 3 项。'),
@@ -2659,7 +2780,7 @@
   function mountSettingsView() {
     const S = state.settings;
     const stale = state.scene === 'stale';
-    const sections = [['hardware', '硬件与显卡'], ['models', '模型目录'], ['autostart', '开机自启'], ['charts', '看板显示'], ['remote', '远程访问']];
+    const sections = [['hardware', '硬件与显卡'], ['models', '模型目录'], ['autostart', '开机自启'], ['charts', '看板显示'], ['entry', '统一端口'], ['api', '管理 API'], ['remote', '远程访问']];
     const order = sections.map(([id]) => id);
     // 访问令牌并入远程访问，旧地址里的 tokens 继续可用。
     const sectionOf = anchor => anchor === 'tokens' ? 'remote' : order.includes(anchor) ? anchor : 'hardware';
@@ -2684,7 +2805,7 @@
     /* ---------- 目录：桌面竖排，窄屏变成横向标签 ---------- */
     const secLinks = new Map();
     const navEl = h('nav', { class: 'settings-nav', 'aria-label': '设置分区' }, sections.map(([id, label]) => {
-      const link = h('a', { href: `#/settings#${id}`, onclick: e => { e.preventDefault(); showSection(id); } }, h('span', null, label));
+      const link = h('a', { href: `#/settings#${id}`, onclick: e => { e.preventDefault(); if (keys.hold()) keys.hold().ask(); else showSection(id); } }, h('span', null, label));
       secLinks.set(id, link);
       return link;
     }));
@@ -2713,7 +2834,7 @@
         // 横向标签放不下时，标签栏也按同一进度滚过去。
         follow: q => { if (row) navEl.scrollLeft = x0 + (x1 - x0) * q; } });
       document.documentElement.style.setProperty('--save-bar-h', '0px');
-      ({ autostart: orderBar, remote: remoteBar })[id]?.room();
+      ({ autostart: orderBar, entry: entryPart, api: keysPart, remote: remoteBar })[id]?.room();
       syncAddress();
     }
 
@@ -2965,6 +3086,9 @@
         confirmLabel: `确认重置${who}令牌`, confirmCls: 'btn danger-solid', onConfirm: () => showFlashNotice(done),
       }) }, '重置')));
 
+    const entryPart = entry.section(state.scene, { onDirty: on => mark('entry', on), demo: state.scene === 'entry_list' && !nodemo });
+    const keysPart = keys.section(state.scene, { onDirty: on => mark('api', on), demo: state.scene === 'keys_list' && !nodemo });
+
     /* ---------- 组装 ---------- */
     const head = (title, ...extra) => h('div', { class: 'pick-head' }, h('h2', null, title), extra);
     const part = (id, label, ...kids) => { const el = h('section', { id: `sec-${id}`, class: 'settings-panel', 'aria-label': label, hidden: id !== current }, kids); panels.set(id, el); return el; };
@@ -2980,6 +3104,8 @@
         h('div', { class: 'list-group' }, head('找到的模型权重'), h('div', { class: 'line-list' }, modelRows))),
       part('autostart', '开机自启', head('开机自启'), h('p', { class: 'page-sub', style: 'margin-bottom:14px' }, '本机启动时按从上到下的顺序依次启动。'), autoList, orderBar.el),
       part('charts', '看板显示', head('看板显示', showAllBtn), h('div', { class: 'chart-groups' }, chartGroups.map(([title, rows]) => h('div', { class: 'chart-group' }, h('h3', null, title), rows.map(chartRow))))),
+      part('entry', '统一端口', entryPart.el),
+      part('api', '管理 API', keysPart.el),
       part('remote', '远程访问', head('远程访问', h('button', { type: 'button', class: 'btn ghost sm', 'aria-haspopup': 'dialog', onclick: e => openPopover(e.currentTarget, 'remote-help', '断开后怎么恢复', () => h('div', { class: 'stack-sm' },
         h('strong', null, '断开后怎么恢复'), h('p', { style: 'margin:0;font-size:13.5px' }, '在本机运行下面的命令，换成要监听的地址和端口。'), h('pre', { class: 'well' }, 'local-llm-monitor remote enable --listen <IP:端口>'))) }, '断开后怎么恢复')),
         h('label', { class: 'check-row', style: 'margin-bottom:12px' }, remoteInputs.remoteEnabled, '允许从其他设备打开'),
@@ -2988,7 +3114,8 @@
         remoteBar.el,
         h('div', { id: 'sec-tokens', class: 'list-group' }, head('访问令牌'), h('div', { class: 'line-list' },
           token('本机', '重置后本机打开的页面全部退出，需要运行 local-llm-monitor open 重新登录。', '演示中已重置本机访问令牌。'),
-          token('远程', '重置后其他设备上的页面全部退出，需要在本机运行 local-llm-monitor remote reset-token 取得新令牌。', '演示中已重置远程访问令牌。')))));
+          token('远程', '重置后其他设备上的页面全部退出，需要在本机运行 local-llm-monitor remote reset-token 取得新令牌。', '演示中已重置远程访问令牌。')),
+          h('p', { class: 'field-hint', style: 'margin:12px 0 0' }, '手机和脚本用的密钥在', h('button', { type: 'button', class: 'accent-link', onclick: () => showSection('api') }, '管理 API'), '。'))));
     syncMon(); syncAuto(); syncCharts(); syncNav();
 
     const el = h('div', null, h('div', { class: 'page-head' }, h('h1', null, '本机与设置')), h('div', { class: 'settings-layout' }, navEl, body));
@@ -3000,7 +3127,7 @@
       const row = state.autostartHighlightId && autoRefs.get(state.autostartHighlightId)?.row;
       if (row && current === 'autostart') Kit.animate(row, [{ backgroundColor: 'var(--selected-bg)' }, { backgroundColor: 'transparent' }], { duration: 900, easing: FLOW_CSS });
       // 样例切换或重新读取后，还没保存的内容继续标出来。
-      orderBar.refresh(); remoteBar.refresh();
+      orderBar.refresh(); remoteBar.refresh(); entryPart.refresh(); keysPart.refresh();
       mark('models', !!S.newModelDir.trim());
       mark('hardware', gpus.some(g => S.gpuDraftNotes[g.id] !== S.gpuNotes[g.id]));
       if (state.settingsAnchor === 'tokens') el.querySelector('#sec-tokens').scrollIntoView({ block: 'center' });
@@ -3012,7 +3139,7 @@
         narrow.removeEventListener('change', mountGlider);
         secGlider?.destroy();
         pages.destroy();
-        orderBar.destroy(); remoteBar.destroy();
+        orderBar.destroy(); remoteBar.destroy(); entryPart.destroy(); keysPart.destroy();
       },
     };
   }
@@ -3094,7 +3221,10 @@
   window.addEventListener('popstate', () => {
     const dest = readRoute();
     const go = () => navigateTo(dest.route, { ...dest, force: true });
-    if (state.dirty) {
+    if (keys.hold()) { // 密钥只显示这一次，后退前先问
+      syncAddress(true);
+      keys.hold().ask(go);
+    } else if (state.dirty) {
       syncAddress(true);
       guardLeave(go);
     } else navigateTo(dest.route, { ...dest, fromHistory: true });

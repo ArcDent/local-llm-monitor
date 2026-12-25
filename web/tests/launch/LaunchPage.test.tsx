@@ -227,7 +227,8 @@ function makeInstanceInfo(config: InstanceConfig, state: InstanceInfo['status'][
     instance: {
       ID: 'inst-new',
       UnitName: `llm-${config.Name}.service`,
-      Config: config,
+      // 端口写 0 时由服务端分配。
+      Config: config.ListenPort ? config : { ...config, ListenPort: 18000 },
       CurrentRevisionID: 'rev-1',
       LastHealthyRevisionID: state === 'running' ? 'rev-1' : '',
       LastUnitRev: 1,
@@ -288,6 +289,7 @@ beforeEach(async () => {
     'POST /api/auth/logout': () => ({ ok: true }),
     'GET /api/frameworks/providers': () => ({ providers }),
     'GET /api/frameworks': () => ({ frameworks: sampleFrameworks }),
+    'GET /api/forward': () => ({ config: { enabled: false, listen: '', tls_cert: '', tls_key: '', key_file: '' }, default_key_file: '', suggested_listen: '127.0.0.1:8000', service: 'stopped', service_reason: '', status: null, applied: false, outdated: false, models: [], adopt: null }),
   };
   vi.stubGlobal('fetch', fetchMock.mockClear());
   history.replaceState(null, '', '/launch');
@@ -321,6 +323,12 @@ async function openForm() {
     expect(document.querySelector('#launch-model-path, #launch-model-select:not(:disabled)')).toBeTruthy();
   });
   openFolds();
+}
+/** 直连地址默认自动选端口，要自己填时先取消。 */
+function ownPort() {
+  const auto = screen.getByLabelText('自动选一个端口，只在本机可用') as HTMLInputElement;
+  if (auto.checked) fireEvent.click(auto);
+  return screen.getByLabelText('监听端口') as HTMLInputElement;
 }
 const pickedVersion = () => document.querySelector<HTMLSelectElement>('#launch-framework-version')!;
 /** 点整行采用一档，手改过参数时再确认覆盖。 */
@@ -539,13 +547,14 @@ it('submits once, polls starting status every 2s, allows stopping mid-load, and 
   const postCall = requests.find(r => r.method === 'POST' && r.path === '/api/instances');
   expect(postCall?.body).toMatchObject({
     summary: '开启生产',
+    model_ids: ['vllm-qwen'],
     config: {
       Name: 'vllm-qwen',
       FrameworkVersionID: 'fw-vllm-new',
       ModelPath: '/models/Qwen3-32B',
       CompanionPaths: null,
       ListenHost: '127.0.0.1',
-      ListenPort: 8000,
+      ListenPort: 0,
       Autostart: false,
       RestartPolicy: { HealthTimeoutSec: 600, TimeoutStopSec: 60, RestartSec: 15, StartLimitBurst: 3, StartLimitIntervalSec: 2205, UMask: '0077' },
     },
@@ -600,7 +609,7 @@ it('shows fast-failed retained instance with logs, detail link, restart action, 
 
   const nameInput = screen.getByLabelText('生产实例名称') as HTMLInputElement;
   const modelInput = screen.getByLabelText('模型权重路径') as HTMLInputElement;
-  const portInput = screen.getByLabelText('监听端口') as HTMLInputElement;
+  const portInput = ownPort();
 
   fireEvent.input(nameInput, { target: { value: 'sg-chat' } });
   fireEvent.input(modelInput, { target: { value: '/models/Qwen3-32B' } });
@@ -1026,7 +1035,7 @@ it('renders three-tier recommendations with tensor accounting, calibration, one-
   await openForm();
 
   vi.useFakeTimers();
-  const portInput = screen.getByLabelText('监听端口') as HTMLInputElement;
+  const portInput = ownPort();
   fireEvent.input(portInput, { target: { value: '8123' } });
   fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
 
@@ -1088,7 +1097,7 @@ it('renders three-tier recommendations with tensor accounting, calibration, one-
   // 手改过参数以后，再采用档位要先确认。
   expect(speedCard.textContent).toContain('当前参数和这一档不同');
   fireEvent.click(speedCard);
-  expect(screen.getByText('采用「速度优先」会覆盖手改过的启动参数，访问地址和密钥文件不变。')).toBeTruthy();
+  expect(screen.getByText('采用「速度优先」会覆盖手改过的启动参数，直连地址和密钥文件不变。')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '取消' }));
   expect((screen.getByLabelText('--ctx-size 参数值') as HTMLInputElement).value).toBe('32768');
 });
@@ -1483,7 +1492,7 @@ it('invalidates command preview immediately on form edits, discards out-of-order
   await waitFor(() => expect(resolveFirst).toBeDefined());
 
   // Editing port invalidates in-flight preview #1 immediately.
-  fireEvent.input(screen.getByLabelText('监听端口'), { target: { value: '8111' } });
+  fireEvent.input(ownPort(), { target: { value: '8111' } });
   await act(async () => {
     resolveFirst({ command: '/opt/llama/llama-server --port 8000 --stale' });
     await Promise.resolve();
@@ -3129,6 +3138,7 @@ it('R4-M9: disables conflicting form controls during save-and-retry/reload and d
     await screen.findByText(/已经创建，配置保留在本机/);
     expect(postCount).toBe(1);
 
+    ownPort();
     // Edit --ctx-size to trigger "保存修改并重试" and start a deferred PUT.
     fireEvent.input(screen.getByLabelText('--ctx-size 参数值'), { target: { value: '16384' } });
     fireEvent.click(screen.getByRole('button', { name: '保存修改并重试' }));
@@ -3137,7 +3147,7 @@ it('R4-M9: disables conflicting form controls during save-and-retry/reload and d
     // While savingAndRetrying is active, formBusy disables conflicting controls and ignores programmatic writes.
     const nameInput = screen.getByLabelText('生产实例名称') as HTMLInputElement;
     const modelInput = screen.getByLabelText('模型权重路径') as HTMLInputElement;
-    const portInput = screen.getByLabelText('监听端口') as HTMLInputElement;
+    const portInput = ownPort();
     const ctxInput = screen.getByLabelText('--ctx-size 参数值') as HTMLInputElement;
     const envValInput = screen.getByLabelText('变量值 1') as HTMLInputElement;
     const submitBtn = submitButton() as HTMLButtonElement;
@@ -3277,7 +3287,7 @@ it('R4-M9: disables conflicting form controls during save-and-retry/reload and d
     fireEvent.click(submitButton());
     await screen.findByText(/已经创建，配置保留在本机/);
 
-    fireEvent.input(screen.getByLabelText('监听端口'), { target: { value: '8005' } });
+    fireEvent.input(ownPort(), { target: { value: '8005' } });
     fireEvent.click(screen.getByRole('button', { name: '保存修改并重试' }));
     await screen.findByText('配置已在其他地方更新');
 
@@ -3567,7 +3577,7 @@ it('R4-M11: preserves submitted secrets in form after create/save redaction with
 
   // 5. Second line of defense: creating a NEW instance with "[已隐藏]" in args or env is blocked before POST!
   fireEvent.input(screen.getByLabelText('生产实例名称'), { target: { value: 'secret-two' } });
-  fireEvent.input(screen.getByLabelText('监听端口'), { target: { value: '8002' } });
+  fireEvent.input(ownPort(), { target: { value: '8002' } });
   fireEvent.click(submitButton());
   expect(postConfigs).toHaveLength(1);
   expect(screen.getByText(/--hf-token.*\[已隐藏\]/)).toBeTruthy();
@@ -4014,7 +4024,7 @@ it('R4-F7: preserves resource_changed warning without estimate when subsequent a
   expect(screen.getByRole('button', { name: '按现在的显存继续开启' })).toBeTruthy();
 });
 
-it('copies another instance without its key file, suggests a free name and port, and keeps the copied args', async () => {
+it('copies another instance without its key file, suggests a free name, lets the tool pick the port, and keeps the copied args', async () => {
   const source = makeInstanceInfo({
     Name: 'coder', Description: '', FrameworkVersionID: 'fw-llama', ModelPath: '/srv/models/qwen3.gguf', CompanionPaths: null, WorkingDir: '', ListenHost: '127.0.0.1', ListenPort: 8001,
     APIKeyFile: '/etc/llm/coder.key', Autostart: true, Args: [{ flag: '--ctx-size', value: '8192' }], Env: null, RestartPolicy: defaultRestartPolicy('llama.cpp'),
@@ -4028,11 +4038,11 @@ it('copies another instance without its key file, suggests a free name and port,
   await screen.findByText('已带入 coder 的推理框架、模型权重和启动参数');
   openFolds();
   expect((screen.getByLabelText('生产实例名称') as HTMLInputElement).value).toBe('coder-3');
-  expect((screen.getByLabelText('监听端口') as HTMLInputElement).value).toBe('8003');
+  expect((screen.getByLabelText('自动选一个端口，只在本机可用') as HTMLInputElement).checked).toBe(true);
   expect((screen.getByLabelText('API 密钥文件') as HTMLInputElement).value).toBe('');
   fireEvent.click(submitButton());
   await screen.findByText(/已经可以用了/);
-  expect(createBody!.config).toMatchObject({ Name: 'coder-3', ListenPort: 8003, ModelPath: '/srv/models/qwen3.gguf', APIKeyFile: '', Autostart: false, Args: [{ flag: '--ctx-size', value: '8192' }] });
+  expect(createBody!.config).toMatchObject({ Name: 'coder-3', ListenHost: '127.0.0.1', ListenPort: 0, ModelPath: '/srv/models/qwen3.gguf', APIKeyFile: '', Autostart: false, Args: [{ flag: '--ctx-size', value: '8192' }] });
 });
 
 it('picks a framework that can load the weights passed from the model directory', async () => {
@@ -4083,7 +4093,7 @@ it('opens the folded row and focuses the field that failed validation', async ()
   await openForm();
   fireEvent.input(screen.getByLabelText('生产实例名称'), { target: { value: 'bad-port' } });
   fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
-  fireEvent.input(screen.getByLabelText('监听端口'), { target: { value: '70000' } });
+  fireEvent.input(ownPort(), { target: { value: '70000' } });
   const toggle = document.querySelector<HTMLElement>('[aria-controls="launch-access"]')!;
   fireEvent.click(toggle);
   expect(toggle.getAttribute('aria-expanded')).toBe('false');
@@ -4188,4 +4198,97 @@ it('stops presenting a tier as adopted once a recompute changed what it contains
   expect(document.querySelectorAll('.tier-row')).toHaveLength(3);
   expect(screen.queryByText('llama-fit-params 超时')).toBeNull();
   expect(speed().textContent).toContain('要再核对');
+});
+
+const forwardWith = (models: { model_id: string; instance_id: string }[]) => ({
+  config: { enabled: true, listen: '127.0.0.1:8000', tls_cert: '', tls_key: '', key_file: '' }, default_key_file: '', suggested_listen: '127.0.0.1:8000', service: 'running', service_reason: '', status: null, applied: true, outdated: false, models, adopt: null,
+});
+
+it('模型标识跟着服务名变，被占时先留空，跑起来以后换过来', async () => {
+  const owner = makeInstanceInfo({ Name: 'chatbot' } as InstanceConfig, 'running');
+  owner.instance.ID = 'inst-old';
+  let created: { config: InstanceConfig; model_ids: string[] } | undefined, moved: unknown;
+  handlers['GET /api/models/scan'] = () => ({ dirs: [], models: [], truncated: false });
+  handlers['GET /api/forward'] = () => forwardWith([{ model_id: 'chat', instance_id: 'inst-old' }]);
+  handlers['GET /api/instances'] = () => ({ instances: [owner] });
+  handlers['POST /api/instances'] = ({ body }) => { created = body as typeof created; return makeInstanceInfo(created!.config, 'running'); };
+  handlers['PUT /api/instances/inst-new/models'] = ({ body }) => { moved = body; return { model_ids: ['chat'] }; };
+  render(<LaunchPage initialFramework="llama.cpp" initialVersionId="fw-llama" />);
+  await openForm();
+  const id = () => screen.getByLabelText('模型标识，选填') as HTMLInputElement;
+  fireEvent.input(screen.getByLabelText('生产实例名称'), { target: { value: 'chat' } });
+  expect(id().value).toBe('chat');
+  expect(await screen.findByText('现在归 chatbot，先留空，启动成功后可以换过来。')).toBeTruthy();
+  fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
+  fireEvent.click(submitButton());
+  expect(created).toBeUndefined();
+  fireEvent.click(screen.getByRole('button', { name: '留空' }));
+  expect(id().value).toBe('');
+  expect(screen.getByText('只能用直连地址调用，之后随时能加。')).toBeTruthy();
+  fireEvent.click(submitButton());
+  await screen.findByText(/已经可以用了/);
+  expect(created!.model_ids).toEqual([]);
+  fireEvent.click(screen.getByRole('button', { name: '把 chat 换过来' }));
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '把 chat 换给 chat？' })).getByRole('button', { name: '确认换过来' }));
+  await waitFor(() => expect(moved).toEqual({ model_ids: ['chat'], base_model_ids: [], move: { chat: 'inst-old' } }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: '把 chat 换过来' })).toBeNull());
+});
+
+it('刚开启就发现端口被占时，在原处换个端口再启动', async () => {
+  handlers['GET /api/models/scan'] = () => ({ dirs: [], models: [], truncated: false });
+  handlers['POST /api/instances'] = ({ body }) => makeInstanceInfo((body as { config: InstanceConfig }).config, 'failed', { port_in_use: true });
+  handlers['POST /api/instances/inst-new/port'] = () => makeInstanceInfo({ Name: 'one', FrameworkVersionID: 'fw-llama', ModelPath: '/srv/models/qwen3.gguf', ListenHost: '127.0.0.1', ListenPort: 18001, RestartPolicy: defaultRestartPolicy('llama.cpp') } as InstanceConfig, 'running');
+  render(<LaunchPage initialFramework="llama.cpp" initialVersionId="fw-llama" />);
+  await openForm();
+  fireEvent.input(screen.getByLabelText('生产实例名称'), { target: { value: 'one' } });
+  fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
+  fireEvent.click(submitButton());
+  expect(await screen.findByText('18000 正被别的进程使用。换端口会存成新修订，从统一端口调用的不受影响。')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '换个端口并启动' }));
+  expect(await screen.findByText('127.0.0.1:18001')).toBeTruthy();
+});
+
+it('启动失败后另开一个：重新分端口，标识跟新服务名走，换端口不冲掉没存的改动', async () => {
+  const sent: { config: InstanceConfig; model_ids: string[] }[] = [];
+  handlers['GET /api/models/scan'] = () => ({ dirs: [], models: [], truncated: false });
+  handlers['POST /api/instances'] = ({ body }) => { sent.push(body as typeof sent[0]); return makeInstanceInfo({ ...sent.at(-1)!.config, ListenPort: 18000 }, 'failed', { port_in_use: true }); };
+  handlers['POST /api/instances/inst-new/port'] = () => makeInstanceInfo({ ...sent.at(-1)!.config, ListenPort: 18001 }, 'failed', { port_in_use: true });
+  render(<LaunchPage initialFramework="llama.cpp" initialVersionId="fw-llama" />);
+  await openForm();
+  const name = () => screen.getByLabelText('生产实例名称') as HTMLInputElement;
+  fireEvent.input(name(), { target: { value: 'one' } });
+  fireEvent.input(screen.getByLabelText('模型标识，选填'), { target: { value: 'custom' } });
+  fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
+  fireEvent.click(submitButton());
+  await screen.findByRole('button', { name: '换个端口并启动' });
+  expect(sent[0]).toMatchObject({ config: { ListenHost: '127.0.0.1', ListenPort: 0 }, model_ids: ['custom'] });
+
+  fireEvent.input(name(), { target: { value: 'two' } });
+  fireEvent.click(screen.getByRole('button', { name: '换个端口并启动' }));
+  await screen.findByText(/^18001 正被别的进程使用/);
+  expect(name().value).toBe('two');
+  fireEvent.click(screen.getByRole('button', { name: '另开一个生产实例' }));
+  await waitFor(() => expect(sent).toHaveLength(2));
+  expect(sent[1]).toMatchObject({ config: { Name: 'two', ListenHost: '127.0.0.1', ListenPort: 0 }, model_ids: ['two'] });
+});
+
+it('手填地址启动失败后改回自动选端口，就不再用原来的地址', async () => {
+  let saved: InstanceConfig | undefined;
+  handlers['GET /api/models/scan'] = () => ({ dirs: [], models: [], truncated: false });
+  handlers['POST /api/instances'] = ({ body }) => makeInstanceInfo((body as { config: InstanceConfig }).config, 'failed');
+  handlers['PUT /api/instances/inst-new'] = ({ body }) => { saved = (body as { config: InstanceConfig }).config; return makeInstanceInfo({ ...saved, ListenPort: 18005 }, 'starting').instance; };
+  handlers['POST /api/instances/inst-new/start'] = () => makeInstanceInfo(saved!, 'starting').status;
+  render(<LaunchPage initialFramework="llama.cpp" initialVersionId="fw-llama" />);
+  await openForm();
+  fireEvent.input(screen.getByLabelText('生产实例名称'), { target: { value: 'one' } });
+  fireEvent.input(screen.getByLabelText('模型权重路径'), { target: { value: '/srv/models/qwen3.gguf' } });
+  const auto = () => screen.getByLabelText('自动选一个端口，只在本机可用');
+  fireEvent.click(auto());
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '192.168.1.3' } });
+  fireEvent.input(screen.getByLabelText('监听端口'), { target: { value: '8201' } });
+  fireEvent.click(submitButton());
+  await screen.findByRole('button', { name: '另开一个生产实例' });
+  fireEvent.click(auto());
+  fireEvent.click(await screen.findByRole('button', { name: '保存修改并重试' }));
+  await waitFor(() => expect(saved).toMatchObject({ ListenHost: '127.0.0.1', ListenPort: 0 }));
 });

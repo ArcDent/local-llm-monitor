@@ -13,8 +13,17 @@ export const stageOf = (step: string): number | null => STAGE_OF[step] ?? null;
 type State = 'done' | 'active' | 'failed' | 'pending';
 const GLYPHS: Partial<Record<State, string>> = { done: 'M2 5.3L4.2 7.5L8.2 2.8', failed: 'M2.6 2.6L7.4 7.4M7.4 2.6L2.6 7.4' };
 
-/** 五个阶段。推进一步时，连线走到了下一个节点才点亮。 */
-export function Stepper({ stage, failed, note }: { stage: number; failed: boolean; note: string }) {
+interface Props {
+  stage: number;
+  failed: boolean;
+  note?: string;
+  /** 各阶段的名称，默认是接管的五个阶段。 */
+  titles?: MessageKey[];
+  label?: string;
+}
+
+/** 几个阶段排成一行。推进一步时，连线走到了下一个节点才点亮。 */
+export function Stepper({ stage, failed, note, titles = STAGES, label = t('stagesLabel') }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const shown = useRef(stage);
   const runs = useRef<Handle[]>([]);
@@ -23,7 +32,7 @@ export function Stepper({ stage, failed, note }: { stage: number; failed: boolea
     shown.current = stage;
     for (const run of runs.current) run.finish();
     runs.current = [];
-    if (failed || still() || stage !== from + 1 || stage >= STAGE_COUNT || !box.current) return;
+    if (failed || still() || stage !== from + 1 || stage >= titles.length || !box.current) return;
     const nodes = box.current.querySelectorAll<HTMLElement>('.step-node'), next = nodes[stage];
     const line = nodes[from].querySelector<HTMLElement>('.step-line-fill')!, glyph = next.querySelector<HTMLElement>('.step-glyph')!;
     const axis = innerWidth <= 720 ? 'scaleY' : 'scaleX';
@@ -37,7 +46,7 @@ export function Stepper({ stage, failed, note }: { stage: number; failed: boolea
   }, [stage, failed]);
   useLayoutEffect(() => () => { for (const run of runs.current) run.cancel(); }, []);
 
-  return <div ref={box} class="stepper" role="list" aria-label={t('stagesLabel')}>{STAGES.map((title, i) => {
+  return <div ref={box} class="stepper" style={{ '--steps': titles.length }} role="list" aria-label={label}>{titles.map((title, i) => {
     const state: State = i < stage ? 'done' : i > stage ? 'pending' : failed ? 'failed' : 'active';
     return <div key={title} class={`step-node ${state}`} role="listitem" data-key={title} aria-current={state === 'active' ? 'step' : undefined}>
       <div class="step-rail"><span class="step-glyph" aria-hidden="true">

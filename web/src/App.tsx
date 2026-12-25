@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { session, sessionReady } from './auth/session';
-import { unsaved } from './components/leaveGuard';
+import { hold, unsaved } from './components/leaveGuard';
 import { ModalFrame } from './components/ModalFrame';
 import { navItems, Topbar } from './components/Topbar';
 import { t } from './i18n';
@@ -69,6 +69,12 @@ export function App() {
     return () => { active = false; };
   }, [ready]);
 
+  /** 只显示一次的密钥先问，再问没保存的改动，都答应了才走。 */
+  const guard = useCallback((next: Place, go: () => void) => {
+    const check = () => { if (unsaved.peek() && routeOf(next.path).key !== routeOf(shown.current.path).key) setAsking({ go }); else go(); };
+    const held = hold.peek();
+    if (held) held.ask(check); else check();
+  }, []);
   const show = useCallback((next: Place) => {
     const from = routeOf(shown.current.path), to = routeOf(next.path);
     if (from.key !== to.key) {
@@ -87,10 +93,10 @@ export function App() {
     const onPopState = () => {
       const next = here();
       if (addressOf(next) === addressOf(shown.current)) return;
-      if (unsaved.peek() && routeOf(next.path).key !== routeOf(shown.current.path).key) {
+      if (hold.peek() || unsaved.peek() && routeOf(next.path).key !== routeOf(shown.current.path).key) {
         // 先把地址放回来，确认放弃后再走。
         window.history.pushState(null, '', addressOf(shown.current));
-        setAsking({ go: () => { window.history.pushState(null, '', addressOf(next)); show(next); } });
+        guard(next, () => { window.history.pushState(null, '', addressOf(next)); show(next); });
         return;
       }
       show(next);
@@ -102,13 +108,11 @@ export function App() {
   const navigate = useCallback((to: string, { replace = false } = {}) => {
     const next = parsePlace(to);
     if (addressOf(next) === addressOf(shown.current)) return;
-    const go = () => {
+    guard(next, () => {
       if (replace) window.history.replaceState(null, '', addressOf(next));
       else window.history.pushState(null, '', addressOf(next));
       show(next);
-    };
-    if (unsaved.peek() && routeOf(next.path).key !== routeOf(shown.current.path).key) setAsking({ go });
-    else go();
+    });
   }, [show]);
 
   const signedIn = Boolean(currentSession);

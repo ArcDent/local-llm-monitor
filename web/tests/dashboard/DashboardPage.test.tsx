@@ -43,6 +43,8 @@ const history: RangeResponse = { StartTS: start, EndTS: end, StepMs: 2000, Laten
     series('generation_speed', [18, null]), series('requests_processing', [1]), series('requests_queued', [0]),
     series('kv_ratio', [0.49]), series('memory_bytes', [10 * GB]), series('vram_bytes', [10 * GB]),
     series('cpu_pct', [150]), series('generation_throughput', [12, null], '2'), ...machine] };
+const alert = (kind: string, instance_id: string, text: string) => ({ id: `${kind}-${instance_id}`, kind, instance_id, instance_name: '', since: end - 40_000, text });
+const alerts = (...list: object[]) => ({ checked_at: end, complete: true, alerts: list, recent: [] });
 class Stream {
   static all: Stream[] = [];
   onmessage!: (event: MessageEvent) => void;
@@ -63,7 +65,7 @@ beforeEach(async () => {
     '/api/auth/login': { scope: 'local', session_token: 'test-session', csrf_token: 'once', expires_at: end },
     '/api/auth/sse-ticket': { ticket: 'short' }, '/api/host': host, '/api/instances': { instances },
     '/api/frameworks': { frameworks: [{ id: 'fw', framework: 'llama.cpp', version: 'b123' }] },
-    '/api/settings/dashboard-charts': { hidden: [] },
+    '/api/settings/dashboard-charts': { hidden: [] }, '/api/alerts': alerts(alert('failed', '3', 'port unavailable')),
     '/api/telemetry/range': history, '/api/telemetry/breakdown': breakdown,
   };
   vi.stubGlobal('fetch', fetchMock.mockClear());
@@ -221,11 +223,14 @@ it('keeps reading live while hovering, freezes only the charts when pinned, and 
 
 it('offers a way back when something breaks while the charts are pinned', async () => {
   responses['/api/instances'] = { instances: instances.slice(0, 1) };
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   show();
   await waitFor(() => expect(Stream.all).toHaveLength(1));
   press('定格');
+  responses['/api/alerts'] = alerts(alert('failed', '0', 'CUDA OOM'));
   responses['/api/instances'] = { instances: [{ ...instances[0], status: { State: 'failed', Reason: 'CUDA OOM', TailLogs: '' } }] };
   Stream.all[0].emit(update(end + 16000, 5));
+  await act(async () => { await vi.advanceTimersByTimeAsync(5100); });
   fireEvent.click(await screen.findByRole('button', { name: '现在：chatbot 启动失败，查看' }));
   expect(row('chatbot').getAttribute('aria-selected')).toBe('true');
   expect($('.cursor').textContent).toContain('定格于');
@@ -736,20 +741,51 @@ it('says when data stopped, blocks actions, reconnects and names the most urgent
   expect(topbarExtra.value).toBeNull();
 });
 
-it('writes out the queue and slower first tokens before anything else that is running', async () => {
-  const at = (n: number) => end - n * 1000;
+it('shows the alerts judged by the server, most urgent first, and drops them once the state no longer matches', async () => {
+  const queue = alert('queue', '0', '3 个请求正在排队，已持续 32 秒'), slow = alert('slow', '0', '首 token 延迟现在是 4.0 秒，是平时的 13.3 倍');
   responses['/api/instances'] = { instances: instances.slice(0, 1) };
-  responses['/api/telemetry/range'] = { ...history,
-    Series: [series('generation_throughput', [18, 22]), series('requests_processing', [2]), { ...series('requests_queued', [0]), Points: [40, 34, 20, 2].map((n, i) => ({ TS: at(n), Missing: false, Value: i ? 3 : 0, Max: 3 })) }],
-    Requests: Array.from({ length: 12 }, (_, i) => ({ InstanceID: '0', InvocationID: 'v', TaskID: i, FinishedTS: at(60 - i * 4), TTFTMs: i < 7 ? 300 : 4000, ITLMs: 14, EvalMs: 100, TTFTNoQueue: false, PromptTokens: 1, PredictedTokens: 1 })) };
+  responses['/api/alerts'] = alerts(queue, slow);
   show();
   await ready();
-  expect(row('chatbot').textContent).toContain('排队 3 个，已持续 32 秒');
+  await waitFor(() => expect(row('chatbot').textContent).toContain('3 个请求正在排队，已持续 32 秒'));
   expect($('.mid.hot').textContent).toContain('排队');
   expect(document.title).toBe('chatbot 在排队 · local-llm-monitor');
-  await waitFor(() => expect(Stream.all).toHaveLength(1));
-  Stream.all[0].emit({ TS: end + 1000, Metrics: [{ ObjectID: '0', ObjectType: 'instance', Metric: 'requests_queued', Missing: false, Value: 0 }] });
-  expect(row('chatbot').textContent).toContain('首 token 延迟是平时的 13.3 倍，现在 4 s');
+  cleanup();
+  responses['/api/alerts'] = alerts(slow);
+  show();
+  await ready();
+  await waitFor(() => expect(row('chatbot').textContent).toContain('首 token 延迟现在是 4.0 秒，是平时的 13.3 倍'));
+  cleanup();
+  responses['/api/instances'] = { instances: [{ ...instances[0], status: { ...instances[0].status, State: 'stopped' } }] };
+  responses['/api/alerts'] = alerts(queue);
+  show();
+  await ready();
+  expect(row('chatbot').textContent).not.toContain('正在排队');
+  cleanup();
+  responses['/api/alerts'] = alerts(alert('exited', '0', '生产实例自己退出了，请查看日志'));
+  show();
+  await ready();
+  await waitFor(() => expect(row('chatbot').textContent).toContain('生产实例自己退出了'));
+  expect(document.title).toBe('chatbot 自己退出了 · local-llm-monitor');
+});
+
+it('reads the alerts again every five seconds and keeps the last ones when a read fails', async () => {
+  const queue = alert('queue', '0', '3 个请求正在排队，已持续 32 秒');
+  responses['/api/instances'] = { instances: instances.slice(0, 1) };
+  responses['/api/alerts'] = alerts();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  show();
+  await ready();
+  expect(row('chatbot').textContent).not.toContain('正在排队');
+  responses['/api/alerts'] = alerts(queue);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5100); });
+  expect(row('chatbot').textContent).toContain('正在排队');
+  responses['/api/alerts'] = undefined;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5100); });
+  expect(row('chatbot').textContent).toContain('正在排队');
+  responses['/api/alerts'] = alerts();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5100); });
+  expect(row('chatbot').textContent).not.toContain('正在排队');
 });
 
 it('handles GPUScope all_unmonitored, unavailable without boot-snapshot fallback, and scope-changed indicator', async () => {
