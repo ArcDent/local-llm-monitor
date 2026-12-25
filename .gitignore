@@ -22,3 +22,8 @@ coverage.out
 
 # 本机工具目录
 /.agents/
+
+# 手机软件。能用之前先不提交，提交时删掉这一段
+/android/
+/prototype/mobile/
+/docs/adr/0012-android-app.md
