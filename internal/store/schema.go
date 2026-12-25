@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS strata_model_jobs (
 CREATE TABLE IF NOT EXISTS instances ` + instanceColumns + `
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_name ON instances(name) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS instances_active_unit ON instances(unit_name) WHERE deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS alerts (
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+ since INTEGER NOT NULL, ended_at INTEGER, text TEXT NOT NULL, episode TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS remove_alerts_on_retire AFTER UPDATE OF deleted_at ON instances
+ WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM alerts WHERE instance_id=OLD.id; END;
+CREATE TABLE IF NOT EXISTS model_ids (
+ model_id TEXT PRIMARY KEY COLLATE NOCASE, instance_id TEXT NOT NULL REFERENCES instances(id), position INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS release_models_on_retire AFTER UPDATE OF deleted_at ON instances
+ WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM model_ids WHERE instance_id=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS release_models_on_delete BEFORE DELETE ON instances
+ BEGIN DELETE FROM model_ids WHERE instance_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS revisions (
  id TEXT PRIMARY KEY, instance_id TEXT REFERENCES instances(id), rev_num INTEGER,
  summary TEXT, config_json TEXT, start_succeeded INTEGER, created_at INTEGER
@@ -65,6 +78,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS switch_jobs_active_listen ON switch_jobs(liste
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS unit_publish_intents (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gpu_scope_changes (ts INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS api_keys (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL, hash TEXT NOT NULL,
+ domains_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, last_used_at INTEGER, last_used_from TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS api_key_name ON api_keys(name);
 CREATE TABLE IF NOT EXISTS sessions (
  id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, scope TEXT, token_gen INTEGER,
  created_at INTEGER, last_seen_at INTEGER, expires_at INTEGER

@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"net/http"
 	"os"
@@ -39,9 +40,51 @@ type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestStopRecordingFailure(t *testing.T) {
+	ctx := t.Context()
+	d, m, cfg := setup(t)
+	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
+	check(t, err)
+	d.ReadCmdline = func(uint32) ([]string, error) {
+		return []string{v.BinaryPath, "--model", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8200", "--metrics"}, nil
+	}
+	d.HTTPClient = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})}
+	s := NewService(d)
+	i, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	check(t, d.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER no_stop_record BEFORE INSERT ON settings WHEN NEW.key LIKE 'stop:%'
+ BEGIN SELECT RAISE(FAIL,'disk full'); END`)
+		return err
+	}))
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 31, InvocationID: "original"}
+	st, err := s.Restart(ctx, i.ID)
+	check(t, err)
+	if st.State != "running" || st.InvocationID == "original" {
+		t.Fatal(st)
+	}
+	check(t, s.Stop(ctx, i.ID))
+	if !unitStopped(m.props[i.UnitName]) {
+		t.Fatal(m.calls)
+	}
+}
+
+type resetManager struct{ *manager }
+
+func (m resetManager) ResetFailedUnit(_ context.Context, name string) error {
+	m.calls = append(m.calls, "reset:"+name)
+	if m.props[name].ActiveState != "failed" {
+		return errors.New("没有失败记录")
+	}
+	return nil
+}
+
 func TestStartWithRevision(t *testing.T) {
 	ctx := t.Context()
 	d, m, cfg := setup(t)
+	d.Manager = resetManager{m}
 	v, err := d.Registry.Get(ctx, cfg.FrameworkVersionID)
 	check(t, err)
 	d.ReadCmdline = func(uint32) ([]string, error) {
@@ -58,22 +101,24 @@ func TestStartWithRevision(t *testing.T) {
 	current, err := s.SaveConfig(ctx, old.ID, next, SaveOptions{})
 	check(t, err)
 	for _, tc := range []struct {
-		name, job string
-		run       func(context.Context, string, string) (RuntimeStatus, error)
+		name, state, job string
+		run              func(context.Context, string, string) (RuntimeStatus, error)
 	}{
-		{"start", "start", s.StartWithRevision},
-		{"async", "start", s.StartAsyncWithRevision},
-		{"restart", "restart", s.RestartWithRevision},
+		{"start", "failed", "start", s.StartWithRevision},
+		{"async", "inactive", "start", s.StartAsyncWithRevision},
+		{"restart", "failed", "restart", s.RestartWithRevision},
+		{"restart-running", "active", "start", s.RestartWithRevision},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m.props[current.UnitName] = systemd.UnitProperties{ActiveState: "inactive"}
+			m.props[current.UnitName] = systemd.UnitProperties{ActiveState: tc.state}
 			m.calls = nil
 			st, err := tc.run(ctx, current.ID, old.CurrentRevisionID)
 			if !errors.Is(err, ErrRevisionConflict) || st.State != "" || len(m.calls) != 0 || s.HasActiveLaunch(current.ID) {
 				t.Fatal("过期修订不应进入启动检查或提交作业", st, err, m.calls)
 			}
 			st, err = tc.run(ctx, current.ID, current.CurrentRevisionID)
-			if err != nil || st.State != "running" || !slices.Contains(m.calls, tc.job) {
+			job := slices.Index(m.calls, tc.job)
+			if err != nil || st.State != "running" || job < 1 || m.calls[job-1] != "reset:"+current.UnitName {
 				t.Fatal(st, err, m.calls)
 			}
 		})
@@ -478,7 +523,11 @@ func TestStartTimeoutLeavesUnconfirmedProcessRunning(t *testing.T) {
 		check(t, err)
 		m.calls = nil
 		st, err := s.Start(ctx, i.ID)
-		if !errors.Is(err, cause) || st.MainPID != 0 || st.InvocationID != "" || slices.Contains(m.calls, "stop") {
+		wantInvocation := "new"
+		if errors.Is(cause, systemd.ErrJobNotSubmitted) {
+			wantInvocation = ""
+		}
+		if !errors.Is(err, cause) || st.MainPID != 0 || st.InvocationID != wantInvocation || st.FailedInvocationID != "" || slices.Contains(m.calls, "stop") {
 			t.Fatal(st, err, m.calls)
 		}
 		if errors.Is(cause, systemd.ErrJobNotSubmitted) && !slices.Equal(m.calls, []string{"read"}) {
@@ -493,7 +542,7 @@ func TestStartTimeoutLeavesUnconfirmedProcessRunning(t *testing.T) {
 			if got.State != "running" || got.InvocationID != "new" {
 				t.Fatal(got)
 			}
-		} else if got.State != "failed" || !got.NeedsReview || got.InvocationID != "" || !strings.Contains(got.Reason, "待人工核对") {
+		} else if got.State != "failed" || !got.NeedsReview || got.InvocationID != "new" || got.FailedInvocationID != "" || !strings.Contains(got.Reason, "待人工核对") {
 			t.Fatal("提交后超时不能确认新进程的归属", got)
 		}
 	}
@@ -646,10 +695,136 @@ func TestStartWaitReadyTimeoutRechecksBeforeCleanup(t *testing.T) {
 					slices.Contains(m.calls, "stop") != cleanup || unitStopped(m.props[i.UnitName]) != cleanup {
 					t.Fatal(st, got, m.calls)
 				}
-				if mode == "replaced" && (got.InvocationID != "started" || got.FailedInvocationID != "started" || !got.TailLogsFromInvocation || got.TailLogs != "started") {
+				if mode == "replaced" && (got.InvocationID != "replacement" || got.FailedInvocationID != "started" || !got.TailLogsFromInvocation || got.TailLogs != "started") {
 					t.Fatal("失败诊断混入了替换批次", got)
+				}
+				if cleanup {
+					if got.InvocationID != "" || got.FailedInvocationID != "started" || got.TailLogs != "started" {
+						t.Fatal("自动停止后仍沿用了失败的启动批次", got)
+					}
+					check(t, s.StopIfCurrent(t.Context(), i.ID, &got.InvocationID, nil))
 				}
 			})
 		})
 	}
+}
+
+func TestCommandRevisionDuringLaunch(t *testing.T) {
+	d, m, cfg := setup(t)
+	started := make(chan struct{})
+	d.Manager = launchManager{m, func(ctx context.Context, _ string, _ time.Duration) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	s := NewService(d)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	i, err := s.Create(ctx, cfg, "初始")
+	check(t, err)
+	old := "old"
+	for _, restart := range []bool{false, true} {
+		_, err = s.LaunchChecked(ctx, i.ID, i.CurrentRevisionID, restart, &old, &old)
+		if err != StaleRevision(i.CurrentRevisionID) || s.HasActiveLaunch(i.ID) {
+			t.Fatal("资源预留后没有在启动锁内核对修订", err)
+		}
+	}
+	_, err = s.LaunchChecked(ctx, i.ID, i.CurrentRevisionID, false, nil, &i.CurrentRevisionID)
+	check(t, err)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("未提交启动作业")
+	}
+	if err := s.StopIfCurrent(ctx, i.ID, nil, &old); err != StaleRevision(i.CurrentRevisionID) || !s.HasActiveLaunch(i.ID) {
+		t.Fatal("旧修订不应中断加载", err)
+	}
+	check(t, s.StopIfCurrent(ctx, i.ID, nil, &i.CurrentRevisionID))
+	if s.HasActiveLaunch(i.ID) || !slices.Contains(m.calls, "stop") {
+		t.Fatal("没有中断加载", m.calls)
+	}
+}
+
+type changedBatch struct {
+	*manager
+	reads int
+}
+
+func (m *changedBatch) GetUnitProperties(ctx context.Context, name string) (systemd.UnitProperties, error) {
+	m.reads++
+	if m.reads == 2 {
+		m.props[name] = systemd.UnitProperties{ActiveState: "active", MainPID: 51, InvocationID: "new"}
+	}
+	return m.manager.GetUnitProperties(ctx, name)
+}
+
+func TestStopAndRestartRecheckBatch(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			d, m, cfg := setup(t)
+			s := NewService(d)
+			i, err := s.Create(ctx, cfg, "")
+			check(t, err)
+			s.d.Manager = &changedBatch{manager: m}
+			old := "old"
+			m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 50, InvocationID: old}
+			if restart {
+				_, err = s.LaunchChecked(ctx, i.ID, "", true, &old, nil)
+				check(t, err)
+				synctest.Wait()
+				got, err := s.Status(ctx, i.ID)
+				check(t, err)
+				if got.State != "running" || got.InvocationID != "new" || got.StartWarning != ErrStateChanged.Error() {
+					t.Fatal(got)
+				}
+			} else if err = s.StopIfCurrent(ctx, i.ID, &old, nil); !errors.Is(err, ErrStateChanged) {
+				t.Fatal(err)
+			}
+			if slices.Contains(m.calls, "stop") || slices.Contains(m.calls, "start") {
+				t.Fatal(m.calls)
+			}
+		})
+	}
+}
+
+func TestFailedStopDoesNotHideExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		d, m, cfg := setup(t)
+		d.Manager = timeoutManager{m, t, nil}
+		s := NewService(d)
+		i, err := s.Create(ctx, cfg, "")
+		check(t, err)
+		m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "active", MainPID: 42, InvocationID: "old"}
+		_, err = s.LaunchChecked(ctx, i.ID, "", true, nil, nil)
+		check(t, err)
+		synctest.Wait()
+		got, err := s.Status(ctx, i.ID)
+		check(t, err)
+		if got.State != "running" || got.StartWarning != "重启没有成功，仍在运行原来的进程："+context.DeadlineExceeded.Error() {
+			t.Fatal(got)
+		}
+		for _, cause := range []error{nil, context.DeadlineExceeded, systemd.ErrJobNotSubmitted} {
+			if cause != nil {
+				if cause == systemd.ErrJobNotSubmitted {
+					s.d.Manager = interruptedStop{m, "inactive", cause}
+				}
+				if err = s.Stop(ctx, i.ID); !errors.Is(err, cause) {
+					t.Fatal(err)
+				}
+			}
+			s.observedStop(i.UnitName, "old", "exited")
+			why, _, err := s.stopReason(ctx, i.UnitName, "old")
+			if err != nil || why != "exited" {
+				t.Fatal(cause, why, err)
+			}
+		}
+		check(t, s.RecordStop(ctx, i.UnitName, "new"))
+		check(t, s.ForgetStop(ctx, i.UnitName, "old"))
+		why, _, err := s.stopReason(ctx, i.UnitName, "new")
+		if err != nil || why != "requested" {
+			t.Fatal(why, err)
+		}
+	})
 }

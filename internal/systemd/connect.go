@@ -2,6 +2,7 @@ package systemd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -75,11 +76,26 @@ func connectUserManager(ctx context.Context, timeout time.Duration, dial func(co
 	}
 	var privateErr error
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		m, err := connect(filepath.Join(dir, "systemd", "private"), false, timeout)
-		if err == nil {
-			return m, nil
+		path := filepath.Join(dir, "systemd", "private")
+		deadline := time.Now().Add(timeout)
+		// systemd 重新加载时可能丢掉 Subscribe 的回应，超时后换一条连接重新订阅。
+		for _, limit := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, timeout} {
+			remaining := time.Until(deadline)
+			if remaining <= 0 || ctx.Err() != nil {
+				break
+			}
+			m, err := connect(path, false, min(limit, remaining))
+			if err == nil {
+				return m, nil
+			}
+			privateErr = err
+			if !errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
 		}
-		privateErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	paths, err := sessionBusAddresses()
 	deadline := time.Now().Add(timeout)

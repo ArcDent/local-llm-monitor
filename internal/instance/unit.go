@@ -489,6 +489,9 @@ func (s *Service) restoreDeleted(ctx context.Context, ch *unitChange) error {
 	timeout := time.Duration(policy.HealthTimeoutSec) * time.Second
 	restore, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
+	if resetter, ok := s.d.Manager.(systemd.FailedUnitResetter); ok {
+		_ = resetter.ResetFailedUnit(restore, name)
+	}
 	return s.d.Manager.StartUnit(restore, name, timeout)
 }
 
@@ -541,7 +544,7 @@ func (s *Service) publish(ctx context.Context, changes []*unitChange, commit fun
 			}
 			// 停止作业可能已被 systemd 接受，即使请求随后被取消。
 			touched = append(touched, ch)
-			if err := s.stopLocked(ctx, ch.next); err != nil {
+			if err := s.stopLocked(ctx, ch.next, &before.InvocationID); err != nil {
 				return err
 			}
 			ch.toggled = ch.wasEnabled

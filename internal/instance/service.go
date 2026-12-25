@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ type Deps struct {
 	HTTPClient              *http.Client
 	CheckPortFree           func(host string, port int) (bool, error)
 	CheckPortFreeForCgroup  func(host string, port int, excludeCgroup string) (bool, error)
+	ReservedListeners       func(context.Context) (web []string, entry string, err error)
 	RuntimeRootDir          string
 	LaunchFastFailWindow    time.Duration
 	ReadCmdline             func(uint32) ([]string, error)
@@ -42,6 +44,7 @@ type Deps struct {
 type Service struct {
 	d        Deps
 	failures sync.Map
+	warnings sync.Map
 	launches sync.Map // instanceID -> *launchHandle
 }
 
@@ -70,7 +73,11 @@ func NewService(d Deps) *Service {
 	if d.TailInvocationLogs == nil {
 		d.TailInvocationLogs = journalInvocationTail
 	}
-	return &Service{d: d}
+	s := &Service{d: d}
+	if m, ok := d.Manager.(systemd.StopWatcher); ok {
+		m.WatchStops(d.UnitPrefix, s.observedStop)
+	}
+	return s
 }
 
 var ErrRevisionConflict = errors.New("实例配置已在其他页面更新，请刷新后重试")
@@ -79,6 +86,7 @@ type SaveOptions struct {
 	BaseRevisionID         string
 	Summary                string
 	Remote, ForceOverwrite bool
+	changePort             bool
 }
 
 func (s *Service) Create(ctx context.Context, cfg InstanceConfig, summary string) (Instance, error) {
@@ -94,6 +102,10 @@ func (s *Service) readyVersion(ctx context.Context, id string) (framework.Framew
 }
 
 func (s *Service) CreateAndLaunch(ctx context.Context, cfg InstanceConfig, summary string) (Instance, RuntimeStatus, error) {
+	return s.CreateWithLaunch(ctx, cfg, summary, true)
+}
+
+func (s *Service) CreateWithLaunch(ctx context.Context, cfg InstanceConfig, summary string, waitForFailure bool) (Instance, RuntimeStatus, error) {
 	v, err := s.readyVersion(ctx, cfg.FrameworkVersionID)
 	if err != nil {
 		return Instance{}, RuntimeStatus{}, err
@@ -112,7 +124,12 @@ func (s *Service) CreateAndLaunch(ctx context.Context, cfg InstanceConfig, summa
 	if err != nil {
 		return Instance{}, RuntimeStatus{}, err
 	}
-	// 修订一旦提交，断开请求只结束快返等待，不取消启动。
+	// 修订已提交。launch 的后台作业不随请求取消，管理 API 只跳过网页等候早期失败的时间。
+	if !waitForFailure {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		cancel()
+	}
 	st, err := s.launch(ctx, i, lease, true)
 	return i, st, err
 }
@@ -158,19 +175,24 @@ func (s *Service) RollbackToRevision(ctx context.Context, id, revisionID string,
 }
 
 func (s *Service) restore(ctx context.Context, i Instance, revisionID string, opts SaveOptions, restart bool) (Instance, error) {
-	var data string
-	err := s.d.Store.DB().QueryRowContext(ctx, "SELECT config_json FROM revisions WHERE instance_id=? AND id=?", i.ID, revisionID).Scan(&data)
+	cfg, err := s.revisionConfig(ctx, i.ID, revisionID)
 	if err != nil {
-		return Instance{}, err
-	}
-	var cfg InstanceConfig
-	if err := json.Unmarshal([]byte(data), &cfg); err != nil {
 		return Instance{}, err
 	}
 	if opts.Summary == "" {
 		opts.Summary = "回退至修订 " + revisionID
 	}
 	return s.save(ctx, i, cfg, opts, restart)
+}
+
+func (s *Service) revisionConfig(ctx context.Context, id, revisionID string) (InstanceConfig, error) {
+	var data string
+	var cfg InstanceConfig
+	err := s.d.Store.DB().QueryRowContext(ctx, "SELECT config_json FROM revisions WHERE instance_id=? AND id=?", id, revisionID).Scan(&data)
+	if err == nil {
+		err = json.Unmarshal([]byte(data), &cfg)
+	}
+	return cfg, err
 }
 
 func (s *Service) RollbackToLastHealthy(ctx context.Context, id string, opts SaveOptions) (Instance, error) {
@@ -229,6 +251,14 @@ func (s *Service) saveAndLock(ctx context.Context, old Instance, cfg InstanceCon
 	}
 	next := old
 	next.Config = cfg
+	if cfg.ListenPort == 0 {
+		return s.assignAndLock(ctx, old, next, opts)
+	}
+	return s.lockAndApply(ctx, old, next, opts)
+}
+
+func (s *Service) lockAndApply(ctx context.Context, old, next Instance, opts SaveOptions) (Instance, *OpLease, error) {
+	cfg := next.Config
 	var keys ResourceKeys
 	if cfg.Autostart != old.Config.Autostart || cfg.Autostart && cfg.StartOrder != old.Config.StartOrder {
 		keys = chainKey
@@ -240,6 +270,16 @@ func (s *Service) saveAndLock(ctx context.Context, old Instance, cfg InstanceCon
 	lease, err := s.d.Locker.Acquire(keys, "保存 "+next.Label())
 	if err != nil {
 		return Instance{}, nil, err
+	}
+	if reserved, addr, err := s.listeners(ctx); err != nil {
+		lease.Release()
+		return Instance{}, nil, err
+	} else if slices.ContainsFunc(reserved, func(a string) bool { return overlaps(a, cfg) }) {
+		lease.Release()
+		return Instance{}, nil, &ConflictError{Owner: "和 WebUI 或管理 API 的监听地址冲突，请换一个直连地址"}
+	} else if overlaps(addr, cfg) {
+		lease.Release()
+		return Instance{}, nil, &ConflictError{Owner: "和统一端口的地址冲突，请换一个直连地址"}
 	}
 	if err := s.apply(ctx, &next, opts, nil, "", ""); err != nil {
 		lease.Release()

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -54,7 +55,7 @@ func serveAuth(t *testing.T, peer net.Conn) *bufio.Reader {
 	return r
 }
 
-func sessionPeer(t *testing.T, peer net.Conn, stall string, timeout time.Duration) error {
+func handshakePeer(t *testing.T, peer net.Conn, needsHello bool, stall string, timeout time.Duration) error {
 	defer peer.Close()
 	peer.SetDeadline(time.Now().Add(timeout))
 	if stall == "Auth" {
@@ -65,7 +66,11 @@ func sessionPeer(t *testing.T, peer net.Conn, stall string, timeout time.Duratio
 		return err
 	}
 	r := serveAuth(t, peer)
-	for _, method := range []string{"Hello", "AddMatch", "Subscribe"} {
+	methods := []string{"Subscribe"}
+	if needsHello {
+		methods = []string{"Hello", "AddMatch", "Subscribe"}
+	}
+	for _, method := range methods {
 		msg, err := dbus.DecodeMessage(r)
 		if err != nil {
 			return err
@@ -106,6 +111,10 @@ func TestSessionBusHandshake(t *testing.T) {
 	// macOS 的 Unix 套接字路径长度有限，测试目录用短路径。
 	t.Chdir(t.TempDir())
 	listener, err := net.Listen("unix", "bus")
+	if runtime.GOOS == "darwin" && errors.Is(err, syscall.EPERM) {
+		testSessionHandshake(t, nil)
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,14 +156,14 @@ func testSessionHandshake(t *testing.T, listener net.Listener) {
 							return nil, os.ErrNotExist
 						}
 						client, peer := net.Pipe()
-						go func() { closed <- sessionPeer(t, peer, stall, closeTimeout) }()
+						go func() { closed <- handshakePeer(t, peer, true, stall, closeTimeout) }()
 						return client, nil
 					}
 				} else {
 					go func() {
 						peer, err := listener.Accept()
 						if err == nil {
-							err = sessionPeer(t, peer, stall, closeTimeout)
+							err = handshakePeer(t, peer, true, stall, closeTimeout)
 						}
 						closed <- err
 					}()
@@ -305,17 +314,49 @@ func TestConnectTimeoutWhenAuthStalls(t *testing.T) {
 }
 
 func TestConnectTimeoutWhenSubscribeStalls(t *testing.T) {
-	start := time.Now()
-	_, err := connectWithTimeout(t.Context(), 150*time.Millisecond, func(hctx context.Context) (handshakeConn, error) {
-		return dialDirect(t.Context(), hctx, func(context.Context) (net.Conn, error) {
-			client, peer := net.Pipe()
-			t.Cleanup(func() { peer.Close(); client.Close() })
-			go func() { _, _ = io.Copy(io.Discard, serveAuth(t, peer)) }()
-			return client, nil
+	t.Setenv("XDG_RUNTIME_DIR", ".")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	for _, tc := range []struct {
+		name    string
+		elapsed time.Duration
+		wantErr error
+		limits  []time.Duration
+	}{
+		{"retry", time.Second, nil, []time.Duration{time.Second, 2 * time.Second}},
+		{"fallback", defaultHandshakeTimeout, nil, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 3 * time.Second, defaultHandshakeTimeout}},
+		{"cancel", 50 * time.Millisecond, context.Canceled, []time.Duration{time.Second}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.name == "cancel" {
+				time.AfterFunc(tc.elapsed, cancel)
+			}
+			var limits []time.Duration
+			start := time.Now()
+			m, err := connectUserManager(ctx, defaultHandshakeTimeout, func(hctx context.Context, _, path string) (net.Conn, error) {
+				deadline, _ := hctx.Deadline()
+				limits = append(limits, time.Until(deadline))
+				stall := "Subscribe"
+				if path == "bus" || tc.name == "retry" && len(limits) == 2 {
+					stall = ""
+				}
+				client, peer := net.Pipe()
+				go func() {
+					if err := handshakePeer(t, peer, path == "bus", stall, defaultHandshakeTimeout); err != nil {
+						t.Error(err)
+					}
+				}()
+				return client, nil
+			})
+			if m != nil {
+				m.Close()
+			}
+			elapsed := time.Since(start)
+			if elapsed != tc.elapsed || !slices.Equal(limits, tc.limits) || !errors.Is(err, tc.wantErr) || (m == nil) != (tc.wantErr != nil) {
+				t.Fatalf("%s: 握手时限 %v，耗时 %v，错误 %v", tc.name, limits, elapsed, err)
+			}
 		})
-	})
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
-		t.Fatalf("订阅未按时中止: %v", err)
 	}
 }
 
@@ -365,7 +406,7 @@ func TestManagerMethodsApplyDefaultDeadline(t *testing.T) {
 	if _, err := m.GetUnitProperties(bg, "a.service"); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.deadlines) != 4 {
+	if len(b.deadlines) != 5 {
 		t.Fatalf("记录次数不符: %v", b.deadlines)
 	}
 	for i, has := range b.deadlines {

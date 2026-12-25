@@ -257,7 +257,7 @@ INSERT INTO instances(id,framework_version_id) VALUES('i','v');`)
 		err = s.DB().QueryRow(`SELECT
  (SELECT count(*) FROM pragma_table_info('framework_versions'))=12 AND
  (SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
- ('framework_version_meta','framework_download_jobs'))=2 AND
+ ('framework_version_meta','framework_download_jobs','model_ids'))=3 AND
  EXISTS(SELECT 1 FROM pragma_table_list WHERE name='instance_speed_1m' AND wr=1) AND
  EXISTS(SELECT 1 FROM instances i JOIN framework_versions v ON i.framework_version_id=v.id
  WHERE i.id='i' AND v.id='v' AND v.version='b12977' AND v.binary_path='/llama-server'

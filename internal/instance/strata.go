@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/systemd"
@@ -32,22 +33,18 @@ func engineOptions(args []string, catalog *framework.ParamCatalog) map[string][]
 	return options
 }
 
-func (s *Service) compareStrataEngine(p systemd.UnitProperties, plan startPlan) error {
-	procs, err := s.d.ReadCgroupProcesses(p.ControlGroup)
-	if err != nil {
-		return fmt.Errorf("无法读取 Strata 控制组，请检查生产实例的进程：%w", err)
-	}
+func (s *Service) verifyStrataEngine(ctx context.Context, p systemd.UnitProperties, plan startPlan) (string, error) {
 	var cfg struct {
 		Exe      string   `json:"exe"`
 		Args     []string `json:"args"`
 		UserArgs []string `json:"user_args"`
 	}
 	if err := json.Unmarshal([]byte(plan.spec.RuntimeConfigBase), &cfg); err != nil {
-		return fmt.Errorf("无法核对 Strata 模型配置，请重新保存配置：%w", err)
+		return "", fmt.Errorf("无法核对 Strata 模型配置，请重新保存配置：%w", err)
 	}
 	catalog := s.catalogFor(framework.FrameworkStrata)
-	want := engineOptions(cfg.UserArgs, catalog)
-	// 控制包会按显卡和可用显存改写默认参数，只固定模型权重和用户指定的引擎参数。
+	want := map[string][]string{}
+	// 控制包会按显卡和可用显存改写默认参数，只有权重路径不符才停止实例。
 	hasWeights := false
 	for flag, group := range engineOptions(cfg.Args, catalog) {
 		switch flag {
@@ -59,24 +56,58 @@ func (s *Service) compareStrataEngine(p systemd.UnitProperties, plan startPlan) 
 		}
 	}
 	if !hasWeights {
-		return fmt.Errorf("Strata 模型配置里没有可核对的权重路径，请重新准备模型")
+		return "", fmt.Errorf("Strata 模型配置里没有可核对的权重路径，请重新准备模型")
 	}
 	component, _, _ := strings.Cut(cfg.Exe, "/")
-	for _, proc := range procs {
-		rel, err := filepath.Rel(plan.componentsDir, proc.Exe)
-		base := filepath.Base(proc.Exe)
-		if proc.PID == p.MainPID || err != nil || !filepath.IsLocal(rel) || base != "strata" && "component:"+base != component {
-			continue
+	args, err := s.strataEngineCmdline(ctx, p, plan.componentsDir, component)
+	if err != nil {
+		return "", err
+	}
+	got := engineOptions(args, catalog)
+	for name, values := range want {
+		if !slices.Equal(values, got[name]) {
+			return "", fmt.Errorf("Strata 引擎的 %s 权重路径与模型配置不符，请核对模型配置", name)
 		}
-		got := engineOptions(proc.Cmdline, catalog)
-		for name, values := range want {
-			if !slices.Equal(values, got[name]) {
-				return fmt.Errorf("Strata 引擎参数 %s 与生产实例配置不符，请核对模型配置和启动参数", name)
+	}
+	var changed []string
+	for name, values := range engineOptions(cfg.UserArgs, catalog) {
+		if !slices.Equal(values, got[name]) {
+			changed = append(changed, name)
+		}
+	}
+	if len(changed) > 0 {
+		slices.Sort(changed)
+		return "Strata 本次启动时以下引擎参数未按设置生效，请核对启动参数：" + strings.Join(changed, "、"), nil
+	}
+	return "", nil
+}
+
+func (s *Service) strataEngineCmdline(ctx context.Context, p systemd.UnitProperties, dir, component string) ([]string, error) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		procs, err := s.d.ReadCgroupProcesses(p.ControlGroup)
+		if err == nil {
+			for _, proc := range procs {
+				rel, err := filepath.Rel(dir, proc.Exe)
+				base := filepath.Base(proc.Exe)
+				if proc.PID == p.MainPID || err != nil || !filepath.IsLocal(rel) || len(proc.Cmdline) < 2 {
+					continue
+				}
+				if base == "strata" || "component:"+base == component {
+					return proc.Cmdline, nil
+				}
 			}
 		}
-		return nil
+		left := time.Until(deadline)
+		if left <= 0 {
+			return nil, fmt.Errorf("10 秒内没有读到 Strata 引擎进程信息，请检查生产实例的进程和引擎日志：%w", ErrCmdlineVerifyUnavailable)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(left, 200*time.Millisecond)):
+		}
 	}
-	return fmt.Errorf("没有在生产实例的控制组中找到 Strata 引擎进程，请检查引擎日志")
 }
 
 func (s *Service) engineTail(ctx context.Context, unit, invocation string) string {

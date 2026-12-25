@@ -33,13 +33,17 @@ func (s *Service) RefreshAutostartChainLocked(ctx context.Context, restored stri
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
+	return s.DeleteWithRevision(ctx, id, "")
+}
+
+func (s *Service) DeleteWithRevision(ctx context.Context, id, base string) error {
 	if s.hasActiveLaunch(id) {
 		return launchConflict()
 	}
 	if err := checkPendingSwitch(ctx, s.d.Store.DB(), id); err != nil {
 		return err
 	}
-	return s.apply(ctx, nil, SaveOptions{Summary: "更新开机顺序"}, nil, id, "")
+	return s.apply(ctx, nil, SaveOptions{Summary: "更新开机顺序", BaseRevisionID: base}, nil, id, "")
 }
 
 func predecessors(list []Instance, include string) map[string][]string {
@@ -160,7 +164,8 @@ func (s *Service) apply(ctx context.Context, target *Instance, opts SaveOptions,
 			if err != nil {
 				return err
 			}
-			if current.CurrentRevisionID != i.CurrentRevisionID || current.DeletedAt != nil {
+			if current.CurrentRevisionID != i.CurrentRevisionID || current.DeletedAt != nil ||
+				i.ID == remove && opts.BaseRevisionID != "" && current.CurrentRevisionID != opts.BaseRevisionID {
 				return ErrRevisionConflict
 			}
 		}

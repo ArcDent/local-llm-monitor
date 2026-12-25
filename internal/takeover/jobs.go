@@ -70,7 +70,7 @@ func (o *operation) loadOriginal(ctx context.Context) error {
 	var snapshot string
 	err := o.Store.DB().QueryRowContext(ctx, `SELECT p.snapshot_json,j.source_was_enabled FROM switch_jobs j
  JOIN takeover_proposals p ON p.id=j.proposal_id WHERE j.instance_id=? AND j.direction='switch' AND j.state='completed'
- ORDER BY j.finished_at DESC LIMIT 1`, o.InstanceID).Scan(&snapshot, &o.originalEnabled)
+ ORDER BY j.finished_at DESC,j.rowid DESC LIMIT 1`, o.InstanceID).Scan(&snapshot, &o.originalEnabled)
 	if err != nil {
 		return err
 	}
@@ -83,6 +83,20 @@ func (o *operation) loadOriginal(ctx context.Context) error {
 	}
 	o.original = preview.Config
 	o.ListenHost, o.ListenPort = o.original.ListenHost, o.original.ListenPort
+	return nil
+}
+
+func (o *operation) checkSwitch(ctx context.Context, switchID string) error {
+	var latest string
+	err := o.Store.DB().QueryRowContext(ctx, `SELECT id FROM switch_jobs WHERE instance_id=?
+ AND state='completed'
+ ORDER BY finished_at DESC,rowid DESC LIMIT 1`, o.InstanceID).Scan(&latest)
+	if err != nil {
+		return err
+	}
+	if latest != switchID {
+		return &instance.ConflictError{Owner: "这次切换已经恢复过，或者之后又切换过，请选最近一次切换"}
+	}
 	return nil
 }
 

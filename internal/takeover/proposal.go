@@ -133,6 +133,8 @@ func (s *Switcher) CreateProposal(ctx context.Context, unitName string) (Proposa
 	return p, err
 }
 
+var ErrPreviewExpired = errors.New("快照不存在、已过期或已消费")
+
 func (s *Switcher) proposal(ctx context.Context, id string) (Proposal, error) {
 	p := Proposal{ID: id}
 	var snapshot string
@@ -140,7 +142,7 @@ func (s *Switcher) proposal(ctx context.Context, id string) (Proposal, error) {
  WHERE id=? AND consumed_at IS NULL AND expires_at>?`,
 		id, time.Now().UnixMilli()).Scan(&snapshot, &p.SourceDigest, &p.ExpiresAt)
 	if err != nil {
-		return p, errors.New("快照不存在、已过期或已消费")
+		return p, ErrPreviewExpired
 	}
 	err = json.Unmarshal([]byte(snapshot), &p.Preview)
 	return p, err
