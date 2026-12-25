@@ -30,6 +30,53 @@ export function useSlide(box: RefObject<HTMLElement>, token: string, lead?: stri
   });
 }
 
+interface Seen { height: number; ghost: HTMLElement; old: number; now: number }
+const opacityOf = (el: Element | null | undefined) => (el?.isConnected ? Number(getComputedStyle(el).opacity) : 0);
+
+/**
+ * 同一块地方换成另一份内容：旧内容先淡完，新内容随后显出，高度从眼前走到新高度。
+ * 半途换回刚才那份时，高度和透明度都从眼前的值接着走。box 里只放一个元素，样式加 swap-box。skip 表示这次直接到位。
+ */
+export function useSwap(box: RefObject<HTMLElement>, token: string, skip = false) {
+  const last = useRef(token), seen = useRef<Seen | null>(null);
+  const live = useRef<{ from: string; ghost: HTMLElement; runs: Handle[] } | null>(null);
+  // 渲染时页面上还是旧内容，这时留一份影子。
+  if (last.current !== token && !skip && !seen.current && box.current && !still()) {
+    const inner = box.current.firstElementChild!, ghost = document.createElement('div'), copy = inner.cloneNode(true) as HTMLElement;
+    const picked = inner.querySelectorAll('select');
+    copy.querySelectorAll('select').forEach((select, i) => { select.value = picked[i].value; });
+    for (const node of [copy, ...copy.querySelectorAll('[id]')]) node.removeAttribute('id');
+    for (const node of copy.querySelectorAll('.modal-backdrop')) node.remove();
+    ghost.className = 'swap-ghost';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.inert = true;
+    ghost.append(copy);
+    seen.current = { height: box.current.getBoundingClientRect().height, ghost, old: opacityOf(live.current?.ghost), now: opacityOf(inner) };
+  }
+  const stop = () => {
+    for (const run of live.current?.runs ?? []) run.cancel();
+    live.current?.ghost.remove();
+    live.current = null;
+  };
+  useLayoutEffect(() => {
+    const from = last.current, was = seen.current, el = box.current;
+    if (from === token) return;
+    last.current = token;
+    seen.current = null;
+    const back = live.current?.from === token && (was?.old ?? 0) > .02;
+    stop();
+    if (!was || !el || was.height <= 0) return;
+    resizeFrom(el, was.height);
+    if (!back) el.append(was.ghost);
+    live.current = { from, ghost: was.ghost, runs: [
+      animate(was.ghost, [{ opacity: was.now }, { opacity: 0 }], { duration: TURN_MS * .4, easing: 'linear', fill: 'forwards' }),
+      animate(el.firstElementChild, back ? [{ opacity: was.old }, { opacity: 1 }] : [{ opacity: 0 }, { opacity: 0, offset: .4 }, { opacity: 1 }], { duration: TURN_MS, easing: 'linear' }),
+      schedule(TURN_MS, stop),
+    ] };
+  }, [token]);
+  useLayoutEffect(() => stop, []);
+}
+
 /** 换值后轻轻落下一次。第一次出现不动，skip 表示这次直接到位。 */
 export function useAppear(box: RefObject<HTMLElement>, token: unknown, dx = 0, dy = -5, skip = false) {
   const last = useRef(token);

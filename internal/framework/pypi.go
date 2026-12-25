@@ -66,7 +66,7 @@ func (d *Downloader) packageFiles(ctx context.Context, name string, refresh bool
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return idx, false, errors.New("访问 PyPI 失败")
+		return idx, false, fmt.Errorf("访问 PyPI 失败：%w", errors.Unwrap(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -127,7 +127,7 @@ func (d *Downloader) pythonReleases(ctx context.Context, id, python string, refr
 	for _, name := range names {
 		idx, cached, err := d.packageFiles(ctx, name, refresh)
 		if err != nil {
-			return ReleaseList{}, err
+			return ReleaseList{}, releaseSourceError("PyPI", err)
 		}
 		list.Cached = list.Cached && cached
 		list.FetchedAt = max(list.FetchedAt, idx.fetched.UnixMilli())

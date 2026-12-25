@@ -158,6 +158,49 @@ func TestCalibrationParamsKey(t *testing.T) {
 	}
 }
 
+func TestCalibrationVariadic(t *testing.T) {
+	e, err := (Service{}).prepare(t.Context(), fixture(t, vllm, 24*GiB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := func(values ...string) string {
+		t.Helper()
+		args := []instance.ArgEntry{{Flag: "--numa-bind-nodes", Values: values}}
+		p, _, err := e.draft(args)
+		got := CalibrationParamsKeyWithCards(vllm, args, nil, 1)
+		if err != nil || got != calibrationKey(p, 1) {
+			t.Fatal("实测和估算的校准分组不一致", values, err)
+		}
+		return got
+	}
+	if key("0", "1") == key("0", "2") || key("0", "1") == key("1", "0") || key("a b", "c") == key("a", "b c") {
+		t.Fatal("校准分组没有区分各值及其顺序")
+	}
+}
+
+func TestCalibrationHumanLength(t *testing.T) {
+	const flag = "--max-model-len"
+	in := fixture(t, vllm, 24*GiB)
+	d := in.Version.Capabilities[flag]
+	d.NumberFormat = "human_auto"
+	in.Version.Capabilities[flag] = d
+	e, err := (Service{}).prepare(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 旧版忽略单值的 --numa-bind-nodes，分组值必须逐字保留。
+	const fixed = "c666a46e0830266eb00c5216637e332d90964ff2c2592d38355549b389f9cc34"
+	const automatic = "e2b1c6444375335e2e32bdf9274b20dbd9512cfe31fca09be017afa8a2de8afa"
+	for value, want := range map[string]string{"32768": fixed, "32K": fixed, "32.768k": fixed, "-1": automatic, "auto": automatic} {
+		args := []instance.ArgEntry{{Flag: flag, Value: value}, {Flag: "--numa-bind-nodes", Value: "0"}}
+		p, _, err := e.draft(args)
+		got := CalibrationParamsKeyWithCards(vllm, args, nil, 1)
+		if err != nil || got != want || calibrationKey(p, 1) != want {
+			t.Errorf("长度 %s，实测分组 %s，估算分组 %s，期望 %s，错误 %v", value, got, calibrationKey(p, 1), want, err)
+		}
+	}
+}
+
 func TestLlamaCalibrationWithoutVisibleDevices(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
 	if err != nil {

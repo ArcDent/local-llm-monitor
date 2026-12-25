@@ -36,7 +36,7 @@ function Field({ id, label, hint, children }: { id: string; label: string; hint?
   return <div class="field"><label for={id}>{label}</label>{children}{hint && <span class="field-hint">{hint}</span>}</div>;
 }
 
-export function RemoteSection({ notice, onDirty }: { notice: Notice; onDirty: (dirty: boolean) => void }) {
+export function RemoteSection({ notice, onDirty, onNavigate }: { notice: Notice; onDirty: (dirty: boolean) => void; onNavigate?: (path: string) => void }) {
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [draft, setDraft] = useState(EMPTY);
   const [loadError, setLoadError] = useState('');
@@ -149,6 +149,7 @@ export function RemoteSection({ notice, onDirty }: { notice: Notice; onDirty: (d
         {tokenRow('local', 'tokenLocal', 'tokenLocalEffect', 'resetLocalToken')}
         {tokenRow('remote', 'tokenRemote', 'tokenRemoteEffect', 'resetRemoteToken')}
       </div>
+      <p class="field-hint api-elsewhere">{t('apiElsewhere')}<a class="accent-link" href="/settings#api" onClick={e => { if (onNavigate) { e.preventDefault(); onNavigate('/settings#api'); } }}>{t('settingsApi')}</a>{t('apiElsewhereEnd')}</p>
     </section>
 
     <ModalFrame open={Boolean(pending.value)} label={t('remoteConfirmTitle')}>

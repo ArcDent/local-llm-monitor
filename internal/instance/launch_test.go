@@ -516,7 +516,7 @@ func TestLaunchFailureEvidence(t *testing.T) {
 			m.props[name] = systemd.UnitProperties{ActiveState: "inactive"}
 			cached, err := s.Status(t.Context(), i.ID)
 			check(t, err)
-			if cached.State != "failed" || cached.InvocationID != st.InvocationID || cached.OOMKillDelta != tc.want || cached.TailLogs != st.TailLogs || !cached.TailLogsFromInvocation {
+			if cached.State != "failed" || cached.InvocationID != "" || cached.FailedInvocationID != st.InvocationID || cached.OOMKillDelta != tc.want || cached.TailLogs != st.TailLogs || !cached.TailLogsFromInvocation {
 				t.Fatal(cached)
 			}
 		})
@@ -565,6 +565,19 @@ func TestFailureKeepsRevisionAcrossSaveAndRollback(t *testing.T) {
 	st, err = s.Status(ctx, first.ID)
 	check(t, err)
 	assertFailure(st)
+	m.props[first.UnitName] = systemd.UnitProperties{ActiveState: "active", InvocationID: "external"}
+	st, err = s.Status(ctx, first.ID)
+	check(t, err)
+	if st.State != "running" {
+		t.Fatal(st)
+	}
+	s.observedStop(first.UnitName, "external", "exited")
+	m.props[first.UnitName] = systemd.UnitProperties{ActiveState: "inactive"}
+	st, err = s.Status(ctx, first.ID)
+	check(t, err)
+	if st.State != "stopped" || st.StopReason != "exited" || st.FailedInvocationID != "" {
+		t.Fatal("旧启动失败盖住了新批次的停止原因", st)
+	}
 }
 
 func TestSaveAndRollbackCheckListenAddress(t *testing.T) {
@@ -768,7 +781,7 @@ func TestStopWaitsForSubmittedStart(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	result := make(chan error, 1)
-	go func() { result <- s.Stop(ctx, i.ID) }()
+	go func() { result <- s.StopIfCurrent(ctx, i.ID, &st.InvocationID, nil) }()
 	select {
 	case <-canceled:
 	case <-ctx.Done():
@@ -1022,7 +1035,13 @@ func TestRetryReportsStartingDuringPreflight(t *testing.T) {
 	<-h.done
 	got, err := s.Status(ctx, i.ID)
 	check(t, err)
-	if h.phase != launchFinished || s.HasActiveLaunch(i.ID) || got.State != "failed" || got.Reason != "预检失败" || got.FailedInvocationID != "" || got.InvocationID != "" {
+	if h.phase != launchFinished || s.HasActiveLaunch(i.ID) || got.State != "failed" || got.Reason != "预检失败" || got.FailedInvocationID != "" || got.InvocationID != "previous" {
 		t.Fatal(got, h.phase)
+	}
+	m.props[i.UnitName] = systemd.UnitProperties{ActiveState: "failed", InvocationID: "external", NRestarts: 100}
+	got, err = s.Status(ctx, i.ID)
+	check(t, err)
+	if got.State != "failed" || !got.CrashLoop || got.InvocationID != "external" || got.FailedInvocationID != "external" || got.Reason != "" || got.FailedRevisionID != "" {
+		t.Fatal("工具外重新启动后套用了上次预检失败的记录", got)
 	}
 }

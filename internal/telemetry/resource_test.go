@@ -156,6 +156,19 @@ func TestResourceKTransformersCompanionExperts(t *testing.T) {
 	}
 }
 
+func TestResourceHumanLengths(t *testing.T) {
+	a := parseResourceArgs([]instance.ArgEntry{{Flag: "--context-length", Value: "25.6k"}, {Flag: "--max-total-tokens", Value: "32K"}})
+	if a.context != 25600 || a.totalTokens != 32768 {
+		t.Fatal(a)
+	}
+	for value, want := range map[string]uint64{"32k": 32000, "32K": 32768, "auto": 65536, "-1": 65536} {
+		a := parseResourceArgs([]instance.ArgEntry{{Flag: "--max-model-len", Value: value}})
+		if got, _ := a.cacheSize(modelmeta.ModelMetadata{MaxContextLength: 65536}, true); got != want {
+			t.Error(value, got, want)
+		}
+	}
+}
+
 func TestResourceArgsKeepValidValues(t *testing.T) {
 	if parseResourceArgs(nil).tpSize != 1 {
 		t.Fatal("未指定张量并行卡数时应按单卡估算")

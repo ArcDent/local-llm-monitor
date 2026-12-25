@@ -11,32 +11,52 @@ import (
 	"time"
 )
 
-func (d *Downloader) strataShape(ctx context.Context, v FrameworkVersion, shape string) (AssetFile, bool, error) {
-	var a AssetFile
-	if shape == "" {
-		return a, true, nil
-	}
-	id := strataComponentID(shape)
-	if id == "" || v.Framework != FrameworkStrata || v.InstallRoot == "" {
-		return a, false, errors.New("请指定 Strata 框架版本和支持的模型系列")
-	}
+// StrataEnginePackages 先检查全部本机引擎包，缺包时只读一次发布清单。
+func (d *Downloader) StrataEnginePackages(ctx context.Context, v FrameworkVersion, shapes []string) (map[string]bool, map[string]AssetFile, error) {
+	ready, assets := map[string]bool{"": true}, map[string]AssetFile{}
 	target := d.strataTarget()
-	if e := target.installedEngine(v.StrataPaths().ShapeEngineDir(shape), id); e.binary != "" {
-		return a, true, nil
+	var missing []string
+	for _, shape := range shapes {
+		if shape == "" {
+			continue
+		}
+		id := strataComponentID(shape)
+		if id == "" || v.Framework != FrameworkStrata || v.InstallRoot == "" {
+			return ready, assets, errors.New("请指定 Strata 框架版本和支持的模型系列")
+		}
+		ready[shape] = target.installedEngine(v.StrataPaths().ShapeEngineDir(shape), id).binary != ""
+		if !ready[shape] {
+			missing = append(missing, shape)
+		}
+	}
+	if len(missing) == 0 {
+		return ready, assets, nil
 	}
 	tag, _ := v.Source["release"].(string)
 	if !strataTag.MatchString(tag) {
-		return a, false, errors.New("无法确定 Strata 的 Release，请将版本目录命名为 strata-<Release 号>-<标识> 后重新登记")
+		return ready, assets, errors.New("无法确定 Strata 的 Release，请将版本目录命名为 strata-<Release 号>-<标识> 后重新登记")
 	}
 	if target.reason != "" {
-		return a, false, errors.New(target.reason)
+		return ready, assets, errors.New(target.reason)
 	}
 	f, err := d.strataFeed(ctx, tag, "")
 	if err != nil {
-		return a, false, err
+		return ready, assets, err
 	}
-	a, _, err = d.strataAsset(f, target, id)
-	return a, false, err
+	for _, shape := range missing {
+		a, _, e := d.strataAsset(f, target, strataComponentID(shape))
+		if e == nil {
+			assets[shape] = a
+		} else {
+			err = e
+		}
+	}
+	return ready, assets, err
+}
+
+func (d *Downloader) strataShape(ctx context.Context, v FrameworkVersion, shape string) (AssetFile, bool, error) {
+	ready, assets, err := d.StrataEnginePackages(ctx, v, []string{shape})
+	return assets[shape], ready[shape], err
 }
 
 // StrataEnginePackage 返回还需下载的字节数。已装好时不访问网络。

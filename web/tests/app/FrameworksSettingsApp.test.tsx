@@ -4,6 +4,7 @@ import type { FrameworkProvider, FrameworkVersion, HostSnapshot, RefreshDiff, Re
 import { login, logout, session } from '../../src/auth/session';
 import { hiddenCharts, saveChartPreferences } from '../../src/charts/preferences';
 import { App } from '../../src/App';
+import { hold } from '../../src/components/leaveGuard';
 import { FrameworksPage } from '../../src/pages/frameworks/FrameworksPage';
 import { applyGpuPrefsToHost, SettingsPage } from '../../src/pages/settings/SettingsPage';
 
@@ -1400,6 +1401,27 @@ it('asks before leaving a page with unsaved changes and stays put on cancel', as
   fireEvent.click(screen.getByRole('link', { name: '看板' }));
   fireEvent.click(within(await screen.findByRole('dialog', { name: '离开当前页面？' })).getByRole('button', { name: '放弃修改并离开' }));
   await waitFor(() => expect(location.pathname).toBe('/'));
+});
+
+it('asks the one-time secret first and still protects unsaved drafts afterwards, including on sign-out', async () => {
+  await login('local-token');
+  history.replaceState(null, '', '/settings#remote');
+  render(<App />);
+  await screen.findByDisplayValue(baseRemote.config.listen);
+  fireEvent.input(screen.getByLabelText('监听地址'), { target: { value: '100.64.0.10:9000' } });
+  const ask = vi.fn();
+  act(() => { hold.value = { ask }; });
+  fireEvent.click(screen.getByRole('link', { name: '看板' }));
+  expect(ask).toHaveBeenCalledTimes(1);
+  expect(location.pathname).toBe('/settings');
+  act(() => { hold.value = null; ask.mock.calls[0][0](); });
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '离开当前页面？' })).getByRole('button', { name: '继续编辑' }));
+  act(() => { hold.value = { ask }; });
+  fireEvent.click(screen.getByRole('button', { name: /会话菜单$/ }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: '退出登录' }));
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(session.value).toBeTruthy();
+  act(() => { hold.value = null; });
 });
 
 it('supports four-framework downloads, missing uv blocking, custom HTTPS index risk confirmation, and hides empty recent downloads', async () => {

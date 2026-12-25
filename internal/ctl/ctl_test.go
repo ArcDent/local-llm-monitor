@@ -1,13 +1,18 @@
 package ctl
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"local-llm-monitor/internal/auth"
@@ -21,6 +26,8 @@ type pipes struct {
 	queue []net.Conn
 }
 
+func (*pipes) Close() error { return nil }
+
 func (p *pipes) Accept() (net.Conn, error) {
 	if len(p.queue) == 0 {
 		return nil, net.ErrClosed
@@ -28,6 +35,30 @@ func (p *pipes) Accept() (net.Conn, error) {
 	c := p.queue[0]
 	p.queue = p.queue[1:]
 	return c, nil
+}
+
+func TestOptionsUsesControlHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client := net.Pipe()
+		defer client.Close()
+		go serve(t.Context(), &pipes{queue: []net.Conn{server}}, Handler(httpapi.NewServer(httpapi.Deps{}), 8765, "test"))
+		start := time.Now()
+		client.SetDeadline(start.Add(16 * time.Second))
+		if _, err := io.WriteString(client, "OPTIONS * HTTP/1.1\r\nHost: ctl\r\nContent-Length: 2\r\n\r\n{"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 || time.Since(start) != 15*time.Second {
+			t.Fatal(resp.StatusCode, time.Since(start))
+		}
+		if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatal("未关闭超时连接", err)
+		}
+	})
 }
 
 func TestPeerFilter(t *testing.T) {
@@ -87,5 +118,40 @@ func TestOpenAndStatus(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/status", strings.NewReader(`{}`)))
 	if !strings.Contains(w.Body.String(), `"version":"v1.2.3"`) {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestManagementControl(t *testing.T) {
+	db, err := store.Open(t.TempDir() + "/llm/db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := Handler(httpapi.NewServer(httpapi.Deps{Store: db, Version: "test"}), 8765, "test")
+	call := func(method, path, body string) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var result map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatal(method, path, w.Code)
+		}
+		return result
+	}
+	if v := call("GET", "/api/v1/info", ""); v["key"] != nil || v["version"] != "test" {
+		t.Fatal(v)
+	}
+	const settings = "/api/settings/api"
+	const keys = settings + "/keys"
+	const input = `{"name":"cli","scope":"operate","domains":[]}`
+	created := call("POST", keys, input)
+	id := created["key"].(map[string]any)["id"].(string)
+	if created["secret"] == nil || call("PUT", keys+"/"+id, input)["secret"] != nil {
+		t.Fatal("只应在创建时显示管理密钥")
+	}
+	call("DELETE", keys+"/"+id, "")
+	call("PUT", settings, `{"config":{"enabled":false,"addresses":["127.0.0.1"],"port":8877}}`)
+	if v := call("GET", settings, ""); v["config"].(map[string]any)["port"] != 8877.0 || len(v["keys"].([]any)) != 0 {
+		t.Fatal(v)
 	}
 }

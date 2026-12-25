@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"local-llm-monitor/internal/api"
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
@@ -300,19 +302,31 @@ func TestBreakdownCurrentSamples(t *testing.T) {
 func TestRestoreMaskedSecrets(t *testing.T) {
 	orig := instance.InstanceConfig{
 		Env:  []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "real-hf"}, {Key: "CUDA_VISIBLE_DEVICES", Value: "0"}},
-		Args: []instance.ArgEntry{{Flag: "--hf-token", Value: "arg-secret"}, {Flag: "--ctx-size", Value: "16384"}},
+		Args: []instance.ArgEntry{{Flag: "--hf-token", Value: "arg-secret"}, {Flag: "--ctx-size", Value: "16384"}, {Flag: "--api-key", Values: []string{"first", "second"}}},
 	}
 	masked := orig
 	masked.Env = append([]unitgen.EnvPair(nil), orig.Env...)
 	masked.Args = append([]instance.ArgEntry(nil), orig.Args...)
 	clean(&masked)
-	if masked.Env[0].Value != "[已隐藏]" || masked.Args[0].Value != "[已隐藏]" {
-		t.Fatalf("敏感字段未脱敏: %+v", masked)
+	if masked.Env[0].Value != "[已隐藏]" || masked.Args[0].Value != "[已隐藏]" || masked.Args[2].Value != "[已隐藏]" || masked.Args[2].Values != nil {
+		t.Fatal("敏感字段未脱敏")
 	}
-	restoreMaskedEnv(masked.Env, orig.Env)
-	restoreMaskedArgs(masked.Args, orig.Args)
-	if masked.Env[0].Value != "real-hf" || masked.Env[1].Value != "0" || masked.Args[0].Value != "arg-secret" {
-		t.Fatalf("未恢复已隐藏敏感值: %+v", masked)
+	_ = api.RestoreMasked(&masked, orig, false)
+	if !reflect.DeepEqual(masked, orig) {
+		t.Fatal("未完整恢复已隐藏的参数和环境变量")
+	}
+	dup := instance.InstanceConfig{Env: []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "first"}, {Key: "HF_TOKEN", Value: "second"}}}
+	one := instance.InstanceConfig{Env: []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "[已隐藏]"}}}
+	if err := api.RestoreMasked(&one, dup, false); err == nil || !strings.Contains(err.Error(), "有好几项，没法判断要保留哪一个") {
+		t.Fatal("同名敏感项数量变化时应报错", err)
+	}
+	both := instance.InstanceConfig{Env: []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "[已隐藏]"}, {Key: "HF_TOKEN", Value: "[已隐藏]"}}}
+	if err := api.RestoreMasked(&both, dup, false); err != nil || !reflect.DeepEqual(both, dup) {
+		t.Fatal("同名敏感项未按顺序还原", both, err)
+	}
+	mixed := instance.InstanceConfig{Args: []instance.ArgEntry{{Flag: "--api-key", Values: []string{"[已隐藏]", "new"}}}}
+	if err := api.RestoreMasked(&mixed, orig, false); err == nil {
+		t.Fatal("多值参数混入已隐藏占位值时应报错")
 	}
 }
 

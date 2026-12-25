@@ -161,7 +161,8 @@ export function unsupportedArgReason(flag: string, canonical?: string): string |
 }
 
 export function isDualArg(def?: ParamDef, entry?: ArgEntry): boolean {
-  return def?.arity === 2 || (entry?.values !== undefined && entry.values.length >= 2);
+  // 能填多个值的参数个数不限，不能当成一对层号，不然第三个值会丢。
+  return !def?.variadic && (def?.arity === 2 || (entry?.values !== undefined && entry.values.length >= 2));
 }
 
 export function entryDualValues(entry: ArgEntry): [string, string] {
@@ -182,6 +183,14 @@ export function validateDualArg(flag: string, pair: [string, string], def?: Para
     return t('argPairOrderError', { flag });
   }
   return '';
+}
+
+/** 能填多个值的参数现在有哪些值。以前只存一个值的照样认。 */
+export const valuesOf = (entry: ArgEntry): string[] => entry.values ?? [entry.value ?? ''];
+/** 这个值哪里不对，没问题时返回空字符串。范围和单位交给服务端核对。 */
+export function valueProblem(def: ParamDef | undefined, value: string): string {
+  if (!value.trim()) return t('argValueEmpty');
+  return def?.value_type === 'int' && !def.number_format && !/^-?\d+$/.test(value.trim()) ? t('argValueInteger') : '';
 }
 
 /** KV 缓存占用把留着复用的提示缓存也算进去的框架。 */

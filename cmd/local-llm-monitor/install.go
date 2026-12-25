@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"local-llm-monitor/internal/forward"
+	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/platform"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/systemd"
@@ -22,6 +24,18 @@ type toolService struct {
 	manager      systemd.Manager
 	name, binary string
 	out          io.Writer
+}
+
+func (t toolService) llmonLink() (string, bool) {
+	link := filepath.Join(filepath.Dir(t.binary), "llmon")
+	target, err := os.Readlink(link)
+	if err != nil {
+		return link, false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	return link, target == t.binary
 }
 
 func (t toolService) install(ctx context.Context, user string, linger bool) error {
@@ -67,6 +81,13 @@ WantedBy=default.target
 	if err = t.manager.StartUnit(ctx, t.name, 30*time.Second); err != nil {
 		return err
 	}
+	if link, ours := t.llmonLink(); !ours && link != t.binary {
+		if err := os.Symlink(filepath.Base(t.binary), link); os.IsExist(err) {
+			fmt.Fprintf(t.out, "%s 已存在，没有覆盖。请用 %s 运行命令。\n", link, t.binary)
+		} else if err != nil {
+			fmt.Fprintf(t.out, "无法创建 llmon 软链接，请用 %s 运行命令：%v\n", t.binary, err)
+		}
+	}
 	if !linger {
 		fmt.Fprintf(t.out, "未开启 linger，退出登录后工具和所有生产实例都会停止。请执行 loginctl enable-linger %s\n", user)
 	}
@@ -81,6 +102,18 @@ func (t toolService) uninstall(ctx context.Context, args []string, in io.Reader)
 	if f.Parse(args) != nil || f.NArg() != 0 {
 		return usage
 	}
+	entryPath := filepath.Join(t.paths.SystemdUserDir, forward.UnitName)
+	if _, err := os.Stat(entryPath); err == nil {
+		p, err := t.manager.GetUnitProperties(ctx, forward.UnitName)
+		if err != nil {
+			return err
+		}
+		if p.ActiveState == "active" || p.ActiveState == "activating" || p.UnitFileState == "enabled" {
+			fmt.Fprintln(t.out, "卸载会停止统一端口，保留的生产实例仍可通过直连地址访问。")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	if err := t.manager.StopUnit(ctx, t.name, 30*time.Second); err != nil {
 		return err
 	}
@@ -89,23 +122,44 @@ func (t toolService) uninstall(ctx context.Context, args []string, in io.Reader)
 		return err
 	}
 	defer lock.Release()
-	if *remove {
+	forwardKey := filepath.Join(t.paths.SecretsDir, "forward.key")
+	keepKey := false
+	if _, statErr := os.Stat(t.paths.DBPath); (*remove || *erase) && !os.IsNotExist(statErr) {
 		db, err := store.Open(t.paths.DBPath)
-		if err != nil {
-			return err
+		var instances *instance.Service
+		var list []instance.Instance
+		if err == nil {
+			instances, _, err = services(t.paths, db, t.manager, t.binary)
 		}
-		instances, _, err := services(t.paths, db, t.manager, t.binary)
-		if err != nil {
-			return errors.Join(err, db.Close())
+		if err == nil {
+			list, err = instances.List(ctx, false)
 		}
-		list, err := instances.List(ctx, false)
 		if err != nil {
-			return errors.Join(err, db.Close())
+			if *remove {
+				if db != nil {
+					err = errors.Join(err, db.Close())
+				}
+				return err
+			}
+			keepKey = true
+			fmt.Fprintf(t.out, "读不到生产实例，保留 %s，确认没有实例在用再手动删除\n", forwardKey)
+			err = nil
 		}
 		for _, i := range list {
-			fmt.Fprintln(t.out, i.Label(), i.UnitName)
+			if *remove {
+				fmt.Fprintln(t.out, i.Label(), i.UnitName)
+				continue
+			}
+			path := i.Config.APIKeyFile
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(i.Config.WorkingDir, path)
+			}
+			if filepath.Clean(path) == forwardKey {
+				keepKey = true
+				fmt.Fprintf(t.out, "保留 %s，生产实例 %s 还在用\n", forwardKey, i.Label())
+			}
 		}
-		if len(list) > 0 {
+		if *remove && len(list) > 0 {
 			fmt.Fprintln(t.out, "确认停止并删除以上生产实例的服务？输入 yes 继续，模型权重会保留。")
 			var answer string
 			if _, err := fmt.Fscanln(in, &answer); err != nil || answer != "yes" {
@@ -121,9 +175,25 @@ func (t toolService) uninstall(ctx context.Context, args []string, in io.Reader)
 				}
 			}
 		}
-		if err = errors.Join(err, db.Close()); err != nil {
+		if db != nil {
+			err = errors.Join(err, db.Close())
+		}
+		if err != nil {
 			return err
 		}
+	}
+	if _, err = os.Stat(entryPath); err == nil {
+		if err = t.manager.StopUnit(ctx, forward.UnitName, 75*time.Second); err != nil {
+			return err
+		}
+		if err = t.manager.DisableUnit(ctx, forward.UnitName); err != nil {
+			return err
+		}
+		if err = os.Remove(entryPath); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	if err = t.manager.DisableUnit(ctx, t.name); err != nil {
 		return err
@@ -134,8 +204,20 @@ func (t toolService) uninstall(ctx context.Context, args []string, in io.Reader)
 	if err = t.manager.DaemonReload(ctx); err != nil {
 		return err
 	}
+	if link, ours := t.llmonLink(); ours {
+		if err = os.Remove(link); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
 	if *erase {
-		return purge(t.paths)
+		if err := purge(t.paths); err != nil {
+			return err
+		}
+		if !keepKey {
+			if err := os.Remove(forwardKey); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -147,7 +229,9 @@ func purge(p platform.Paths) error {
 			return err
 		}
 	}
-	for _, file := range []string{filepath.Join(p.SecretsDir, "local-token.json"), filepath.Join(p.SecretsDir, "remote-token.json"), p.DBPath, p.DBPath + "-wal", p.DBPath + "-shm"} {
+	for _, file := range []string{filepath.Join(p.SecretsDir, "local-token.json"), filepath.Join(p.SecretsDir, "remote-token.json"),
+		filepath.Join(p.SecretsDir, "api-tls.key"),
+		forward.NewPaths(p.DataDir, p.RuntimeDir).Table, p.DBPath, p.DBPath + "-wal", p.DBPath + "-shm"} {
 		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 			return err
 		}

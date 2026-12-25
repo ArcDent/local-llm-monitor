@@ -1,7 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../api/client';
-import type { StrataBuild, StrataFamily, StrataJob, StrataJobRequest, StrataPrepared, StrataScan } from '../../api/types';
+import type { StrataBuild, StrataFamily, StrataJob, StrataJobRequest, StrataPrepared, StrataScan, StrataSpec } from '../../api/types';
 import { Tabs } from '../../components/Tabs';
 import { t } from '../../i18n';
 import { useSmoothHeight } from '../../motion/hooks';
@@ -14,7 +14,9 @@ const FOLD_OVER = 6, FOLD_TO = 5;
 const DEFAULT_CONTEXT = 131072;
 const BADGES = { fits: ['good', 'recBadgeFit'], slower: ['warn', 'strataSlower'], no: ['bad', 'recBadgeNotFit'] } as const;
 const contextText = (n: number) => (n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : String(n));
-const pick = (family: StrataFamily) => family.models.find(item => item.recommended) ?? family.models.find(item => item.verdict === 'fits') ?? family.models[0];
+const isOff = (spec: StrataSpec) => spec.online === false;
+/** 默认选哪个规格，不能在线准备的跳过。一个都不能准备时不选。 */
+const pick = ({ models }: StrataFamily) => models.find(item => item.recommended && !isOff(item)) ?? models.find(item => item.verdict === 'fits' && !isOff(item)) ?? models.find(item => !isOff(item));
 const folderOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
 const stemOf = (path: string) => path.slice(path.lastIndexOf('/') + 1).replace(/(-\d{5}-of-\d{5})?\.gguf$/i, '');
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`);
@@ -50,12 +52,12 @@ export function StrataPrepare({ version, families, prepared, dirs, busy, onStart
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const family = families.find(item => item.id === familyId) ?? families[0];
-  const spec = family.models.find(item => item.id === specId) ?? pick(family);
+  const spec: StrataSpec | undefined = family.models.find(item => item.id === specId && !isOff(item)) ?? pick(family);
   const target = dirs.includes(dir) ? dir : dirs[0] ?? '';
   const contextOf = (from: StrataFamily) => (from.contexts.includes(context) ? context : from.contexts.includes(from.default_context) ? from.default_context : from.contexts.find(n => n === DEFAULT_CONTEXT) ?? from.contexts[0] ?? 0);
   // 收起时留下推荐的和选中的，其余按原来的顺序补齐。
   const short = !all && family.models.length > FOLD_OVER;
-  const kept = new Set([family.models.find(item => item.recommended)?.id ?? spec.id, spec.id]);
+  const kept = new Set([family.models.find(item => item.recommended)?.id, spec?.id].filter((id): id is string => Boolean(id)));
   if (short) for (const item of family.models) if (kept.size < FOLD_TO) kept.add(item.id);
   const rows = short ? family.models.filter(item => kept.has(item.id)) : family.models;
   useSmoothHeight(specs, `${family.id}|${all}`);
@@ -71,8 +73,9 @@ export function StrataPrepare({ version, families, prepared, dirs, busy, onStart
     const step = ({ ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 } as Record<string, number>)[e.key];
     if (!step) return;
     e.preventDefault();
-    const at = rows.findIndex(item => item.id === spec.id), next = rows[(at + step + rows.length) % rows.length];
-    setSpecId(next.id);
+    const live = rows.filter(item => !isOff(item)), at = live.findIndex(item => item.id === spec?.id);
+    if (!live.length) return;
+    setSpecId(live[(at + step + live.length) % live.length].id);
     window.setTimeout(() => list.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus({ preventScroll: true }));
   }
 
@@ -121,13 +124,14 @@ export function StrataPrepare({ version, families, prepared, dirs, busy, onStart
     <div ref={specs}>
       <div class="spec-cols" aria-hidden="true">{(['strataSpec', 'strataDownload', 'vram', 'memory'] as const).map(key => <span key={key}>{t(key)}</span>)}<span /></div>
       <div ref={list} class="spec-list" role="radiogroup" aria-label={t('strataSpec')} onKeyDown={move}>{rows.map(item => {
-        const on = item.id === spec.id, [tone, label] = BADGES[item.verdict];
-        const note = [specNote(family.id, item), item.disk_read_bytes > 0 && t('strataFromDisk', { size: formatSize(item.disk_read_bytes) })].filter(Boolean).join('。');
-        return <button key={item.id} type="button" role="radio" class="spec-row" data-spec={item.id} aria-checked={on} tabIndex={on ? 0 : -1} disabled={busy} onClick={() => setSpecId(item.id)}
+        const on = item.id === spec?.id, off = isOff(item), [tone, label] = off ? ['warn', 'strataOffline'] as const : BADGES[item.verdict];
+        const note = [specNote(family.id, item), !off && item.disk_read_bytes > 0 && t('strataFromDisk', { size: formatSize(item.disk_read_bytes) })].filter(Boolean).join('。');
+        return <button key={item.id} type="button" role="radio" class="spec-row" data-spec={item.id} aria-checked={on} tabIndex={on ? 0 : -1} disabled={busy || off} onClick={() => setSpecId(item.id)}
           aria-label={t('strataSpecSummary', { name: item.id, download: formatSize(item.download_bytes), vram: formatSize(item.vram_bytes), ram: formatSize(item.ram_bytes), fit: t(label) })}>
-          <span class="spec-name"><strong>{item.id}{item.recommended && <span class="badge accent">{t('recommendedPackage')}</span>}{item.experimental && <span class="badge warn">{t('strataExperimental')}</span>}</strong><small>{note}</small></span>
+          <span class="spec-name"><strong>{item.id}{item.recommended && !off && <span class="badge accent">{t('recommendedPackage')}</span>}{item.experimental && <span class="badge warn">{t('strataExperimental')}</span>}</strong><small>{note}</small></span>
           {cell('strataDownload', item.download_bytes)}{cell('vram', item.vram_bytes)}{cell('memory', item.ram_bytes)}
-          <span class="tier-fit"><span class={`badge ${tone}`}>{t(label)}</span></span></button>;
+          <span class="tier-fit"><span class={`badge ${tone}`}>{t(label)}</span></span>
+          {off && item.online_reason && <span class="spec-why">{item.online_reason}</span>}</button>;
       })}</div>
       {short && <button type="button" class="btn ghost sm" onClick={() => { setAll(true); window.setTimeout(() => list.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus({ preventScroll: true })); }}>{t('strataShowAll', { count: family.models.length })}</button>}
     </div>
@@ -139,12 +143,12 @@ export function StrataPrepare({ version, families, prepared, dirs, busy, onStart
       <div class="field"><label for="strata-mirror">{t('strataMirror')}</label><select id="strata-mirror" class="select" value={mirror} disabled={busy} onChange={e => setMirror(e.currentTarget.value as StrataJobRequest['mirror'])}>
         <option value="official">{t('strataMirrorOfficial')}</option><option value="hf-mirror">{t('strataMirrorCN')}</option></select></div></div>
       : <div class="banner warn" role="status"><div class="banner-head"><div class="banner-body">{t('strataNoDirs')}</div>{settingsLink}</div></div>}
-    {spec.vision && <label class="check-row"><input type="checkbox" checked={vision} disabled={busy} onChange={e => setVision(e.currentTarget.checked)} />{t('strataVision')}</label>}
+    {spec?.vision && <label class="check-row"><input type="checkbox" checked={vision} disabled={busy} onChange={e => setVision(e.currentTarget.checked)} />{t('strataVision')}</label>}
     {error && tab === 'official' && <div class="banner bad" role="alert"><div class="banner-body">{error}</div></div>}
-    <div class="row"><button type="button" class="btn primary" disabled={busy || !target || spec.verdict === 'no'}
-      onClick={() => void submit({ family: family.id, model: spec.id, target_dir: `${target}/strata`, source_dir: '', label: '', context: contexts, vision: spec.vision && vision })}>
-      {busy ? t('strataStarting') : t('strataStart', { size: formatSize(spec.download_bytes) })}</button>
-      <p class="field-hint">{spec.verdict === 'no' ? t('strataNoFit') : `${family.engine_ready || !spec.engine_shape ? '' : family.engine_bytes ? t('strataEngineFirst', { size: formatSize(family.engine_bytes) }) : t('strataEngineFirstUnknown')}${t('strataResumable')}`}</p></div>
+    <div class="row"><button type="button" class="btn primary" disabled={busy || !target || !spec || spec.verdict === 'no'}
+      onClick={() => spec && void submit({ family: family.id, model: spec.id, target_dir: `${target}/strata`, source_dir: '', label: '', context: contexts, vision: spec.vision && vision })}>
+      {busy ? t('strataStarting') : spec ? t('strataStart', { size: formatSize(spec.download_bytes) }) : t('strataStartPlain')}</button>
+      <p class="field-hint">{!spec ? t('strataAllOffline') : spec.verdict === 'no' ? t('strataNoFit') : `${family.engine_ready || !spec.engine_shape ? '' : family.engine_bytes ? t('strataEngineFirst', { size: formatSize(family.engine_bytes) }) : t('strataEngineFirstUnknown')}${t('strataResumable')}`}</p></div>
   </div>;
 
   const builds = scan?.builds ?? [], unsupported = scan?.unsupported ?? [];

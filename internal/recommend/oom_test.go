@@ -57,6 +57,26 @@ func TestOOMDiagnosisAndSuggestions(t *testing.T) {
 	}
 }
 
+func TestOOMHumanLength(t *testing.T) {
+	for _, tc := range []struct{ fw, flag, old, next string }{
+		{vllm, "--max-model-len", "32K", "16384"},
+		{sglang, "--context-length", "32k", "16000"},
+		{sglang, "--max-total-tokens", "25.6k", "12800"},
+	} {
+		v := fixture(t, tc.fw, 24*GiB).Version
+		def := v.Capabilities[tc.flag]
+		def.NumberFormat = "human"
+		v.Capabilities[tc.flag] = def
+		cfg := instance.InstanceConfig{Args: []instance.ArgEntry{{Flag: tc.flag, Value: tc.old}}}
+		d := DiagnoseOOM(OOMDiagnoseInput{FrameworkVersion: v, Config: cfg, Logs: "CUDA out of memory"})
+		if !slices.ContainsFunc(d.SuggestedChanges, func(c SuggestedParamDiff) bool {
+			return c.Flag == tc.flag && c.OldValue == tc.old && c.NewValue == tc.next
+		}) {
+			t.Error(tc, d.SuggestedChanges)
+		}
+	}
+}
+
 func TestOOMLockEvidenceAndPriority(t *testing.T) {
 	for _, tc := range []struct {
 		logs  string

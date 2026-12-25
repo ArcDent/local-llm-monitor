@@ -151,6 +151,10 @@ type restoreManager struct {
 	fail bool
 }
 
+func (m restoreManager) ResetFailedUnit(ctx context.Context, name string) error {
+	return resetManager{m.manager}.ResetFailedUnit(ctx, name)
+}
+
 func (m restoreManager) StartUnit(ctx context.Context, name string, _ time.Duration) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -194,7 +198,7 @@ func TestDeleteRollbackRestartsOriginal(t *testing.T) {
 		got, err := s.Get(ctx, i.ID)
 		check(t, err)
 		p := m.props[i.UnitName]
-		if got.DeletedAt != nil || read(t, ch.path) != string(ch.before) || p.UnitFileState != "enabled" || (p.ActiveState == "active") == fail || !slices.Equal(m.calls[len(m.calls)-6:], []string{"reload", "read", "enable " + i.UnitName, "reload", "read", "start"}) {
+		if got.DeletedAt != nil || read(t, ch.path) != string(ch.before) || p.UnitFileState != "enabled" || (p.ActiveState == "active") == fail || !slices.Equal(m.calls[len(m.calls)-7:], []string{"reload", "read", "enable " + i.UnitName, "reload", "read", "reset:" + i.UnitName, "start"}) {
 			t.Fatal("未按顺序恢复定义、自启与运行状态", m.calls, p)
 		}
 	}

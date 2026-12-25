@@ -57,10 +57,18 @@ func (b systemBus) GetAllPropertiesContext(ctx context.Context, name string) (ma
 }
 
 func (b systemBus) properties(ctx context.Context, name, iface string) (map[string]any, error) {
-	obj := b.Object(systemdName, dbus.ObjectPath(managerPath+"/unit/"+sd.PathBusEscape(name)))
 	var values map[string]any
-	err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&values)
+	err := b.readProperties(ctx, name, iface).Store(&values)
 	return values, err
+}
+
+func (b systemBus) readProperties(ctx context.Context, name, iface string) *dbus.Call {
+	obj := b.Object(systemdName, dbus.ObjectPath(managerPath+"/unit/"+sd.PathBusEscape(name)))
+	return obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface)
+}
+
+func (b systemBus) ResetFailedUnitContext(ctx context.Context, name string) error {
+	return b.call(ctx, "ResetFailedUnit", name).Store()
 }
 
 func (b systemBus) StartUnitContext(ctx context.Context, name, mode string, done chan<- string) (int, error) {

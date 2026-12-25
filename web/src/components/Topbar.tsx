@@ -10,6 +10,7 @@ import { useGlider } from '../motion/glider';
 import { changeTheme, nextTheme } from '../motion/themeSweep';
 import { theme } from '../styles/theme';
 import { BrandMark, Icon, ThemeIcon } from './Icon';
+import { hold } from './leaveGuard';
 import { MenuSurface } from './Menu';
 
 export const navItems: { path: string; label: MessageKey }[] = [
@@ -43,6 +44,9 @@ function SessionMenu({ session, navigate }: { session: SessionInfo; navigate: (p
     if (back) button.current?.focus({ preventScroll: true });
   };
   async function leave() {
+    // 只显示一次的密钥还没有结果或者还开着，先问它。
+    const held = hold.peek();
+    if (held) { close(false); held.ask(() => void leave()); return; }
     setBusy(true);
     setFailure('');
     try {
@@ -50,6 +54,7 @@ function SessionMenu({ session, navigate }: { session: SessionInfo; navigate: (p
     } catch (err) {
       // 旧会话在服务端可能还有效，写明原因，由用户决定要不要只清除本地的。
       setFailure(t('logoutFailed', { reason: err instanceof ApiError ? err.message : '' }));
+      setOpen(true);
       setBusy(false);
     }
   }

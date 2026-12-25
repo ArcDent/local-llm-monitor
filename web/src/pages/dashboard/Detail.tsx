@@ -69,8 +69,9 @@ function instanceDetail(id: string, { data, model }: Context): Detail | null {
       { label: t('kv'), value: percent(value('kv_ratio')), sub: kv?.scopeTag });
   }
   rows.push({ label: t('modelWeights'), value: cfg.ModelPath.split('/').at(-1) ?? '' }, { label: t('framework'), value: version ? `${version.framework} ${version.version}` : cfg.FrameworkVersionID },
+    ...(item.model_ids?.length ? [{ label: t('modelIds'), value: item.model_ids[0], sub: item.model_ids.length > 1 ? t('modelIdsMore', { count: item.model_ids.length - 1 }) : undefined }] : []),
     { label: t('address'), value: `${cfg.ListenHost}:${cfg.ListenPort}` },
-    { label: t('launchArgsSection'), value: [t(cfg.Autostart ? 'autostart' : 'manual'), ...(cfg.Args ?? []).filter(({ flag, value: v }) => ARGS[flag] && /^-?\d+$/.test(v ?? '')).map(({ flag, value: v }) => t(ARGS[flag], { value: v! }))].join(' · ') });
+    { label: t('launchArgsSection'), value: [t(cfg.Autostart ? 'autostart' : 'manual'), ...(cfg.Args ?? []).filter(({ flag, value: v }) => ARGS[flag] && /^(-?\d+|\d+(\.\d+)?[kmgt]|auto)$/i.test(v ?? '')).map(({ flag, value: v }) => t(ARGS[flag], { value: v! }))].join(' · ') });
   return { title: labelOf(item.instance), color: model.colorOf(id), value: t(status.State), note: status.State === 'failed' ? failureOf(item) : status.State === 'disconnected' || status.State === 'unavailable' ? status.Reason : '', rows, logs: status.State === 'failed' ? status.TailLogs?.trim() : '' };
 }
 

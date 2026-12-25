@@ -21,6 +21,7 @@ import (
 type UnitProperties struct {
 	Name, ActiveState, SubState, ControlGroup, InvocationID, FragmentPath, UnitFileState string
 	MainPID, NRestarts                                                                   uint32
+	StartedAt                                                                            int64 `json:"-"`
 	TimeoutStopUSec                                                                      uint64
 	DropInPaths                                                                          []string
 	ExecStart                                                                            [][]string
@@ -49,8 +50,13 @@ type JobInspector interface {
 	ListUnitJobs(ctx context.Context, name string) ([]ActiveJob, error)
 }
 
+type FailedUnitResetter interface {
+	ResetFailedUnit(ctx context.Context, name string) error
+}
+
 type bus interface {
 	Subscribe() error
+	ResetFailedUnitContext(context.Context, string) error
 	StartUnitContext(context.Context, string, string, chan<- string) (int, error)
 	StopUnitContext(context.Context, string, string, chan<- string) (int, error)
 	RestartUnitContext(context.Context, string, string, chan<- string) (int, error)
@@ -67,6 +73,8 @@ type bus interface {
 var ErrDisconnected = errors.New("systemd 连接已断开")
 
 type manager struct {
+	onStop     func(string, string, string)
+	unitPrefix string
 	mu         sync.Mutex
 	conn       bus
 	connGen    uint64
@@ -162,6 +170,9 @@ func (m *manager) reconnect() {
 		return
 	}
 	m.conn = next.(*manager).conn
+	if m.onStop != nil {
+		m.watchStops()
+	}
 	m.connGen++
 	m.backoff = 0
 	m.retryAt = time.Time{}
@@ -197,13 +208,22 @@ func (m *manager) Close() error {
 	return nil
 }
 
-func (m *manager) EnableUnit(ctx context.Context, name string) error {
+func (m *manager) ResetFailedUnit(ctx context.Context, name string) error {
 	ctx, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
 	defer cancel()
-	return m.call(ctx, func(b bus) error {
-		_, _, err := b.EnableUnitFilesContext(ctx, []string{name}, false, false)
+	return m.call(ctx, func(b bus) error { return b.ResetFailedUnitContext(ctx, name) })
+}
+
+func (m *manager) EnableUnit(ctx context.Context, name string) error {
+	enable, cancel := withDefaultTimeout(ctx, defaultCallTimeout)
+	defer cancel()
+	if err := m.call(enable, func(b bus) error {
+		_, _, err := b.EnableUnitFilesContext(enable, []string{name}, false, false)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return m.DaemonReload(ctx)
 }
 
 func (m *manager) DisableUnit(ctx context.Context, name string) error {
@@ -247,6 +267,8 @@ func (m *manager) GetUnitProperties(ctx context.Context, name string) (UnitPrope
 	p.UnitFileState, _ = values["UnitFileState"].(string)
 	p.MainPID, _ = values["MainPID"].(uint32)
 	p.NRestarts, _ = values["NRestarts"].(uint32)
+	started, _ := values["ExecMainStartTimestamp"].(uint64)
+	p.StartedAt = int64(started / 1000)
 	p.TimeoutStopUSec, _ = values["TimeoutStopUSec"].(uint64)
 	p.DropInPaths, _ = values["DropInPaths"].([]string)
 	commands, ok := values["ExecStart"].([][]any)

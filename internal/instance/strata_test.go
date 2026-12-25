@@ -2,12 +2,15 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"local-llm-monitor/internal/framework"
@@ -111,9 +114,23 @@ esac
 	next.Args = []ArgEntry{{Flag: "--max-context", Value: "4096"}}
 	_, err = s.SaveConfig(ctx, i.ID, next, SaveOptions{})
 	check(t, err)
-	if st, err = s.Restart(ctx, i.ID); err == nil || !strings.Contains(st.Reason, "--max-context") || !unitStopped(m.props[i.UnitName]) {
+	if st, err = s.Restart(ctx, i.ID); err != nil || st.State != "running" || unitStopped(m.props[i.UnitName]) {
 		t.Fatal(st, err)
 	}
+	current, err := s.Status(ctx, i.ID)
+	check(t, err)
+	if !strings.Contains(st.StartWarning, "--max-context") || st.Reason != "" || current.StartWarning != st.StartWarning || current.Reason != "" {
+		t.Fatal("启动结果和本次运行状态应单独提示未生效的参数")
+	}
+	props := m.props[i.UnitName]
+	props.InvocationID = "external"
+	m.props[i.UnitName] = props
+	current, err = s.Status(ctx, i.ID)
+	check(t, err)
+	if current.StartWarning != "" {
+		t.Fatal("其他启动批次不应显示上一次的提示")
+	}
+	check(t, s.Stop(ctx, i.ID))
 	_, err = s.RollbackToRevision(ctx, i.ID, i.CurrentRevisionID, SaveOptions{})
 	check(t, err)
 	st, err = s.Start(ctx, i.ID)
@@ -138,15 +155,93 @@ esac
 		t.Fatal("旧批次混入本次启动的引擎日志", logs)
 	}
 	engine.Exe = "/unrelated/strata"
-	if st, err = s.Start(ctx, i.ID); err == nil || !strings.Contains(st.Reason, "没有") || !unitStopped(m.props[i.UnitName]) {
-		t.Fatal(st, err)
+	synctest.Test(t, func(t *testing.T) {
+		if st, err = s.Start(t.Context(), i.ID); !errors.Is(err, ErrCmdlineVerifyUnavailable) || !st.NeedsReview || unitStopped(m.props[i.UnitName]) {
+			t.Fatal(st, err)
+		}
+	})
+	check(t, s.Stop(ctx, i.ID))
+	verifyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.d.ReadCgroupProcesses = func(string) ([]CgroupProcess, error) {
+		cancel()
+		return nil, nil
 	}
+	if st, err = s.Start(verifyCtx, i.ID); !errors.Is(err, context.Canceled) || !st.NeedsReview || unitStopped(m.props[i.UnitName]) {
+		t.Fatal("取消引擎核对不应停止健康的生产实例", st, err)
+	}
+	check(t, s.Stop(ctx, i.ID))
+	if !processGone(&os.PathError{Op: "read", Err: syscall.ESRCH}) || processGone(os.ErrPermission) {
+		t.Fatal("进程退出和读取失败应分开处理")
+	}
+	before := read(t, filepath.Join(m.dir, i.UnitName))
+	m.duringVerify = func(string) {
+		check(t, os.WriteFile(cfg.ModelPath, []byte(strings.Replace(model, "/m.gguf", "/other.gguf", 1)), 0600))
+		_, e := d.Store.DB().Exec(`UPDATE instances SET next_start_blocked_reason=? WHERE id=?`, framework.StrataModelReason, i.ID)
+		check(t, e)
+	}
+	if _, err = s.SaveConfig(ctx, i.ID, next, SaveOptions{}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatal(err)
+	}
+	saved, err := s.Get(ctx, i.ID)
+	if err != nil || saved.NextStartBlockedReason != framework.StrataModelReason || read(t, filepath.Join(m.dir, i.UnitName)) != before {
+		t.Fatal(saved, err)
+	}
+	m.duringVerify = nil
+	_, err = d.Store.DB().Exec(`UPDATE instances SET next_start_blocked_reason='' WHERE id=?`, i.ID)
+	check(t, err)
+	check(t, os.WriteFile(cfg.ModelPath, []byte(model), 0600))
+	m.mismatch = true
+	if _, err = s.Start(ctx, i.ID); err == nil || err.Error() != framework.StrataModelReason {
+		t.Fatal(err)
+	}
+	saved, err = s.Get(ctx, i.ID)
+	check(t, err)
+	if saved.NextStartBlockedReason != framework.StrataModelReason || framework.NextStartAction(saved.NextStartBlockedReason) != "resave" {
+		t.Fatal(saved.NextStartBlockedReason)
+	}
+	m.mismatch = false
+	_, err = s.SaveConfig(ctx, i.ID, cfg, SaveOptions{})
+	check(t, err)
 	check(t, os.WriteFile(cfg.ModelPath, []byte(strings.Replace(model, "/m.gguf", "/new.gguf", 1)), 0600))
-	if _, err = s.Start(ctx, i.ID); err == nil || !strings.Contains(err.Error(), "重新保存配置") {
+	if _, err = s.Start(ctx, i.ID); err == nil || err.Error() != framework.StrataModelReason {
 		t.Fatal(err)
 	}
 	check(t, s.Delete(ctx, i.ID))
 	if _, err = os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("删除后仍有引擎日志", err)
 	}
+}
+
+func TestStrataEngineRetryAndWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := 0
+		s := NewService(Deps{ReadCgroupProcesses: func(string) ([]CgroupProcess, error) {
+			n++
+			switch n {
+			case 1:
+				return nil, os.ErrPermission
+			case 2:
+				return nil, nil
+			}
+			return []CgroupProcess{{PID: 2, Exe: "/opt/components/strata", Cmdline: strings.Fields("strata --native /m.gguf --parallel 1 --vram-gib 23")}}, nil
+		}})
+		plan := startPlan{componentsDir: "/opt/components"}
+		plan.spec.RuntimeConfigBase = `{"exe":"component:strata-engine","args":["--native","/m.gguf"],"user_args":["--spec-min-p","0.5","--parallel","4","--vram-reserve-mib","1024"]}`
+		warning, err := s.verifyStrataEngine(t.Context(), plan.before, plan)
+		if err != nil || !strings.Contains(warning, "--parallel、--spec-min-p、--vram-reserve-mib") || strings.Contains(warning, "1024") {
+			t.Fatal(warning, err)
+		}
+		s.d.ReadCgroupProcesses = func(string) ([]CgroupProcess, error) { return nil, os.ErrPermission }
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if _, err = s.verifyStrataEngine(ctx, plan.before, plan); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Millisecond {
+			t.Fatal(err, time.Since(start))
+		}
+		start = time.Now()
+		if _, err = s.verifyStrataEngine(t.Context(), plan.before, plan); !errors.Is(err, ErrCmdlineVerifyUnavailable) || time.Since(start) != 10*time.Second {
+			t.Fatal(err, time.Since(start))
+		}
+	})
 }

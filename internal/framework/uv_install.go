@@ -227,6 +227,10 @@ func uvProgress(file *os.File) (InstallProgress, bool) {
 // 自定义索引的路径可能是私密的，报错里的网址只留协议和主机名。
 var uvErrorURL = regexp.MustCompile("(?i)(https?://)(?:[^\\s/?#`\"<>]*@)?([^\\s/?#`\"<>)]+)(?:[^\\s`\"<>]*[^\\s`\"<>).,;:])?")
 
+func StripDownloadURLs(text string) string {
+	return uvErrorURL.ReplaceAllString(text, "$1$2")
+}
+
 // uvErrorText 从 uv 的 stderr 末尾取最后一段报错，压成一行。
 func uvErrorText(file *os.File) string {
 	info, err := file.Stat()
@@ -241,7 +245,7 @@ func uvErrorText(file *os.File) string {
 		text = text[i:]
 	}
 	text, _, _ = strings.Cut(text, "\nhint:")
-	text = uvErrorURL.ReplaceAllString(strings.Join(strings.Fields(text), " "), "$1$2")
+	text = StripDownloadURLs(strings.Join(strings.Fields(text), " "))
 	runes := []rune(text)
 	return string(runes[:min(len(runes), 600)])
 }

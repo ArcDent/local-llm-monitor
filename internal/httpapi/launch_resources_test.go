@@ -486,6 +486,71 @@ func TestRestartSGLangStaticPoolHTTP(t *testing.T) {
 	}
 }
 
+func TestRestartStrataLaunchVRAM(t *testing.T) {
+	a, v, _, live := recommendationAPI(t)
+	ctx := t.Context()
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE framework_versions SET framework='strata', capabilities_json='{"--max-context":{},"--parallel":{}}' WHERE id=?`, v.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	weights := filepath.Join(dir, "model.gguf")
+	if err := os.WriteFile(weights, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	modelCfg := filepath.Join(dir, "strata-test.json")
+	if err := os.WriteFile(modelCfg, fmt.Appendf(nil, `{"model_name":"test","arch":"qwen35moe","exe":"component:strata-engine","args":["--native",%q,"--max-context","8192"]}`, weights), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var gotFree uint64
+	a.Recommend.StrataFit = func(_ context.Context, q framework.StrataFitRequest) (framework.StrataFitResult, error) {
+		gotFree = q.FreeVRAMBytes
+		return framework.StrataFitResult{Known: true, Verdict: "fits", VRAMBytes: q.FreeVRAMBytes, RAMBytes: 4 * recommend.GiB, DefaultContext: 8192, KVBytesPerToken: 128 * 1024}, nil
+	}
+	a.ProbeMemory = func() (hostprobe.MemoryInfo, error) {
+		return hostprobe.MemoryInfo{TotalBytes: 64 * recommend.GiB, AvailableBytes: 64 * recommend.GiB}, nil
+	}
+	cfg := instance.InstanceConfig{Name: "strata-a", FrameworkVersionID: v.ID, ModelPath: modelCfg, Args: []instance.ArgEntry{{Flag: "--max-context", Value: "8192"}}}
+	card := &live.Cards[0]
+	card.TotalVRAMBytes, card.FreeVRAMBytes, card.UsedVRAMBytes = 16*recommend.GiB, 4*recommend.GiB, 12*recommend.GiB
+	card.Processes = []telemetry.LiveGPUProcess{
+		{PID: 100, InstanceID: "inst-a", UsedVRAMBytes: 10 * recommend.GiB},
+		{PID: 200, InstanceID: "other", UsedVRAMBytes: recommend.GiB},
+	}
+	a.LiveGPU.Update(live)
+	a.pendingLaunches = []*pendingLaunch{
+		{instanceID: "other", perGPU: map[string]uint64{card.StableID: 4 * recommend.GiB}, maxWaitUntil: time.Now().Add(time.Minute)},
+		{instanceID: "inst-a", perGPU: map[string]uint64{card.StableID: 11 * recommend.GiB}, maxWaitUntil: time.Now().Add(time.Minute)},
+	}
+	_, release, err := a.checkAndReserveLaunchResources(ctx, createInstanceRequest{Config: &cfg, IgnoreResourceWarning: true, retryID: "inst-a", isRestart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if gotFree != 10*recommend.GiB {
+		t.Fatalf("重启时应算上旧进程并扣减其他预留：got=%d, want=%d", gotFree, 10*recommend.GiB)
+	}
+	card.FreeVRAMBytes, card.UsedVRAMBytes = 10*recommend.GiB, 6*recommend.GiB
+	card.Processes = []telemetry.LiveGPUProcess{
+		{PID: 100, InstanceID: "inst-a", UsedVRAMBytes: 4 * recommend.GiB},
+		{PID: 200, InstanceID: "other", UsedVRAMBytes: recommend.GiB},
+	}
+	a.LiveGPU.Update(live)
+	a.pendingLaunches = []*pendingLaunch{
+		{instanceID: "other", perGPU: map[string]uint64{card.StableID: 4 * recommend.GiB}, maxWaitUntil: time.Now().Add(time.Minute)},
+	}
+	_, release, err = a.checkAndReserveLaunchResources(ctx, createInstanceRequest{Config: &cfg, IgnoreResourceWarning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if gotFree != 6*recommend.GiB {
+		t.Fatalf("非重启时应按扣除其他预留后的显存估算：got=%d, want=%d", gotFree, 6*recommend.GiB)
+	}
+}
+
 type dualCardRunner struct{}
 
 func (dualCardRunner) Run(_ context.Context, name string, _ ...string) ([]byte, error) {

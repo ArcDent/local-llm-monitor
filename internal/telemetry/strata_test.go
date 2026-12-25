@@ -20,6 +20,7 @@ func TestStrataCollector(t *testing.T) {
 	slots := `[{"id":0,"n_ctx":32768,"is_processing":false,"n_prompt_tokens":246}]`
 	work := `{"active":0,"queued":0,"waiting":null,"slots":[]}`
 	var counter, finished int
+	var single string
 	c := NewInstanceCollector(InstanceCollectorDeps{
 		ResolveFramework: func(context.Context, string) (string, error) { return framework.FrameworkStrata, nil },
 		Transport: transport(func(r *http.Request) *http.Response {
@@ -32,6 +33,7 @@ func TestStrataCollector(t *testing.T) {
 			case "/v1/telemetry":
 				fmt.Fprintf(w, `{"rates":{"output_tokens_server_counter":%d},"work":%s}`, counter, work)
 			case "/metrics?format=prometheus":
+				w.WriteString(single)
 				fmt.Fprintf(w, `vllm:prompt_tokens_total %d
 vllm:prefix_cache_hits_total %d
 vllm:generation_tokens_total %d
@@ -72,8 +74,19 @@ strata:totals_decode_seconds_total %d
 		}
 		p.InvocationID, counter, finished = "b", 80, 2
 	}
+	slots = `[{"id":0,"n_ctx":4096,"is_processing":true,"n_prompt_tokens":10}]`
+	work = `{"active":1,"slots":[]}`
+	single = "vllm:num_requests_running 1\nvllm:kv_cache_usage_perc 0.2466\n"
+	if s := tick(5); s.Missing || s.KVRatio == nil || *s.KVRatio != 0.2466 {
+		t.Fatal(s)
+	}
+	slots = `[{"id":0,"n_ctx":4096,"is_processing":false,"n_prompt_tokens":10}]`
+	single = "vllm:num_requests_running 0\nvllm:kv_cache_usage_perc 0\n"
+	if s := tick(6); s.Missing || s.KVRatio == nil || *s.KVRatio != 10.0/4096 {
+		t.Fatal(s)
+	}
 	health = `{"loaded":false}`
-	if s := tick(5); !s.Missing || s.Reason != "模型未加载" {
+	if s := tick(7); !s.Missing || s.Reason != "模型未加载" {
 		t.Fatal(s)
 	}
 }

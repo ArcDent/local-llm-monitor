@@ -170,10 +170,10 @@ try {
   assert('1440x900-launch-primary-in-first-screen', fold.ok, JSON.stringify(fold));
   const scenes = {
     launch: ['default', 'oom', 'needs_review', 'resource_changed', 'pending_verify'],
-    detail: ['running', 'stopped', 'saved_pending', 'crash_oom', 'needs_review', 'manual_diff', 'resave', 'resave_running', 'resave_failed'],
+    detail: ['entry_adopt', 'running', 'stopped', 'saved_pending', 'crash_oom', 'needs_review', 'manual_diff', 'resave', 'resave_running', 'resave_failed'],
     takeover: ['preview', 'switching', 'rollback', 'done_warn', 'rollback_failed'],
     frameworks: ['normal', 'empty', 'uv_missing', 'refresh_diff'],
-    settings: ['normal', 'stale', 'autostart_target', 'normal#models', 'normal#charts', 'normal#remote'],
+    settings: ['normal', 'stale', 'autostart_target', 'normal#models', 'normal#charts', 'normal#entry', 'normal#remote'],
     login: ['default', 'error'],
   };
   const wide = [], solid = [], cut = [];
@@ -200,7 +200,7 @@ try {
       if (st.cut.length) cut.push(`${at} ${st.cut.join('、')}`);
     }
   }
-  assert('every-scene-320-to-1440-zero-overflow', sceneCount === 31 && !wide.length, JSON.stringify({ sceneCount, wide }));
+  assert('every-scene-320-to-1440-zero-overflow', sceneCount === 33 && !wide.length, JSON.stringify({ sceneCount, wide }));
   assert('every-scene-single-solid-primary', !solid.length, JSON.stringify(solid));
   assert('every-scene-buttons-not-clipped', !cut.length, JSON.stringify(cut));
 

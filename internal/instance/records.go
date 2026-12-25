@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -151,6 +152,11 @@ func (s *Service) List(ctx context.Context, includeDeleted bool) ([]Instance, er
 	return list, rows.Err()
 }
 
+func (s *Service) RevisionInfo(ctx context.Context, revisionID string) (number int, createdAt int64, err error) {
+	err = s.d.Store.DB().QueryRowContext(ctx, `SELECT rev_num,created_at FROM revisions WHERE id=?`, revisionID).Scan(&number, &createdAt)
+	return
+}
+
 func (s *Service) ListRevisions(ctx context.Context, id string) ([]Revision, error) {
 	rows, err := s.d.Store.DB().QueryContext(ctx, `SELECT id,instance_id,rev_num,summary,config_json,start_succeeded,created_at
  FROM revisions WHERE instance_id=? ORDER BY rev_num DESC`, id)
@@ -192,6 +198,17 @@ func (s *Service) recordChanges(ctx context.Context, changes []*unitChange) erro
 	return s.d.Store.Write(ctx, func(tx *sql.Tx) error {
 		for _, ch := range changes {
 			i := ch.next
+			if ch.validatedAt != nil && ch.spec != nil && ch.spec.RuntimeConfigBase != "" {
+				// 准备模型会替换同一路径的文件，但不会改变框架版本的更新时间。
+				v, err := s.d.Registry.Get(ctx, i.Config.FrameworkVersionID)
+				if err != nil {
+					return err
+				}
+				current, err := s.unitSpec(i, v, nil)
+				if err != nil || current.RuntimeConfigBase != ch.spec.RuntimeConfigBase || !slices.Equal(current.Env, ch.spec.Env) {
+					return ErrRevisionConflict
+				}
+			}
 			if i.DeletedAt != nil {
 				if err := checkPendingSwitch(ctx, tx, i.ID); err != nil {
 					return err

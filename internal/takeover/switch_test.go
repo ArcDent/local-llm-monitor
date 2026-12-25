@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/png"
 	"io"
 	"math"
@@ -95,6 +96,11 @@ func (m *machine) VerifyUnit(_ context.Context, path string) error {
 }
 
 func (m *machine) DaemonReload(context.Context) error { return nil }
+func (m *machine) ResetFailedUnit(_ context.Context, name string) error {
+	m.event("reset", name)
+	return nil
+}
+
 func (m *machine) StartUnit(_ context.Context, name string, timeout time.Duration) error {
 	m.lastTimeout = timeout
 	m.event("start", name)
@@ -113,8 +119,11 @@ func (m *machine) StartUnit(_ context.Context, name string, timeout time.Duratio
 	p.ActiveState = "active"
 	m.units[name] = p
 	listener(m.t, m.d.DiscoverDeps, p.ControlGroup, int(p.MainPID))
-	if name == newUnit && slices.Contains(p.ExecStart[0], "8300") {
-		write(m.t, m.d.ProcRoot+"/net/tcp", strings.Replace(row("0100007F", 123), ":2008", ":206C", 1))
+	if name == newUnit {
+		args := p.ExecStart[0]
+		port, err := strconv.Atoi(args[slices.Index(args, "--port")+1])
+		check(m.t, err)
+		write(m.t, m.d.ProcRoot+"/net/tcp", strings.Replace(row("0100007F", 123), ":2008", fmt.Sprintf(":%04X", port), 1))
 	}
 	return nil
 }
@@ -210,7 +219,7 @@ func setup(t *testing.T, vision bool) (*machine, ConfirmRequest) {
 	m := &machine{manager: d.Manager.(*manager), t: t, active: oldUnit}
 	d.Manager = m
 	d.Transport = m
-	d.Instances = instance.NewService(instance.Deps{ReadCmdline: func(pid uint32) ([]string, error) {
+	d.Instances = instance.NewService(instance.Deps{HTTPClient: &http.Client{Transport: m}, ReadCmdline: func(pid uint32) ([]string, error) {
 		if pid != 20 {
 			t.Fatal("不应按托管模板检查原服务", pid)
 		}
@@ -249,7 +258,7 @@ func TestSwitchRestore(t *testing.T) {
 	})
 	j, e := s.StartSwitch(ctx, req)
 	check(t, e)
-	if m.lastTimeout != 32*time.Second || j.State != "completed" || strings.Join(m.events, " ") != "verify:llm-old stop:old start:llm-old health:llm-old auth:llm-old text:llm-old image:llm-old enable:llm-old disable:old" {
+	if m.lastTimeout != 32*time.Second || j.State != "completed" || strings.Join(m.events, " ") != "verify:llm-old stop:old reset:llm-old start:llm-old health:llm-old auth:llm-old text:llm-old image:llm-old enable:llm-old disable:old" {
 		t.Fatalf("%+v %v", j, m.events)
 	}
 	i, e := s.Instances.Get(ctx, j.InstanceID)
@@ -282,7 +291,8 @@ func TestSwitchRestore(t *testing.T) {
 	}
 	j, e = s.StartRestore(ctx, i.ID)
 	check(t, e)
-	if j.State != "completed" || m.active != oldUnit || m.units[newUnit].UnitFileState != "disabled" {
+	if j.State != "completed" || m.active != oldUnit || m.units[newUnit].UnitFileState != "disabled" ||
+		!strings.Contains(strings.Join(m.events, " "), "stop:llm-old reset:old start:old") {
 		t.Fatal(j, m.events)
 	}
 	data, e = os.ReadFile(path)
@@ -312,6 +322,39 @@ func TestSwitchRestore(t *testing.T) {
 	check(t, e)
 	if len(all) != 2 {
 		t.Fatal(all)
+	}
+}
+
+func TestRestoreRejectsOldSwitch(t *testing.T) {
+	m, req := setup(t, false)
+	s := NewSwitcher(m.d)
+	ctx := t.Context()
+	first, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	interrupted := operation{Switcher: s, SwitchJob: SwitchJob{ID: "interrupted", Direction: "restore", InstanceID: first.InstanceID,
+		SourceUnit: newUnit, TargetUnit: oldUnit, ListenHost: first.ListenHost, ListenPort: first.ListenPort}}
+	check(t, interrupted.insert(ctx))
+	check(t, interrupted.finish(ctx, "external_restored"))
+	_, err = s.Restore(ctx, first.InstanceID, first.ID, nil)
+	check(t, err)
+	reject := func() {
+		t.Helper()
+		before := len(m.events)
+		_, err := s.Restore(ctx, first.InstanceID, first.ID, nil)
+		var conflict *instance.ConflictError
+		if !errors.As(err, &conflict) || err.Error() != "这次切换已经恢复过，或者之后又切换过，请选最近一次切换" || len(m.events) != before {
+			t.Fatal(err, m.events)
+		}
+	}
+	reject()
+	p, err := s.CreateProposal(ctx, oldUnit)
+	check(t, err)
+	req.ProposalID = p.ID
+	second, err := s.StartSwitch(ctx, req)
+	check(t, err)
+	reject()
+	if second.InstanceID != first.InstanceID || m.active != newUnit {
+		t.Fatal(second, m.active)
 	}
 }
 
@@ -1431,6 +1474,9 @@ func TestSwitchUnsubmittedStopDoesNotRollback(t *testing.T) {
 		m.active != oldUnit || !slices.Equal(m.events, []string{"verify:llm-old", "unsubmitted:old"}) {
 		t.Fatal(j, err, m.events)
 	}
+	if _, err := m.d.Store.GetSetting(t.Context(), "stop:"+oldUnit); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("停止作业没有提交，不应留下主动停止记录", err)
+	}
 }
 
 type uncertainRollbackStart struct{ *machine }
@@ -1452,4 +1498,9 @@ func TestRollbackPreservesUncertainError(t *testing.T) {
 		!strings.Contains(j.ErrorMessage, "systemd 作业状态待核对") || strings.Contains(j.ErrorMessage, "systemctl --user disable --now") {
 		t.Fatal(j, err)
 	}
+}
+
+func SwitchFixture(t *testing.T) *Switcher {
+	m, _ := setup(t, false)
+	return NewSwitcher(m.d)
 }

@@ -5,6 +5,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
 )
 
 //go:embed llamacpp_params.json
@@ -39,7 +43,9 @@ type ParamDef struct {
 	Aliases        []string `json:"aliases"`
 	Negated        []string `json:"negated"`
 	ValueType      string   `json:"value_type"`
+	NumberFormat   string   `json:"number_format,omitempty"`
 	OptionalValue  bool     `json:"optional_value,omitempty"`
+	Variadic       bool     `json:"variadic,omitempty"`
 	Arity          int      `json:"arity,omitempty"`
 	Ordered        bool     `json:"ordered,omitempty"`
 	Deprecated     bool     `json:"deprecated,omitempty"`
@@ -55,6 +61,39 @@ type ParamDef struct {
 	Description    string   `json:"description"`
 	Layer          string   `json:"layer,omitempty"`   // 仅 Strata 使用，取值见 Layer*。
 	Engines        []string `json:"engines,omitempty"` // 仅 Strata 使用，空表示对全部引擎有效。
+}
+
+var humanInteger = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)([kmgtKMGT])$`)
+
+// ParseHumanInt 按框架帮助公布的格式换算，返回 -1 表示由框架决定。
+func ParseHumanInt(value, format string) (int, bool) {
+	value = strings.TrimSpace(value)
+	if format == "human_auto" && (value == "-1" || strings.EqualFold(value, "auto")) {
+		return -1, true
+	}
+	m := humanInteger.FindStringSubmatch(value)
+	if m == nil {
+		n, err := strconv.Atoi(value)
+		return n, err == nil && n >= 0
+	}
+	if format != "human" && format != "human_auto" {
+		return 0, false
+	}
+	if i := strings.IndexByte("KMGT", m[2][0]); i >= 0 {
+		n, err := strconv.Atoi(m[1])
+		shift := 10 * (i + 1)
+		if err != nil || n > math.MaxInt>>shift {
+			return 0, false
+		}
+		return n << shift, true
+	}
+	// 框架对小写单位先用浮点数相乘，再舍去小数部分。
+	n, err := strconv.ParseFloat(m[1], 64)
+	n *= math.Pow10(3 * (strings.IndexByte("kmgt", m[2][0]) + 1))
+	if err != nil || n >= float64(math.MaxInt)+1 {
+		return 0, false
+	}
+	return int(n), true
 }
 
 type ParamCatalog struct {

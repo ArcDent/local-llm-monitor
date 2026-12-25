@@ -154,6 +154,7 @@ func TestValidateConfigKeepsExistingLlamaOptions(t *testing.T) {
 	}
 	for flag, reason := range map[string]string{
 		"--control-vector-layer-range": "需要 2 个独立参数值",
+		"--help":                       "删除 --help",
 		"--api-prefix":                 "自定义接口前缀", "--ssl-key-file": "推理接口 HTTPS", "--ssl-cert-file": "推理接口 HTTPS",
 	} {
 		cfg.Args = []ArgEntry{{Flag: flag, Value: "1 2"}}
@@ -275,6 +276,114 @@ func TestPythonLaunchRules(t *testing.T) {
 	}
 }
 
+func TestVariadicLaunch(t *testing.T) {
+	for fw, count := range map[string]int{"sglang": 21, "ktransformers": 16, "vllm": 13} {
+		c, err := framework.LoadParamCatalog(fw)
+		check(t, err)
+		v := framework.FrameworkVersion{ID: "fw", Framework: fw, InstallRoot: "/venv", ProbeStatus: "ready"}
+		v.Capabilities = map[string]framework.ParamDef{"--enable-metrics": {}}
+		cfg := config()
+		cfg.ModelPath = "/models/test model"
+		base := []string{"/venv/bin/sglang", "serve", "--model-path", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8200", "--enable-metrics"}
+		if fw == "vllm" {
+			base = []string{"/venv/bin/vllm", "serve", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8200"}
+		}
+		for _, d := range c.All() {
+			if strings.Contains(d.Description, "目前只能填一个值") || strings.HasSuffix(d.Description, "；") {
+				t.Error(fw, d.Canonical, d.Description)
+			}
+			if !d.Variadic {
+				continue
+			}
+			count--
+			v.Capabilities[d.Canonical] = d
+			for _, arg := range []ArgEntry{
+				{Flag: d.Canonical, Values: []string{"0", "1"}},
+				{Flag: d.Canonical, Value: "one value"},
+			} {
+				cfg.Args = []ArgEntry{arg}
+				check(t, ValidateConfig(cfg, v, c))
+				in, err := cfg.launchInput(fw)
+				check(t, err)
+				plan, err := framework.BuildLaunchPlan(v, c, in)
+				check(t, err)
+				want := append(slices.Clone(base), arg.Flag)
+				if arg.Values != nil {
+					want = append(want, "0", "1")
+				} else {
+					want = append(want, "one value")
+				}
+				if !slices.Equal(plan.Args, want) {
+					t.Errorf("%s %s 的启动参数为 %q，期望 %q", fw, arg.Flag, plan.Args, want)
+				}
+			}
+		}
+		if count != 0 {
+			t.Errorf("%s 多值参数条数与预期相差 %d", fw, count)
+		}
+	}
+}
+
+func TestValidateVariadicValues(t *testing.T) {
+	const flag = "--numa-bind-nodes"
+	c, err := framework.LoadParamCatalog("vllm")
+	check(t, err)
+	d, _ := c.Lookup(flag)
+	v := framework.FrameworkVersion{ID: "fw", Framework: "vllm", ProbeStatus: "ready"}
+	v.Capabilities = map[string]framework.ParamDef{flag: *d}
+	cfg := config()
+	for _, arg := range []ArgEntry{
+		{Flag: flag}, {Flag: flag, Values: []string{}}, {Flag: flag, Value: "0", Values: []string{"1"}},
+		{Flag: flag, Value: "-h"}, {Flag: flag, Values: []string{"0", "--port"}}, {Flag: flag, Values: []string{"0", "1\n2"}},
+	} {
+		cfg.Args = []ArgEntry{arg}
+		if err := ValidateConfig(cfg, v, c); err == nil || !strings.Contains(err.Error(), flag) {
+			t.Error(arg, err)
+		}
+	}
+	probed := *d
+	probed.ValueType = "int"
+	v.Capabilities[flag] = probed
+	cfg.Args = []ArgEntry{{Flag: flag, Values: []string{"0", "-1"}}}
+	check(t, ValidateConfig(cfg, v, c))
+	cfg.Args[0].Values[1] = "1.5"
+	if err := ValidateConfig(cfg, v, c); err == nil {
+		t.Fatal("没有检查第二个值的类型")
+	}
+}
+
+func TestNumberFormatLaunch(t *testing.T) {
+	const flag = "--max-model-len"
+	c, err := framework.LoadParamCatalog("vllm")
+	check(t, err)
+	d, _ := c.Lookup(flag)
+	v := framework.FrameworkVersion{ID: "fw", Framework: "vllm", ProbeStatus: "ready"}
+	cfg := config()
+	for _, format := range []string{"", "human", "human_auto"} {
+		probed := *d
+		probed.NumberFormat = format
+		v.Capabilities = map[string]framework.ParamDef{flag: probed}
+		for value, valid := range map[string]bool{
+			"32000": true, "32k": format != "", "32K": format != "", "25.6k": format != "",
+			"auto": format == "human_auto", "-1": format == "human_auto", "1.5K": false,
+		} {
+			cfg.Args = []ArgEntry{{Flag: flag, Value: value}}
+			if err := ValidateConfig(cfg, v, c); (err == nil) != valid {
+				t.Error(format, value, err)
+			}
+			if valid {
+				in, err := cfg.launchInput(v.Framework)
+				check(t, err)
+				plan, err := framework.BuildLaunchPlan(v, c, in)
+				check(t, err)
+				if !slices.Equal(plan.Args[len(plan.Args)-2:], []string{flag, value}) {
+					t.Error("启动命令没有保留原文", plan.Args)
+				}
+			}
+		}
+	}
+}
+
 func TestLaunchInputMetricsAndCapabilities(t *testing.T) {
 	v, catalog := capabilities(t)
 	v.Framework = framework.FrameworkLlamaCpp
@@ -322,4 +431,16 @@ func TestLaunchInputMetricsAndCapabilities(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestOptionalStringDoesNotAcceptFlag(t *testing.T) {
+	a := ArgEntry{Flag: "--optional"}
+	d := &framework.ParamDef{OptionalValue: true, ValueType: "string"}
+	for _, value := range []string{"-m", "--port=8080"} {
+		if err := a.validateValues(d, []string{value}); err == nil || !strings.Contains(err.Error(), "当成另一个参数") {
+			t.Fatal(value, err)
+		}
+	}
+	check(t, a.validateValues(d, a.AllValues()))
+	check(t, a.validateValues(d, []string{"normal"}))
 }

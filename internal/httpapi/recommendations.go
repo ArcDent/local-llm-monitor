@@ -4,13 +4,13 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"net/http"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"local-llm-monitor/internal/api"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
@@ -18,7 +18,6 @@ import (
 	"local-llm-monitor/internal/recommend"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/telemetry"
-	"local-llm-monitor/internal/unitgen"
 )
 
 type scannedModelDTO struct {
@@ -109,12 +108,7 @@ func (a *Server) runningInstancesForEviction(ctx context.Context, live telemetry
 	return running, measured, rows.Err()
 }
 
-type recommendationRequest struct {
-	FrameworkVersionID string   `json:"framework_version_id"`
-	ModelPath          string   `json:"model_path"`
-	CompanionPaths     []string `json:"companion_paths"`
-	WorkingDir         string   `json:"working_dir"`
-}
+type recommendationRequest = api.ModelRequest
 
 func (a *Server) recommendBase(ctx context.Context, in recommendationRequest) (recommend.RecommendInput, error) {
 	v, err := a.Registry.Get(ctx, in.FrameworkVersionID)
@@ -149,34 +143,14 @@ func (a *Server) withResources(ctx context.Context, req recommend.RecommendInput
 	return req, nil
 }
 
-func (a *Server) recommendations(r *http.Request) (any, error) {
-	var in struct {
-		recommendationRequest
-		Args []instance.ArgEntry `json:"args"`
-		Env  []unitgen.EnvPair   `json:"env"`
-	}
-	estimate := r.Pattern == "POST /api/recommendations/estimate"
-	var body any = &in.recommendationRequest
-	if estimate {
-		body = &in
-	}
-	if decode(r, body) != nil || in.FrameworkVersionID == "" || in.ModelPath == "" {
-		return nil, errBody
-	}
-	ctx := r.Context()
+func (a *Server) modelInput(ctx context.Context, in recommendationRequest) (recommend.RecommendInput, error) {
 	// 看板的监控开关不限制推理框架选卡。
 	live, stale := a.LiveGPU.Latest(time.Now())
-	req, err := a.recommendInput(ctx, in.recommendationRequest, live, stale)
-	if err != nil {
-		return nil, err
-	}
-	if estimate {
-		return a.Recommend.EstimateCustom(ctx, recommend.EstimateInput{RecommendInput: req, Args: in.Args, Env: in.Env})
-	}
-	return a.Recommend.Recommend(ctx, req)
+	return a.recommendInput(ctx, in, live, stale)
 }
 
 type createInstanceRequest struct {
+	ModelIDs               []string                 `json:"model_ids"`
 	Config                 *instance.InstanceConfig `json:"config"`
 	Summary                string                   `json:"summary"`
 	ExpectedSnapshotTS     int64                    `json:"expected_snapshot_ts"`
@@ -188,28 +162,7 @@ type createInstanceRequest struct {
 	isRestart              bool
 }
 
-type resourceChangedError struct {
-	Reason                string                           `json:"reason,omitempty"`
-	PreviousFreeVRAMBytes uint64                           `json:"previous_free_vram_bytes"`
-	CurrentFreeVRAMBytes  uint64                           `json:"current_free_vram_bytes"`
-	DeltaBytes            int64                            `json:"delta_bytes"`
-	SnapshotStale         bool                             `json:"snapshot_stale,omitempty"`
-	PerGPUChanges         []recommend.PerGPUResourceChange `json:"per_gpu_changes,omitempty"`
-	Estimate              *recommend.EstimateResponse      `json:"estimate,omitempty"`
-}
-
-func (r *resourceChangedError) Error() string {
-	if r.Reason != "" {
-		return r.Reason
-	}
-	if r.SnapshotStale {
-		return "本机显卡快照已过期或暂不可用，请重新计算后再确认开启生产"
-	}
-	if r.DeltaBytes == 0 && len(r.PerGPUChanges) == 0 {
-		return "本机资源不足或选卡已变化，请核对最新估算后再确认开启生产"
-	}
-	return "本机可用显存已发生明显变化，请核对最新估算后再确认开启生产"
-}
+type resourceChangedError = api.ResourceChangedError
 
 type pendingLaunch struct {
 	instanceID    string
@@ -315,7 +268,11 @@ func applyLaunchVRAM(req *recommend.RecommendInput, pending []*pendingLaunch, re
 		// 旧进程先退出，未封顶的静态池还可能在其他启动占用显存前分配。
 		req.ConcurrentFreeVRAM[id] = card.FreeVRAMBytes + observed[restartID]
 		for _, p := range pending {
-			card.FreeVRAMBytes = sub(card.FreeVRAMBytes, sub(p.perGPU[id], observed[p.instanceID]))
+			remaining := sub(p.perGPU[id], observed[p.instanceID])
+			card.FreeVRAMBytes = sub(card.FreeVRAMBytes, remaining)
+			if req.Version.Framework == framework.FrameworkStrata && (restartID == "" || p.instanceID != restartID) {
+				req.ConcurrentFreeVRAM[id] = sub(req.ConcurrentFreeVRAM[id], remaining)
+			}
 		}
 	}
 	return reclaimIncomplete
@@ -589,7 +546,7 @@ func (a *Server) diagnoseInstanceOOM(ctx context.Context, i instance.Instance, s
 	return d
 }
 
-func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st instance.RuntimeStatus) object {
+func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st instance.RuntimeStatus) (object, error) {
 	if st.State == "failed" {
 		if diag := a.diagnoseInstanceOOM(ctx, i, st); diag.Kind != recommend.OOMNone {
 			st.OOMDiagnosis = diag
@@ -598,7 +555,15 @@ func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st insta
 	clean(&i.Config)
 	action := framework.NextStartAction(i.NextStartBlockedReason)
 	i.NextStartBlockedReason = safeReason(i.NextStartBlockedReason)
-	info := object{"instance": i, "status": status(st)}
+	ids := []string{}
+	if a.Entry != nil {
+		var err error
+		ids, err = a.Entry.ModelIDs(ctx, i.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	info := object{"instance": i, "status": status(st), "model_ids": ids}
 	if action != "" {
 		info["next_start_action"] = action
 	}
@@ -607,5 +572,5 @@ func (a *Server) instanceInfo(ctx context.Context, i instance.Instance, st insta
 			info["strata"] = object{"engine": model.Engine, "context_flag": model.ContextFlag()}
 		}
 	}
-	return info
+	return info, nil
 }

@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/framework"
+	"local-llm-monitor/internal/hostprobe"
 )
 
 func weight(path string) bool {
@@ -41,6 +43,11 @@ func weights(ctx context.Context, dir string, before map[string]fs.FileInfo) (ma
 	}
 	defer root.Close()
 	found := map[string]fs.FileInfo{}
+	verified := func(name string) bool {
+		mark, err := root.ReadFile(name + ".done")
+		return err == nil && digestMark.Match(mark)
+	}
+	var failed error
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -70,13 +77,37 @@ func weights(ctx context.Context, dir string, before map[string]fs.FileInfo) (ma
 		if prev := before[name]; prev != nil && os.SameFile(prev, st) && prev.Size() == st.Size() && prev.ModTime() == st.ModTime() {
 			return nil
 		}
-		mark, err := root.ReadFile(name + ".done")
-		if err != nil || !digestMark.Match(mark) {
-			return fmt.Errorf("%s 没有官方摘要，未通过核对，请检查下载来源后重试", name)
+		if verified(name) {
+			return nil
+		}
+		// 官方脚本复用分片时给硬链接只写时间，摘要标记仍在原路径旁。
+		for path, old := range before {
+			if os.SameFile(old, st) && old.Size() == st.Size() && old.ModTime() == st.ModTime() && verified(path) {
+				if current, err := root.Stat(path); err == nil && os.SameFile(current, st) {
+					return nil
+				}
+			}
+		}
+		found[name] = st
+		if failed == nil {
+			failed = fmt.Errorf("%s 没有官方摘要，未通过核对，请检查下载来源后重试", name)
 		}
 		return nil
 	})
-	return found, err
+	if err != nil {
+		return found, err
+	}
+	return found, failed
+}
+
+func preparationGPU(cards []hostprobe.GPUInfo) int {
+	var best hostprobe.GPUInfo
+	for i, card := range cards {
+		if i == 0 || card.FreeVRAMBytes > best.FreeVRAMBytes {
+			best = card
+		}
+	}
+	return best.Index
 }
 
 func (m *Manager) prepare(ctx context.Context, v framework.FrameworkVersion, t *task, j *Job, update func()) error {
@@ -98,8 +129,13 @@ func (m *Manager) prepare(ctx context.Context, v framework.FrameworkVersion, t *
 		return err
 	}
 	defer os.RemoveAll(stage)
+	host, err := m.Host.ProbeAll(ctx)
+	if err != nil {
+		host = m.Host.Snapshot()
+	}
 	args := []string{v.StrataPaths().SetupScript, "--output", "jsonl", "--yes", "--no-start", "--setup", "--no-browser",
-		"--family", r.Family, "--model", r.Model, "--data-dir", r.TargetDir}
+		"--family", r.Family, "--model", r.Model, "--data-dir", r.TargetDir,
+		"--gpu", strconv.Itoa(preparationGPU(host.GPUs))}
 	if r.Context != 0 {
 		args = append(args, "--context", strconv.Itoa(r.Context))
 	}
@@ -132,6 +168,9 @@ func (m *Manager) prepare(ctx context.Context, v framework.FrameworkVersion, t *
 	if err != nil {
 		return err
 	}
+	if err := model.CheckStrataOptions(); err != nil {
+		return err
+	}
 	// 上次核对失败的下载不能在重试时算作用户自备的权重。
 	if r.SourceDir == "" {
 		for _, arg := range model.Args {
@@ -140,9 +179,18 @@ func (m *Manager) prepare(ctx context.Context, v framework.FrameworkVersion, t *
 			}
 		}
 	}
-	if _, err = weights(ctx, r.TargetDir, before); err != nil {
+	for _, path := range t.unverified {
+		delete(before, path)
+	}
+	if failed, err := weights(ctx, r.TargetDir, before); err != nil {
+		for path := range failed {
+			if !slices.Contains(t.unverified, path) {
+				t.unverified = append(t.unverified, path)
+			}
+		}
 		return err
 	}
+	t.unverified = nil
 	dest := filepath.Join(m.Dirs.Install(), name)
 	old, oldErr := framework.LoadStrataModel(dest)
 	if r.Label != "" || string(model.Config["custom"]) == "true" {

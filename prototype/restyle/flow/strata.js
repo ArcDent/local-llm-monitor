@@ -32,6 +32,12 @@ const FlowStrata = (() => {
     { id: 'nemochonk', title: 'NemoChonk-Nano-95B', about: 'Mistral 的 95B 专家模型，每次用 7B。', vision: true, ctx: LONG, engine: ['NemoChonk 引擎', 563], rec: 'Compact', sizes: [['Compact', 37.3, '内存较少时用'], ['Ultra', 48.9, '质量最好']] },
     { id: 'ling', title: 'Ling-3.2-Air', about: '100B 专家模型，每次用 6B。', vision: true, ctx: LONG, engine: ['Ling 引擎', 51], rec: 'SQ-96', sizes: [['SQ-96', 82.6, '只有这一个规格']] },
   ];
+  // 缺少官方摘要的规格不能在线准备，下完也没法核对。DeepSeek-V4.1 三个规格都缺，另拿一个规格演示只有部分缺的样子。
+  const NO_SHA = '缺少官方摘要，下完没法核对。可以在「用本机已有的权重」里指定。';
+  FAMILIES.push({ id: 'dsv41', title: 'DeepSeek-V4.1-Flash', about: 'DeepSeek 的专家模型。', ctx: MID, offline: ['IQ2_XS', 'IQ3_S', 'Q4_K_M'], rec: 'IQ3_S', sizes: [['IQ2_XS', 74.2, '2 位'], ['IQ3_S', 96.5, '3 位'], ['Q4_K_M', 131.0, '4 位']] });
+  FAMILIES.find(f => f.id === 'unsloth').offline = ['Q8_0'];
+  const isOff = (fam, name) => Boolean(fam.offline?.includes(name));
+  const firstOk = fam => (isOff(fam, fam.rec) ? fam.sizes.find(([name]) => !isOff(fam, name))?.[0] ?? null : fam.rec);
   const LOCAL = [
     { name: 'Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf', dir: '/srv/models/gguf', size: 21.3, as: 'Qwen3.6-35B-A3B UD-Q4_K_XL，和官方文件大小一致', fam: 'qwen36', spec: 'UD-Q4_K_XL' },
     { name: 'my-qwen35moe-tune-Q4_K_M.gguf', dir: '/srv/models/gguf', size: 20.4, as: '按 Qwen3.6-35B-A3B 的微调版处理', fam: 'qwen36', spec: '微调版' },
@@ -62,8 +68,9 @@ const FlowStrata = (() => {
     ];
   }
 
-  function create({ createDisclosure, dirs, onStart, onToggle }) {
-    const P = { tab: 'official', fam: FAMILIES[0], spec: FAMILIES[0].rec, all: false };
+  function create({ createDisclosure, dirs, onStart, onToggle, family }) {
+    const P = { tab: 'official', fam: FAMILIES.find(f => f.id === family) || FAMILIES[0], all: false };
+    P.spec = firstOk(P.fam);
     const id = name => `st-${name}`;
     const field = (label, control, hint) => h('div', { class: 'field' }, h('label', { for: control.id }, label), control, hint);
     const option = (value, label) => h('option', { value }, label);
@@ -83,11 +90,12 @@ const FlowStrata = (() => {
       const keep = new Set([rec, P.spec]);
       for (const [name] of sizes) if (keep.size < 5) keep.add(name);
       specBox.replaceChildren(...sizes.filter(([name]) => !short || keep.has(name)).map(([name, size, about]) => {
-        const u = usage(size), on = name === P.spec, note = u.disk > .5 ? `${about}。另有 ${gib(u.disk)} 边跑边从硬盘读，明显变慢` : about;
-        return h('button', { type: 'button', role: 'radio', class: 'spec-row', 'aria-checked': String(on), tabindex: on ? 0 : -1, 'data-spec': name, onclick: () => pickSpec(name) },
-          h('span', { class: 'spec-name' }, h('strong', null, name, name === rec ? h('span', { class: 'badge accent' }, '推荐') : null), h('small', null, note)),
+        const off = isOff(P.fam, name), u = usage(size), on = name === P.spec, note = off ? about : u.disk > .5 ? `${about}。另有 ${gib(u.disk)} 边跑边从硬盘读，明显变慢` : about;
+        return h('button', { type: 'button', role: 'radio', class: 'spec-row', 'aria-checked': String(on), tabindex: on ? 0 : -1, disabled: off, 'data-spec': name, onclick: () => pickSpec(name) },
+          h('span', { class: 'spec-name' }, h('strong', null, name, name === rec && !off ? h('span', { class: 'badge accent' }, '推荐') : null), h('small', null, note)),
           cell('下载', gib(size)), cell('显存', gib(u.vram)), cell('内存', gib(u.ram)),
-          h('span', { class: 'tier-fit' }, h('span', { class: `badge ${u.disk > .5 ? 'warn' : 'good'}` }, u.disk > .5 ? '较慢' : '放得下')));
+          h('span', { class: 'tier-fit' }, h('span', { class: `badge ${off || u.disk > .5 ? 'warn' : 'good'}` }, off ? '不能在线准备' : u.disk > .5 ? '较慢' : '放得下')),
+          off ? h('small', { class: 'spec-why' }, NO_SHA) : null);
       }));
       moreBtn.hidden = !short;
       text(moreBtn, `显示全部 ${sizes.length} 个规格`);
@@ -96,7 +104,7 @@ const FlowStrata = (() => {
       const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
       if (!step) return;
       e.preventDefault();
-      const rows = [...specBox.children], next = rows[(rows.indexOf(document.activeElement) + step + rows.length) % rows.length];
+      const rows = [...specBox.children].filter(row => !row.disabled), next = rows[(rows.indexOf(document.activeElement) + step + rows.length) % rows.length];
       pickSpec(next.dataset.spec);
       specBox.querySelector('[aria-checked="true"]').focus({ preventScroll: true });
     });
@@ -107,7 +115,7 @@ const FlowStrata = (() => {
     }
     function pickFamily(famId) {
       Object.assign(P, { fam: FAMILIES.find(f => f.id === famId), all: false });
-      P.spec = P.fam.rec;
+      P.spec = firstOk(P.fam);
       FlowChanges.resize(specHost, paintSpecs);
       syncOptions();
       sync();
@@ -129,6 +137,8 @@ const FlowStrata = (() => {
     const goBtn = h('button', { type: 'button', class: 'btn primary', onclick: () => start(P.fam, P.spec, P.fam.sizes.find(s => s[0] === P.spec)[1]) });
     const goHint = h('p', { class: 'field-hint', style: 'margin:0' });
     function sync() {
+      goBtn.disabled = !P.spec;
+      if (!P.spec) { text(goBtn, '开始准备'); text(goHint, '这个系列都不能在线准备，换一个系列，或者用本机已有的权重。'); return; }
       const size = P.fam.sizes.find(s => s[0] === P.spec)[1], engine = P.fam.engine && !P.fam.engine[2] ? P.fam.engine : null;
       text(goBtn, `开始准备，下载 ${gib(size)}`);
       text(goHint, `${engine ? `会先下载 ${engine[0]}，${engine[1]} MiB。` : ''}断开后能接着下，每个文件都核对官方 SHA-256。`);
@@ -181,6 +191,7 @@ const FlowStrata = (() => {
     }
     pages.show('official', { immediate: true });
     for (const [k, btn] of tabs) { btn.setAttribute('aria-selected', String(k === 'official')); btn.tabIndex = k === 'official' ? 0 : -1; }
+    famSel.value = P.fam.id;
     paintSpecs(); syncOptions(); sync();
     return { shell: disc.shell, isOpen: disc.isOpen, setOpen, destroy: () => mark.destroy() };
   }

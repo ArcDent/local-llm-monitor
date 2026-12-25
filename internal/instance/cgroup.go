@@ -1,17 +1,23 @@
 package instance
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type CgroupProcess struct {
 	PID     uint32
 	Exe     string
 	Cmdline []string
+}
+
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // ReadCgroupProcesses 只读指定控制组，程序路径取自内核，不用进程自己填写的 argv[0]。
@@ -30,14 +36,14 @@ func ReadCgroupProcesses(controlGroup string) ([]CgroupProcess, error) {
 			return nil, err
 		}
 		exe, err := os.Readlink(filepath.Join("/proc", id, "exe"))
-		if os.IsNotExist(err) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 		args, err := readCmdline(uint32(n))
-		if os.IsNotExist(err) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {

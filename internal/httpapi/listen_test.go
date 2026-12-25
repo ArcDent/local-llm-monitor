@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/netlisten"
 	"local-llm-monitor/internal/telemetry"
 )
 
@@ -47,14 +48,6 @@ func TestRemoteBoundary(t *testing.T) {
 	if ValidateRemoteListen(RemoteConfig{Listen: "192.168.0.1:443", TLSCert: "missing", TLSKey: "missing"}, lookup) == nil {
 		t.Fatal("证书不存在")
 	}
-	for _, tc := range []struct {
-		ip, dev string
-		ok      bool
-	}{{"100.65.1.1", "tailscale0", true}, {"100.65.1.1", "eth0", false}, {"100.65.1.1", "tailscale1", false}, {"192.168.0.1", "tailscale0", false}, {"fd7a:115c:a1e0::1", "tailscale0", true}} {
-		if allowPeer(&net.TCPAddr{IP: net.ParseIP(tc.ip)}, "tailscale0", func(netip.Addr) (string, error) { return tc.dev, nil }) != tc.ok {
-			t.Fatal(tc)
-		}
-	}
 }
 
 type idleListener struct {
@@ -71,7 +64,7 @@ func TestRetry(t *testing.T) {
 		start := time.Now()
 		var calls, checks []time.Duration
 		var local context.Context
-		d := &DualListener{retry: 10 * time.Millisecond, lookup: func(netip.Addr) (string, error) {
+		d := &DualListener{retry: 10 * time.Millisecond, index: func(string) int { return 1 }, lookup: func(netip.Addr) (string, error) {
 			checks = append(checks, time.Since(start))
 			if len(checks) == 1 {
 				return "", syscall.EADDRNOTAVAIL
@@ -81,6 +74,9 @@ func TestRetry(t *testing.T) {
 			calls = append(calls, time.Since(start))
 			if len(calls) == 2 {
 				return nil, syscall.EADDRNOTAVAIL
+			}
+			if len(calls) == 3 {
+				return nil, syscall.EADDRINUSE
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			if len(calls) == 1 {
@@ -102,7 +98,12 @@ func TestRetry(t *testing.T) {
 		}
 		time.Sleep(30 * time.Millisecond)
 		synctest.Wait()
-		want := []time.Duration{0, 10 * time.Millisecond, 30 * time.Millisecond}
+		if d.Status() != "error" {
+			t.Fatal(d.Status())
+		}
+		time.Sleep(40 * time.Millisecond)
+		synctest.Wait()
+		want := []time.Duration{0, 10 * time.Millisecond, 30 * time.Millisecond, 70 * time.Millisecond}
 		if !slices.Equal(checks, want) || !slices.Equal(calls, want) || local.Err() != nil || d.Status() != "listening" {
 			t.Fatal(checks, calls, d.Status())
 		}
@@ -142,27 +143,6 @@ func TestRemoteCertificate(t *testing.T) {
 	cfg.TLSKey = cfg.TLSCert
 	if err := ValidateRemoteListen(cfg, nil); err == nil {
 		t.Fatal("未核对证书与私钥")
-	}
-}
-
-func TestListenOverlaps(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		{"0.0.0.0:80", "127.0.0.1:80", true}, {"0.0.0.0:80", "[::1]:80", false},
-		{"0.0.0.0:80", "[fd7a::1]:80", false}, {"0.0.0.0:80", "0.0.0.0:80", true},
-		{"[::]:80", "[::]:80", true}, {"[::]:80", "[fd7a::1]:80", true},
-		{"[::]:80", "[::1]:81", false}, {"[::]:80", "0.0.0.0:81", false},
-		{"[::]:80", "[::1]:80", true}, {"[::]:80", "127.0.0.1:80", true}, {"[::]:80", "0.0.0.0:80", true},
-		{":80", "[::1]:80", true}, {":80", "127.0.0.1:80", true}, {"[::]:81", ":80", false},
-		{"[0:0:0:0:0:0:0:1]:80", "[::1]:80", true}, {"[::1]:80", "[::2]:80", false},
-		{"127.0.0.1:80", "127.0.0.1:80", true}, {"127.0.0.1:80", "127.0.0.2:80", false},
-		{"127.0.0.1:80", "[::1]:80", false}, {"0.0.0.0:80", "127.0.0.1:81", false},
-	} {
-		if listenOverlaps(tc.a, tc.b) != tc.want || listenOverlaps(tc.b, tc.a) != tc.want {
-			t.Error(tc)
-		}
 	}
 }
 
@@ -259,7 +239,7 @@ func checkRemoteChanges(t *testing.T, tcp bool) {
 			return nil, syscall.EADDRINUSE
 		}
 		if tcp {
-			return bindTCP(addr, dev)
+			return netlisten.BindTCP(addr, dev)
 		}
 		c, cancel := context.WithCancel(ctx)
 		return pipeListener{idleListener{nil, c, cancel}, make(chan net.Conn)}, nil
@@ -459,5 +439,83 @@ func checkRemoteIPv6Conflict(t *testing.T, port string, tcp bool) {
 	line, err := bufio.NewReader(stream.Body).ReadString('\n')
 	if err != nil || !strings.Contains(line, "after-conflict") {
 		t.Fatalf("原实时推送未收到切换失败后的事件：%q %v", line, err)
+	}
+}
+
+func TestRemoteDeviceRecreated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		index, checks := 1, 0
+		var listeners []context.Context
+		d := &DualListener{lookup: func(netip.Addr) (string, error) { return "tailscale0", nil }, index: func(string) int { checks++; return index }, bind: func(_, dev string) (net.Listener, error) {
+			if dev != "" && index == 5 {
+				return nil, syscall.EADDRINUSE
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			if dev != "" {
+				listeners = append(listeners, ctx)
+				if len(listeners) == 1 {
+					index++
+				}
+			}
+			return idleListener{nil, ctx, cancel}, nil
+		}}
+		defer d.Close()
+		h := http.NotFoundHandler()
+		if err := d.Start(8765, h); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetRemote(RemoteConfig{Enabled: true, Listen: "100.64.0.1:8765"}, h); err != nil || d.Status() != "waiting_for_address" || listeners[0].Err() == nil {
+			t.Fatal(err, d.Status())
+		}
+		advance := func(n, next int) {
+			d.mu.Lock()
+			index = next
+			d.mu.Unlock()
+			time.Sleep(time.Duration(n) * time.Second)
+			synctest.Wait()
+		}
+		advance(3, 2)
+		if d.Status() != "listening" || len(listeners) != 2 {
+			t.Fatal(d.Status(), len(listeners))
+		}
+		advance(2, 0)
+		if d.Status() != "waiting_for_address" || listeners[1].Err() == nil {
+			t.Fatal(d.Status())
+		}
+		advance(1, 3)
+		if d.Status() != "listening" || len(listeners) != 3 {
+			t.Fatal(d.Status(), len(listeners))
+		}
+		advance(2, 4)
+		if d.Status() != "listening" || len(listeners) != 4 || listeners[2].Err() == nil {
+			t.Fatal(d.Status(), len(listeners))
+		}
+		advance(2, 5)
+		if d.Status() != "error" || listeners[3].Err() == nil {
+			t.Fatal(d.Status())
+		}
+		advance(1, 6)
+		if d.Status() != "listening" || len(listeners) != 5 {
+			t.Fatal(d.Status(), len(listeners))
+		}
+		if err := d.SetRemote(RemoteConfig{Enabled: true, Listen: "127.0.0.1:8090"}, h); err != nil {
+			t.Fatal(err)
+		}
+		before := checks
+		advance(4, 4)
+		if before != checks || d.timer != nil {
+			t.Fatal("改用本机地址后仍在检查网卡")
+		}
+	})
+}
+
+func TestDisabledEntryDoesNotReserveAddress(t *testing.T) {
+	a := testAPI(t)
+	ctx := t.Context()
+	if err := a.Store.SetSetting(ctx, "forward", `{"enabled":false,"listen":"127.0.0.1:8123"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, addr, err := ReservedListeners(ctx, a.Store, 8765); err != nil || addr != "" {
+		t.Fatal(addr, err)
 	}
 }

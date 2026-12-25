@@ -46,7 +46,8 @@ function formatStep(step: string): string {
 function stateBadge(job: SwitchJob): { text: string; tone: string } {
   const { State: state } = job;
   if (isJobSucceeded(state)) return { text: t('jobStateSucceeded'), tone: 'good' };
-  if (state === 'external_restored') return { text: t('jobStateExternalRestored'), tone: 'warn' };
+  // 恢复方向的来源是生产实例，中断后还在跑的是它，原服务没有恢复。
+  if (state === 'external_restored' && job.Direction !== 'restore') return { text: t('jobStateExternalRestored'), tone: 'warn' };
   if (isJobRolledBack(state)) return { text: t('jobStateRolledBack'), tone: 'warn' };
   if (isJobFailed(state)) return { text: t(neverStopped(job) ? 'jobStateNotStarted' : 'jobStateFailed'), tone: 'bad' };
   if (job.Step.startsWith('rollback_')) return { text: t('jobStateRollingBack'), tone: 'warn' };

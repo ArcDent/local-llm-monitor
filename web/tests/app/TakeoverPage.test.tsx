@@ -24,7 +24,7 @@ const baseServices: DiscoveredService[] = [
     Mode: 'router',
     UnitName: 'llama-multi.service',
     TakeoverEligible: false,
-    IneligibleReason: '多模型路由需要转发入口，后续版本支持',
+    IneligibleReason: '多模型路由和动态缓存路由还不能接管',
     ListenHost: '127.0.0.1',
     ListenPort: 8300,
     Models: ['model-a', 'model-b'],
@@ -181,7 +181,7 @@ it('renders eligible, multi-model router, and non-independent unmanaged services
   const blocked = screen.getByRole('region', { name: '暂时不能接管' });
   const rows = within(blocked).getAllByRole('group');
   expect(rows).toHaveLength(2);
-  expect(rows[0].textContent).toContain('多模型路由需要转发入口，后续版本支持');
+  expect(rows[0].textContent).toContain('多模型路由和动态缓存路由还不能接管');
   expect(rows[1].textContent).toContain('没有独立的用户服务');
   expect(rows[1].textContent).toContain('非独立用户服务，无法保证安全回退');
   expect(within(blocked).queryByRole('button')).toBeNull();
@@ -427,6 +427,11 @@ it('shows restore-direction rollback copy and prioritizes backend-provided manua
         UpdatedAt: 1800000006000,
         FinishedAt: 1800000006000,
       } satisfies SwitchJob,
+      {
+        ID: 'job-restore-interrupted', ProposalID: '', Direction: 'restore', SourceUnit: 'llm-chatbot.service', TargetUnit: 'llama-chatbot.service', InstanceID: 'inst-chatbot',
+        SourceWasEnabled: true, ListenHost: '100.64.0.10', ListenPort: 8200, State: 'external_restored', Step: 'stop', ErrorMessage: '', TailLogs: '',
+        CreatedAt: 1800000001000, UpdatedAt: 1800000002000, FinishedAt: 1800000002000,
+      } satisfies SwitchJob,
     ],
   });
 
@@ -438,6 +443,9 @@ it('shows restore-direction rollback copy and prioritizes backend-provided manua
   fireEvent.click(views[0]);
   expect(screen.getByText('已自动回滚，生产实例 llm-chatbot.service 恢复可用')).toBeTruthy();
   expect(screen.getByText('原服务 llama-chatbot.service 没通过检查，已经停掉。')).toBeTruthy();
+
+  expect(screen.queryByText('原服务已恢复')).toBeNull();
+  expect(screen.getAllByText('已自动回滚').length).toBeGreaterThan(1);
 
   // Click rollback_failed job with backend-embedded commands.
   fireEvent.click(views[1]);

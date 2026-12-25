@@ -1,5 +1,6 @@
 import { signal } from '@preact/signals';
 import type { ApiFailure, AuthInfo, LoginResponse, SessionInfo, TelemetryEvent, TelemetryRequest, Ticket } from '../api/types';
+import { hold } from '../components/leaveGuard';
 import { t } from '../i18n';
 
 const storageKey = `llm-monitor.session:${location.origin}`;
@@ -20,12 +21,27 @@ function clearSession() {
   session.value = null;
 }
 
+let expiring = false;
+/** 只显示一次的密钥还没复制走时，等弹窗关掉再回到登录。 */
+function expireSession() {
+  if (!hold.peek()) return clearSession();
+  if (expiring) return;
+  expiring = true;
+  const token = bearer;
+  const off = hold.subscribe(held => {
+    if (held) return;
+    expiring = false;
+    off();
+    if (token === bearer) clearSession();
+  });
+}
+
 function networkError(err: unknown) {
   const detail = err instanceof Error && err.message ? `：${err.message}` : '';
   return new ApiError(0, { code: 'network_error', error: t('networkError') + detail });
 }
 
-async function send<T>(path: string, method: string, body?: unknown, csrf?: string): Promise<T> {
+async function send<T>(path: string, method: string, body?: unknown, csrf?: string, limitMS?: number): Promise<T> {
   const token = bearer;
   const headers = new Headers();
   if (path !== 'auth/login') {
@@ -34,16 +50,17 @@ async function send<T>(path: string, method: string, body?: unknown, csrf?: stri
   }
   if (csrf) headers.set('X-CSRF-Token', csrf);
   if (body !== undefined) headers.set('Content-Type', 'application/json');
+  const signal = limitMS ? AbortSignal.timeout(limitMS) : undefined;
   let res: Response;
   try {
     res = await fetch(`/api/${path}`, {
-      method, headers, body: JSON.stringify(body), credentials: 'omit', mode: 'same-origin', redirect: 'error',
+      method, headers, body: JSON.stringify(body), credentials: 'omit', mode: 'same-origin', redirect: 'error', signal,
     });
   } catch (err) {
     throw networkError(err);
   }
   if (token === bearer) {
-    if (res.status === 401) clearSession();
+    if (res.status === 401) expireSession();
     else if (csrf) csrfToken = res.headers.get('X-Next-CSRF-Token');
   }
   if (!res.ok) {
@@ -60,7 +77,7 @@ async function send<T>(path: string, method: string, body?: unknown, csrf?: stri
   try {
     return await res.json();
   } catch (err) {
-    if (err instanceof TypeError) throw networkError(err);
+    if (err instanceof TypeError || signal?.aborted) throw networkError(err);
     throw new ApiError(res.status, { code: 'http_error', error: `HTTP ${res.status} ${t('invalidResponse')}` });
   }
 }
@@ -98,12 +115,12 @@ async function initialize() {
 
 export const sessionReady = initialize().catch(() => null);
 
-export const get = <T>(path: string) => send<T>(path, 'GET');
+export const get = <T>(path: string, limitMS?: number) => send<T>(path, 'GET', undefined, undefined, limitMS);
 // The Go handler also consumes a token on POST /auth/csrf. GET /auth/me supplies its seed.
-async function renew(token: string) {
-  const seed = await get<AuthInfo>('auth/me');
+async function renew(token: string, limitMS?: number) {
+  const seed = await get<AuthInfo>('auth/me', limitMS);
   requireCurrent(token);
-  const next = await send<{ csrf_token: string }>('auth/csrf', 'POST', undefined, seed.csrf_token);
+  const next = await send<{ csrf_token: string }>('auth/csrf', 'POST', undefined, seed.csrf_token, limitMS);
   requireCurrent(token);
   csrfToken = next.csrf_token;
 }
@@ -113,28 +130,38 @@ function requireCurrent(token: string | null): asserts token is string {
 }
 
 let pending = Promise.resolve();
-export function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE' = 'POST', body?: unknown) {
-  const token = bearer;
+/** limitMS 是从点下算起最多等多久，到时按断网处理，服务端可能已经做完。还没轮到就到时的不再发。 */
+export function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE' = 'POST', body?: unknown, limitMS?: number) {
+  const token = bearer, end = limitMS ? Date.now() + limitMS : 0;
+  const left = () => (end ? Math.max(1, end - Date.now()) : undefined);
+  let begun = false, late = false;
   const task = pending.then(async () => {
+    if (late) throw networkError(null);
+    begun = true;
     requireCurrent(token);
-    if (!csrfToken) await renew(token);
+    if (!csrfToken) await renew(token, left());
     const submit = () => {
       requireCurrent(token);
       const csrf = csrfToken!;
       csrfToken = null;
-      return send<T>(path, method, body, csrf);
+      return send<T>(path, method, body, csrf, left());
     };
     try {
       return await submit();
     } catch (err) {
       // Only this rejection is guaranteed to precede the operation.
       if (!(err instanceof ApiError && err.status === 403 && err.code === 'csrf')) throw err;
-      await renew(token);
+      await renew(token, left());
       return submit();
     }
   });
   pending = task.then(() => {}, () => {});
-  return task;
+  if (!limitMS) return task;
+  return Promise.race([task, new Promise<never>((_, no) => window.setTimeout(() => {
+    if (begun) return;
+    late = true;
+    no(networkError(null));
+  }, limitMS))]);
 }
 
 export const sseTicket = () => send<Ticket>('auth/sse-ticket', 'POST');

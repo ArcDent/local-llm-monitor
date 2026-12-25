@@ -26,7 +26,7 @@ var version = "dev"
 
 var localPort = 8765
 
-var usage = errors.New("请指定 serve、install、uninstall、open、local reset-token、framework add|list|remove、remote enable|disable|reset-token|status、status 或 wait-ready")
+var usage = errors.New("请指定 serve、forward、install、uninstall、open、local reset-token、framework add|list|remove、remote enable|disable|reset-token|status、status 或 wait-ready")
 
 func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
@@ -38,6 +38,9 @@ func run(args []string) int {
 	defer cancel()
 	if err := command(ctx, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if e, ok := err.(cliError); ok {
+			return e.code
+		}
 		if errors.Is(err, usage) {
 			return 2
 		}
@@ -48,7 +51,14 @@ func run(args []string) int {
 
 func command(ctx context.Context, args []string) error {
 	if len(args) == 0 {
+		if filepath.Base(os.Args[0]) == "llmon" {
+			commonCommands()
+			return nil
+		}
 		return usage
+	}
+	if handled, err := dispatch(ctx, args); handled {
+		return err
 	}
 	op, args := args[0], args[1:]
 	if op == "wait-ready" {
@@ -91,6 +101,12 @@ func command(ctx context.Context, args []string) error {
 	p, err := platform.ResolvePaths()
 	if err != nil {
 		return err
+	}
+	if op == "forward" {
+		if len(args) != 0 {
+			return usage
+		}
+		return runForward(ctx, p)
 	}
 	if op == "serve" {
 		if len(args) != 0 {

@@ -3,31 +3,29 @@ package httpapi
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
+	"local-llm-monitor/internal/api"
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/entry"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/modelmeta"
 	"local-llm-monitor/internal/strata"
-	"local-llm-monitor/internal/systemd"
 	"local-llm-monitor/internal/takeover"
 	"local-llm-monitor/internal/telemetry"
-	"local-llm-monitor/internal/unitgen"
 )
 
-func (a *Server) routes() *http.ServeMux {
-	mux := http.NewServeMux()
+func (a *Server) routes(handle func(string, func(http.ResponseWriter, *http.Request))) {
+	a.Management.RegisterSettings(handle)
 	register := func(patterns ...string) {
 		for _, pattern := range patterns {
-			mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			handle(pattern, func(w http.ResponseWriter, r *http.Request) {
 				s := r.Context().Value(sessionKey{}).(auth.Session)
 				v, err := a.handle(r, s)
 				if err != nil {
@@ -41,6 +39,8 @@ func (a *Server) routes() *http.ServeMux {
 			})
 		}
 	}
+	register("GET /api/alerts", "GET /api/forward", "PUT /api/forward", "POST /api/forward/restart", "POST /api/forward/adopt",
+		"PUT /api/instances/{id}/models", "POST /api/instances/{id}/port")
 	register("GET /api/auth/me", "POST /api/auth/logout", "POST /api/auth/sse-ticket",
 		"GET /api/host", "POST /api/host/reprobe", "GET /api/frameworks", "GET /api/instances", "GET /api/instances/{id}", "GET /api/instances/{id}/revisions", "GET /api/instances/{id}/command-preview",
 		"POST /api/instances", "POST /api/instances/preview",
@@ -54,27 +54,33 @@ func (a *Server) routes() *http.ServeMux {
 	register("GET /api/strata/models", "POST /api/strata/scan", "GET /api/strata/jobs", "POST /api/strata/jobs", "POST /api/strata/jobs/{id}/retry", "DELETE /api/strata/jobs/{id}")
 	register("GET /api/models/dirs", "PUT /api/models/dirs", "GET /api/models/scan",
 		"POST /api/recommendations", "POST /api/recommendations/estimate", "GET /api/instances/{id}/oom-diagnosis")
-	return mux
 }
 
 func apiError(w http.ResponseWriter, err error) {
-	var edit *instance.ManualEditError
-	var conflict *instance.ConflictError
-	var changed *resourceChangedError
+	c := api.ClassifyConflict(err)
+	var ambiguous api.AmbiguousMask
 	switch {
-	case errors.As(err, &changed):
-		write(w, 409, object{"code": "resource_changed", "error": changed.Error(), "resource_change": changed})
-	case errors.As(err, &edit):
+	case errors.As(err, &ambiguous):
+		fail(w, 400, "bad_request", ambiguous.Error())
+	case c.Taken != nil:
+		write(w, 409, object{"code": c.Code, "error": c.Taken.Error(), "taken": c.Taken.Taken})
+	case c.Code == "port_in_use":
+		fail(w, 409, c.Code, safeReason(err.Error()))
+	case c.Changed != nil:
+		write(w, 409, object{"code": c.Code, "error": c.Changed.Error(), "resource_change": c.Changed})
+	case c.Edit != nil:
+		edit := c.Edit
 		report := edit.Report
 		report.Diff = safeDiff(edit.Report.Diff)
-		write(w, 409, object{"code": "manual_edit", "error": edit.Error(), "manual_edit": report, "diff": safeDiff(edit.Diff)})
-	case errors.Is(err, instance.ErrRevisionConflict):
-		fail(w, 409, "revision_conflict", instance.ErrRevisionConflict.Error())
-	case errors.Is(err, modelmeta.ErrDirsRevisionConflict):
+		write(w, 409, object{"code": c.Code, "error": edit.Error(), "manual_edit": report, "diff": safeDiff(edit.Diff)})
+	case c.Code == "revision_conflict":
+		fail(w, 409, c.Code, safeReason(err.Error()))
+	case c.Code == "dirs_revision_conflict":
 		fail(w, 409, "revision_conflict", modelmeta.ErrDirsRevisionConflict.Error())
-	case errors.Is(err, instance.ErrFrameworkChanged):
-		fail(w, 409, "framework_changed", instance.ErrFrameworkChanged.Error())
-	case errors.As(err, &conflict):
+	case c.Code == "framework_changed":
+		fail(w, 409, c.Code, instance.ErrFrameworkChanged.Error())
+	case c.Conflict != nil:
+		conflict := c.Conflict
 		msg := "已有操作正在进行"
 		if conflict.Key == "" && conflict.Owner != "" {
 			msg = conflict.Owner
@@ -82,7 +88,7 @@ func apiError(w http.ResponseWriter, err error) {
 		write(w, 409, object{"code": "conflict", "error": safeReason(msg), "owner": safeReason(conflict.Owner)})
 	case errors.Is(err, sql.ErrNoRows):
 		fail(w, 404, "not_found", "记录不存在")
-	case errors.Is(err, errBody):
+	case errors.Is(err, errBody), errors.Is(err, api.ErrBadBody):
 		fail(w, 400, "bad_request", errBody.Error())
 	case errors.Is(err, needTLS):
 		fail(w, 400, "tls_required", needTLS.Error())
@@ -96,19 +102,117 @@ func safeDiff(diff string) string {
 }
 
 func (a *Server) hostWithLive(ctx context.Context, base hostprobe.HostSnapshot) (telemetry.HostWithLiveGPU, error) {
-	live, stale := a.LiveGPU.Latest(time.Now())
-	prefs, err := telemetry.LoadGPUPreferences(ctx, a.Store)
-	if err != nil {
-		return telemetry.HostWithLiveGPU{}, err
-	}
-	return telemetry.MergeHostLiveSnapshot(base, live, stale, prefs), nil
+	return api.HostWithLive(ctx, telemetry.QueryService{Store: a.Store, LiveGPU: a.LiveGPU}, base)
 }
 
+func (a *Server) actions() api.Actions {
+	return api.Actions{Instances: a.Instances, Entry: a.Entry, LaunchWithReservation: a.launchWithReservation, ClearReservation: a.clearLaunchReservation,
+		CreateWithReservation: func(ctx context.Context, c instance.InstanceConfig, summary string, ids []string, ignore bool) (instance.Instance, error) {
+			i, _, err := a.createInstance(ctx, createInstanceRequest{Config: &c, Summary: summary, ModelIDs: ids, IgnoreResourceWarning: ignore}, false)
+			return i, err
+		}}
+}
+
+var noEntry = errors.New("统一端口管理未启用，请检查 WebUI 服务配置")
+
 func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
+	_, path, _ := strings.Cut(r.Pattern, " ")
+	switch r.Pattern {
+	case "POST /api/instances/{id}/stop", "POST /api/instances/{id}/start", "POST /api/instances/{id}/restart":
+		verb := strings.TrimPrefix(path, "/api/instances/{id}/")
+		st, err := a.actions().Change(r.Context(), r.PathValue("id"), verb, r.URL.Query().Get("async") == "1", nil)
+		if verb == "stop" {
+			return nil, err
+		}
+		return status(st), err
+	}
+	forward := strings.HasPrefix(path, "/api/forward")
+	if a.Entry == nil && (forward || path == "/api/instances/{id}/models" || path == "/api/instances/{id}/port") {
+		return nil, noEntry
+	}
+	changing := a.Entry != nil && r.Method != "GET" && r.Method != "HEAD" && path != "/api/instances/preview" &&
+		(forward || strings.HasPrefix(path, "/api/instances") || strings.HasPrefix(path, "/api/takeover"))
+	if id := r.PathValue("id"); changing && (forward || id != "") {
+		if err := a.Entry.CheckIdle(id); err != nil {
+			return nil, err
+		}
+	}
+	result, err := a.dispatch(r, s)
+	if err != nil {
+		return nil, err
+	}
+	if changing {
+		a.actions().SyncEntry(r.Context())
+	}
+	if forward {
+		return a.Entry.Info(r.Context())
+	}
+	return result, nil
+}
+
+func (a *Server) dispatch(r *http.Request, s auth.Session) (any, error) {
 	ctx, id := r.Context(), r.PathValue("id")
 	svc := a.Instances
 	sw := a.Switcher
 	switch r.Pattern {
+	case "GET /api/alerts":
+		return a.Management.Alerts(ctx)
+	case "GET /api/forward":
+		return nil, nil
+	case "PUT /api/forward":
+		var in struct {
+			Config *entry.Config `json:"config"`
+		}
+		if decode(r, &in) != nil || in.Config == nil {
+			return nil, errBody
+		}
+		if err := api.ValidateForward(*in.Config); err != nil {
+			return nil, err
+		}
+		return nil, a.Entry.Configure(ctx, *in.Config)
+	case "POST /api/forward/restart":
+		return nil, a.Entry.Restart(ctx)
+	case "POST /api/forward/adopt":
+		var in struct {
+			InstanceID     string   `json:"instance_id"`
+			BaseRevisionID *string  `json:"base_revision_id"`
+			ModelIDs       []string `json:"model_ids"`
+		}
+		if decode(r, &in) != nil || in.InstanceID == "" || in.ModelIDs == nil {
+			return nil, errBody
+		}
+		i, err := svc.Get(ctx, in.InstanceID)
+		if err != nil {
+			return nil, err
+		}
+		return nil, a.actions().Adopt(ctx, i, in.ModelIDs, in.BaseRevisionID)
+	case "PUT /api/instances/{id}/models":
+		var in struct {
+			ModelIDs     []string          `json:"model_ids"`
+			BaseModelIDs []string          `json:"base_model_ids"`
+			Move         map[string]string `json:"move"`
+		}
+		if decode(r, &in) != nil || in.ModelIDs == nil {
+			return nil, errBody
+		}
+		err := a.Entry.Replace(ctx, id, in.ModelIDs, in.BaseModelIDs, in.Move)
+		return object{"model_ids": in.ModelIDs}, err
+	case "POST /api/instances/{id}/port":
+		var in struct {
+			Start bool `json:"start"`
+		}
+		if decode(r, &in) != nil {
+			return nil, errBody
+		}
+		i, err := svc.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		i, st, err := a.actions().ChangePort(ctx, i, in.Start)
+		if err != nil {
+			return nil, err
+		}
+		return a.instanceInfo(ctx, i, st)
 	case "GET /api/auth/me":
 		return object{"scope": s.Scope, "expires_at": s.ExpiresAt, "csrf_token": a.Auth.IssueCSRF(s.ID)}, nil
 	case "POST /api/auth/logout":
@@ -128,51 +232,15 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		return telemetry.LoadGPUPreferences(ctx, a.Store)
 	case "PUT /api/settings/gpus":
 		var in struct {
-			StableID      string  `json:"stable_id"`
-			Note          *string `json:"note"`
-			Monitored     *bool   `json:"monitored"`
-			ProcessFilter *string `json:"process_filter"`
+			StableID string `json:"stable_id"`
+			telemetry.GPUPreferencePatch
 		}
-		if decode(r, &in) != nil || strings.TrimSpace(in.StableID) == "" || (in.Note == nil && in.Monitored == nil && in.ProcessFilter == nil) {
+		if decode(r, &in) != nil || !api.ValidGPUChange(in.StableID, in.GPUPreferencePatch) {
 			return nil, errBody
 		}
-		return telemetry.PatchGPUPreference(ctx, a.Store, in.StableID, telemetry.GPUPreferencePatch{
-			Note: in.Note, Monitored: in.Monitored, ProcessFilter: in.ProcessFilter,
-		})
-	case "GET /api/settings/dashboard-charts":
-		hidden := []string{}
-		data, err := a.Store.GetSetting(ctx, "dashboard_charts")
-		if errors.Is(err, sql.ErrNoRows) {
-			err = nil
-		} else if err == nil {
-			err = json.Unmarshal([]byte(data), &hidden)
-		}
-		if hidden == nil {
-			hidden = []string{}
-		}
-		return object{"hidden": hidden}, err
-	case "PUT /api/settings/dashboard-charts":
-		var in struct {
-			Hidden []string `json:"hidden"`
-		}
-		if decode(r, &in) != nil || in.Hidden == nil {
-			return nil, errBody
-		}
-		seen := map[string]bool{}
-		hidden := []string{}
-		for _, name := range in.Hidden {
-			switch name {
-			case "generation_throughput", "prompt_throughput", "requests_processing", "requests_queued", "kv_ratio", "ttft", "itl", "vram", "memory", "cpu", "gpu", "power", "temp":
-			default:
-				return nil, errBody
-			}
-			if !seen[name] {
-				hidden = append(hidden, name)
-				seen[name] = true
-			}
-		}
-		data, _ := json.Marshal(hidden)
-		return object{"hidden": hidden}, a.Store.SetSetting(ctx, "dashboard_charts", string(data))
+		return telemetry.PatchGPUPreference(ctx, a.Store, in.StableID, in.GPUPreferencePatch)
+	case "GET /api/settings/dashboard-charts", "PUT /api/settings/dashboard-charts":
+		return api.DashboardCharts(a.Store, r, decode)
 	case "GET /api/frameworks/providers":
 		return object{"providers": framework.DetectProviders(ctx)}, nil
 	case "GET /api/frameworks/dir":
@@ -258,7 +326,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		return object{"jobs": a.Strata.Jobs()}, nil
 	case "POST /api/strata/jobs":
 		var in strata.Request
-		if decode(r, &in) != nil || in.VersionID == "" || in.Family == "" || in.Model == "" || in.TargetDir == "" {
+		if decode(r, &in) != nil || !in.Complete() {
 			return nil, errBody
 		}
 		return a.Strata.Submit(ctx, in)
@@ -289,26 +357,20 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		dirs, rev, err := a.ModelDirs.SetDirsWithRevision(ctx, in.Dirs, in.BaseRevision)
 		return object{"dirs": dirs, "revision": rev}, err
 	case "POST /api/recommendations", "POST /api/recommendations/estimate":
-		return a.recommendations(r)
+		return a.Management.Recommendations(r, r.Pattern == "POST /api/recommendations/estimate", decode)
 	case "POST /api/instances":
 		var in createInstanceRequest
 		if decode(r, &in) != nil || in.Config == nil {
 			return nil, errBody
 		}
-		if slices.ContainsFunc(in.Config.Env, func(pair unitgen.EnvPair) bool { return sensitive(pair.Key) && pair.Value == "[已隐藏]" }) ||
-			slices.ContainsFunc(in.Config.Args, func(arg instance.ArgEntry) bool { return sensitive(arg.Flag) && arg.Value == "[已隐藏]" }) {
+		if api.RestoreMasked(in.Config, instance.InstanceConfig{}, false) != nil {
 			return nil, errors.New("新建生产实例不能包含脱敏占位值，请重新填写或移除对应敏感参数和环境变量")
 		}
-		bind, release, err := a.checkAndReserveLaunchResources(ctx, in)
+		i, st, err := a.createInstance(ctx, in, true)
 		if err != nil {
 			return nil, err
 		}
-		i, st, err := svc.CreateAndLaunch(ctx, *in.Config, in.Summary)
-		finishLaunchReservation(bind, release, i.ID, st.State, err)
-		if err != nil {
-			return nil, err
-		}
-		return a.instanceInfo(ctx, i, st), nil
+		return a.instanceInfo(ctx, i, st)
 	case "POST /api/instances/preview":
 		var in struct {
 			Config *instance.InstanceConfig `json:"config"`
@@ -316,7 +378,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		if decode(r, &in) != nil || in.Config == nil {
 			return nil, errBody
 		}
-		return preview(ctx, *in.Config, svc.PreviewCreateCommand)
+		return a.preview(ctx, *in.Config, true)
 	case "GET /api/instances":
 		list, err := svc.List(ctx, false)
 		if err != nil {
@@ -324,7 +386,11 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		items := make([]object, 0, len(list))
 		for _, i := range list {
-			items = append(items, a.info(ctx, i))
+			info, err := a.info(ctx, i)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, info)
 		}
 		return object{"instances": items}, nil
 	case "GET /api/instances/{id}", "GET /api/instances/{id}/revisions":
@@ -342,7 +408,10 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			data = a.info(ctx, i)
+			data, err = a.info(ctx, i)
+			if err != nil {
+				return nil, err
+			}
 			data["revisions"] = revs
 		}
 		return data, nil
@@ -351,7 +420,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return preview(ctx, i.Config, svc.PreviewCommand)
+		return a.preview(ctx, i.Config, false)
 	case "GET /api/instances/{id}/oom-diagnosis":
 		i, err := svc.Get(ctx, id)
 		if err != nil {
@@ -362,22 +431,6 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 			return nil, err
 		}
 		return a.diagnoseInstanceOOM(ctx, i, st), nil
-	case "POST /api/instances/{id}/stop":
-		if err := svc.Stop(ctx, id); err != nil {
-			return nil, err
-		}
-		a.clearLaunchReservation(id)
-		return nil, nil
-	case "POST /api/instances/{id}/start", "POST /api/instances/{id}/restart":
-		op := svc.StartWithRevision
-		isRestart := strings.HasSuffix(r.Pattern, "/restart")
-		if isRestart {
-			op = svc.RestartWithRevision
-		} else if r.URL.Query().Get("async") == "1" {
-			op = svc.StartAsyncWithRevision
-		}
-		st, err := a.launchWithReservation(ctx, id, isRestart, op)
-		return status(st), err
 	case "PUT /api/instances/{id}":
 		current, err := svc.Get(ctx, id)
 		if err != nil {
@@ -397,10 +450,10 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		}
 		if in.Config.Env == nil {
 			in.Config.Env = current.Config.Env
-		} else {
-			restoreMaskedEnv(in.Config.Env, current.Config.Env)
 		}
-		restoreMaskedArgs(in.Config.Args, current.Config.Args)
+		if err := api.RestoreMasked(in.Config, current.Config, false); err != nil {
+			return nil, err
+		}
 		i, err := svc.SaveConfig(ctx, id, *in.Config, instance.SaveOptions{BaseRevisionID: in.BaseRevisionID, Summary: in.Summary, ForceOverwrite: in.Force})
 		clean(&i.Config)
 		return i, err
@@ -441,6 +494,11 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 			return nil, errBody
 		}
 		for _, item := range in.Items {
+			if a.Entry != nil {
+				if err := a.Entry.CheckIdle(item.InstanceID); err != nil {
+					return nil, err
+				}
+			}
 			if item.BaseRevisionID == "" {
 				return nil, errBody
 			}
@@ -470,14 +528,7 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		if decode(r, &in) != nil || in.Unit == "" {
 			return nil, errBody
 		}
-		p, err := sw.CreateProposal(ctx, in.Unit)
-		clean(&p.Preview.Config)
-		for i, d := range p.Preview.ModelArgDiffs {
-			if sensitive(d.Flag) {
-				p.Preview.ModelArgDiffs[i] = takeover.FieldCheck{Flag: "[已隐藏]"}
-			}
-		}
-		return p, err
+		return api.PreviewTakeover(ctx, sw, in.Unit)
 	case "POST /api/takeover/switch":
 		var in takeover.ConfirmRequest
 		if decode(r, &in) != nil || in.ProposalID == "" {
@@ -515,6 +566,25 @@ func (a *Server) handle(r *http.Request, s auth.Session) (any, error) {
 		return nil, err
 	}
 	return nil, errBody
+}
+
+func (a *Server) createInstance(ctx context.Context, in createInstanceRequest, waitForFailure bool) (instance.Instance, instance.RuntimeStatus, error) {
+	if len(in.ModelIDs) > 0 && a.Entry == nil {
+		return instance.Instance{}, instance.RuntimeStatus{}, noEntry
+	}
+	bind, release, err := a.checkAndReserveLaunchResources(ctx, in)
+	if err != nil {
+		return instance.Instance{}, instance.RuntimeStatus{}, err
+	}
+	var i instance.Instance
+	var st instance.RuntimeStatus
+	if len(in.ModelIDs) > 0 {
+		i, st, err = a.Entry.CreateAndLaunch(ctx, *in.Config, in.Summary, in.ModelIDs, waitForFailure)
+	} else {
+		i, st, err = a.Instances.CreateWithLaunch(ctx, *in.Config, in.Summary, waitForFailure)
+	}
+	finishLaunchReservation(bind, release, i.ID, st.State, err)
+	return i, st, err
 }
 
 func (a *Server) launchWithReservation(ctx context.Context, id string, isRestart bool, op func(context.Context, string, string) (instance.RuntimeStatus, error)) (instance.RuntimeStatus, error) {
@@ -559,55 +629,7 @@ func sensitive(flag string) bool {
 	return auth.IsSensitiveName(flag)
 }
 
-func clean(c *instance.InstanceConfig) {
-	if len(c.Env) > 0 {
-		out := make([]unitgen.EnvPair, len(c.Env))
-		for i, pair := range c.Env {
-			if sensitive(pair.Key) {
-				pair.Value = "[已隐藏]"
-			}
-			out[i] = pair
-		}
-		c.Env = out
-	}
-	for i, a := range c.Args {
-		if sensitive(a.Flag) {
-			c.Args[i] = instance.ArgEntry{Flag: a.Flag, Value: "[已隐藏]"}
-		}
-	}
-}
-
-func restoreMaskedEnv(in, current []unitgen.EnvPair) {
-	byKey := make(map[string]string, len(current))
-	for _, pair := range current {
-		if sensitive(pair.Key) {
-			byKey[pair.Key] = pair.Value
-		}
-	}
-	for i, pair := range in {
-		if sensitive(pair.Key) && pair.Value == "[已隐藏]" {
-			if orig, ok := byKey[pair.Key]; ok {
-				in[i].Value = orig
-			}
-		}
-	}
-}
-
-func restoreMaskedArgs(in, current []instance.ArgEntry) {
-	byFlag := make(map[string]string, len(current))
-	for _, a := range current {
-		if sensitive(a.Flag) {
-			byFlag[a.Flag] = a.Value
-		}
-	}
-	for i, a := range in {
-		if sensitive(a.Flag) && a.Value == "[已隐藏]" {
-			if orig, ok := byFlag[a.Flag]; ok {
-				in[i].Value = orig
-			}
-		}
-	}
-}
+func clean(c *instance.InstanceConfig) { api.MaskConfig(c) }
 
 func safeReason(reason string) string {
 	return auth.ScrubText(reason)
@@ -626,85 +648,17 @@ func status(st instance.RuntimeStatus) instance.RuntimeStatus {
 	return st
 }
 
-func (a *Server) info(ctx context.Context, i instance.Instance) object {
-	st, err := a.Instances.Status(ctx, i.ID)
-	if errors.Is(err, systemd.ErrDisconnected) {
-		st.State = "disconnected"
-		st.Reason = safeReason("systemd 连接断开，正在重连：" + err.Error())
-	} else if err != nil {
-		st.State = "unavailable"
-		st.Reason = safeReason(err.Error())
-	}
+func (a *Server) info(ctx context.Context, i instance.Instance) (object, error) {
+	st := a.actions().Status(ctx, i.ID)
 	return a.instanceInfo(ctx, i, st)
 }
 
-func preview(ctx context.Context, c instance.InstanceConfig, command func(context.Context, instance.InstanceConfig) (string, bool, error)) (object, error) {
-	c.Args = slices.DeleteFunc(c.Args, func(x instance.ArgEntry) bool { return sensitive(x.Flag) })
-	cmd, warn, err := command(ctx, c)
-	return object{"command": auth.ScrubText(cmd), "log_level_warning": warn}, err
+func (a *Server) preview(ctx context.Context, c instance.InstanceConfig, create bool) (object, error) {
+	cmd, warn, err := a.actions().Preview(ctx, c, create)
+	return object{"command": cmd, "log_level_warning": warn}, err
 }
 
 func (a *Server) breakdown(ctx context.Context) (any, error) {
 	q := telemetry.QueryService{Store: a.Store, LiveGPU: a.LiveGPU}
-	live, stale := a.LiveGPU.Latest(time.Now())
-	prefs, err := telemetry.LoadGPUPreferences(ctx, a.Store)
-	if err != nil {
-		return nil, err
-	}
-	// 采样写入后可能尚未发布快照，只取这份快照对应的实例读数。
-	rows, err := a.Store.DB().QueryContext(ctx, `SELECT ts,object_id,metric,value,coalesce(i.model_path,''),coalesce(i.working_dir,''),
- coalesce(i.companion_paths_json,'[]'),coalesce(i.args_json,'[]'),coalesce(fv.framework,'llama.cpp')
- FROM series CROSS JOIN samples_2s ON series_id=series.id
- LEFT JOIN instances i ON object_type='instance' AND i.id=object_id
- LEFT JOIN framework_versions fv ON fv.id=i.framework_version_id
- WHERE i.deleted_at IS NULL AND value IS NOT NULL AND metric IN ('memory_bytes','vram_bytes') AND missing=0 AND ts=? AND ts>=?
- ORDER BY object_id`, live.UpdatedAt, time.Now().Add(-6*time.Second).UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var sampleTS int64
-	var data []telemetry.InstanceResourceSummary
-	var configs []instance.InstanceConfig
-	var frameworks []string
-	for rows.Next() {
-		var id, metric, paths, args, frameworkName string
-		var cfg instance.InstanceConfig
-		var n float64
-		if err := rows.Scan(&sampleTS, &id, &metric, &n, &cfg.ModelPath, &cfg.WorkingDir, &paths, &args, &frameworkName); err != nil {
-			return nil, err
-		}
-		if len(data) == 0 || data[len(data)-1].InstanceID != id {
-			if err := json.Unmarshal([]byte(paths), &cfg.CompanionPaths); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal([]byte(args), &cfg.Args); err != nil {
-				return nil, err
-			}
-			configs = append(configs, cfg)
-			frameworks = append(frameworks, frameworkName)
-			data = append(data, telemetry.InstanceResourceSummary{InstanceID: id})
-		}
-		last := &data[len(data)-1]
-		if metric == "memory_bytes" {
-			last.Memory.MeasuredBytes = new(uint64(n))
-		} else {
-			last.VRAM.MeasuredBytes = new(uint64(n))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for n := range data {
-		data[n].KVCacheTokens = live.InstanceKVCacheTokens[data[n].InstanceID]
-		data[n].EstimateWithFramework(configs[n], frameworks[n])
-	}
-	result, err := q.ComputeResourceBreakdownWithLive(ctx, a.hostSnapshot(), &live, stale, prefs, data)
-	// 监控范围刚变更时，上一轮实例显存合计无法按卡拆分。
-	if sampleTS < max(result.GPUScope.ScopeChangedAt, prefs.ChangedAt) {
-		for i := range result.Instances {
-			result.Instances[i].VRAM = telemetry.ResourceUsage{}
-		}
-	}
-	return result, err
+	return q.Breakdown(ctx, a.hostSnapshot)
 }

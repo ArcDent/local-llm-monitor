@@ -19,6 +19,14 @@ type ArgEntry struct {
 	Values []string `json:"values,omitempty"`
 }
 
+// AllValues 让旧配置的单值和新配置的数组按相同的顺序参与校验和估算。
+func (a ArgEntry) AllValues() []string {
+	if a.Values != nil {
+		return a.Values
+	}
+	return []string{a.Value}
+}
+
 type RestartPolicy struct {
 	RestartSec, StartLimitIntervalSec, StartLimitBurst, TimeoutStopSec, HealthTimeoutSec int
 	UMask                                                                                string
@@ -172,7 +180,8 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 	}
 	seen := map[string]string{}
 	for _, a := range cfg.Args {
-		if _, err := unitgen.ExpectedDBusArgv(a.Flag, []string{a.Value}); err != nil {
+		values := a.AllValues()
+		if _, err := unitgen.ExpectedDBusArgv(a.Flag, values); err != nil {
 			return fmt.Errorf("%s: %w", a.Flag, err)
 		}
 		if _, ok := v.Capabilities[a.Flag]; !ok && !unknown(v, a.Flag) {
@@ -180,28 +189,13 @@ func ValidateConfig(cfg InstanceConfig, v framework.FrameworkVersion, catalog *f
 		}
 		name := a.Flag
 		def, known := paramDefinition(v, catalog, a.Flag)
-		if (!known || def.Arity <= 1) && a.Values != nil {
+		if a.Values != nil && (!known || !def.Variadic && def.Arity <= 1) {
 			return fmt.Errorf("%s 不接受多值数组", a.Flag)
 		}
 		if known {
 			name = def.Canonical
-			if def.Arity > 1 {
-				if a.Value != "" || len(a.Values) != def.Arity {
-					return fmt.Errorf("%s 需要 %d 个独立参数值，不能混填单值", a.Flag, def.Arity)
-				}
-				var prev int
-				for i, value := range a.Values {
-					n, err := strconv.Atoi(value)
-					if err != nil || !validValue(def, value) {
-						return fmt.Errorf("%s 需要有效整数", a.Flag)
-					}
-					if def.Ordered && i > 0 && prev > n {
-						return fmt.Errorf("%s 的起始层号不能大于结束层号", a.Flag)
-					}
-					prev = n
-				}
-			} else if !validValue(def, a.Value) {
-				return fmt.Errorf("%s 的值不符合类型、范围或枚举限制", a.Flag)
+			if err := a.validateValues(def, values); err != nil {
+				return err
 			}
 		}
 		if prev, ok := seen[name]; ok && !catalog.IsRepeatable(a.Flag) {
@@ -234,20 +228,67 @@ func paramDefinition(v framework.FrameworkVersion, catalog *framework.ParamCatal
 		return def, true
 	}
 	// 同一拼写在不同版本中可能是无值开关或带值参数；类型相同时保留最新目录数值范围，但优先使用该版本实测枚举取值。
-	if probed, ok := v.Capabilities[flag]; ok && probed.ValueType != "" {
-		if !known || def.ValueType != probed.ValueType {
+	if probed, ok := v.Capabilities[flag]; ok {
+		if !known {
+			return &probed, probed.ValueType != ""
+		}
+		if probed.ValueType != "" && def.ValueType != probed.ValueType {
+			probed.Variadic = def.Variadic
 			return &probed, true
 		}
+		merged := *def
+		merged.NumberFormat = probed.NumberFormat
 		if def.ValueType == "enum" && probed.EnumValues != nil {
-			merged := *def
 			merged.EnumValues = probed.EnumValues
-			return &merged, true
 		}
+		return &merged, true
 	}
 	return def, known
 }
 
+func (a ArgEntry) validateValues(d *framework.ParamDef, values []string) error {
+	if d.Variadic {
+		if a.Value != "" && a.Values != nil {
+			return fmt.Errorf("%s 不能混填单值和多个值，请只保留一种写法", a.Flag)
+		}
+		if len(values) == 0 || slices.Contains(values, "") {
+			return fmt.Errorf("%s 至少需要一个值，请填写后再保存，不要留空项", a.Flag)
+		}
+	}
+	if d.Arity > 1 && (a.Value != "" || len(a.Values) != d.Arity) {
+		return fmt.Errorf("%s 需要 %d 个独立参数值，不能混填单值", a.Flag, d.Arity)
+	}
+	optionalString := d.OptionalValue && d.ValueType == "string"
+	variadicText := d.Variadic && d.ValueType != "int" && d.ValueType != "float"
+	var prev int
+	for i, value := range values {
+		if (variadicText || optionalString) && strings.HasPrefix(value, "-") {
+			return fmt.Errorf("推理框架会把以 - 开头的值当成另一个参数，请修改 %s 的值", a.Flag)
+		}
+		if d.Arity > 1 {
+			n, err := strconv.Atoi(value)
+			if err != nil || !validValue(d, value) {
+				return fmt.Errorf("%s 需要有效整数", a.Flag)
+			}
+			if d.Ordered && i > 0 && prev > n {
+				return fmt.Errorf("%s 的起始层号不能大于结束层号", a.Flag)
+			}
+			prev = n
+		} else if !validValue(d, value) {
+			if d.NumberFormat != "" {
+				return fmt.Errorf("%s 的数值无效，请填写整数或带单位的数，如 32k、32K，只有小写单位允许小数", a.Flag)
+			}
+			return fmt.Errorf("%s 的值不符合类型、范围或枚举限制", a.Flag)
+		}
+	}
+	return nil
+}
+
 func validValue(d *framework.ParamDef, value string) bool {
+	if d.NumberFormat != "" {
+		n, ok := framework.ParseHumanInt(value, d.NumberFormat)
+		return ok && (n == -1 || (d.Min == nil || float64(n) >= *d.Min) && (d.Max == nil || float64(n) <= *d.Max))
+	}
 	if d.ValueType == "string" && d.Canonical == "--fit-target" {
 		for item := range strings.SplitSeq(strings.ReplaceAll(value, "/", ","), ",") {
 			if _, err := strconv.ParseUint(item, 10, 63); err != nil {

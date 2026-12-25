@@ -272,7 +272,7 @@ func (s *Discoverer) scan(ctx context.Context, only string) ([]DiscoveredService
 				locked = value(merge(ini.Global, section, p.argv), "--model") != ""
 			}
 			if p.modelsDir != "" || parseErr != nil || !locked || len(ini.Models) != 1 || len(models) > 1 {
-				p.IneligibleReason = "多模型路由或动态缓存路由需要转发入口，将在后续版本支持"
+				p.IneligibleReason = "多模型路由和动态缓存路由还不能接管"
 			} else if e != nil || len(models) != 1 || models[0].ID != name {
 				p.IneligibleReason = "路由模型与预设无法核对"
 			}

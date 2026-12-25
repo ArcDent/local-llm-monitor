@@ -63,10 +63,15 @@ func Serve(ctx context.Context, path string, h http.Handler) error {
 	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	srv := http.Server{Handler: h, ReadTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	return serve(ctx, peerListener{l, peerUID}, h)
+}
+
+func serve(ctx context.Context, l net.Listener, h http.Handler) error {
+	srv := http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 60 << 10,
+		DisableGeneralOptionsHandler: true, ErrorLog: log.New(io.Discard, "", 0)}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
 	defer stop()
-	err = srv.Serve(peerListener{l, peerUID})
+	err := srv.Serve(l)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -80,7 +85,13 @@ type Request struct {
 }
 
 func Handler(a *httpapi.Server, port int, version string) http.Handler {
+	management := a.Management.Control()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// OPTIONS * 没有管理 API 路径，但丢弃请求体也要受 15 秒时限约束。
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.Method == "OPTIONS" && r.RequestURI == "*" {
+			management.ServeHTTP(w, r)
+			return
+		}
 		var in Request
 		if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in) != nil {
 			http.Error(w, "控制请求无效", 400)

@@ -133,8 +133,8 @@ export async function openPage(browser, baseUrl, outDir, settle = 160) {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result?.value;
   };
-  const setVP = (width, height, mobile = false) =>
-    call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile });
+  const setVP = (width, height, mobile = false, deviceScaleFactor = 2) =>
+    call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile });
   const shot = async (name, full = false) => {
     const { data } = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: full });
     fs.writeFileSync(path.join(outDir, `${name}.png`), Buffer.from(data, 'base64'));

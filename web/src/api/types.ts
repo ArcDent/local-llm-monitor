@@ -33,6 +33,8 @@ export interface ApiFailure {
   diff?: string;
   owner?: string;
   resource_change?: ResourceChangeDetail;
+  /** 模型标识被占时，写明每个标识现在归哪个生产实例。 */
+  taken?: ModelIDOwner[];
 }
 
 export interface ArgEntry { flag: string; value?: string; values?: string[] }
@@ -97,6 +99,10 @@ export interface RuntimeStatus {
   DropInPaths: string[] | null;
   ExecStart: null;
   OOMDiagnosis?: OOMDiagnosis;
+  /** 直连端口被别的进程占着，启动不了。 */
+  port_in_use?: boolean;
+  /** 这次启动有参数没按设置生效，实例正常运行。 */
+  start_warning?: string;
 }
 export interface InstanceInfo {
   instance: Instance;
@@ -105,6 +111,8 @@ export interface InstanceInfo {
   next_start_action?: 'resave' | 'edit';
   /** 只有 Strata 的生产实例才有，取自它的模型配置。模型配置读不了时不返回。 */
   strata?: { engine: string; context_flag: string };
+  /** 在统一端口上的模型标识。 */
+  model_ids?: string[] | null;
 }
 export interface Revision {
   ID: string;
@@ -132,6 +140,7 @@ export interface CreateInstanceRequest {
   expected_per_gpu_free?: Record<string, number>;
   expected_selected_gpu_ids?: string[];
   ignore_resource_warning?: boolean;
+  model_ids?: string[];
 }
 export interface CommandPreviewResponse {
   command: string;
@@ -364,6 +373,10 @@ export interface ParamDef {
   description: string;
   arity?: number;
   ordered?: boolean;
+  /** 能填多个值，命令行里是几个独立的值，放在 values 里。 */
+  variadic?: boolean;
+  /** 整数也可以写成 32k 这样，human_auto 还接受 auto 和 -1。 */
+  number_format?: 'human' | 'human_auto';
   deprecated?: boolean;
   /** Strata 的参数由谁读取。 */
   layer?: 'engine' | 'server' | 'config' | 'env';
@@ -503,6 +516,9 @@ export interface StrataSpec {
   experimental: boolean;
   /** 要用的独立引擎包，空字符串表示用主引擎。同一系列的规格可能不同。 */
   engine_shape: string;
+  /** 为 false 时不能在线准备，online_reason 写明原因。 */
+  online?: boolean;
+  online_reason?: string;
 }
 export interface StrataFamily {
   id: string;
@@ -654,6 +670,73 @@ export interface RemoteConfig {
   tls_key: string;
 }
 export interface RemoteStatus { config: RemoteConfig; status: string }
+
+/* 统一端口，代码和日志里叫转发入口。 */
+export interface ForwardConfig { enabled: boolean; listen: string; tls_cert: string; tls_key: string; key_file: string }
+export interface ModelIDOwner { model_id: string; instance_id: string; label?: string }
+export interface ForwardTarget { instance_id: string; state: 'ready' | 'loading' | 'stopped' | 'error'; model: string; reason: string }
+export interface ForwardStatus {
+  version: string;
+  revision: number;
+  /** 现在真正监听的地址。 */
+  listen: string;
+  state: 'listening' | 'waiting' | 'error';
+  reason: string;
+  active: number;
+  targets: ForwardTarget[] | null;
+  /** 最近有请求用了没添加的标识，新的在前。 */
+  unknown_models: { model: string; at: number }[] | null;
+}
+export type AdoptStep = 'prepare' | 'restart' | 'listen' | 'verify';
+/** 最近一次接过地址的任务。 */
+export interface Adoption {
+  instance_id: string;
+  listen: string;
+  state: 'running' | 'done' | 'failed' | 'rolled_back';
+  step: AdoptStep | 'rollback';
+  failed_step: AdoptStep | '';
+  error: string;
+  started_at: number;
+  finished_at: number;
+}
+export interface ForwardInfo {
+  config: ForwardConfig;
+  default_key_file: string;
+  suggested_listen: string;
+  service: 'running' | 'starting' | 'stopped' | 'failed';
+  service_reason: string;
+  /** 连不上统一端口时为 null。 */
+  status: ForwardStatus | null;
+  /** 统一端口正在用的就是最新保存的设置。 */
+  applied: boolean;
+  outdated: boolean;
+  models: ModelIDOwner[];
+  adopt: Adoption | null;
+}
+
+export type KeyScope = 'read' | 'operate' | 'full';
+export interface ApiConfig { enabled: boolean; port: number; addresses: string[] }
+export interface ApiKey {
+  id: string;
+  name: string;
+  scope: KeyScope;
+  domains: string[];
+  created_at: number;
+  /** 0 表示还没用过。 */
+  last_used_at: number;
+  last_used_from: string;
+}
+/** 管理 API 的设置、监听情况和全部管理密钥，密钥只有摘要。 */
+export interface ApiAccess {
+  machine_id: string;
+  config: ApiConfig;
+  /** 关着时是空的。 */
+  listeners: { address: string; state: 'listening' | 'waiting' | 'error'; reason: string }[];
+  /** 这台机器现在有的、能用来监听的地址。 */
+  candidates: { address: string; kind: 'local' | 'tailscale' | 'lan'; device: string }[];
+  keys: ApiKey[];
+}
+export type ApiKeyInput = Pick<ApiKey, 'name' | 'scope' | 'domains'>;
 
 export interface ModelDirsResponse {
   dirs: string[];
@@ -814,4 +897,21 @@ export interface OOMDiagnosis {
   invocation_id: string;
   suggested_changes: SuggestedParamDiff[];
   eviction?: EvictionSuggestion;
+}
+
+/** 服务端判断的异常，和管理 API 的 /alerts 同一份。 */
+export interface InstanceAlert {
+  id: string;
+  kind: 'failed' | 'crash_loop' | 'exited' | 'queue' | 'slow';
+  instance_id: string;
+  instance_name: string;
+  since: number;
+  ended_at?: number;
+  text: string;
+}
+export interface InstanceAlerts {
+  checked_at: number;
+  complete: boolean;
+  alerts: InstanceAlert[];
+  recent: InstanceAlert[];
 }

@@ -9,9 +9,10 @@ import { clamp } from '../../motion/core';
 import { useGlider } from '../../motion/glider';
 import { systemDark } from '../../motion/themeSweep';
 import { theme } from '../../styles/theme';
-import { alertsOf } from './alerts';
+import { alertsOf, useAlerts } from './alerts';
 import { holdPlots, swapPlots } from './chartChanges';
 import { DetailTip } from './Detail';
+import { EntryCaption } from './EntryCaption';
 import { tok } from './format';
 import { HOME, METRICS, PRESETS, type MetricID } from './metrics';
 import { dashboardModel, latest, type DashboardData } from './model';
@@ -99,7 +100,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
     for (const [id, color] of model.colors) memory.current.set(id, color);
   }, [model]);
 
-  const alerts = useMemo(() => (now && model ? alertsOf(now, model) : []), [now, model]);
+  const found = useAlerts(live, now?.initialEndTS), alerts = useMemo(() => (now ? alertsOf(now, found) : []), [now, found]);
   const end = now?.history.EndTS, stale = useStale(live && now?.range === range, status.value, end);
   const fresh = frozen.current ? alerts.filter(a => a.kind !== 'slow' && !frozen.current!.seen.has(a.uid)) : [];
   const empty = now?.instances.length === 0, ready = Boolean(now) && !empty;
@@ -233,7 +234,8 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
           }}>{t('freshAlert', { title: fresh[0].title })}</button>}
           <button type="button" class={`word${pinned ? ' recover' : ''}`} data-verb="pin" aria-pressed={pinned} onClick={() => (pinned ? release() : pinAt(times.at(-1) ?? end!))}>{t(pinned ? 'backToNow' : 'pin')}</button>
           <button type="button" class="word" data-verb="table" aria-pressed={table} onClick={() => setTable(!table)}>{t('tableShort')}</button></div>
-        <div class="heads" aria-hidden="true"><span /><span class="ttft">{t('ttft')}</span><span class="vram">{t('vram')}</span><span class="gen">{t('generation')}</span><span /></div>
+        <div class="heads-box"><EntryCaption onNavigate={onNavigate} />
+          <div class="heads" aria-hidden="true"><span /><span class="ttft">{t('ttft')}</span><span class="vram">{t('vram')}</span><span class="gen">{t('generation')}</span><span /></div></div>
         <div ref={stage} class="stream" role="img" tabIndex={0} aria-label={t('streamAria')} {...track}>
           <canvas ref={all} class="all" /><canvas ref={one} class="one" /><canvas ref={bridge} class="bridge" /><svg ref={over} class="over" aria-hidden="true" />
           <b class="title" tabIndex={0} data-tip="metric" data-id="generation_throughput">{t('generation')}</b></div>

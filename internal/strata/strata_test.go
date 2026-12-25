@@ -15,6 +15,7 @@ import (
 
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
+	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/modelmeta"
 	"local-llm-monitor/internal/store"
 )
@@ -24,8 +25,24 @@ from types import SimpleNamespace as NS
 class Catalog:
     def __init__(self, **kwargs): self.strata = self
     def setup_module(self):
-        return NS(FAMILIES={'family':dict(arch='qwen35moe', by='作者', shape='hy4')},
+        return NS(FAMILIES={'family':dict(arch='qwen35moe', by='作者', shape='hy4')},OWN_PATH_FAMILIES={'own':{}},
+                  own_path_contexts=lambda:[8192,32768,262144],
                   hy4_gguf=NS(FAMILY='family', is_build=lambda name: name=='gguf'))
+    def engine_gpus(self,hw): return hw['gpus']
+    def own_size(self,f,m):
+        if f=='own': return {'context_fit':dict(bytes_per_token=47104, fixed_gb=9.84)}
+        if f=='glimmer': return {'glimmer':True}
+        if f in ('hy4','inkling','qwen4'): return {f:True}
+    def hy4_fit_row(self,m,ram,cards):
+        if m=='gguf': return dict(gguf=True)
+        return dict(context=131072 if m=='SQ-64' else 8192,placement=dict(vram_gb=4.15,ram_gb=10,ssd_gb=2))
+    def inkling_fit_row(self,m,ram,cards):
+        return dict(placement=dict(vram_gb=4.15,ram_gb=9,host_kv_gb=1,kv_dtype='fp8',kv_offload='on',full_vram=False))
+    def qwen4_fit_row(self,m,ram,cards):
+        return dict(feasible=True,mode=m,placement=dict(vram_gb=22,ram_gb=12))
+    def glimmer_fit_row(self,m,ram,cards):
+        assert ram==16 and cards[0]['vram_gb']==11
+        return dict(feasible=False,placement=dict(vram_gb=10,ram_gb=44,ssd_gb=0))
     def tables(self): return None, {}
     def contexts_for(self,*a): return [8192,32768]
     def max_context(self,*a): return 8192
@@ -36,10 +53,18 @@ class Catalog:
             title='测试规格',family_title='测试系列',download_gb=2,about='',credit='',recommended=True,
             images=True,experimental=False,mem_verdict='',verdict='fits',need_ram_gb=hw['ram_gb'],
             need_vram_gb=hw['gpus'][0]['vram_gb'] if hw['gpus'] else 0,spill_gb=0)
-        return [NS(custom=True), row, NS(**{**vars(row),'model':'gguf','id':'other'})]
+        def copy(**kw): return NS(**{**vars(row),**kw})
+        return [row,copy(model='gguf',id='other'),copy(custom=True,id='custom',custom_bytes=123,need_vram_gb=7),
+                copy(family='own',id='own',offered=bool(hw['gpus'])),copy(family='glimmer',id='bf16',verdict='slower',offered=bool(hw['gpus'])),
+                copy(family='inkling',id='inkling'),copy(family='qwen4',model='hybrid',id='hybrid'),
+                copy(family='hy4',model='SQ-96',id='custom-hy4',custom=True,custom_bytes=123),
+                *(copy(family='hy4',model=m,id=m,offered=bool(hw['gpus'])) for m in ('SQ-64','SQ-96','gguf'))]
 `
 const fakeScan = `
 from pathlib import Path
+def build_sets(setup):
+    return [dict(family='family',model=m,slots=[dict(optional=False,pins=[dict(sha=h)]) for h in ['a'*64,sha]])
+            for m,sha in [('size','b'*64),('gguf',None)]]
 class Registry:
     def __init__(self, setup): self.setup=setup
 
@@ -70,6 +95,7 @@ try: sys.audit('urllib.Request','https://www.modelscope.ai/example')
 except OSError: pass
 else: raise AssertionError('没有拦住备用下载来源')
 assert '--no-start' in sys.argv and '--setup' in sys.argv and '--update' not in sys.argv
+assert sys.argv.count('--gpu')==1 and sys.argv[sys.argv.index('--gpu')+1]=='0'
 folder=Path(sys.argv[sys.argv.index('--data-dir')+1])
 def event(name, **kw): print(json.dumps(dict(event=name,**kw)),flush=True)
 print('忽略这行')
@@ -88,6 +114,7 @@ weight=folder/'part.gguf'
 if '--gguf-dir' in sys.argv: weight=Path(sys.argv[sys.argv.index('--gguf-dir')+1])/'own.gguf'
 else:
     weight.touch()
+    if folder.name=='unchecked' and not (folder/'other.gguf').exists(): (folder/'other.gguf').touch()
     if folder.name!='no-hash': Path(str(weight)+'.done').write_text('sha256 '+'a'*64)
 cfg=dict(model_name='model',exe='component:strata-hy4',args=['--model',str(weight)])
 if '--context' in sys.argv: cfg['args']+=['--max-context',sys.argv[sys.argv.index('--context')+1]]
@@ -102,14 +129,14 @@ event('done',exit_code=0,run_config=str(path))
 type fakeEngines struct{}
 
 func (fakeEngines) EnsureStrataEngine(_ context.Context, _ framework.FrameworkVersion, shape string, progress func(int64, int64)) error {
-	if shape != "hy4" {
+	if shape != "hy4" && shape != "" {
 		return errors.New("独立引擎包选择错误")
 	}
 	progress(2, 3)
 	return nil
 }
-func (fakeEngines) StrataEnginePackage(context.Context, framework.FrameworkVersion, string) (int64, bool, error) {
-	return 128, false, nil
+func (fakeEngines) StrataEnginePackages(context.Context, framework.FrameworkVersion, []string) (map[string]bool, map[string]framework.AssetFile, error) {
+	return map[string]bool{"": true}, map[string]framework.AssetFile{"hy4": {Size: 128}}, nil
 }
 
 func fixture(t *testing.T) (*Manager, Request) {
@@ -134,8 +161,25 @@ func fixture(t *testing.T) (*Manager, Request) {
 		"setup.py": fakeSetup, "strata_cli/launch/catalog.py": fakeCatalog,
 		"strata_control/models.py": `INKLING_ARCHS=set()`,
 		"strata_control/__init__.py": `from types import SimpleNamespace as NS
-custom_models=NS(SUPPORTED_FAMILIES={'family'})`,
+custom_models=NS(SUPPORTED_FAMILIES={'family'},fit_placement=lambda cfg,vram,ram: dict(vram_gb=4.15 if vram>7 else 0,ram_gb=10))`,
 		"strata_control/model_scan.py": fakeScan,
+		"strata_control/inkling_fit.py": `
+def dense_gb_for(model): return 5.60
+def non_expert_gb(**kw): return 2.0`,
+		"strata_control/hy4_fit.py": `
+AUTHOR_CONTEXT=20480
+DEFAULT_CONTEXT=8192
+BUILDS={'SQ-64':dict(dense_gb=5.80),'SQ-96':dict(dense_gb=5.60)}
+def engine_plan(vram,ctx,dense):
+    assert (vram,ctx,dense)==(11,131072,5.80)
+    return dict(trunk_gb=5.54,reserve_gb=2.12)
+def non_expert_gb(ctx):
+    assert ctx==8192
+    return 2.0`,
+		"strata_control/own_path_fit.py": `
+def recommended(rule,vram,choices): return 32768
+def need_gib(rule,ctx): return 11.3
+def fits(rule,vram,ctx): return False`,
 	} {
 		p := filepath.Join(version.ControlDir, name)
 		check(os.MkdirAll(filepath.Dir(p), 0700))
@@ -207,7 +251,6 @@ func TestStrataPrepare(t *testing.T) {
 	}
 	v, _ := m.version(ctx, "v")
 	model, _ := framework.LoadStrataModel(j.ConfigPath)
-	model.Config["custom"], model.Config["base_family"], model.Config["base_model"] = []byte("true"), []byte(`"family"`), []byte(`"size"`)
 	fit, err := m.Fit(ctx, framework.StrataFitRequest{Version: v, Model: model, FreeVRAMBytes: 12 << 30, FreeRAMBytes: 30 << 30})
 	if err != nil || !fit.Known || fit.VRAMBytes != 12<<30 || fit.RAMBytes != 30<<30 || fit.KVBytesPerToken != 512 {
 		t.Fatal(fit, err)
@@ -397,11 +440,17 @@ func TestStrataCancelAndRecover(t *testing.T) {
 			<-ticker.C
 		}
 	}
+	if err = m.Registry.Remove(ctx, r.VersionID); err == nil || !strings.Contains(err.Error(), j.Title) {
+		t.Fatal(err)
+	}
 	if j, err = m.Cancel(ctx, j.ID); err != nil || j.State != "cancelled" || syscall.Kill(child, 0) != syscall.ESRCH {
 		t.Fatal(j, err)
 	}
 	if j = waitJob(t, m, queued, nil); j.State != "done" {
 		t.Fatal(j)
+	}
+	if err = m.Registry.Remove(ctx, r.VersionID); err != nil {
+		t.Fatal(err)
 	}
 	m.Close()
 	if err = m.save(ctx, &task{job: Job{ID: "pending", State: "preparing"}, request: r}); err != nil {
@@ -413,5 +462,232 @@ func TestStrataCancelAndRecover(t *testing.T) {
 	}
 	if j = next.find("pending").job; j.State != "interrupted" || j.FinishedAt == 0 {
 		t.Fatal(j)
+	}
+}
+
+func TestStrataHardLinkDigest(t *testing.T) {
+	dir := t.TempDir()
+	old, link := filepath.Join(dir, "old.gguf"), filepath.Join(dir, "link.gguf")
+	for path, text := range map[string]string{old: "data", old + ".done": "sha256 " + strings.Repeat("b", 64), link + ".done": "2026-12-24 06:00:00"} {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := weights(t.Context(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Link(old, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = weights(t.Context(), dir, before); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(link, []byte("fake"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = weights(t.Context(), dir, before); err == nil {
+		t.Fatal("只有时间标记的其他文件通过了核对")
+	}
+}
+
+func TestStrataOnlineAndRetry(t *testing.T) {
+	m, r := fixture(t)
+	ctx := t.Context()
+	out, err := m.Models(ctx, r.VersionID)
+	var models []struct {
+		Online bool
+		Reason string `json:"online_reason"`
+	}
+	if err != nil || len(out.Families) != 1 || json.Unmarshal(out.Families[0].Models, &models) != nil || len(models) != 2 || !models[0].Online || models[1].Online || !strings.Contains(models[1].Reason, "已有权重") {
+		t.Fatal(out, err, models)
+	}
+	r.Model = "gguf"
+	if _, err = m.Submit(ctx, r); err == nil || err.Error() != models[1].Reason {
+		t.Fatal(err)
+	}
+	r.SourceDir = r.TargetDir
+	if err = os.WriteFile(filepath.Join(r.SourceDir, "own.gguf"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j := submitJob(t, m, r); j.State != "done" {
+		t.Fatal(j)
+	}
+	r.SourceDir, r.Model, r.TargetDir = "", "size", filepath.Join(r.TargetDir, "unchecked")
+	j := submitJob(t, m, r)
+	if j.State != "failed" || !strings.Contains(j.Error, "other.gguf") {
+		t.Fatal(j)
+	}
+	m.Close()
+	resumed := &Manager{Store: m.Store, Dirs: m.Dirs, Registry: m.Registry, Host: m.Host, Engines: m.Engines}
+	if err := resumed.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	if next := submitJob(t, resumed, r); next.ID == j.ID || next.State != "failed" || !strings.Contains(next.Error, "other.gguf") {
+		t.Fatal(next)
+	}
+	retry, err := resumed.Retry(ctx, j.ID)
+	if next := waitJob(t, resumed, retry, err); next.State != "failed" || !strings.Contains(next.Error, "other.gguf") {
+		t.Fatal(next)
+	}
+}
+
+func TestStrataBridgeFit(t *testing.T) {
+	m, _ := fixture(t)
+	v, err := m.version(t.Context(), "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]json.RawMessage{}
+	free := uint64(11 << 30)
+	fit := func(tag string) framework.StrataFitResult {
+		t.Helper()
+		model := framework.StrataModel{ConfigPath: "strata-" + tag + ".json", Config: cfg}
+		f, e := m.Fit(t.Context(), framework.StrataFitRequest{Version: v, Model: model, FreeVRAMBytes: free, FreeRAMBytes: 16 << 30})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return f
+	}
+	if f := fit("own"); !f.Known || f.KVBytesPerToken != 47104 || f.DefaultContext != 32768 || f.Contexts[len(f.Contexts)-1] != 262144 || f.Verdict != "no" {
+		t.Fatal(f)
+	}
+	if f := fit("bf16"); !f.Known || f.Verdict != "no" || f.RAMBytes != 44<<30 || f.DiskReadBytes != 0 {
+		t.Fatal(f)
+	}
+	for tag, want := range map[string]uint64{"SQ-64": 11_810_000_000, "SQ-96": 11_750_000_000, "gguf": 11 << 30} {
+		f := fit(tag)
+		if !f.Known || f.VRAMBytes != want || tag != "gguf" && (f.RAMBytes != 10e9 || f.DiskReadBytes != 2e9) {
+			t.Fatal(tag, f)
+		}
+	}
+	if f := fit("hybrid"); !f.Known || f.Verdict != "fits" || f.VRAMBytes != free || f.RAMBytes != 12<<30 {
+		t.Error(f)
+	}
+	free = 11_746_000_000
+	for _, tag := range []string{"SQ-96", "inkling"} {
+		if f := fit(tag); !f.Known || f.Verdict != "fits" || f.VRAMBytes != free || f.RAMBytes != 10e9 {
+			t.Error(tag, f)
+		}
+	}
+	cfg["custom"], cfg["base_family"], cfg["base_model"] = []byte(`true`), []byte(`"family"`), []byte(`"size"`)
+	if f := fit("custom"); f.Known {
+		t.Fatal(f)
+	}
+	cfg["custom_bytes"] = []byte(`123`)
+	if f := fit("custom"); !f.Known || f.VRAMBytes != 7<<30 {
+		t.Fatal(f)
+	}
+	cfg["base_family"], cfg["base_model"] = []byte(`"hy4"`), []byte(`"SQ-96"`)
+	if f := fit("custom-hy4"); !f.Known || f.Verdict != "fits" || f.VRAMBytes != free {
+		t.Error(f)
+	}
+	free = 7e9
+	if f := fit("custom-hy4"); !f.Known || f.Verdict != "no" || f.VRAMBytes != 7_600_000_000 {
+		t.Error(f)
+	}
+}
+
+func TestStrataMirror(t *testing.T) {
+	m, _ := fixture(t)
+	v, err := m.version(t.Context(), "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := v.StrataPaths().SetupScript
+	if err = os.WriteFile(script, []byte(`
+import sys, urllib.request as u
+opener=u.OpenerDirector()
+opener._open=lambda req,data:req.full_url
+for name in ['glimmer','hy4','ling']:
+    path='/'+name+'/resolve/'+'1'*40+'/a.gguf?download=true'
+    req=u.Request('https://huggingface.co'+path,headers={'Range':'bytes=1-'})
+    assert opener.open(req)=='https://hf-mirror.com'+path and req.headers['Range']=='bytes=1-'
+    dest='https://huggingface.co'+path
+    req=u.Request(dest)
+    req.redirect_dict={dest:1}
+    assert opener.open(req)==dest
+    try: sys.audit('urllib.Request',dest)
+    except OSError: pass
+    else: raise AssertionError('没有拦住直连')
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := m.script(v, "setup", []string{script})
+	cmd.Env = append(cmd.Env, "HF_ENDPOINT=https://hf-mirror.com")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+}
+
+func TestStrataSingleGPU(t *testing.T) {
+	cards := []hostprobe.GPUInfo{{Index: 0, TotalVRAMBytes: 24 << 30, FreeVRAMBytes: 5 << 30}, {Index: 1, TotalVRAMBytes: 24 << 30, FreeVRAMBytes: 22 << 30}}
+	if preparationGPU(cards) != 1 {
+		t.Fatal("没有选择空闲显存最多的卡")
+	}
+}
+
+func TestStrataJobHistory(t *testing.T) {
+	m, r := fixture(t)
+	ctx := t.Context()
+	for i := 1; i <= 22; i++ {
+		j := Job{ID: strconv.Itoa(i), State: "done", FinishedAt: int64(23 - i)}
+		if err := m.save(ctx, &task{job: j, request: r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Store.DB().Exec(`INSERT INTO strata_model_jobs(id,state,request_json,payload_json,created_at,updated_at) VALUES('bad','done','{','{}',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	next := &Manager{Store: m.Store, Dirs: m.Dirs, Registry: m.Registry, Host: m.Host, Engines: m.Engines}
+	if err := next.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	var count int
+	if len(next.Jobs()) != 20 || next.find("21") != nil {
+		t.Fatal(next.Jobs())
+	}
+	if job := submitJob(t, next, r); job.State != "done" {
+		t.Fatal(job)
+	}
+	if err := m.Store.DB().QueryRow(`SELECT count(*) FROM strata_model_jobs WHERE finished_at IS NOT NULL`).Scan(&count); err != nil || count != 20 || len(next.Jobs()) != 20 || next.find("20") != nil || next.find("1") == nil {
+		t.Fatal(err, count, next.Jobs())
+	}
+}
+
+func TestSubmitUnique(t *testing.T) {
+	m, r := fixture(t)
+	r.SourceDir, r.Label = r.TargetDir, "测试"
+	r.TargetDir = filepath.Join(r.TargetDir, "cancel")
+	jobs := make(chan Job, 2)
+	for range 2 {
+		go func() {
+			j, err := m.SubmitUnique(t.Context(), r)
+			if err != nil {
+				t.Error(err)
+			}
+			jobs <- j
+		}()
+	}
+	a, b := <-jobs, <-jobs
+	if a.ID == "" || a.ID != b.ID || len(m.Jobs()) != 1 {
+		t.Fatal(a, b)
+	}
+	other := []Request{r, r, r}
+	other[0].Context, other[1].Vision, other[2].Label = 8192, true, "新名称"
+	for _, q := range other {
+		_, err := m.SubmitUnique(t.Context(), q)
+		var conflict *instance.ConflictError
+		if !errors.As(err, &conflict) || err.Error() != "这个模型正在按别的设置准备，请等它完成后再提交" || len(m.Jobs()) != 1 {
+			t.Fatal(q, err, m.Jobs())
+		}
+	}
+	if _, err := m.Cancel(t.Context(), a.ID); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/framework"
@@ -96,7 +97,7 @@ func (m *Manager) Fit(ctx context.Context, in framework.StrataFitRequest) (frame
 	s.Memory.TotalBytes = in.FreeRAMBytes
 	model := in.Model
 	cfg := map[string]any{"name": model.Name, "tag": tag(model.ConfigPath)}
-	for _, k := range []string{"custom", "base_family", "base_model"} {
+	for _, k := range []string{"custom", "base_family", "base_model", "custom_bytes"} {
 		cfg[k] = model.Config[k]
 	}
 	var result framework.StrataFitResult
@@ -106,6 +107,7 @@ func (m *Manager) Fit(ctx context.Context, in framework.StrataFitRequest) (frame
 
 type spec struct {
 	Family, Model, Title, Shape, Tag string
+	OnlineReason                     string `json:"online_reason"`
 	Archs                            []string
 	Size                             int64
 }
@@ -160,6 +162,8 @@ type Models struct {
 }
 
 func (m *Manager) Models(ctx context.Context, id string) (Models, error) {
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	v, err := m.version(ctx, id)
 	if err != nil {
 		return Models{}, err
@@ -169,15 +173,6 @@ func (m *Manager) Models(ctx context.Context, id string) (Models, error) {
 		return Models{}, err
 	}
 	out := Models{Families: c.Families, Prepared: []Prepared{}}
-	ready := map[string]bool{"": true}
-	for i := range out.Families {
-		f := &out.Families[i]
-		if f.Shape != "" {
-			// 下载器按当前显卡检查本机的引擎包。读不到发布清单时仍可选择已准备的模型。
-			f.EngineBytes, f.Ready, _ = m.Engines.StrataEnginePackage(ctx, v, f.Shape)
-			ready[f.Shape] = f.Ready
-		}
-	}
 	entries, err := os.ReadDir(m.Dirs.Install())
 	if err != nil {
 		return out, err
@@ -192,7 +187,7 @@ func (m *Manager) Models(ctx context.Context, id string) (Models, error) {
 			continue
 		}
 		p := Prepared{ConfigPath: model.ConfigPath, Name: model.Name, Title: model.Name, Engine: model.Engine, Shape: model.Shape,
-			ContextFlag: model.ContextFlag(), EngineReady: ready[model.Shape], PreparedAt: st.ModTime().UnixMilli(), FilesMissing: err != nil}
+			ContextFlag: model.ContextFlag(), PreparedAt: st.ModTime().UnixMilli(), FilesMissing: err != nil}
 		if i := slices.Index(model.Args, "--pack"); i >= 0 && i+1 < len(model.Args) {
 			pack, err := os.Stat(model.Args[i+1])
 			p.FilesMissing = p.FilesMissing || err != nil || !pack.IsDir()
@@ -212,6 +207,25 @@ func (m *Manager) Models(ctx context.Context, id string) (Models, error) {
 		}
 		p.Title = cmp.Or(p.Title, p.Name)
 		out.Prepared = append(out.Prepared, p)
+	}
+	var shapes []string
+	for _, f := range out.Families {
+		if f.Shape != "" {
+			shapes = append(shapes, f.Shape)
+		}
+	}
+	for _, p := range out.Prepared {
+		if p.Shape != "" && !slices.Contains(shapes, p.Shape) {
+			shapes = append(shapes, p.Shape)
+		}
+	}
+	ready, assets, _ := m.Engines.StrataEnginePackages(ctx, v, shapes)
+	for i := range out.Families {
+		f := &out.Families[i]
+		f.EngineBytes, f.Ready = assets[f.Shape].Size, ready[f.Shape]
+	}
+	for i := range out.Prepared {
+		out.Prepared[i].EngineReady = ready[out.Prepared[i].Shape]
 	}
 	return out, nil
 }

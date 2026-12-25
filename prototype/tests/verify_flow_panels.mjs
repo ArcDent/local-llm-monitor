@@ -5,7 +5,7 @@ const test = await startTest();
 const out = outputDir('panels');
 try {
   const { nav, evalJS, shot, setVP, call, pageErrors, setOsReduced } = await openPage(test.browser, test.baseUrl, out);
-  const sections = ['hardware', 'models', 'autostart', 'charts', 'remote'];
+  const sections = ['hardware', 'models', 'autostart', 'charts', 'entry', 'remote'];
   const frame = () => evalJS(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
   const current = async () => evalJS(`(() => {
     const a = document.querySelector('.settings-nav a[aria-current]');
@@ -37,7 +37,7 @@ try {
     await sleep(120);
     assert.equal((await current()).active, 'remote');
     assert.ok(await evalJS(`(() => { const r = document.querySelector('#sec-tokens').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`));
-    console.log(`PASS ${width}px 5 sections in both directions, legacy token address`);
+    console.log(`PASS ${width}px 6 sections in both directions, legacy token address`);
   }
   await setVP(1440, 805);
   await nav('flow/site.html?route=settings&theme=light&motion=slow');

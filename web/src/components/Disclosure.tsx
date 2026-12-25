@@ -6,8 +6,9 @@ import { Icon } from './Icon';
 /**
  * 按真实高度展开和收起，半途反向时从当前高度接着走。
  * 收起后内容默认卸载，草稿要放在外面；keep 表示一直保留在页面里。
+ * direct 表示这次展开第一帧就完整显示，警告和错误用它。
  */
-export function Disclosure({ open, id, keep = false, children }: { open: boolean; id?: string; keep?: boolean; children: ComponentChildren }) {
+export function Disclosure({ open, id, keep = false, direct = false, children }: { open: boolean; id?: string; keep?: boolean; direct?: boolean; children: ComponentChildren }) {
   const shell = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const runs = useRef<Handle[]>([]);
@@ -32,29 +33,33 @@ export function Disclosure({ open, id, keep = false, children }: { open: boolean
     runs.current = [];
     box.toggleAttribute('inert', !open);
     body.style.opacity = '';
-    if (still()) {
+    const done = () => {
+      runs.current = [];
       box.style.height = '';
+      body.style.opacity = '';
       box.hidden = !open;
-      if (!open) setMounted(false);
-      return;
-    }
+      if (open) return;
+      shown.current = null;
+      setMounted(false);
+    };
+    if (still() || open && direct) { done(); return; }
     box.hidden = false;
     box.style.height = 'auto';
     const full = Math.max(1, box.scrollHeight), to = open ? full : 0;
     box.style.height = `${from}px`;
     // 走到一半再反向时按剩下的高度缩短时间，和箭头折返的时间一致。
     const ms = Math.max(90, TURN_MS * clamp(Math.abs(to - from) / full, .25, 1));
-    const done = () => {
-      runs.current = [];
-      box.style.height = '';
-      body.style.opacity = '';
-      box.hidden = !open;
-      if (!open) setMounted(false);
-    };
+    // 展开途中内容换了高矮时，从眼前的高度接着走到新高度，仍在原定时刻停下。
+    const natural = body.offsetHeight;
+    let base = from, goal = to, passed = 0, last = 0, now = from;
     runs.current = [
       animate(body, [start, open ? { opacity: 1, transform: 'none' } : { opacity: 0, transform: 'translateY(-6px)' }], { duration: open ? ms : 105, easing: open ? FLOW : EXIT }),
       tween(ms, p => {
-        box.style.height = `${(from + (to - from) * ease.flow(p)).toFixed(2)}px`;
+        const fresh = open ? full + body.offsetHeight - natural : 0;
+        if (Math.abs(fresh - goal) > .5) { base = now; goal = fresh; passed = ease.flow(last); }
+        last = p;
+        now = base + (goal - base) * (ease.flow(p) - passed) / (1 - passed || 1);
+        box.style.height = `${now.toFixed(2)}px`;
         if (!open && p * ms > 100) body.style.opacity = '0';
       }, done, ease.linear),
     ];

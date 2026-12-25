@@ -284,3 +284,27 @@ it('没装 Strata 时不读它的接口', async () => {
   expect(sent.some(item => item.key.includes('/strata/'))).toBe(false);
   expect(card('Strata').textContent).toContain('没有可用版本');
 });
+
+it('不能在线准备的规格选不中，原因写在那一行，方向键也跳过', async () => {
+  const why = '缺少官方摘要，下完没法核对。', [first, ...others] = structuredClone(families) as { id: string; models: { id: string; recommended: boolean; online?: boolean; online_reason?: string }[] }[];
+  const off = first.models.find(item => item.recommended) ?? first.models[0];
+  Object.assign(off, { online: false, online_reason: why });
+  for (const item of others[0].models) Object.assign(item, { online: false, online_reason: why });
+  handlers['GET /api/strata/models'] = () => ({ families: [first, ...others], prepared: ready });
+  const box = await openPanel();
+  fireEvent.change(box.getByLabelText('模型系列'), { target: { value: first.id } });
+  const rows = () => box.getAllByRole('radio') as HTMLButtonElement[], bad = rows().find(el => el.dataset.spec === off.id)!;
+  expect(bad.disabled).toBe(true);
+  expect(bad.textContent).toContain('不能在线准备');
+  expect(bad.textContent).toContain(why);
+  const live = rows().filter(el => !el.disabled).map(el => el.dataset.spec);
+  for (let i = 0; i < live.length; i++) {
+    fireEvent.keyDown(box.getByRole('radiogroup'), { key: 'ArrowDown' });
+    expect(rows().find(el => el.getAttribute('aria-checked') === 'true')!.dataset.spec).not.toBe(off.id);
+  }
+  // 整个系列都不能准备时一个都不选。
+  fireEvent.change(box.getByLabelText('模型系列'), { target: { value: others[0].id } });
+  expect(rows().every(el => el.getAttribute('aria-checked') === 'false')).toBe(true);
+  expect((box.getByRole('button', { name: '开始准备' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(box.getByText('这个系列都不能在线准备，换一个系列，或者用本机已有的权重。')).toBeTruthy();
+});

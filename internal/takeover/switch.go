@@ -21,6 +21,11 @@ import (
 )
 
 func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJob, error) {
+	return s.Switch(ctx, req, nil)
+}
+
+// after 非空时，准备通过就返回任务，切换结束后再同步转发入口。
+func (s *Switcher) Switch(ctx context.Context, req ConfirmRequest, after func(context.Context)) (SwitchJob, error) {
 	if req.HealthTimeoutSec < 0 || req.HealthTimeoutSec > int(maxPhaseTimeout/time.Second) {
 		return SwitchJob{}, errors.New("健康检查超时应为 1 到 86400 秒，填 0 使用默认值")
 	}
@@ -41,10 +46,14 @@ func (s *Switcher) StartSwitch(ctx context.Context, req ConfirmRequest) (SwitchJ
 		return SwitchJob{}, errors.New("托管实例名称冲突")
 	}
 	i.Config = c
-	return s.begin(ctx, i, req, "switch")
+	return s.begin(ctx, i, req, "switch", "", after)
 }
 
 func (s *Switcher) StartRestore(ctx context.Context, id string) (SwitchJob, error) {
+	return s.Restore(ctx, id, "", nil)
+}
+
+func (s *Switcher) Restore(ctx context.Context, id, switchID string, after func(context.Context)) (SwitchJob, error) {
 	i, err := s.Instances.Get(ctx, id)
 	if err != nil {
 		return SwitchJob{}, err
@@ -52,7 +61,7 @@ func (s *Switcher) StartRestore(ctx context.Context, id string) (SwitchJob, erro
 	if i.DeletedAt != nil || i.Config.OriginalUnitName == "" || i.Config.Source != "takeover" {
 		return SwitchJob{}, errors.New("实例没有可恢复的原服务")
 	}
-	return s.begin(ctx, i, ConfirmRequest{}, "restore")
+	return s.begin(ctx, i, ConfirmRequest{}, "restore", switchID, after)
 }
 
 func (o *operation) lock() error {
@@ -73,7 +82,7 @@ func (o *operation) lock() error {
 	return err
 }
 
-func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRequest, direction string) (SwitchJob, error) {
+func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRequest, direction, switchID string, after func(context.Context)) (SwitchJob, error) {
 	c := i.Config
 	j := SwitchJob{
 		ID: rand.Text(), ProposalID: req.ProposalID, Direction: direction,
@@ -92,7 +101,17 @@ func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRe
 	if err := o.lock(); err != nil {
 		return SwitchJob{}, err
 	}
-	defer o.lease.Release()
+	background := false
+	defer func() {
+		if !background {
+			o.lease.Release()
+		}
+	}()
+	if switchID != "" {
+		if err := o.checkSwitch(ctx, switchID); err != nil {
+			return SwitchJob{}, err
+		}
+	}
 	if i.LastUnitRev != 0 {
 		current, err := s.Instances.Get(ctx, i.ID)
 		if err != nil || current.DeletedAt != nil || current.CurrentRevisionID != i.CurrentRevisionID {
@@ -108,6 +127,17 @@ func (s *Switcher) begin(ctx context.Context, i instance.Instance, req ConfirmRe
 			err = errors.Join(err, o.finish(ctx, "failed"))
 			return o.SwitchJob, err
 		}
+	}
+	if after != nil {
+		background = true
+		job := o.SwitchJob
+		go func() {
+			ctx := context.WithoutCancel(ctx)
+			defer after(ctx)
+			defer o.lease.Release()
+			o.run(ctx, false)
+		}()
+		return job, nil
 	}
 	err := o.run(ctx, false)
 	return o.SwitchJob, err
@@ -254,6 +284,9 @@ func (o *operation) move(ctx context.Context, rollback bool, before recoverySnap
 	if err == nil && !rollback {
 		err = o.checkPorts(p.ControlGroup)
 	}
+	if err == nil {
+		err = o.Instances.RecordStop(prep, from, p.InvocationID)
+	}
 	if err != nil {
 		if !rollback {
 			return fmt.Errorf("%w：%w", errBeforeStop, err)
@@ -270,8 +303,11 @@ func (o *operation) move(ctx context.Context, rollback bool, before recoverySnap
 		defer cancel()
 	}
 	if err = o.Manager.StopUnit(ctx, from, stopTimeout); err != nil {
-		if !rollback && errors.Is(err, systemd.ErrJobNotSubmitted) {
-			return fmt.Errorf("%w：%w", errBeforeStop, err)
+		if errors.Is(err, systemd.ErrJobNotSubmitted) {
+			err = errors.Join(err, o.Instances.ForgetStop(ctx, from, p.InvocationID))
+			if !rollback {
+				return fmt.Errorf("%w：%w", errBeforeStop, err)
+			}
 		}
 		return err
 	}
@@ -302,6 +338,9 @@ func (o *operation) move(ctx context.Context, rollback bool, before recoverySnap
 	}
 	if !unitStopped(preStart[from]) || !unitStopped(preStart[to]) {
 		return fmt.Errorf("%w：启动前未确认两端服务均已停止", errBeforeRollback)
+	}
+	if resetter, ok := o.Manager.(systemd.FailedUnitResetter); ok {
+		_ = resetter.ResetFailedUnit(ctx, to)
 	}
 	// wait-ready 与健康检查共用期限，只有 systemd 作业能使用收尾余量。
 	ready, cancelReady := context.WithTimeout(ctx, o.timeout())

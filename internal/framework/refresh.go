@@ -429,8 +429,15 @@ func blockAffectedInstances(ctx context.Context, tx *sql.Tx, v FrameworkVersion,
 		for _, arg := range in.Args {
 			used[arg.Flag] = true
 			def := v.Capabilities[arg.Flag]
-			if def.ValueType == "bool" && arg.Value != "" || def.ValueType == "enum" && !slices.Contains(def.EnumValues, arg.Value) {
-				incompatible = append(incompatible, arg.Flag)
+			values := arg.Values
+			if values == nil {
+				values = []string{arg.Value}
+			}
+			for _, value := range values {
+				if def.ValueType == "bool" && value != "" || def.ValueType == "enum" && !slices.Contains(def.EnumValues, value) {
+					incompatible = append(incompatible, arg.Flag)
+					break
+				}
 			}
 		}
 		var missing []string

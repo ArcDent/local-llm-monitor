@@ -13,6 +13,7 @@ import (
 
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/ctl"
+	"local-llm-monitor/internal/entry"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/httpapi"
@@ -46,6 +47,9 @@ func services(p platform.Paths, db *store.Store, m systemd.Manager, exe string) 
 		Store: db, Registry: registry, Catalog: cat, Manager: m, Locker: locker, StrataDirs: strataDirs(p),
 		UnitDir: p.SystemdUserDir, ToolBinaryPath: exe, RuntimeRootDir: filepath.Dir(p.RuntimeDir),
 		ReadCgroupOOMKill: readCgroupOOMKill,
+		ReservedListeners: func(ctx context.Context) ([]string, string, error) {
+			return httpapi.ReservedListeners(ctx, db, localPort)
+		},
 		CheckPortFree: func(host string, port int) (bool, error) {
 			return takeover.CheckPortFree("/proc", host, port)
 		},
@@ -114,7 +118,9 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 	}
 	defer models.Close()
 	liveGPU := &telemetry.LiveGPUStore{}
-	api := httpapi.NewServer(httpapi.Deps{Auth: am, Store: db, Broker: broker, LiveGPU: liveGPU, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
+	entryManager := &entry.Manager{Store: db, Instances: instances, Units: m, Locker: sw.Locker, Paths: p, Binary: exe, Version: version}
+	api := httpapi.NewServer(httpapi.Deps{Version: version, Auth: am, Store: db, Broker: broker, LiveGPU: liveGPU, Host: probe, Registry: sw.Registry, Instances: instances, Switcher: sw,
+		Entry:             entryManager,
 		ReadCgroupOOMKill: readCgroupOOMKill,
 		FrameworksDir:     dirs, Downloader: downloader, Strata: models, Discoverer: framework.NewDiscoverer(dirs, sw.Registry)})
 	api.Recommend.StrataFit = models.Fit
@@ -137,6 +143,8 @@ func serve(parent context.Context, p platform.Paths, port int) error {
 			slog.Warn("本机硬件探测失败")
 		}
 	})
+	wg.Go(func() { api.Management.Run(ctx) })
+	wg.Go(func() { api.Management.RunAlerts(ctx) })
 	wg.Go(func() { scheduler.Run(ctx) })
 	wg.Go(func() {
 		if follower.Run(ctx) != nil && ctx.Err() == nil {
