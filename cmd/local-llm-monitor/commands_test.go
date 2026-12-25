@@ -42,7 +42,7 @@ func TestToolLifecycle(t *testing.T) {
 	m := &managerStub{}
 	var out bytes.Buffer
 	ctx := context.Background()
-	tool := toolService{paths: p, name: serviceName, manager: m, binary: "/opt/my tool", out: &out}
+	tool := toolService{paths: p, name: serviceName, manager: m, binary: filepath.Join(root, "my tool"), out: &out}
 	if err := tool.install(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestToolLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Restart=on-failure", "RestartSec=2s", "StartLimitIntervalSec=300", "StartLimitBurst=10", "Type=exec", `ExecStart="/opt/my tool" serve`} {
+	for _, want := range []string{"Restart=on-failure", "RestartSec=2s", "StartLimitIntervalSec=300", "StartLimitBurst=10", "Type=exec", `ExecStart="` + tool.binary + `" serve`} {
 		if !strings.Contains(string(content), want) {
 			t.Fatal(want)
 		}

@@ -38,7 +38,7 @@ func TestTelemetrySchedulerUsesActiveLaunch(t *testing.T) {
 	var scheduler *telemetry.Scheduler
 	var active bool
 	registry := framework.NewRegistry(db, nil)
-	instances := instance.NewService(instance.Deps{Store: db, Registry: registry, TailLogs: func(context.Context, string) (string, error) {
+	instances := instance.NewService(instance.Deps{Store: db, Registry: registry, Manager: &forwardStub{}, TailLogs: func(context.Context, string) (string, error) {
 		// 预检失败后收集日志时，异步启动还没有结束。
 		active = scheduler.HasActiveLaunch("one") && !scheduler.HasActiveLaunch("other")
 		return "", nil

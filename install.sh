@@ -12,6 +12,14 @@ base="https://github.com/@REPO@/releases/download/$version"
 say() { printf '%s\n' "$*"; }
 die() { printf '安装失败：%s\n' "$*" >&2; exit 1; }
 
+link_llmon() {
+	if [ -e "$dir/llmon" ] || [ -L "$dir/llmon" ]; then
+		[ "$(readlink "$dir/llmon" 2>/dev/null || :)" = "${bin##*/}" ] || say "$dir/llmon 已存在，没有覆盖。请用 $bin 运行命令。" >&2
+	else
+		ln -s "${bin##*/}" "$dir/llmon" || say "无法创建 llmon 软链接，请用 $bin 运行命令。" >&2
+	fi
+}
+
 # 控制命令只连正在运行的服务，所以这里查到的是运行中的版本，不是磁盘上的。
 running() { timeout 5 "$bin" status 2>/dev/null | grep -qF "$1"; }
 
@@ -39,8 +47,17 @@ halt() {
 restore() {
 	if [ "$upgrade" = 0 ]; then
 		systemctl --user disable --now "$service" || true
-		rm -f "$bin"
-		return
+		if [ "$had_forward" = 0 ] && [ -f "$forward_unit" ]; then
+			systemctl --user disable --now "$name-forward.service" || return 1
+			rm -f "$forward_unit" || return 1
+			systemctl --user daemon-reload || return 1
+		fi
+		if [ "$had_link" = 0 ] && [ "$(readlink "$dir/llmon" 2>/dev/null || :)" = "${bin##*/}" ]; then
+			rm -f "$dir/llmon" || return 1
+		fi
+		rm -f "$bin" || return 1
+		# 在退出处理里不写返回值，会沿用失败前的状态，被当成没还原成功。
+		return 0
 	fi
 	if [ "$backed" = 1 ]; then
 		# 新版还在写数据库时不能换文件。
@@ -130,6 +147,13 @@ main() {
 	bin=$(systemctl --user show -p ExecStart "$service" | sed -n 's/^ExecStart={ path=\(.*\) ; argv\[\]=.*/\1/p')
 	bin=${bin:-$HOME/.local/bin/$name}
 	dir=${bin%/*}
+	had_link=0
+	if [ -e "$dir/llmon" ] || [ -L "$dir/llmon" ]; then had_link=1; fi
+	config=$(printf '%s\n' "$service_env" | sed -n 's/^XDG_CONFIG_HOME=//p')
+	case "$config" in /*) ;; *) config=$HOME/.config ;; esac
+	forward_unit=$config/systemd/user/$name-forward.service
+	had_forward=0
+	if [ -e "$forward_unit" ] || [ -L "$forward_unit" ]; then had_forward=1; fi
 	trap finish EXIT
 	trap 'exit 130' INT TERM HUP PIPE
 	if [ -f "$bin" ]; then
@@ -143,6 +167,7 @@ main() {
 	data=${data:-$HOME/.local/share}/$name
 	if [ "$upgrade" = 1 ]; then recover; fi
 	if running "$target"; then
+		link_llmon
 		say "已经是最新版本 $version，程序在 $bin"
 		return
 	fi
@@ -177,6 +202,8 @@ main() {
 	"$bin" install
 	wait_up "$target" || die '等了 60 秒，新版本仍没有响应'
 	changing=0
+	# install 通常已建好链接，已有同名文件时也已经提示过。
+	if [ ! -e "$dir/llmon" ] && [ ! -L "$dir/llmon" ]; then link_llmon; fi
 	say "已装好 $version，程序在 $bin"
 	case ":$PATH:" in
 	*":$dir:"*) ;;

@@ -53,7 +53,7 @@ func TestLaunchRoutes(t *testing.T) {
 		Name: "demo", FrameworkVersionID: v.ID, ModelPath: "/models/demo", ListenHost: "127.0.0.1", ListenPort: 8123,
 		APIKeyFile: "/keys/inference", WorkingDir: root,
 		Args: []instance.ArgEntry{{Flag: "--hf-token", Value: "synthetic-value"}},
-		Env:  []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "synthetic-value"}},
+		Env:  []unitgen.EnvPair{{Key: "HF_TOKEN", Value: "synthetic-value"}, {Key: "HTTP_PROXY", Value: "user:synthetic-value@host:8080"}},
 	}
 	const runtimeRoot = "/run/user/1000"
 	argv := []string{v.InstallRoot + "/bin/python", v.BinaryPath, "serve", cfg.ModelPath, "--host", cfg.ListenHost, "--port", "8123", "--config", runtimeRoot + "/llm-monitor-runtime/llm-demo/config.yaml", "--uvicorn-log-level", "warning", "--hf-token", "synthetic-value"}
@@ -91,6 +91,11 @@ func TestLaunchRoutes(t *testing.T) {
 		t.Fatal(st)
 	}
 	endpoint := instances + "/" + i["ID"].(string)
+	renamed := cfg
+	renamed.Env = []unitgen.EnvPair{{Key: "https_proxy", Value: "[已隐藏]"}}
+	if got := call("PUT", endpoint, object{"config": renamed, "base_revision_id": i["CurrentRevisionID"]}, 400); !strings.Contains(got["error"].(string), "没有可还原的值") {
+		t.Fatal(got)
+	}
 	checkClean(call("POST", instances, object{"config": cfg}, 409))
 	for _, path := range []string{instances, endpoint, endpoint + "/revisions"} {
 		checkClean(call("GET", path, nil, 200))

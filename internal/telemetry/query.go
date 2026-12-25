@@ -57,11 +57,46 @@ type LatencyPoint struct {
 	ITLP95LowerBound                 bool `json:"ITLP95LowerBound,omitempty"`
 }
 
+var ErrInvalidRange = errors.New("时间范围或最大点数无效")
+
+// AlertSamples 只取排队曲线和看板短窗口用的延迟，不聚合整机和显卡的曲线。
+func (q QueryService) AlertSamples(ctx context.Context, start, end int64) (RangeResponse, error) {
+	r := RangeResponse{StartTS: start, EndTS: end + 1}
+	rows, err := q.Store.DB().QueryContext(ctx, `SELECT object_id, ts, CASE WHEN NOT missing THEN value END
+ FROM series CROSS JOIN samples_2s ON series_id=series.id
+ WHERE object_type='instance' AND metric='requests_queued' AND ts BETWEEN ? AND ? ORDER BY series.id,ts`, start, end)
+	if err != nil {
+		return r, err
+	}
+	defer rows.Close()
+	var series *MetricSeries
+	for rows.Next() {
+		var id string
+		var p Point
+		if err := rows.Scan(&id, &p.TS, &p.Value); err != nil {
+			return r, err
+		}
+		if series == nil || series.ObjectID != id {
+			r.Series = append(r.Series, MetricSeries{ObjectID: id, Metric: "requests_queued", ObjectType: "instance"})
+			series = &r.Series[len(r.Series)-1]
+		}
+		series.Points = append(series.Points, p)
+	}
+	if err := rows.Err(); err != nil {
+		return r, err
+	}
+	r.Requests, err = readRequests(ctx, q.Store, start, r.EndTS, nil)
+	if err == nil {
+		err = q.latency(ctx, &r)
+	}
+	return r, err
+}
+
 func (q *QueryService) QueryRange(ctx context.Context, req RangeQuery) (RangeResponse, error) {
 	span := map[string]int64{"15m": 15, "1h": 60, "24h": 1440, "7d": 10080, "30d": 43200}[req.Range] * minuteMS
 	var r RangeResponse
 	if span == 0 || req.MaxPoints <= 0 {
-		return r, errors.New("时间范围或最大点数无效")
+		return r, ErrInvalidRange
 	}
 	r.EndTS = req.EndTS
 	if r.EndTS == 0 {

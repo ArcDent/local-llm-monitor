@@ -1,0 +1,65 @@
+{
+  "about": "POST /api/v1/verify 的测试向量，Go 和 Kotlin 共用。密钥是编的，spki_hex 不是真证书，只用来算 fp",
+  "vectors": [
+    {
+      "note": "普通",
+      "key": "llmon_testkey0_NOT-A-REAL-KEY-0123456789abcdef",
+      "key_hash_hex": "28a85d1e9ea0f9160c4860d10293143a57d4b2cefc33cc2b54d1ac92895a2141",
+      "key_id": "testkey0",
+      "spki_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a",
+      "fp": "WNKUWbITCi4VElLUCLlebaxCTFZAYuuRHMdkQMuSbKA",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "machine_id": "504699234d7b0c2e88e447635b202fa7",
+      "client_proof": "OKyneNOuMc11zpSQjbG2AxN3qQ7BeBtk8WtYAYG768A",
+      "server_proof": "5R41JkypS-GmYudeH6X6X_lTH-NT9YLzJJJR3QVnQwQ"
+    },
+    {
+      "note": "随机数全零",
+      "key": "llmon_testkey0_NOT-A-REAL-KEY-0123456789abcdef",
+      "key_hash_hex": "28a85d1e9ea0f9160c4860d10293143a57d4b2cefc33cc2b54d1ac92895a2141",
+      "key_id": "testkey0",
+      "spki_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a",
+      "fp": "WNKUWbITCi4VElLUCLlebaxCTFZAYuuRHMdkQMuSbKA",
+      "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "machine_id": "504699234d7b0c2e88e447635b202fa7",
+      "client_proof": "2tNBuGot-iTSGuc3Ik0EHRSZbe63jMtO2IBqn2hqdX8",
+      "server_proof": "kcj1z_GF__tIEm-wfvpT6gq7filQWGPmI1VvTnPGIXM"
+    },
+    {
+      "note": "随机数全 0xff，base64url 里会出现 _",
+      "key": "llmon_testkey0_NOT-A-REAL-KEY-0123456789abcdef",
+      "key_hash_hex": "28a85d1e9ea0f9160c4860d10293143a57d4b2cefc33cc2b54d1ac92895a2141",
+      "key_id": "testkey0",
+      "spki_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a",
+      "fp": "WNKUWbITCi4VElLUCLlebaxCTFZAYuuRHMdkQMuSbKA",
+      "nonce": "__________________________________________8",
+      "machine_id": "504699234d7b0c2e88e447635b202fa7",
+      "client_proof": "8pMbcbEGZy4IoGEVT43l5DDRIR454FhN7kwvXq3Jzqs",
+      "server_proof": "tPKlLmTJBkxQPQPKYKD5ZEIduz0lJN96GzC1MDsFN6E"
+    },
+    {
+      "note": "换了证书公钥，两个证明都要变",
+      "key": "llmon_testkey0_NOT-A-REAL-KEY-0123456789abcdef",
+      "key_hash_hex": "28a85d1e9ea0f9160c4860d10293143a57d4b2cefc33cc2b54d1ac92895a2141",
+      "key_id": "testkey0",
+      "spki_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b",
+      "fp": "Rnj-ijz1x04CnnJJ5DE8BqtZyysH1qerFcbRhQwsjiU",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "machine_id": "504699234d7b0c2e88e447635b202fa7",
+      "client_proof": "ilNGkcYpvsDpI-w8VsJy86Y5MMoT9VOgPTgIwBn-xgw",
+      "server_proof": "Uaia-0U4RqyEtMnl-cBzkNykkLPS3zhATTQxf_3aIGM"
+    },
+    {
+      "note": "换了密钥和推理机器",
+      "key": "llmon_testkey0_NOT-A-REAL-KEY-0123456789abcde0",
+      "key_hash_hex": "603cf4704e2fdfd2435668d61ad1f60d3c60add10789bfd1a9cfc64373999929",
+      "key_id": "testkey1",
+      "spki_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a",
+      "fp": "WNKUWbITCi4VElLUCLlebaxCTFZAYuuRHMdkQMuSbKA",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "machine_id": "00000000000000000000000000000000",
+      "client_proof": "SqUNkPshDg6y4jVYnXAuV0U3xZkAmtveCbB7ZrUYrTY",
+      "server_proof": "g9AhlJxlF4z0aNgmk_9_iIKsxbwnSd6sdlsMDjfptZg"
+    }
+  ]
+}

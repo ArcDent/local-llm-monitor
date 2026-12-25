@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -16,11 +17,14 @@ import (
 	"strings"
 	"sync"
 
+	"local-llm-monitor/internal/api"
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/entry"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
 	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/modelmeta"
+	"local-llm-monitor/internal/netlisten"
 	"local-llm-monitor/internal/recommend"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/strata"
@@ -30,6 +34,7 @@ import (
 )
 
 type Deps struct {
+	Version           string
 	Auth              *auth.Manager
 	Store             *store.Store
 	Broker            *telemetry.EventBroker
@@ -46,9 +51,12 @@ type Deps struct {
 	Strata            *strata.Manager
 	Discoverer        *framework.Discoverer
 	Instances         *instance.Service
+	Entry             *entry.Manager
 	Switcher          *takeover.Switcher
 }
 type Server struct {
+	Management *api.Server
+	port       int
 	Deps
 	listeners       DualListener
 	mu              sync.Mutex
@@ -79,20 +87,69 @@ func NewServer(d Deps) *Server {
 			return info.Dir, err
 		}
 	}
-	return &Server{Deps: d}
+	a := &Server{Deps: d, port: 8765}
+	a.Management = a.management()
+	return a
+}
+
+func (a *Server) management() *api.Server {
+	return api.New(api.Deps{Version: a.Version, Actions: a.actions(), Store: a.Store, Registry: a.Registry, Downloader: a.Downloader, Strata: a.Strata, Switcher: a.Switcher,
+		Host: a.Host, FrameworksDir: a.FrameworksDir, Discoverer: a.Discoverer, ModelDirs: a.ModelDirs, Recommend: a.Recommend, RecommendInput: a.modelInput,
+		Broker: a.Broker, LiveGPU: a.LiveGPU, Snapshot: a.hostSnapshot, Diagnose: a.diagnoseInstanceOOM,
+		WebListeners: func(ctx context.Context) ([]string, error) { return webListeners(ctx, a.Store, a.port) }})
+}
+
+func loadRemote(ctx context.Context, db *store.Store) (RemoteConfig, error) {
+	var remote RemoteConfig
+	data, err := db.GetSetting(ctx, "remote")
+	if errors.Is(err, sql.ErrNoRows) {
+		return remote, nil
+	}
+	if data != "" {
+		err = json.Unmarshal([]byte(data), &remote)
+	}
+	return remote, err
+}
+
+func webListeners(ctx context.Context, db *store.Store, port int) ([]string, error) {
+	remote, err := loadRemote(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	web := []string{"127.0.0.1:" + strconv.Itoa(port)}
+	if remote.Enabled {
+		web = append(web, remote.Listen)
+	}
+	return web, nil
+}
+func ReservedListeners(ctx context.Context, db *store.Store, port int) ([]string, string, error) {
+	web, err := webListeners(ctx, db, port)
+	if err != nil {
+		return nil, "", err
+	}
+	c, err := api.Load(ctx, db)
+	if err != nil {
+		return nil, "", err
+	}
+	web = append(web, c.Listeners()...)
+	cfg, err := entry.LoadConfig(ctx, db.DB())
+	if !cfg.Enabled {
+		return web, "", err
+	}
+	return web, cfg.Listen, err
 }
 
 func (a *Server) Start(ctx context.Context, port int) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	data, err := a.Store.GetSetting(ctx, "remote")
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	a.port = port
+	remote, err := loadRemote(ctx, a.Store)
+	if err != nil {
 		return err
 	}
-	var remote RemoteConfig
-	if data != "" {
-		if err = json.Unmarshal([]byte(data), &remote); err != nil {
-			return err
+	if a.Entry != nil {
+		if err := a.Entry.ReconcileOnStart(ctx); err != nil {
+			slog.Warn("WebUI 启动时核对转发入口失败", "错误", safeReason(err.Error()))
 		}
 	}
 	a.listeners.mu.Lock()
@@ -128,6 +185,24 @@ func (a *Server) RemoteStatus() object {
 func (a *Server) ConfigureRemote(ctx context.Context, cfg RemoteConfig) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if cfg.Enabled {
+		if a.Entry != nil {
+			lease, err := a.Entry.Locker.Acquire(instance.ResourceKeys{ListenAddrs: []string{cfg.Listen}}, "修改网页远程访问监听")
+			if err != nil {
+				return "", err
+			}
+			defer lease.Release()
+		}
+		management, err := api.Load(ctx, a.Store)
+		if err != nil {
+			return "", err
+		}
+		for _, addr := range management.Listeners() {
+			if netlisten.ListenOverlaps(cfg.Listen, addr) {
+				return "", &instance.ConflictError{Owner: "和管理 API 的监听地址冲突，请换一个地址或端口"}
+			}
+		}
+	}
 	d := &a.listeners
 	h := a.Handler(auth.Remote, cfg)
 	d.mu.Lock()
@@ -212,7 +287,8 @@ func hosts(scope string, cfg RemoteConfig) (map[string]bool, string) {
 
 func (a *Server) Handler(scope string, cfg RemoteConfig) http.Handler {
 	allowed, scheme := hosts(scope, cfg)
-	mux := a.routes()
+	mux := http.NewServeMux()
+	a.routes(mux.HandleFunc)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)

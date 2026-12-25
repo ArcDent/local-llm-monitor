@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -293,10 +294,7 @@ func (s *Scheduler) record(ctx context.Context, h HostSample, instances []Instan
 	add("other_vram_bytes", asFloat(otherVRAM), nil)
 	cards := make(map[string]LiveGPUCard, len(live.Cards))
 	for i, g := range live.Cards {
-		key := g.StableID
-		if key == "" {
-			key = strconv.Itoa(i)
-		}
+		key := GPUSeriesID(g.StableID, i)
 		cards[key] = g
 		info := hostprobe.GPUInfo{StableID: key, StableIDSource: g.StableIDSource, Index: g.Index, Vendor: g.Vendor, Name: g.Name, TotalVRAMBytes: g.TotalVRAMBytes}
 		if i := slices.IndexFunc(s.seenGPUs, func(seen hostprobe.GPUInfo) bool { return seen.StableID == key }); i < 0 {
@@ -447,4 +445,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+func GPUSeriesID(stableID string, position int) string {
+	return cmp.Or(stableID, strconv.Itoa(position))
 }
