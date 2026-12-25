@@ -141,6 +141,11 @@ func DiagnoseOOM(in OOMDiagnoseInput) OOMDiagnosis {
 	}
 	reduce := func(flag string, defaultValue int, reason string) {
 		old := p.integer(flag, defaultValue)
+		if format := e.version.Capabilities[spelling[flag]].NumberFormat; format != "" {
+			if n, ok := framework.ParseHumanInt(p[flag], format); ok {
+				old = n
+			}
+		}
 		if old > 1 {
 			change(flag, "set", strconv.Itoa(old/2), reason)
 		}

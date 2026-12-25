@@ -17,6 +17,7 @@ import (
 	"local-llm-monitor/internal/auth"
 	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/hostprobe"
+	"local-llm-monitor/internal/instance"
 	"local-llm-monitor/internal/platform"
 	"local-llm-monitor/internal/store"
 )
@@ -31,6 +32,10 @@ type Request struct {
 	Context   int    `json:"context"`
 	Vision    bool   `json:"vision"`
 	Mirror    string `json:"mirror"`
+}
+
+func (r Request) Complete() bool {
+	return r.VersionID != "" && r.Family != "" && r.Model != "" && r.TargetDir != ""
 }
 
 type Job struct {
@@ -55,12 +60,20 @@ type Job struct {
 }
 
 type task struct {
-	job     Job
-	request Request
-	spec    spec
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
+	job        Job
+	request    Request
+	spec       spec
+	release    func()
+	unverified []string
+	cancel     context.CancelFunc
+	done       chan struct{}
+	err        error
+}
+
+// 失败分片随任务保存，不随任务列表返回。
+type jobRecord struct {
+	Job
+	Unverified []string `json:"unverified,omitempty"`
 }
 
 type Manager struct {
@@ -70,7 +83,7 @@ type Manager struct {
 	Dirs     framework.StrataDirs
 	Engines  interface {
 		EnsureStrataEngine(context.Context, framework.FrameworkVersion, string, func(int64, int64)) error
-		StrataEnginePackage(context.Context, framework.FrameworkVersion, string) (int64, bool, error)
+		StrataEnginePackages(context.Context, framework.FrameworkVersion, []string) (map[string]bool, map[string]framework.AssetFile, error)
 	}
 
 	mu     sync.Mutex
@@ -85,20 +98,24 @@ func (m *Manager) Start(ctx context.Context) error {
 			return err
 		}
 	}
-	rows, err := m.Store.DB().QueryContext(ctx, `SELECT request_json,payload_json FROM strata_model_jobs ORDER BY created_at,rowid`)
+	rows, err := m.Store.DB().QueryContext(ctx, `SELECT rowid,request_json,payload_json FROM strata_model_jobs ORDER BY created_at,rowid`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		t := new(task)
+		var row int64
 		var req, payload []byte
-		if err := rows.Scan(&req, &payload); err != nil {
+		if err := rows.Scan(&row, &req, &payload); err != nil {
 			return err
 		}
-		if err := errors.Join(json.Unmarshal(req, &t.request), json.Unmarshal(payload, &t.job)); err != nil {
-			return err
+		var record jobRecord
+		if json.Unmarshal(req, &t.request) != nil || json.Unmarshal(payload, &record) != nil || record.ID == "" {
+			slog.Warn("已跳过无法读取的 Strata 准备任务", "行号", row)
+			continue
 		}
+		t.job, t.unverified = record.Job, record.Unverified
 		if t.job.FinishedAt == 0 {
 			t.job.State = "interrupted"
 			t.job.Error = "工具退出时没有完成准备，请重试。已下载的权重分片会保留"
@@ -110,13 +127,42 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 		m.tasks = append(m.tasks, t)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return m.trim(ctx)
+}
+
+func (m *Manager) trim(ctx context.Context) error {
+	var finished []*task
+	for _, t := range m.tasks {
+		if t.job.FinishedAt != 0 {
+			finished = append(finished, t)
+		}
+	}
+	if len(finished) <= 20 {
+		return nil
+	}
+	slices.SortStableFunc(finished, func(a, b *task) int { return cmp.Compare(a.job.FinishedAt, b.job.FinishedAt) })
+	old, keep := finished[:len(finished)-20], finished[len(finished)-20:]
+	if err := m.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, t := range old {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM strata_model_jobs WHERE id=?`, t.job.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	m.tasks = slices.DeleteFunc(m.tasks, func(t *task) bool { return t.job.FinishedAt != 0 && !slices.Contains(keep, t) })
+	return nil
 }
 
 func (m *Manager) save(ctx context.Context, t *task) error {
 	j := t.job
 	req, _ := json.Marshal(t.request)
-	data, _ := json.Marshal(j)
+	data, _ := json.Marshal(jobRecord{j, t.unverified})
 	return m.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO strata_model_jobs(id,state,request_json,payload_json,created_at,updated_at,finished_at)
  VALUES(?,?,?,?,?,?,NULLIF(?,0)) ON CONFLICT(id) DO UPDATE SET state=excluded.state,payload_json=excluded.payload_json,
@@ -144,6 +190,9 @@ func (m *Manager) find(id string) *task {
 	return nil
 }
 
+var ErrNotRetryable = errors.New("只能重试失败、取消或中断的准备任务")
+var ErrFinished = errors.New("准备任务已经结束，不能取消")
+
 func (m *Manager) Retry(ctx context.Context, id string) (Job, error) {
 	m.mu.Lock()
 	t := m.find(id)
@@ -151,12 +200,18 @@ func (m *Manager) Retry(ctx context.Context, id string) (Job, error) {
 	if t == nil {
 		return Job{}, sql.ErrNoRows
 	}
-	return m.submit(ctx, t.request, t)
+	return m.submit(ctx, t.request, t, false)
 }
 
-func (m *Manager) Submit(ctx context.Context, r Request) (Job, error) { return m.submit(ctx, r, nil) }
+func (m *Manager) Submit(ctx context.Context, r Request) (Job, error) {
+	return m.submit(ctx, r, nil, false)
+}
 
-func (m *Manager) submit(ctx context.Context, r Request, old *task) (Job, error) {
+func (m *Manager) SubmitUnique(ctx context.Context, r Request) (Job, error) {
+	return m.submit(ctx, r, nil, true)
+}
+
+func (m *Manager) submit(ctx context.Context, r Request, old *task, unique bool) (Job, error) {
 	if r.Mirror != "official" && r.Mirror != "hf-mirror" {
 		return Job{}, errors.New("请选择 Hugging Face 官方或 hf-mirror 下载模型权重")
 	}
@@ -180,6 +235,10 @@ func (m *Manager) submit(ctx context.Context, r Request, old *task) (Job, error)
 	if idx < 0 {
 		return Job{}, errors.New("所选规格不在这个 Strata 框架版本的清单里，请重新选择")
 	}
+	s := c.Specs[idx]
+	if r.SourceDir == "" && s.OnlineReason != "" {
+		return Job{}, errors.New(s.OnlineReason)
+	}
 	r.TargetDir = filepath.Clean(r.TargetDir)
 	if r.SourceDir != "" {
 		r.SourceDir = filepath.Clean(r.SourceDir)
@@ -187,7 +246,6 @@ func (m *Manager) submit(ctx context.Context, r Request, old *task) (Job, error)
 	if err = m.checkPaths(ctx, r.TargetDir, r.SourceDir); err != nil {
 		return Job{}, err
 	}
-	s := c.Specs[idx]
 	now := time.Now().UnixMilli()
 	j := Job{ID: rand.Text(), VersionID: v.ID, Family: s.Family, Model: s.Model, Title: cmp.Or(r.Label, s.Title),
 		State: "queued", Warnings: []string{}, CreatedAt: now, UpdatedAt: now}
@@ -196,14 +254,35 @@ func (m *Manager) submit(ctx context.Context, r Request, old *task) (Job, error)
 	if m.closed {
 		return Job{}, errors.New("工具正在退出，请重新打开后再准备模型")
 	}
+	// 在入队锁内比较清理过的路径，两个管理 API 请求不能同时通过。
+	if unique {
+		for _, t := range m.tasks {
+			q := t.request
+			if t.job.FinishedAt == 0 && q.VersionID == r.VersionID && q.Family == r.Family && q.Model == r.Model &&
+				q.SourceDir == r.SourceDir && q.Mirror == r.Mirror && q.TargetDir == r.TargetDir {
+				if q != r {
+					return Job{}, &instance.ConflictError{Owner: "这个模型正在按别的设置准备，请等它完成后再提交"}
+				}
+				return t.job, nil
+			}
+		}
+	}
 	if old != nil {
 		if m.find(old.job.ID) != old || old.job.FinishedAt == 0 || old.job.State == "done" {
-			return Job{}, errors.New("只能重试失败、取消或中断的准备任务")
+			return Job{}, ErrNotRetryable
 		}
 		j.ID, j.CreatedAt = old.job.ID, old.job.CreatedAt
 	}
 	t := &task{job: j, request: r, spec: s, done: make(chan struct{})}
+	if old != nil {
+		t.unverified = old.unverified
+	}
+	t.release, err = m.Registry.TrackStrataPreparation(ctx, v.ID, j.ID, j.Title)
+	if err != nil {
+		return Job{}, err
+	}
 	if err = m.save(ctx, t); err != nil {
+		t.release()
 		return Job{}, err
 	}
 	if old != nil {
@@ -222,6 +301,14 @@ func (m *Manager) next() {
 		if t.job.State != "queued" {
 			continue
 		}
+		// 入队时上一个任务可能还在下载，等轮到本任务才继承未核对的分片。
+		for _, prev := range m.tasks {
+			if prev.job.FinishedAt != 0 && prev.request.TargetDir == t.request.TargetDir {
+				t.unverified = append(t.unverified, prev.unverified...)
+			}
+		}
+		slices.Sort(t.unverified)
+		t.unverified = slices.Compact(t.unverified)
 		ctx, cancel := context.WithCancel(context.Background())
 		m.active, t.cancel = t, cancel
 		go m.run(ctx, t, t.job)
@@ -234,6 +321,10 @@ func (m *Manager) finish(t *task, j Job) {
 	j.FinishedAt = j.UpdatedAt
 	t.job = j
 	t.err = m.save(context.Background(), t)
+	t.release()
+	if t.err == nil {
+		t.err = m.trim(context.Background())
+	}
 	if t.err != nil {
 		slog.Error("保存 Strata 准备任务失败", "id", j.ID)
 	}
@@ -255,7 +346,7 @@ func (m *Manager) Cancel(ctx context.Context, id string) (Job, error) {
 		m.finish(t, j)
 	} else {
 		m.mu.Unlock()
-		return Job{}, errors.New("准备任务已经结束，不能取消")
+		return Job{}, ErrFinished
 	}
 	m.mu.Unlock()
 	select {
@@ -273,7 +364,7 @@ func (m *Manager) Close() {
 	if running != nil {
 		running.cancel()
 	}
-	for _, t := range m.tasks {
+	for _, t := range slices.Clone(m.tasks) {
 		if t != running && t.job.State == "queued" {
 			j := t.job
 			j.State = "interrupted"

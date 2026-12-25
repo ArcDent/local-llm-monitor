@@ -185,11 +185,7 @@ func (d *Downloader) get(ctx context.Context, raw string) (*http.Response, error
 	resp, err := client.Do(req)
 	if err != nil {
 		// 重定向地址的查询串可能包含 GitHub 临时签名。
-		var e *url.Error
-		if errors.As(err, &e) {
-			err = e.Err
-		}
-		return nil, fmt.Errorf("访问 GitHub 失败：%w", err)
+		return nil, fmt.Errorf("访问 GitHub 失败：%w", errors.Unwrap(err))
 	}
 	if resp.StatusCode == http.StatusOK {
 		return resp, nil
@@ -205,6 +201,24 @@ func (d *Downloader) get(ctx context.Context, raw string) (*http.Response, error
 	return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
 }
 
+var ErrReleaseSource = errors.New("无法获取官方版本列表")
+
+func releaseSourceError(site string, err error) error {
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.As(err, &dns):
+		return fmt.Errorf("%w：无法解析 %s 的域名", ErrReleaseSource, site)
+	case errors.As(err, &network) && network.Timeout():
+		return fmt.Errorf("%w：访问 %s 超时", ErrReleaseSource, site)
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("%w：%s 拒绝连接", ErrReleaseSource, site)
+	case network != nil:
+		return fmt.Errorf("%w：无法连接 %s，请检查本机网络", ErrReleaseSource, site)
+	}
+	return fmt.Errorf("%w：%w", ErrReleaseSource, err)
+}
+
 func (d *Downloader) githubReleases(ctx context.Context, repo string) ([]githubRelease, error) {
 	base := d.APIBaseURL
 	if base == "" {
@@ -214,12 +228,12 @@ func (d *Downloader) githubReleases(ctx context.Context, repo string) ([]githubR
 	defer cancel()
 	resp, err := d.get(ctx, strings.TrimSuffix(base, "/")+"/repos/"+repo+"/releases?per_page=20")
 	if err != nil {
-		return nil, err
+		return nil, releaseSourceError("GitHub", err)
 	}
 	defer resp.Body.Close()
 	var releases []githubRelease
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&releases); err != nil {
-		return nil, fmt.Errorf("无法读取 GitHub 发布列表：%w", err)
+		return nil, fmt.Errorf("%w：无法读取 GitHub 返回的内容", ErrReleaseSource)
 	}
 	return releases, nil
 }
@@ -512,6 +526,8 @@ func (d *Downloader) startGitHub(ctx context.Context, framework, tag string, id 
 	})
 }
 
+var ErrDownloading = errors.New("该安装包正在下载")
+
 type installWork func(context.Context, *DownloadJob, jobUpdate) error
 
 func (d *Downloader) submit(ctx context.Context, j DownloadJob, work installWork) (DownloadJob, error) {
@@ -527,7 +543,7 @@ func (d *Downloader) submit(ctx context.Context, j DownloadJob, work installWork
 		}
 		active++
 		if t.Framework == j.Framework && t.Tag == j.Tag && t.AssetID == j.AssetID || t.TargetDir == j.TargetDir {
-			return DownloadJob{}, errors.New("该安装包正在下载")
+			return DownloadJob{}, ErrDownloading
 		}
 	}
 	if _, err := os.Lstat(j.TargetDir); !os.IsNotExist(err) {

@@ -195,8 +195,12 @@ func argparseHelp(help string, catalog *ParamCatalog) map[string]helpEntry {
 	}
 	for line := range strings.SplitSeq(help, "\n") {
 		text := strings.TrimLeft(line, " \t")
+		// 数值写法可能跟在参数说明的下一段。
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
 		depth := len(line) - len(text)
-		if len(flags) > 0 && depth > len(indent) && text != "" {
+		if len(flags) > 0 && depth > len(indent) {
 			parts = append(parts, text)
 			continue
 		}

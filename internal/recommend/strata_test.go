@@ -14,6 +14,7 @@ import (
 	"local-llm-monitor/internal/modelmeta"
 	"local-llm-monitor/internal/store"
 	"local-llm-monitor/internal/telemetry"
+	"local-llm-monitor/internal/unitgen"
 )
 
 func strataFixture(t *testing.T) (RecommendInput, framework.StrataFitResult) {
@@ -96,7 +97,9 @@ func TestStrataRecommendations(t *testing.T) {
 	card.FreeVRAMBytes, card.UsedVRAMBytes = 6*GiB, 10*GiB
 	budgets = nil
 	args[0].Value = "24576"
-	if r := estimate(t, s, in, args, nil); r.Fit || !slices.Equal(budgets, []uint64{5 * GiB}) {
+	if r := estimate(t, s, in, args, nil); r.Fit || !slices.Equal(budgets, []uint64{5 * GiB}) ||
+		r.Usage.VRAMWeightsBytes != 4*GiB || r.Usage.VRAMKVBytes != 6*GiB || r.Usage.RAMWeightsBytes != 21*GiB ||
+		r.Usage.VRAMTotalBytes != 11*GiB || r.PerGPU[0].DeficitBytes != 5*GiB {
 		t.Fatal(r, budgets)
 	}
 	budgets = nil
@@ -120,8 +123,37 @@ func TestStrataRecommendations(t *testing.T) {
 	}
 }
 
+func TestStrataDeficit(t *testing.T) {
+	in, fit := strataFixture(t)
+	fit.VRAMBytes = 10 * GiB
+	s := Service{StrataFit: func(context.Context, framework.StrataFitRequest) (framework.StrataFitResult, error) { return fit, nil }}
+	if r := estimate(t, s, in, nil, nil); r.Fit || r.PerGPU[0].DeficitBytes != 2*GiB {
+		t.Fatal(r)
+	}
+	tiers := recommend(t, s, in).Tiers
+	if !tiers[1].Fit || tiers[1].ContextLength != 16384 || !tiers[2].Fit || tiers[2].Concurrency != 2 {
+		t.Fatal(tiers)
+	}
+}
+
+func TestStrataMemoryOptions(t *testing.T) {
+	in, fit := strataFixture(t)
+	s := Service{StrataFit: func(context.Context, framework.StrataFitRequest) (framework.StrataFitResult, error) { return fit, nil }}
+	args := []instance.ArgEntry{{Flag: "--max-context", Value: "8192"}, {Flag: "--max-queue", Value: "2"}, {Flag: "sampling.temperature", Value: "0.5"}}
+	if r := estimate(t, s, in, args, nil); !r.Fit || r.BudgetIncomplete || len(r.Warnings) != 0 {
+		t.Fatal(r)
+	}
+	for _, a := range []instance.ArgEntry{{Flag: "--expert-slots", Value: "4"}, {Flag: "--kv", Value: "fp16"}, {Flag: "--chunk", Value: "512"}} {
+		r := estimate(t, s, in, append(args, a), nil)
+		if r.Fit || !r.BudgetIncomplete || !slices.Contains(r.Warnings, "估算没有计入 "+a.Flag+"，实际占用可能不同") {
+			t.Fatal(a, r)
+		}
+	}
+}
+
 func TestStrataModelFlags(t *testing.T) {
 	in, fit := strataFixture(t)
+	fit.VRAMBytes = 10 * GiB
 	s := Service{StrataFit: func(context.Context, framework.StrataFitRequest) (framework.StrataFitResult, error) { return fit, nil }}
 	for _, tc := range []struct {
 		exe, arch, flag string
@@ -162,6 +194,7 @@ func TestStrataModelFlags(t *testing.T) {
 
 func TestStrataUnavailableAndDisk(t *testing.T) {
 	in, fit := strataFixture(t)
+	fit.VRAMBytes = 8 * GiB
 	s := Service{StrataFit: func(context.Context, framework.StrataFitRequest) (framework.StrataFitResult, error) { return fit, nil }}
 	delete(in.Version.Capabilities, "--parallel")
 	fit.DiskReadBytes = 2 * GiB
@@ -170,7 +203,7 @@ func TestStrataUnavailableAndDisk(t *testing.T) {
 		t.Fatal(tiers)
 	}
 	fit.DiskReadBytes, fit.Verdict = 0, "slower"
-	if r := estimate(t, s, in, nil, nil); !r.Fit || !hasText(r.Warnings, "速度明显变慢") {
+	if r := estimate(t, s, in, nil, nil); !r.Fit || hasText(r.Warnings, "速度明显变慢") {
 		t.Fatal(r)
 	}
 	fit.Known = false
@@ -203,5 +236,76 @@ func TestStrataOOM(t *testing.T) {
 		if d.Kind != OOMVRAM || len(c) != 2 || c[0].Flag != "--max-context" || c[0].NewValue != "16384" || c[1].Flag != "--parallel" || c[1].NewValue != "2" {
 			t.Fatal(d)
 		}
+	}
+}
+
+func TestStrataGPUPrecedence(t *testing.T) {
+	in, fit := strataFixture(t)
+	data, err := os.ReadFile(in.ModelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(in.ModelPath, append([]byte("{\"gpu\":[\n    0\n  ],"), data[1:]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := Service{StrataFit: func(_ context.Context, q framework.StrataFitRequest) (framework.StrataFitResult, error) {
+		fit.VRAMBytes = q.FreeVRAMBytes
+		return fit, nil
+	}}
+	for _, tc := range []struct{ flag, key, id, want string }{{"", "", "", "GPU-0"}, {"", "CUDA_VISIBLE_DEVICES", "1", "GPU-1"}, {"0", "CUDA_VISIBLE_DEVICES", "1", "GPU-0"}, {"", "HIP_VISIBLE_DEVICES", "1", "GPU-0"}} {
+		args := []instance.ArgEntry{{Flag: "--max-context", Value: "8192"}}
+		if tc.flag != "" {
+			args = append(args, instance.ArgEntry{Flag: "--gpu", Value: tc.flag})
+		}
+		var env []unitgen.EnvPair
+		if tc.key != "" {
+			env = append(env, unitgen.EnvPair{Key: tc.key, Value: tc.id})
+		}
+		r := estimate(t, s, in, args, env)
+		if !slices.Equal(r.SelectedGPUIDs, []string{tc.want}) || r.PerGPU[0].StableID != tc.want || r.PerGPU[0].NeededVRAMBytes == 0 || r.PerGPU[1].NeededVRAMBytes != 0 {
+			t.Fatal(tc, r)
+		}
+	}
+	if err = os.WriteFile(in.ModelPath, append([]byte(`{"backend":"hip",`), data[1:]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := estimate(t, s, in, nil, []unitgen.EnvPair{{Key: "CUDA_VISIBLE_DEVICES", Value: "0"}}); !slices.Equal(r.SelectedGPUIDs, []string{"GPU-1"}) {
+		t.Fatal(r)
+	}
+}
+
+func TestStrataShorterContextIsNotFit(t *testing.T) {
+	in, fit := strataFixture(t)
+	fit.DefaultContext, fit.Contexts, fit.KVBytesPerToken = 32768, []int{8192, 32768, 65536}, 47104
+	s := Service{StrataFit: func(_ context.Context, q framework.StrataFitRequest) (framework.StrataFitResult, error) {
+		f := fit
+		if q.FreeVRAMBytes < 11*GiB {
+			f.DefaultContext = 8192
+		}
+		return f, nil
+	}}
+	if tier := recommend(t, s, in).Tiers[1]; !tier.Fit || tier.ContextLength != 32768 {
+		t.Fatal(tier)
+	}
+}
+
+func TestStrataRestartVRAM(t *testing.T) {
+	in, fit := strataFixture(t)
+	card := &in.Live.Cards[1]
+	card.FreeVRAMBytes, card.UsedVRAMBytes = 4*GiB, 12*GiB
+	var got uint64
+	s := Service{StrataFit: func(_ context.Context, q framework.StrataFitRequest) (framework.StrataFitResult, error) {
+		got = q.FreeVRAMBytes
+		f := fit
+		f.VRAMBytes = min(q.FreeVRAMBytes, 11*GiB)
+		return f, nil
+	}}
+	args := []instance.ArgEntry{{Flag: "--max-context", Value: "8192"}}
+	if r := estimate(t, s, in, args, nil); got != 3*GiB || !r.Fit {
+		t.Fatalf("非重启时应按剩余显存估算：got=%d, r=%+v", got, r)
+	}
+	in.ConcurrentFreeVRAM = map[string]uint64{card.StableID: 10 * GiB}
+	if r := estimate(t, s, in, args, nil); got != 9*GiB || !r.Fit {
+		t.Fatalf("重启时应按释放旧进程并扣减其他预留后的显存估算：got=%d, r=%+v", got, r)
 	}
 }

@@ -63,6 +63,7 @@ type Registry struct {
 	pathsMu        sync.RWMutex // 安装和清理期间，手工登记与刷新不能读取半成品。
 	refreshing     sync.Map
 	strataInstalls sync.Map
+	strataJobs     map[string]map[string]string
 }
 
 func NewRegistry(st *store.Store, catalog *ParamCatalog) *Registry {
@@ -370,6 +371,30 @@ func (r *Registry) Get(ctx context.Context, id string) (FrameworkVersion, error)
 	return r.scanVersion(r.st.DB().QueryRowContext(ctx, selectVersion+" AND fv.id=?", id))
 }
 
+// 排队前在删除框架版本用的同一把锁下确认版本仍在。
+func (r *Registry) TrackStrataPreparation(ctx context.Context, version, job, title string) (func(), error) {
+	r.pathsMu.Lock()
+	defer r.pathsMu.Unlock()
+	if _, err := r.Get(ctx, version); err != nil {
+		return nil, err
+	}
+	if r.strataJobs == nil {
+		r.strataJobs = make(map[string]map[string]string)
+	}
+	if r.strataJobs[version] == nil {
+		r.strataJobs[version] = make(map[string]string)
+	}
+	r.strataJobs[version][job] = title
+	return func() {
+		r.pathsMu.Lock()
+		defer r.pathsMu.Unlock()
+		delete(r.strataJobs[version], job)
+		if len(r.strataJobs[version]) == 0 {
+			delete(r.strataJobs, version)
+		}
+	}, nil
+}
+
 func (r *Registry) Remove(ctx context.Context, id string) error {
 	v, err := r.Get(ctx, id)
 	if err != nil {
@@ -378,6 +403,9 @@ func (r *Registry) Remove(ctx context.Context, id string) error {
 	if v.Framework == FrameworkStrata {
 		r.pathsMu.Lock()
 		defer r.pathsMu.Unlock()
+		for _, title := range r.strataJobs[id] {
+			return fmt.Errorf("正在准备 Strata 模型 %s，请等准备结束后再删除框架版本", title)
+		}
 		if _, busy := r.strataInstalls.Load(id); busy {
 			return errors.New("正在安装 Strata 独立引擎包，请等安装结束后再删除框架版本")
 		}

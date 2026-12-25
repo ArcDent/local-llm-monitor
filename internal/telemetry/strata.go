@@ -122,6 +122,12 @@ func (st *instanceState) collectStrata(get func(string) ([]byte, error), invocat
 		return err
 	}
 	m := parseProm(body, "")
+	// 单请求没有遥测槽列表。控制包在同一次采样中把提示和生成量相加，空闲时该比例为零。
+	if len(slots) == 1 && len(w.Slots) == 0 {
+		if running := m.sum("vllm:num_requests_running"); running != nil && *running > 0 {
+			s.KVRatio = m.sum("vllm:kv_cache_usage_perc")
+		}
+	}
 	prompt, reused := m.sum("vllm:prompt_tokens_total"), m.sum("vllm:prefix_cache_hits_total")
 	completed, decode := m.sum("vllm:generation_tokens_total"), m.sum("strata:totals_decode_seconds_total")
 	if prompt == nil || reused == nil || completed == nil || decode == nil {

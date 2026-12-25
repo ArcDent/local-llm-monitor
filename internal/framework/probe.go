@@ -18,7 +18,7 @@ import (
 const DefaultProbeTimeout = 10 * time.Second
 
 // 修改帮助条目提取规则时递增，已登记的框架版本会在下次刷新时重探测。
-const helpParserVersion = "11"
+const helpParserVersion = "12"
 const versionParserVersion = "2"
 
 type UnknownFlag struct {
@@ -144,6 +144,12 @@ func mergeHelp(version string, catalog *ParamCatalog, entries map[string]helpEnt
 	for flag, entry := range entries {
 		if def, ok := catalog.Lookup(flag); ok {
 			capability := *def
+			if strings.Contains(strings.ReplaceAll(entry.description, "human- readable", "human-readable"), "Parse human-readable integers") {
+				capability.NumberFormat = "human"
+				if strings.Contains(entry.description, "-1 or 'auto'") {
+					capability.NumberFormat = "human_auto"
+				}
+			}
 			if (def.Canonical == "--log-colors" || def.Canonical == "--flash-attn") && !entry.takesValue {
 				capability.ValueType, capability.EnumValues, capability.Arity = "bool", nil, 0
 			} else if def.ValueType == "string" && len(def.EnumValues) == 0 && len(entry.enumValues) == 1 {

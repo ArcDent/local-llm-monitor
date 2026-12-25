@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"local-llm-monitor/internal/framework"
@@ -217,7 +218,11 @@ func (e *engine) required(args []instance.ArgEntry) string {
 		}
 		flags = []string{"--ctx-size", "--parallel", "--n-gpu-layers"}
 	case vllm:
-		flags = []string{"--gpu-memory-utilization", "--max-model-len", "--max-num-seqs"}
+		budget := "--gpu-memory-utilization"
+		if slices.ContainsFunc(args, func(a instance.ArgEntry) bool { return a.Flag == "--kv-cache-memory-bytes" }) {
+			budget = "--kv-cache-memory-bytes"
+		}
+		flags = []string{budget, "--max-model-len", "--max-num-seqs"}
 	default:
 		flags = []string{"--mem-fraction-static", "--max-total-tokens", "--context-length", "--max-running-requests"}
 		if e.fw == kt {
@@ -274,6 +279,8 @@ func (e *engine) draft(args []instance.ArgEntry) (params, []string, error) {
 				e.warnIncomplete("这个模型的引擎一次只处理一个请求，请删除 --parallel 后重新估算。")
 			} else if e.fw == strata && (a.Flag == "--parallel" || a.Flag == e.strataModel.ContextFlag()) {
 				e.warnIncomplete("当前框架版本不支持这个模型的 " + a.Flag + " 参数，请删除该参数后重新估算。")
+			} else if e.fw == strata {
+				e.warnStrataMemory(a.Flag)
 			}
 			continue
 		}
@@ -283,7 +290,8 @@ func (e *engine) draft(args []instance.ArgEntry) (params, []string, error) {
 			p[d.Canonical] = a.Value
 			continue
 		}
-		if !e.supportsValue(d.Canonical, a.Value) && !slices.Contains(d.Negated, a.Flag) {
+		values := a.AllValues()
+		if slices.ContainsFunc(values, func(v string) bool { return !e.supportsValue(d.Canonical, v) }) && !slices.Contains(d.Negated, a.Flag) {
 			switch d.Canonical {
 			case "--dp-size", "--data-parallel-size":
 				// 即使框架版本没有公布参数，也要按实际填写的副本数检查预算。
@@ -299,9 +307,30 @@ func (e *engine) draft(args []instance.ArgEntry) (params, []string, error) {
 		if slices.Contains(d.Negated, a.Flag) {
 			key = a.Flag
 		}
+		if d.Variadic || d.Arity > 1 {
+			// 启动参数不能含空字节，用它分隔各值，避免把含空格的单值和多个值分到同一组。
+			p[key] = strings.Join(values, "\x00")
+			continue
+		}
+		format := e.version.Capabilities[a.Flag].NumberFormat
+		if e.fw == vllm && key == "--kv-cache-memory-bytes" {
+			format = "human"
+		}
+		if format != "" {
+			n, ok := framework.ParseHumanInt(a.Value, format)
+			if !ok {
+				return nil, nil, fmt.Errorf("参数 %s 的数值无效，请填写整数或带单位的数，如 32k、32K", a.Flag)
+			}
+			if n == -1 {
+				// 自动选择按模型上限估算，但校准时仍需匹配旧配置的 -1。
+				p.set(key, n)
+				continue
+			}
+			a.Value = strconv.Itoa(n)
+		}
 		if (d.ValueType == "int" || d.ValueType == "float") && key != "--main-gpu" {
 			n, err := strconv.ParseFloat(a.Value, 64)
-			if d.ValueType == "int" {
+			if d.ValueType == "int" && format == "" {
 				_, err = strconv.ParseInt(a.Value, 10, 32)
 			}
 			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || d.Min != nil && n < *d.Min || d.Max != nil && n > *d.Max {
@@ -338,11 +367,11 @@ func (s Service) EstimateCustom(ctx context.Context, in EstimateInput) (Estimate
 		return e.estimateResponse(ctx, in, tiers[0], warnings)
 	}
 	ctxFlag, parallel := e.contextFlags()
-	missingLimits := !p.enabled(ctxFlag) || p.integer(parallel, 0) <= 0
+	missingLimits := !p.enabled(ctxFlag) || p[ctxFlag] == "-1" || p.integer(parallel, 0) <= 0
 	if missingLimits {
 		e.warnings = append(e.warnings, "未限制上下文长度或并发数，无法保证安全运行，请人工核对。")
 	}
-	if e.fw != llama && !p.enabled(e.ratioFlag()) {
+	if e.fw != llama && !p.enabled(e.ratioFlag()) && !p.enabled("--kv-cache-memory-bytes") {
 		p[e.ratioFlag()] = "0.9"
 		warnings = append(warnings, "未显式设置显存比例，按框架默认约 0.9 估算。")
 	}

@@ -54,7 +54,7 @@ func CalibrationParamsKeyWithCards(fw string, args []instance.ArgEntry, env []un
 				if slices.Contains(d.Negated, a.Flag) {
 					key = a.Flag
 				}
-				p[key] = a.Value
+				p[key] = strings.Join(a.AllValues(), "\x00")
 			}
 		}
 	}
@@ -85,7 +85,13 @@ func calibrationKey(p params, visible int) string {
 	}
 	for flag, value := range p {
 		switch flag {
-		case "--ctx-size", "--parallel", "--context-length", "--max-running-requests", "--max-total-tokens", "--max-model-len", "--max-num-seqs",
+		case "--context-length", "--max-total-tokens", "--max-model-len":
+			if n, ok := framework.ParseHumanInt(value, "human_auto"); ok {
+				value = strconv.Itoa(n)
+				break
+			}
+			fallthrough
+		case "--ctx-size", "--parallel", "--max-running-requests", "--max-num-seqs",
 			"--batch-size", "--ubatch-size", "--n-gpu-layers", "--n-cpu-moe", "--kt-num-gpu-experts", "--paged-experts-num-resident":
 			if n, err := strconv.Atoi(value); err == nil {
 				value = strconv.Itoa(n)
@@ -95,7 +101,10 @@ func calibrationKey(p params, visible int) string {
 		case "--cache-type-k", "--cache-type-v", "--kv-cache-dtype", "--kt-method", "--split-mode":
 			value = strings.ToLower(strings.TrimSpace(value))
 		default:
-			continue
+			// 旧版忽略这些参数的单值。只有两个以上的值才有分隔符，保留旧样本的分组。
+			if !strings.Contains(value, "\x00") {
+				continue
+			}
 		}
 		entries = append(entries, flag+"="+value)
 	}

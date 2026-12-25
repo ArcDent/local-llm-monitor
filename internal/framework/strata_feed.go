@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ type strataFeed struct {
 
 type strataCache struct {
 	sync.Mutex
+	feedMu   sync.Mutex
 	fetched  time.Time
 	releases []githubRelease
 	feeds    map[string]strataFeed
@@ -50,9 +52,9 @@ type strataCache struct {
 
 func (d *Downloader) strataFeed(ctx context.Context, tag, raw string) (strataFeed, error) {
 	c := &d.strata
-	c.Lock()
+	c.feedMu.Lock()
 	cached := c.feeds[tag]
-	c.Unlock()
+	c.feedMu.Unlock()
 	if time.Since(cached.fetched) < 5*time.Minute {
 		return cached, nil
 	}
@@ -77,17 +79,18 @@ func (d *Downloader) strataFeed(ctx context.Context, tag, raw string) (strataFee
 	// 相对文件名以清单原地址为准，不能用重定向后的临时下载地址。
 	f.base, _ = url.Parse(raw)
 	f.fetched = time.Now()
-	c.Lock()
+	c.feedMu.Lock()
 	if c.feeds == nil {
 		c.feeds = map[string]strataFeed{}
 	}
 	c.feeds[tag] = f
-	c.Unlock()
+	c.feedMu.Unlock()
 	return f, nil
 }
 
 type strataTarget struct {
 	driver, variant string
+	caps            []int
 	archs           []string
 	reason          string
 }
@@ -101,6 +104,9 @@ func (d *Downloader) strataTarget() strataTarget {
 	for _, g := range d.snapshot().GPUs {
 		switch strings.ToLower(g.Vendor) {
 		case "nvidia":
+			if cc, err := strconv.Atoi(strings.ReplaceAll(g.ComputeCap, ".", "")); err == nil {
+				t.caps = append(t.caps, cc)
+			}
 			t.driver = g.DriverVersion
 			switch {
 			case slices.Compare(versionNumbers(t.driver), []int{580, 65}) >= 0:
@@ -110,13 +116,15 @@ func (d *Downloader) strataTarget() strataTarget {
 			default:
 				t.reason = "请检查 NVIDIA 驱动并升级到 575.51 或更高版本"
 			}
-			return t
 		case "amd":
 			amd = true
 			if arch, _, _ := strings.Cut(g.ComputeCap, ":"); arch != "" {
 				t.archs = append(t.archs, arch)
 			}
 		}
+	}
+	if t.driver != "" || t.reason != "" {
+		return t
 	}
 	if !amd {
 		return strataTarget{reason: "未检测到 NVIDIA 或 AMD 显卡，请检查本机显卡驱动"}
@@ -140,9 +148,43 @@ func (d *Downloader) strataTarget() strataTarget {
 	return t
 }
 
+// 同代机器码可在更高的小版本运行；中间码还可在后续架构上编译。
+func (t strataTarget) covers(p strataPackage, all bool) bool {
+	if len(p.Archs) == 0 || len(t.caps) == 0 {
+		return true
+	}
+	for _, cc := range t.caps {
+		covered := slices.ContainsFunc(p.Archs, func(arch string) bool {
+			kind, raw, _ := strings.Cut(arch, "_")
+			n, err := strconv.Atoi(raw)
+			return err == nil && cc >= n && (kind == "compute" || kind == "sm" && cc/10 == n/10)
+		})
+		if covered != all {
+			return covered
+		}
+	}
+	return all
+}
+
+func (t strataTarget) better(p, best strataPackage) bool {
+	if n := slices.Compare(versionNumbers(p.Version), versionNumbers(best.Version)); n != 0 {
+		return n > 0
+	}
+	if t.covers(p, true) != t.covers(best, true) {
+		return t.covers(p, true)
+	}
+	if n := slices.Compare(versionNumbers(p.MinDriver.NVIDIA), versionNumbers(best.MinDriver.NVIDIA)); n != 0 {
+		return n > 0
+	}
+	native := func(pkg strataPackage) bool {
+		return slices.ContainsFunc(t.caps, func(cc int) bool { return slices.Contains(pkg.Archs, "sm_"+strconv.Itoa(cc)) })
+	}
+	return native(p) && !native(best)
+}
+
 func (t strataTarget) matches(p strataPackage) bool {
 	if t.variant != "" {
-		return p.Backend == "cuda" && p.Variant == t.variant && slices.Compare(versionNumbers(t.driver), versionNumbers(p.MinDriver.NVIDIA)) >= 0
+		return p.Backend == "cuda" && t.covers(p, false) && (p.Variant == t.variant || p.Variant == "cuda12") && slices.Compare(versionNumbers(t.driver), versionNumbers(p.MinDriver.NVIDIA)) >= 0
 	}
 	return p.Backend == "hip" && slices.ContainsFunc(p.Archs, func(a string) bool {
 		arch, _, _ := strings.Cut(a, ":")
@@ -150,7 +192,7 @@ func (t strataTarget) matches(p strataPackage) bool {
 	})
 }
 
-func (d *Downloader) strataAsset(f strataFeed, target strataTarget, name string) (AssetFile, string, error) {
+func (d *Downloader) strataAsset(f strataFeed, target strataTarget, name string) (AssetFile, strataPackage, error) {
 	group := f.Engine
 	shape := strataComponents[name].Shape
 	if name == "strata-control" {
@@ -164,28 +206,28 @@ func (d *Downloader) strataAsset(f strataFeed, target strataTarget, name string)
 			continue
 		}
 		p.Version = cmp.Or(p.Version, group.Version)
-		if p.Version != "" && (best.Version == "" || slices.Compare(versionNumbers(p.Version), versionNumbers(best.Version)) > 0) {
+		if p.Version != "" && (best.Version == "" || target.better(p, best)) {
 			best = p
 		}
 	}
 	var a AssetFile
 	if best.Version == "" {
 		label := map[string]string{"strata-control": "控制包", "strata-engine": "主引擎包"}[name]
-		return a, "", fmt.Errorf("该 Release 缺少匹配本机的 %s（%s），请选择其他版本", cmp.Or(label, "独立引擎包"), name)
+		return a, best, fmt.Errorf("该 Release 缺少匹配本机的 %s（%s），请选择其他版本", cmp.Or(label, "独立引擎包"), name)
 	}
 	u, err := f.base.Parse(best.URL)
 	if err != nil || !d.allowed(u) {
-		return a, "", fmt.Errorf("%s 的下载地址不在 GitHub 官方域名白名单中", name)
+		return a, best, fmt.Errorf("%s 的下载地址不在 GitHub 官方域名白名单中", name)
 	}
 	a = AssetFile{Name: filepath.Base(u.Path), url: u.String(), Size: best.Size, Digest: "sha256:" + best.SHA256}
 	if stem := archiveStem(a.Name); !filepath.IsLocal(stem) || stem == "." || unsafeStem.MatchString(stem) || a.Size <= 0 {
-		return a, "", fmt.Errorf("%s 的包名或大小无效，请核对发布清单", name)
+		return a, best, fmt.Errorf("%s 的包名或大小无效，请核对发布清单", name)
 	}
 	a.HasDigest = officialSHA.MatchString(a.Digest)
 	if !a.HasDigest {
-		return a, "", fmt.Errorf("%s 缺少有效的官方 SHA-256 摘要", name)
+		return a, best, fmt.Errorf("%s 缺少有效的官方 SHA-256 摘要", name)
 	}
-	return a, best.Version, nil
+	return a, best, nil
 }
 
 func (d *Downloader) strataRelease(ctx context.Context, r githubRelease, target strataTarget) ReleaseInfo {
@@ -222,10 +264,10 @@ func (d *Downloader) strataRelease(ctx context.Context, r githubRelease, target 
 		}
 		// 两个包可能来自不同 Release，用选定清单的资产编号标识这一对包。
 		engine.ID = raw.ID
-		info.Components = map[string]string{"strata-engine": ev, "strata-control": cv}
+		info.Components = map[string]string{"strata-engine": ev.Version, "strata-control": cv.Version}
 		info.Installable = true
 		info.Assets = []ReleaseAsset{{AssetFile: engine, CompanionAsset: &control, TotalSize: engine.Size + control.Size,
-			Backend: cmp.Or(target.variant, "hip"), Installable: true, Recommended: true}}
+			Backend: cmp.Or(ev.Variant, "hip"), Installable: true, Recommended: true}}
 		return info
 	}
 	info.UnavailableReason = "该 Release 缺少 strata-feed.json 发布清单"
@@ -243,7 +285,9 @@ func (d *Downloader) strataReleases(ctx context.Context, refresh bool) (ReleaseL
 			return list, err
 		}
 		c.releases = slices.DeleteFunc(releases, func(r githubRelease) bool { return r.Draft })
+		c.feedMu.Lock()
 		c.feeds, c.fetched = nil, time.Now()
+		c.feedMu.Unlock()
 	}
 	releases := c.releases
 	list.FetchedAt = c.fetched.UnixMilli()

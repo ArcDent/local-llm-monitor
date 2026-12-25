@@ -330,6 +330,18 @@ func (e *engine) measure(cards []gpu, p params) measurement {
 	}
 	baseKV := u.VRAMKVBytes
 	replicateKV := e.fw == vllm && e.model.KV.Kind == modelmeta.AttentionMLA && len(cards) > 1
+	fixedKV := e.fw == vllm && p.enabled("--kv-cache-memory-bytes")
+	if fixedKV {
+		needed := baseKV
+		if !replicateKV {
+			needed = ceilDiv(needed, uint64(len(cards)))
+		}
+		baseKV = uint64(p.integer("--kv-cache-memory-bytes", 0))
+		if baseKV < needed {
+			r.reject("每张显卡的 KV 缓存放不下目标上下文和并发请求，请增大 --kv-cache-memory-bytes 或调小上下文长度和并发数。")
+		}
+		replicateKV = true
+	}
 	if replicateKV {
 		if baseKV > math.MaxInt64/uint64(len(cards)) {
 			r.reject("多卡 KV 缓存超出可估算范围。")
@@ -356,7 +368,7 @@ func (e *engine) measure(cards []gpu, p params) measurement {
 			overhead += projectionBuffer
 		}
 		need := pool + overhead
-		if e.fw == vllm {
+		if e.fw == vllm && !fixedKV {
 			total := float64(max(1, g.TotalVRAMBytes))
 			r.minRatio = max(r.minRatio, float64(need)/total)
 			r.maxRatio = min(r.maxRatio, float64(g.usable())/total)
@@ -365,7 +377,7 @@ func (e *engine) measure(cards []gpu, p params) measurement {
 				u.VRAMKVBytes += requested - need
 				need = requested
 			}
-		} else if e.fw != llama {
+		} else if e.fw != llama && e.fw != vllm {
 			free := float64(max(1, g.FreeVRAMBytes))
 			r.minRatio = max(r.minRatio, float64(pool)/free)
 			r.maxRatio = min(r.maxRatio, float64(sub(g.usable(), overhead))/free)
@@ -395,7 +407,7 @@ func (e *engine) measure(cards []gpu, p params) measurement {
 	if len(cards) > 1 || len(e.cards) > 1 || cards[0].Index != 0 {
 		r.Env = []unitgen.EnvPair{{Key: visibleDevices, Value: devices(cards)}}
 	}
-	if e.fw != llama && p.enabled(e.ratioFlag()) {
+	if e.fw != llama && !fixedKV && p.enabled(e.ratioFlag()) {
 		x := p.number(e.ratioFlag())
 		if x < r.minRatio {
 			r.reject("显存比例不足以容纳权重和目标 KV 缓存。")

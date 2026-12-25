@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -206,6 +207,19 @@ func parseResourceArgs(args []instance.ArgEntry) resourceArgs {
 		"q8_0": 8.5, "q4_0": 4.5, "q4_1": 5, "q5_0": 5.5, "q5_1": 6, "iq4_nl": 4.5,
 	}
 	for _, arg := range args {
+		switch arg.Flag {
+		case "--context-length", "--max-model-len", "--max-total-tokens":
+			n, ok := framework.ParseHumanInt(arg.Value, "human_auto")
+			if !ok || n < 0 || n > math.MaxInt32 {
+				continue
+			}
+			if arg.Flag == "--max-total-tokens" {
+				a.totalTokens = n
+			} else {
+				a.context = n
+			}
+			continue
+		}
 		value := strings.ToLower(arg.Value)
 		n, err := strconv.ParseUint(value, 10, 31)
 		switch arg.Flag {
@@ -246,7 +260,7 @@ func parseResourceArgs(args []instance.ArgEntry) resourceArgs {
 			continue
 		}
 		switch arg.Flag {
-		case "--ctx-size", "-c", "--context-length", "--max-model-len":
+		case "--ctx-size", "-c":
 			a.context = int(n)
 		case "--parallel", "-np", "--max-running-requests", "--max-num-seqs":
 			a.parallel = max(1, int(n))
@@ -254,8 +268,6 @@ func parseResourceArgs(args []instance.ArgEntry) resourceArgs {
 			if n >= 1 {
 				a.tpSize = int(n)
 			}
-		case "--max-total-tokens":
-			a.totalTokens = int(n)
 		case "--n-cpu-moe", "-ncmoe":
 			a.cpuMoE = max(a.cpuMoE, int(n))
 		case "--kt-num-gpu-experts":
@@ -394,4 +406,68 @@ func (q *QueryService) ComputeResourceBreakdownWithLive(ctx context.Context, sna
 		r.OtherMemoryBytes = subtract(r.OtherMemoryBytes, s.Memory.MeasuredBytes)
 	}
 	return r, ctx.Err()
+}
+
+func (q *QueryService) Breakdown(ctx context.Context, snapshot func() hostprobe.HostSnapshot) (ResourceBreakdown, error) {
+	live, stale := q.LiveGPU.Latest(time.Now())
+	prefs, err := LoadGPUPreferences(ctx, q.Store)
+	if err != nil {
+		return ResourceBreakdown{}, err
+	}
+	// 采样写入后可能尚未发布快照，只取这份快照对应的实例读数。
+	rows, err := q.Store.DB().QueryContext(ctx, `SELECT ts,object_id,metric,value,coalesce(i.model_path,''),coalesce(i.working_dir,''),
+ coalesce(i.companion_paths_json,'[]'),coalesce(i.args_json,'[]'),coalesce(fv.framework,'llama.cpp')
+ FROM series CROSS JOIN samples_2s ON series_id=series.id
+ LEFT JOIN instances i ON object_type='instance' AND i.id=object_id
+ LEFT JOIN framework_versions fv ON fv.id=i.framework_version_id
+ WHERE i.deleted_at IS NULL AND value IS NOT NULL AND metric IN ('memory_bytes','vram_bytes') AND missing=0 AND ts=? AND ts>=?
+ ORDER BY object_id`, live.UpdatedAt, time.Now().Add(-6*time.Second).UnixMilli())
+	if err != nil {
+		return ResourceBreakdown{}, err
+	}
+	defer rows.Close()
+	var sampleTS int64
+	var data []InstanceResourceSummary
+	var configs []instance.InstanceConfig
+	var frameworks []string
+	for rows.Next() {
+		var id, metric, paths, args, frameworkName string
+		var cfg instance.InstanceConfig
+		var n float64
+		if err := rows.Scan(&sampleTS, &id, &metric, &n, &cfg.ModelPath, &cfg.WorkingDir, &paths, &args, &frameworkName); err != nil {
+			return ResourceBreakdown{}, err
+		}
+		if len(data) == 0 || data[len(data)-1].InstanceID != id {
+			if err := json.Unmarshal([]byte(paths), &cfg.CompanionPaths); err != nil {
+				return ResourceBreakdown{}, err
+			}
+			if err := json.Unmarshal([]byte(args), &cfg.Args); err != nil {
+				return ResourceBreakdown{}, err
+			}
+			configs = append(configs, cfg)
+			frameworks = append(frameworks, frameworkName)
+			data = append(data, InstanceResourceSummary{InstanceID: id})
+		}
+		last := &data[len(data)-1]
+		if metric == "memory_bytes" {
+			last.Memory.MeasuredBytes = new(uint64(n))
+		} else {
+			last.VRAM.MeasuredBytes = new(uint64(n))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return ResourceBreakdown{}, err
+	}
+	for n := range data {
+		data[n].KVCacheTokens = live.InstanceKVCacheTokens[data[n].InstanceID]
+		data[n].EstimateWithFramework(configs[n], frameworks[n])
+	}
+	result, err := q.ComputeResourceBreakdownWithLive(ctx, snapshot(), &live, stale, prefs, data)
+	// 监控范围刚变更时，上一轮实例显存合计无法按卡拆分。
+	if sampleTS < max(result.GPUScope.ScopeChangedAt, prefs.ChangedAt) {
+		for i := range result.Instances {
+			result.Instances[i].VRAM = ResourceUsage{}
+		}
+	}
+	return result, err
 }

@@ -39,7 +39,7 @@ type RecommendInput struct {
 	MemoryUnavailable bool
 	RunningInstances  map[string]RunningInstanceInfo
 	InstanceRAMBytes  map[string]uint64
-	// 按显卡稳定标识记录扣除并发启动预留前的空闲显存。
+	// 旧进程退出后的空闲显存。Strata 扣除其他启动预留，静态池按扣除前估算。
 	ConcurrentFreeVRAM map[string]uint64
 }
 

@@ -458,6 +458,63 @@ Additionally, list elements can be passed individually using +:
 	}
 }
 
+func TestPythonNumberFormatFromWrappedHelp(t *testing.T) {
+	for _, tc := range []struct{ fw, flag, format, next string }{
+		{FrameworkSGLang, "--context-length", "human", "--max-total-tokens"},
+		{FrameworkVLLM, "--max-model-len", "human_auto", "--max-num-seqs"},
+	} {
+		c, err := LoadParamCatalog(tc.fw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		help := "  " + tc.flag + ` LEN  Maximum context length.
+
+                        Parse human-
+                        readable integers like '1k', '2M', etc.`
+		if tc.format == "human_auto" {
+			help += `
+                        Also accepts -1 or
+                        'auto' as a special value.`
+		}
+		help += "\n  " + tc.next + " COUNT  An ordinary integer."
+		got := mergeHelp("1", c, argparseHelp(help, c)).Capabilities
+		if got[tc.flag].NumberFormat != tc.format || got[tc.next].NumberFormat != "" {
+			t.Fatal(tc.fw, got)
+		}
+		plain := mergeHelp("1", c, argparseHelp("  "+tc.flag+" LEN  Maximum length.", c))
+		if plain.Capabilities[tc.flag].NumberFormat != "" {
+			t.Fatal("帮助没有声明数值写法", tc.flag)
+		}
+	}
+}
+
+func TestDiagnosticFlagsKnownButNotLaunchable(t *testing.T) {
+	for _, fw := range []string{FrameworkSGLang, FrameworkKTransformers, FrameworkVLLM, FrameworkLlamaCpp} {
+		c, err := LoadParamCatalog(fw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		help := "  -h, --help  Show help and exit\n  --version  Show version and exit"
+		flags := []string{"--help", "-h", "--version"}
+		entries := argparseHelp(help, c)
+		if fw == FrameworkLlamaCpp {
+			flags = append(flags, "--usage", "--cache-list", "-cl", "--completion-bash", "--list-devices")
+			entries, _ = helpFlagDescriptions(help)
+		}
+		v := FrameworkVersion{Framework: fw, ProbeResult: mergeHelp("1", c, entries)}
+		if len(v.UnknownFlags) != 0 || v.KnownCount != 2 || !v.Capabilities["-h"].Protected {
+			t.Fatal(fw, v.ProbeResult)
+		}
+		for _, flag := range flags {
+			in := LaunchInput{Args: []LaunchArg{{Flag: flag}}}
+			_, err := BuildLaunchPlan(v, c, in)
+			if !c.IsProtected(flag) || err == nil || !strings.Contains(err.Error(), "删除 "+flag) {
+				t.Error(fw, flag, err)
+			}
+		}
+	}
+}
+
 func TestArgparseHelpChoices(t *testing.T) {
 	catalog, err := LoadParamCatalog(FrameworkVLLM)
 	if err != nil {

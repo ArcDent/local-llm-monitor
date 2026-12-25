@@ -121,8 +121,26 @@ func validateWarningLog(v FrameworkVersion, catalog *ParamCatalog, in LaunchInpu
 	return nil
 }
 
-// ValidateRequiredLaunchCapabilities 检查启动计划自动添加的参数，不读取模型权重。
+// ValidateRequiredLaunchCapabilities 刷新框架版本时也要检查已保存的启动参数，不读取模型权重。
 func ValidateRequiredLaunchCapabilities(v FrameworkVersion, catalog *ParamCatalog, in LaunchInput) error {
+	if v.Framework != FrameworkStrata {
+		for _, arg := range in.Args {
+			def := v.Capabilities[arg.Flag]
+			if catalog != nil {
+				if d, ok := catalog.Lookup(arg.Flag); ok && d.Protected {
+					def = *d
+				}
+			}
+			if !def.Protected {
+				continue
+			}
+			switch def.Canonical {
+			case "--help", "--version", "--cache-list", "--completion-bash", "--list-devices":
+				return fmt.Errorf("推理框架会显示信息后退出，请从启动参数中删除 %s", arg.Flag)
+			}
+			return fmt.Errorf("%s 只能通过专用字段设置", arg.Flag)
+		}
+	}
 	// 刷新后帮助里可能只剩未收录参数，这不等于尚未探测。
 	probed := len(v.Capabilities) > 0 || v.ProbeStatus == "ready" && len(v.UnknownFlags) > 0
 	var missing []string
@@ -206,9 +224,6 @@ func validateLaunchOptions(v FrameworkVersion, catalog *ParamCatalog, in LaunchI
 	}
 	for _, arg := range in.Args {
 		flag := arg.Flag
-		if catalog != nil && catalog.IsProtected(flag) || v.Capabilities[flag].Protected {
-			return fmt.Errorf("%s 只能通过专用字段设置", flag)
-		}
 		switch {
 		case v.Framework == FrameworkLlamaCpp && flag == "--api-prefix", v.Framework == FrameworkVLLM && flag == "--root-path":
 			return fmt.Errorf("当前健康检查和指标采集暂不支持自定义接口前缀 %s", flag)
@@ -323,10 +338,10 @@ func appendUserArgs(args []string, v FrameworkVersion, catalog *ParamCatalog, us
 		}
 		// 多值参数以目录为准；同一拼写在旧版本中可能是无值开关。
 		if probed, ok := v.Capabilities[a.Flag]; ok && probed.ValueType != "" &&
-			(def == nil || def.Arity <= 1 && (def.ValueType != probed.ValueType || probed.OptionalValue)) {
+			(def == nil || def.Arity <= 1 && !def.Variadic && (def.ValueType != probed.ValueType || probed.OptionalValue)) {
 			def = &probed
 		}
-		if def != nil && def.Arity > 1 {
+		if def != nil && (def.Arity > 1 || def.Variadic && a.Values != nil) {
 			args = append(args, a.Values...)
 		} else if def != nil && def.OptionalValue && a.Value == "" {
 			continue

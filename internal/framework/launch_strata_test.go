@@ -123,6 +123,26 @@ func TestStrataLaunchEnv(t *testing.T) {
 	}
 }
 
+func TestStrataGPUBackend(t *testing.T) {
+	v := FrameworkVersion{Framework: FrameworkStrata, InstallRoot: "/opt/strata"}
+	for _, tc := range []struct{ backend, other, key string }{
+		{"cuda", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"},
+		{"hip", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"},
+		{"hip", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"},
+	} {
+		m := StrataModel{Backend: tc.backend, Engine: StrataEngineMain}
+		in := LaunchInput{Strata: &StrataLaunch{Model: m}, RuntimeConfigPath: "/run/config.json",
+			Env: []LaunchEnv{{tc.other, "0,2"}, {tc.key, "1"}}}
+		if err := ValidateFrameworkLaunchRules(v, nil, in); err != nil {
+			t.Fatal(tc, err)
+		}
+		p, err := BuildLaunchPlan(v, nil, in)
+		if err != nil || m.StrataGPU("", in.Env) != in.Env[1] || !slices.Contains(p.Env, in.Env[0]) || !slices.Contains(p.Env, in.Env[1]) {
+			t.Fatal(tc, p.Env, err)
+		}
+	}
+}
+
 func TestStrataLaunchHy4GGUFContext(t *testing.T) {
 	path := writeStrataConfig(t, "m.json", `{"exe":"component:strata-engine","arch":"hy4-flash","args":["--context","8192"],"env":{"HY4_FLASH_DIRECT_CONTEXT":"8192"}}`)
 	m, err := LoadStrataModel(path)
@@ -167,4 +187,109 @@ func TestStrataLaunchRules(t *testing.T) {
 	check(LaunchInput{Args: []LaunchArg{{Flag: "--expert-vram"}, {Flag: "--expert-slots"}}}, "互斥")
 	launch.Model.Shape = "hy4"
 	check(LaunchInput{}, "请先准备这个模型")
+}
+
+func TestStrataHy4OfficialConfig(t *testing.T) {
+	// 0.2.41 的 hy4_flash.config 实际输出，替换了临时目录，exe 按 setup.py 写成引擎包引用。
+	const config = `{"exe": "component:strata-engine", "cwd": "/data", "arch": "hy4-flash", "backend": "cuda", "model_name": "hy4-flash", "tokenizer": "/data/pack/tokenizer", "args": ["--native", "/data/a.gguf", "--pack", "/data/pack", "--context", "8192", "--expert-vram", "1"], "env": {"STRATA_MMQ_KQ": "1",
+  "STRATA_HY4_FLASH_INDEXER": "1",
+  "STRATA_HY4_FLASH_DENSE_ARENA": "1",
+  "STRATA_HY4_FLASH_DEVICE_EPOCH": "1",
+  "STRATA_HY4_FLASH_COMPACT_PAIR_GU": "1",
+  "STRATA_HY4_FLASH_RESIDENT_PAIR_GU": "1",
+  "STRATA_HY4_FLASH_PIN_EXPERT_MMAP": "1",
+  "STRATA_HY4_FLASH_GRAPHS": "1",
+  "STRATA_HY4_FLASH_TOKEN_GRAPH": "1",
+  "STRATA_HY4_FLASH_ASYNC_MOE": "1",
+  "STRATA_HY4_FLASH_HOT_CACHE": "1",
+  "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS": "1",
+  "STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN": "1",
+  "STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH": "1",
+  "STRATA_HY4_FLASH_ASYNC_SHARED_STREAM": "1",
+  "STRATA_HY4_FLASH_CPU_CACHE_FIRST": "1",
+  "STRATA_HY4_FLASH_CPU_DIRECT_PARTS": "1", "STRATA_CPU_Q81_VECTOR_QUANT": "1", "STRATA_CPU_Q81_PAIR_GU": "1",
+  "STRATA_HY4_FLASH_PREFILL_PIPELINE": "1",
+  "STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ": "1",
+  "STRATA_HY4_FLASH_PREFILL_ROW_PLAN": "1",
+  "STRATA_HY4_FLASH_PREFILL_ROW_SCATTER": "1",
+  "STRATA_HY4_FLASH_PREFILL_QUANT_REUSE": "1",
+  "STRATA_HY4_FLASH_PREFILL_HOST_ASYNC": "1",
+  "STRATA_HY4_FLASH_PREFILL_DIRECT_DMA": "1",
+  "STRATA_HY4_FLASH_CPU_Q81_ALIGNED": "1",
+  "STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR": "1",
+  "STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE": "0",
+  "STRATA_HY4_FLASH_ASYNC_SHARED_EARLY": "0",
+  "STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE": "0", "HY4_FLASH_ASYNC_PARALLEL_PIPELINE": "0", "HY4_FLASH_ASYNC_STAGE_PIPELINE": "0",
+  "STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST": "0", "STRATA_CPU_Q81_PAIR_VNNI": "0",
+  "STRATA_HY4_FLASH_CPU_NATIVE_Q8K": "0",
+  "STRATA_HY4_FLASH_PREFILL_BORROW": "0",
+  "STRATA_HY4_FLASH_CPU_SPLIT": "auto",
+  "STRATA_HY4_FLASH_CPU_MISS_MAX": "16",
+  "STRATA_HY4_FLASH_CPU_WORKERS": "32",
+  "STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ": "64",
+  "STRATA_HY4_FLASH_PREFILL_GROUP_ROWS": "1024",
+  "STRATA_HY4_FLASH_PREFILL_CHUNK": "1024",
+  "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK": "8192", "HY4_FLASH_ASYNC_STAGE_MAX_MISSES": "2", "HY4_FLASH_DIRECT_CONTEXT": "8192",
+  "STRATA_HY4_FLASH_KV": "f16"}, "kv": "fp16", "gpu": [0], "parallel": 1, "mtp": false, "mtp_resident_bytes": 0, "drafting": "off", "split_engine": "off"}`
+	m, err := LoadStrataModel(writeStrataConfig(t, "strata-hy4.json", config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := FrameworkVersion{Framework: FrameworkStrata, InstallRoot: "/opt/strata"}
+	in := LaunchInput{Strata: &StrataLaunch{Model: m}, RuntimeConfigPath: "/run/config.json"}
+	if err := ValidateFrameworkLaunchRules(v, nil, in); err != nil {
+		t.Fatal(err)
+	}
+	p, err := BuildLaunchPlan(v, nil, in)
+	if err != nil || !slices.Contains(p.Env, LaunchEnv{"CUDA_VISIBLE_DEVICES", "0"}) || strings.Contains(p.RuntimeConfigBase, `"gpu":`) {
+		t.Fatal(p, err)
+	}
+	m.Config["split_engine"] = json.RawMessage(`"on"`)
+	if err := ValidateFrameworkLaunchRules(v, nil, in); err == nil {
+		t.Fatal("不能开启多卡拆分")
+	}
+}
+
+func TestStrataEffectiveOptions(t *testing.T) {
+	cat, err := LoadParamCatalog(FrameworkStrata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := FrameworkVersion{Framework: FrameworkStrata, InstallRoot: "/opt/strata"}
+	m := StrataModel{Engine: StrataEngineMain, Config: map[string]json.RawMessage{}}
+	in := LaunchInput{RuntimeConfigPath: "/run/config.json", Strata: &StrataLaunch{Model: m}}
+	check := func(reason string, args ...LaunchArg) {
+		t.Helper()
+		in.Args = args
+		err := ValidateFrameworkLaunchRules(v, cat, in)
+		if reason == "" && err != nil || reason != "" && (err == nil || !strings.Contains(err.Error(), reason)) {
+			t.Fatalf("期望 %q，得到 %v", reason, err)
+		}
+	}
+	check("--spec-min-p", LaunchArg{Flag: "--spec-min-p", Value: "0.5"}, LaunchArg{Flag: "drafting", Value: "off"})
+	timeout := LaunchArg{Flag: "--queue-timeout", Value: "30"}
+	check("--max-queue", timeout)
+	m.Config["max_queue"] = json.RawMessage(`0`)
+	check("", timeout)
+	m.Config["max_queue"], m.Config["queue_timeout"] = json.RawMessage(`null`), json.RawMessage(`30`)
+	check("--max-queue")
+	check("", LaunchArg{Flag: "--max-queue", Value: "0"})
+	delete(m.Config, "queue_timeout")
+	in.Strata.Model.Engine = StrataEngineQwen35MoE
+	in.Strata.Model.Args = []string{"--max-context", "32768"}
+	check("--max-context", LaunchArg{Flag: "--ctx", Value: "8192"})
+	in.Strata.Model.Engine = StrataEngineGlimmer
+	in.Strata.Model.Args = []string{"--ctx", "8192", "--parallel", "1"}
+	m.Config["gpu"] = json.RawMessage(`2`)
+	m.Config["env"] = json.RawMessage(`{"CUDA_VISIBLE_DEVICES":"2"}`)
+	in.Env = []LaunchEnv{{"CUDA_VISIBLE_DEVICES", "1"}}
+	check("", LaunchArg{Flag: "--gpu", Value: "0"}, LaunchArg{Flag: "--parallel", Value: "4"})
+	p, err := BuildLaunchPlan(v, cat, in)
+	if err != nil || !strings.Contains(p.RuntimeConfigBase, `"user_args":["--parallel","4"]`) || !slices.Contains(p.Args, "--parallel") {
+		t.Fatal(p, err)
+	}
+	if slices.Contains(p.Args, "--gpu") || strings.Contains(p.RuntimeConfigBase, "VISIBLE_DEVICES") || strings.Contains(p.RuntimeConfigBase, `"gpu":`) ||
+		!slices.Contains(p.Env, LaunchEnv{"CUDA_VISIBLE_DEVICES", "0"}) || slices.Contains(p.Env, in.Env[0]) {
+		t.Fatal(p, err)
+	}
 }

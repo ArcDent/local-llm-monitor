@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -23,6 +24,31 @@ func TestNextStartAction(t *testing.T) {
 		if got := NextStartAction(tc.reason); got != tc.want {
 			t.Errorf("启动限制 %q 的处理方式为 %q，期望 %q", tc.reason, got, tc.want)
 		}
+	}
+}
+
+func TestRefreshVariadicEnum(t *testing.T) {
+	r := testDownloader(t).Registry
+	cat, err := r.CatalogFor(FrameworkSGLang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	help := "  --enable-metrics\n  --lora-target-modules {q_proj,k_proj}"
+	v := FrameworkVersion{ID: "v", Framework: FrameworkSGLang, ProbeResult: mergeHelp("1", cat, argparseHelp(help, cat))}
+	tx, err := r.st.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO framework_versions(id,framework) VALUES('v','sglang');
+		INSERT INTO instances(id,name,framework_version_id,args_json) VALUES
+		('a','valid','v','[{"flag":"--lora-target-modules","values":["q_proj","k_proj"]}]'),
+		('b','invalid','v','[{"flag":"--lora-target-modules","values":["q_proj","v_proj"]}]')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := blockAffectedInstances(t.Context(), tx, v, cat, resultFlags(v.ProbeResult), false, false)
+	if err != nil || !slices.Equal(got, []string{"invalid"}) {
+		t.Fatal("刷新应只阻止第二个值不受支持的生产实例", got, err)
 	}
 }
 

@@ -54,7 +54,7 @@ func (t strataTarget) installedEngine(dir, id string) strataEngine {
 		if e.Backend != "" && (t.variant != "" || len(t.archs) > 0) && !t.matches(e.strataPackage) {
 			continue
 		}
-		if best.Version == "" || slices.Compare(versionNumbers(e.Version), versionNumbers(best.Version)) > 0 {
+		if best.Version == "" || t.better(e.strataPackage, best.strataPackage) {
 			best = e
 		}
 	}
