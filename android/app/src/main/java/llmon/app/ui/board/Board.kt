@@ -1,0 +1,717 @@
+package llmon.app.ui.board
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.zIndex
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import llmon.app.core.*
+import llmon.app.ui.*
+import llmon.app.ui.bind.scanStep
+import llmon.app.ui.draw.Lane
+import llmon.app.ui.draw.Stream
+import llmon.app.ui.frame.LocalNav
+import llmon.app.ui.frame.Page
+import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.anchor
+import llmon.app.ui.parts.*
+import llmon.app.ui.theme.*
+
+@Composable
+fun BoardPage(state: AppState, send: (Action) -> Unit) {
+    val nav = LocalNav.current
+    val machine = state.machine
+    PageColumn(Page.Dash, onRefresh = { send(Action.Retry) }) {
+        if (machine == null) return@PageColumn
+        val c = LocalColors.current
+        val now = LocalClock.current.millis()
+        var addrsOpen by remember(machine.id) { mutableStateOf(false) }
+        var pastOpen by remember(machine.id) { mutableStateOf(false) }
+        var query by remember(machine.id) { mutableStateOf("") }
+        var onlyAlerts by remember(machine.id) { mutableStateOf(false) }
+
+        MachineHead(
+            machine = machine,
+            many = state.machines.size > 1,
+            addrsOpen = addrsOpen,
+            onToggleAddrs = { addrsOpen = !addrsOpen },
+            onOpenMachines = { nav.machinesMenu(true) },
+        )
+        if (machine.loading) {
+            BasicText(
+                "正在连接 ${machine.name}",
+                Modifier.padding(vertical = 48.dp).k("empty.0"),
+                style = type(14, 450, c.soft),
+            )
+            return@PageColumn
+        }
+
+        val board = remember(machine, now, state.machines) { Board.of(machine, now, state.machines) }
+        val late = machine.isOffline()
+        val dimInk = if (late) c.soft else c.ink
+        val visibleAlerts = machine.alerts.filter { a ->
+            if (a.kind == AlertKind.HOT) {
+                val temp = machine.gpus.find { it.index == a.gpuIndex }?.temperature
+                temp != null && temp >= state.prefs.hotAt
+            } else true
+        }
+        val streamHeight = remember(machine.id) {
+            if (machine.instances.size <= 3 && visibleAlerts.isEmpty()) 160.dp else 80.dp
+        }
+
+        LostSection(machine, onShowAddrs = { addrsOpen = true }, send = send)
+        TodoSection(machine.id, visibleAlerts, board, nav::show, nav::openDetail) {
+            nav.machinesMenu(true)
+        }
+        // 启动就连不上且没有上次数据时，不把空列表误写成「还没有生产实例」或 0。
+        if (machine.neverRead()) return@PageColumn
+
+        PastSection(machine.past, pastOpen, onToggle = { pastOpen = !pastOpen }) { send(Action.DismissPast(it)) }
+        FiguresSection(board, machine, dimInk)
+        FlowSection(machine, streamHeight)
+        GlanceSection(machine, state.prefs.hotAt, dimInk) { nav.show(Tab.GPU) }
+
+        val find = machine.instances.size > 8
+        if (find) {
+            SearchRow(query, onlyAlerts, onQuery = { query = it }, onToggleOnly = { onlyAlerts = !onlyAlerts })
+        }
+
+        val activeQuery = if (find) query else ""
+        val activeOnly = find && onlyAlerts
+        val alertInstanceIds = remember(visibleAlerts) { visibleAlerts.mapNotNullTo(HashSet()) { it.instanceId } }
+        val liveFiltered = board.rows.filter { row ->
+            val inst = row.instance
+            (activeQuery.isEmpty() || inst.name.contains(activeQuery, ignoreCase = true)) &&
+                (!activeOnly || inst.state in setOf(RunState.FAILED, RunState.DISCONNECTED, RunState.UNAVAILABLE) ||
+                    inst.queueAlert || inst.id in alertInstanceIds)
+        }
+
+        // 手指按在列表上时固定可见行位置（含被删除的占位），读数仍随最新状态更新；松手时目标行变了就不触发。
+        var frozenRows by remember(machine.id) { mutableStateOf<List<Board.Row>?>(null) }
+        var pressedAt by remember(machine.id) { mutableStateOf<Pair<Int, String>?>(null) }
+        val shownRows = if (frozenRows == null) {
+            liveFiltered
+        } else {
+            val byId = board.rows.associateBy { it.instance.id }
+            val kept = frozenRows!!.map { old -> byId[old.instance.id] ?: old }
+            val seen = kept.mapTo(HashSet()) { it.instance.id }
+            kept + liveFiltered.filter { it.instance.id !in seen }
+        }
+        val latestShown by rememberUpdatedState(shownRows)
+        val latestLiveFiltered by rememberUpdatedState(liveFiltered)
+        val currentIds = remember(machine.instances) { machine.instances.mapTo(HashSet()) { it.id } }
+        val latestCurrentIds by rememberUpdatedState(currentIds)
+
+        if (machine.instances.isEmpty() && frozenRows == null) {
+            BasicText(
+                "还没有生产实例，请在网页开启生产。",
+                Modifier.padding(vertical = 48.dp).k("empty.0"),
+                style = type(14, 450, c.soft),
+            )
+        } else if (shownRows.isEmpty()) {
+            BasicText(
+                "没有符合的实例",
+                Modifier.padding(vertical = 48.dp).k("empty.0"),
+                style = type(14, 450, c.soft),
+            )
+        } else {
+            Column(
+                Modifier.fillMaxWidth()
+                    .pointerInput(machine.id) {
+                        awaitPointerEventScope {
+                            var down = false
+                            while (true) {
+                                val initial = awaitPointerEvent(PointerEventPass.Initial)
+                                if (initial.changes.any { it.pressed } && !down) {
+                                    down = true
+                                    frozenRows = latestShown
+                                }
+                                // 等子控件 Main 阶段完成点击判定后再解除冻结，避免抬手前读不到原目标。
+                                val end = awaitPointerEvent(PointerEventPass.Final)
+                                if (!end.changes.any { it.pressed } && down) {
+                                    down = false
+                                    frozenRows = null
+                                    pressedAt = null
+                                }
+                            }
+                        }
+                    },
+            ) {
+                shownRows.forEachIndexed { index, row ->
+                    key(row.instance.id) {
+                        InstanceRow(
+                            row = row,
+                            machine = machine,
+                            state = state,
+                            dimInk = dimInk,
+                            onPress = { if (pressedAt == null) pressedAt = index to row.instance.id },
+                            allowTap = {
+                                val id = row.instance.id
+                                if (id !in latestCurrentIds) false
+                                else pressedAt.let { hit ->
+                                    hit == null || (hit.second == id && latestLiveFiltered.getOrNull(hit.first)?.instance?.id == id)
+                                }
+                            },
+                            onOpen = { rect -> nav.openDetail(row.instance.id, rect) },
+                            send = send,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LostSection(
+    machine: Machine,
+    onShowAddrs: (() -> Unit)?,
+    send: (Action) -> Unit,
+    showCheckLag: Boolean = true,
+) {
+    val context = LocalContext.current
+    val clock = LocalClock.current
+    val now = clock.millis()
+    val late = machine.isOffline()
+    var idx = 0
+
+    @Composable
+    fun emit(tone: Tone, text: String, actions: List<Pair<String, () -> Unit>>) {
+        val i = idx++
+        Note(tone, text, Modifier.k("note.$i"), if (actions.isEmpty()) null else {
+            {
+                actions.forEachIndexed { k, (label, fn) ->
+                    Pill(label, onClick = fn, modifier = Modifier.k("note.$i.act.$k"), textModifier = Modifier.k("note.$i.act.$k.text"))
+                }
+            }
+        })
+        Spacer(Modifier.height(14.dp))
+    }
+
+    val specific = troubleDetail(machine)
+    if (specific != null) {
+        val acts = when (machine.trouble) {
+            Trouble.KEY -> listOf("更换管理密钥" to { send(Action.StartBinding(scanStep(context), rekey = machine.id)) })
+            Trouble.DOMAIN -> listOf("重试" to { send(Action.Retry) })
+            Trouble.OTHER_MACHINE -> buildList {
+                if (onShowAddrs != null) add("检查地址" to onShowAddrs)
+                add("绑定另一台" to { send(Action.StartBinding(BindStep.HOME)) })
+            }
+            else -> emptyList()
+        }
+        emit(specific.first, specific.second, acts)
+    } else if (late) {
+        val away = machine.trouble == Trouble.AWAY
+        val staleAt = machine.staleSince ?: machine.checkedAt.takeIf { it > 0L }
+        val text = when {
+            away -> "当前网络到不了 ${machine.name}。请连接局域网或开启 Tailscale。"
+            staleAt != null -> "所有地址都连不上 ${machine.name}。上次连接成功是 ${Words.clock(staleAt, clock.zone)}。"
+            else -> "所有地址都连不上 ${machine.name}。"
+        }
+        val acts = buildList {
+            add("重试" to { send(Action.Retry) })
+            if (!away && onShowAddrs != null) add("查看地址" to onShowAddrs)
+        }
+        emit(if (away) Tone.WARN else Tone.BAD, text, acts)
+    }
+
+    if (showCheckLag && machine.checkedAt > 0L && now - machine.checkedAt > 45 * 60_000L) {
+        emit(
+            Tone.WARN,
+            "上次检查是 ${Words.ago(machine.checkedAt, now)}前，提醒可能不及时。",
+            listOf(
+                "立即检查" to { send(Action.CheckNow) },
+                "查看系统设置" to { send(Action.OpenSystemSettings(SystemPage.BATTERY)) },
+            ),
+        )
+    }
+}
+
+@Composable
+private fun AlertRoom(animate: Boolean, content: @Composable () -> Unit) {
+    if (!animate) {
+        content()
+        return
+    }
+    val c = LocalColors.current
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { progress.animateTo(1f, tween(260, easing = flow)) }
+    val moving = progress.value < 1f
+    Box(
+        Modifier.fillMaxWidth()
+            .let { if (moving) it.zIndex(1f).background(c.page) else it }
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val h = if (moving) (placeable.height * progress.value).roundToInt() else placeable.height
+                layout(placeable.width, h) { placeable.place(0, 0) }
+            },
+    ) { content() }
+}
+
+@Composable
+private fun TodoSection(
+    machineId: String,
+    alerts: List<Alert>,
+    board: Board,
+    onShowTab: (Tab) -> Unit,
+    onOpenDetail: (String, Rect?) -> Unit,
+    onOpenMachines: () -> Unit,
+) {
+    // 首次进入看板时已有的告警直接到位，只在运行中新增非故障告警时让下面的行 260ms 让位。
+    val seen = remember(machineId) { alerts.mapTo(HashSet()) { it.id } }
+    val newIds = alerts.mapNotNull { it.id.takeIf { id -> id !in seen } }.toSet()
+    LaunchedEffect(machineId, alerts) {
+        alerts.forEach { seen.add(it.id) }
+    }
+
+    if (alerts.isEmpty() && board.otherAlerts == 0) return
+
+    val c = LocalColors.current
+    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+        alerts.forEachIndexed { i, a ->
+            key(a.id) {
+                val warn = a.kind in setOf(AlertKind.QUEUE, AlertKind.HOT, AlertKind.SLOW)
+                AlertRoom(animate = warn && a.id in newIds) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+                        val bar = if (warn) c.warn else c.bad
+                        val iconTint = if (warn) c.warnFg else c.badFg
+                        val source = remember { MutableInteractionSource() }
+                        val pressed by source.collectIsPressedAsState()
+                        var bounds by remember { mutableStateOf<Rect?>(null) }
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                .trackBounds { bounds = it }
+                                .background(if (pressed) c.wash else Color.Transparent)
+                                .drawBehind {
+                                    drawRoundRect(bar, Offset(0f, 11.dp.toPx()), Size(3.dp.toPx(), size.height - 22.dp.toPx()), CornerRadius(2.dp.toPx()))
+                                }
+                                .semantics { contentDescription = "${a.title}，${a.text}" }
+                                .clickable(source, null, role = Role.Button) {
+                                    if (a.kind == AlertKind.HOT) onShowTab(Tab.GPU)
+                                    else if (a.instanceId != null) onOpenDetail(a.instanceId, bounds)
+                                }
+                                .k("todo.$i")
+                                .padding(start = 15.dp, top = 8.dp, bottom = 8.dp),
+                            Arrangement.spacedBy(10.dp),
+                            Alignment.CenterVertically,
+                        ) {
+                            Icon(if (warn) Glyph.ALERT else Glyph.CROSS, 16.dp, iconTint)
+                            Column(Modifier.weight(1f)) {
+                                BasicText(a.title.wrappable(), Modifier.k("todo.$i.title"), style = type(14, 600, c.ink, leading = 1.45f))
+                                // 样式稿 small 为行内元素，行盒继承外层 14px * 1.45 的行高。
+                                BasicText(a.text.wrappable(), Modifier.k("todo.$i.text"), style = type(13, 450, c.soft, leading = 1.53f))
+                            }
+                            Icon(Glyph.RIGHT, 16.dp, c.soft)
+                        }
+                    }
+                }
+            }
+        }
+        if (board.otherAlerts > 0) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            val source = remember { MutableInteractionSource() }
+            val pressed by source.collectIsPressedAsState()
+            val text = board.others
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    .background(if (pressed) c.wash else Color.Transparent)
+                    .semantics { contentDescription = text }
+                    .clickable(source, null, role = Role.Button, onClick = onOpenMachines)
+                    .k("todo.more")
+                    .padding(vertical = 8.dp),
+                Arrangement.spacedBy(10.dp),
+                Alignment.CenterVertically,
+            ) {
+                BasicText(text, Modifier.weight(1f).k("todo.more.text"), style = type(14, 450, c.ink, leading = 1.45f))
+                Icon(Glyph.RIGHT, 16.dp, c.soft)
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+    }
+}
+
+@Composable
+private fun PastSection(list: List<PastAlert>, open: Boolean, onToggle: () -> Unit, onDismiss: (String) -> Unit) {
+    if (list.isEmpty()) return
+    val c = LocalColors.current
+    val zone = LocalClock.current.zone
+    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+        if (list.size == 1) {
+            val r = list.first()
+            key(r.id) {
+                SwipeDismissRow(r.id, onDismiss = { onDismiss(r.id) }) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).k("past"),
+                        Arrangement.spacedBy(8.dp),
+                        Alignment.CenterVertically,
+                    ) {
+                        Icon(Glyph.CHECK, 16.dp, c.soft)
+                        BasicText(
+                            "${r.name} ${Words.shortClock(r.from, zone)} ${r.what}，${Words.shortClock(r.to, zone)} 已恢复".wrappable(),
+                            Modifier.weight(1f).k("past.text"),
+                            style = type(14, 450, c.soft),
+                        )
+                    }
+                }
+            }
+        } else {
+            val angle by animateFloatAsState(if (open) 180f else 0f, tween(260, easing = flow))
+            val source = remember { MutableInteractionSource() }
+            val summary = "24 小时内有 ${list.size} 次异常，都已恢复"
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = summary
+                        stateDescription = if (open) "已展开" else "已收起"
+                    }
+                    .clickable(source, null, role = Role.Button, onClick = onToggle)
+                    .k("past"),
+                Arrangement.spacedBy(8.dp),
+                Alignment.CenterVertically,
+            ) {
+                Icon(Glyph.CHECK, 16.dp, c.soft)
+                BasicText(summary, Modifier.weight(1f).k("past.text"), style = type(14, 450, c.soft))
+                Box(Modifier.rotate(angle)) { Icon(Glyph.DOWN, 16.dp, c.soft) }
+            }
+            Fold(open = open) {
+                Column(Modifier.fillMaxWidth()) {
+                    list.forEachIndexed { i, r ->
+                        key(r.id) {
+                            SwipeDismissRow(r.id, onDismiss = { onDismiss(r.id) }) {
+                                Column(
+                                    Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                        .edgeLine(c.line, top = true)
+                                        .padding(start = 24.dp, top = 8.dp, bottom = 8.dp)
+                                        .k("past.item.$i"),
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    BasicText("${r.name} ${r.what}".wrappable(), style = type(14, 450, c.ink, leading = 1.45f))
+                                    BasicText(
+                                        "${Words.shortClock(r.from, zone)} 开始，${Words.shortClock(r.to, zone)} 恢复",
+                                        style = type(13, 450, c.soft, leading = 1.45f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SwipeDismissRow(id: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val dx = remember(id) { Animatable(0f) }
+    val currentDismiss by rememberUpdatedState(onDismiss)
+    val threshold = with(density) { 110.dp.toPx() }
+    val fadeRange = with(density) { 260.dp.toPx() }
+    Box(
+        Modifier.fillMaxWidth()
+            .semantics {
+                customActions = listOf(CustomAccessibilityAction("划掉") { currentDismiss(); true })
+            }
+            .offset { IntOffset(dx.value.roundToInt(), 0) }
+            .alpha(1f - (abs(dx.value) / fadeRange).coerceAtMost(0.8f))
+            .pointerInput(id) {
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { _, drag -> scope.launch { dx.snapTo(dx.value + drag) } },
+                    onDragEnd = {
+                        if (abs(dx.value) > threshold) currentDismiss()
+                        else scope.launch { dx.animateTo(0f, tween(260, easing = flow)) }
+                    },
+                    onDragCancel = { scope.launch { dx.animateTo(0f, tween(260, easing = flow)) } },
+                )
+            },
+    ) { content() }
+}
+
+@Composable
+private fun FiguresSection(board: Board, machine: Machine, dimInk: Color) {
+    val c = LocalColors.current
+    val fs = LocalDensity.current.fontScale
+    val bigFont = fs > 1.15f
+    val qHot = (board.queued ?: 0) > 0
+    val qWarn = qHot && machine.instances.any { it.queueAlert }
+
+    val genBlock: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
+            BasicText("总生成吞吐", Modifier.k("fig.gen.label"), style = type(13, 500, c.soft, leading = 1.54f), maxLines = 1, softWrap = false)
+            Spacer(Modifier.height(4.dp))
+            if (board.generation == null) {
+                BasicText(board.throughput, Modifier.k("fig.gen"), style = type(24, 360, dimInk, leading = 1.17f))
+            } else {
+                // CSS letter-spacing: -.035em 也缩掉最后一个数字后的间距，且大数允许向右贴近下一列而不裁切。
+                Row(
+                    Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+                        .offset(x = (-2.8f * fs).dp)
+                        .k("fig.gen"),
+                ) {
+                    BasicText(
+                        board.throughput,
+                        Modifier.alignByBaseline(),
+                        style = type(56, 240, dimInk, leading = 1f).copy(letterSpacing = (-0.035).em),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Spacer(Modifier.width((8f - 1.96f * fs).dp))
+                    BasicText(
+                        "tok/s",
+                        Modifier.alignByBaseline(),
+                        style = type(13, 500, dimInk, leading = 1f),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+    val procBlock: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
+            BasicText("处理中", Modifier.k("fig.proc.label"), style = type(13, 500, c.soft, leading = 1.54f), maxLines = 1, softWrap = false)
+            BasicText(
+                board.processing?.toString() ?: "不可用",
+                Modifier.k("fig.proc"),
+                style = type(if (board.processing == null) 17 else 24, 360, dimInk, leading = 1.17f),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+    val queueBlock: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
+            BasicText("排队", Modifier.k("fig.queue.label"), style = type(13, 500, if (qWarn) c.warnFg else c.soft, leading = 1.54f), maxLines = 1, softWrap = false)
+            BasicText(
+                board.queued?.toString() ?: "不可用",
+                Modifier.k("fig.queue"),
+                style = type(if (board.queued == null) 17 else 24, if (qHot) 600 else 360, if (qWarn) c.warnFg else dimInk, leading = 1.17f),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+
+    if (bigFont) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            genBlock(Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
+                procBlock(Modifier.weight(1f))
+                queueBlock(Modifier.weight(1f))
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().heightIn(min = 80.dp), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
+            genBlock(Modifier.weight(1f))
+            procBlock(Modifier.width(67.dp))
+            queueBlock(Modifier.width(67.dp))
+        }
+    }
+}
+
+@Composable
+private fun FlowSection(machine: Machine, height: Dp) {
+    val shown = machine.instances.filter { inst -> inst.series.any { it != null } }
+    if (shown.isEmpty()) return
+    val c = LocalColors.current
+    val clock = LocalClock.current
+    val now = clock.millis()
+
+    val sum = shown.size > 8
+    val lanes = if (sum) {
+        fun combine(pick: (Instance) -> List<Double?>): List<Double?> {
+            val len = shown.maxOfOrNull { pick(it).size } ?: 0
+            return List(len) { k ->
+                var hasAny = false
+                var total = 0.0
+                for (inst in shown) {
+                    val v = pick(inst).getOrNull(k)
+                    if (v != null) { hasAny = true; total += v }
+                }
+                if (hasAny) total else null
+            }
+        }
+        listOf(Lane(c.ink, combine { it.series }, combine { it.past }))
+    } else {
+        shown.map { Lane(c.lanes[it.color - 1], it.series, it.past) }
+    }
+
+    // 只在 30 秒新接上一段流线时递增 shift，每 2 秒读数刷新不触发左移。
+    val sig = remember(shown) { shown.map { Triple(it.id, it.past, it.series) } }
+    val lastSig = remember(machine.id) { arrayOfNulls<Any>(1) }
+    var shift by remember(machine.id) { mutableIntStateOf(0) }
+    LaunchedEffect(machine.id, sig) {
+        val prev = lastSig[0]
+        lastSig[0] = sig
+        if (prev != null && prev != sig && shown.any { it.past.isNotEmpty() }) shift++
+    }
+
+    // 样式稿流线刻度固定 line-height: 16px，用定高容器对齐，大字号下不撑高底部留白。
+    val axisStyle = type(12, 500, c.soft, leading = 1f)
+    Box(Modifier.fillMaxWidth().padding(top = 14.dp).anchor()) {
+        Column(Modifier.fillMaxWidth().bleedStart(20.dp)) {
+            Stream(
+                lanes = lanes,
+                height = height,
+                shift = shift,
+                modifier = Modifier.semantics { contentDescription = "最近 15 分钟的生成吞吐" }.k("stream"),
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, top = 4.dp, end = 46.dp).height(16.dp),
+                Arrangement.SpaceBetween,
+                Alignment.CenterVertically,
+            ) {
+                BasicText(Words.clock(now - 900_000, clock.zone), Modifier.k("stream.axis.0"), style = axisStyle)
+                BasicText(Words.clock(now - 450_000, clock.zone), Modifier.k("stream.axis.1"), style = axisStyle)
+                BasicText("现在", Modifier.k("stream.axis.2"), style = axisStyle)
+            }
+        }
+        if (sum) {
+            BasicText(
+                "${shown.size} 个实例合计",
+                Modifier.padding(top = 10.dp).k("stream.sum"),
+                style = type(13, 450, c.ink, leading = 1.54f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GlanceSection(machine: Machine, hotAt: Int, dimInk: Color, onOpenGpu: () -> Unit) {
+    val c = LocalColors.current
+    Spacer(Modifier.height(12.dp))
+    if (machine.gpus.isEmpty()) {
+        Box(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).edgeLine(c.line, top = true, bottom = true),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            BasicText("没有读到显卡", Modifier.k("glance.text"), style = type(14, 450, c.soft))
+        }
+        return
+    }
+    val top = machine.gpus.maxBy { it.temperature ?: -1.0 }
+    val hot = top.temperature != null && top.temperature >= hotAt
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val tempLabel = if (top.temperature == null) "温度不可用" else "${top.temperature.roundToInt()}°C"
+    val freeLabel = if (top.usedBytes != null && top.totalBytes != null) Words.gib(maxOf(0L, top.totalBytes - top.usedBytes)) else "不可用"
+    val prefix = if (machine.gpus.size > 1) "最热的是显卡 ${top.index}，" else "显卡 ${top.index}　"
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .edgeLine(c.line, top = true, bottom = true)
+            .background(if (pressed) c.wash else Color.Transparent)
+            .semantics { contentDescription = "$prefix$tempLabel，剩 $freeLabel，查看显卡" }
+            .clickable(source, null, role = Role.Button, onClick = onOpenGpu)
+            .k("glance"),
+        Arrangement.spacedBy(10.dp),
+        Alignment.CenterVertically,
+    ) {
+        Row(Modifier.weight(1f).k("glance.hot"), verticalAlignment = Alignment.CenterVertically) {
+            if (hot) Icon(Glyph.ALERT, 14.dp, c.warnFg)
+            BasicText(
+                buildAnnotatedString {
+                    if (hot) append(" ")
+                    append(prefix)
+                    withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(tempLabel) }
+                },
+                style = type(14, 450, if (hot) c.warnFg else dimInk),
+            )
+        }
+        BasicText(
+            buildAnnotatedString {
+                append("剩 ")
+                withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(freeLabel) }
+            },
+            Modifier.k("glance.free"),
+            style = type(14, 450, dimInk),
+        )
+        Icon(Glyph.RIGHT, 16.dp, c.soft)
+    }
+}
+
+@Composable
+private fun SearchRow(query: String, only: Boolean, onQuery: (String) -> Unit, onToggleOnly: () -> Unit) {
+    val c = LocalColors.current
+    val shape = RoundedCornerShape(6.dp)
+    val style = type(16, 450, c.ink)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 12.dp),
+        Arrangement.spacedBy(10.dp),
+        Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f).k("find"), contentAlignment = Alignment.CenterStart) {
+            BasicTextField(
+                value = query,
+                onValueChange = onQuery,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .semantics { contentDescription = "查找实例" }
+                    .k("find.input")
+                    .background(c.surface, shape).border(1.dp, c.controlLine, shape)
+                    .padding(start = 36.dp, end = 12.dp),
+                singleLine = true,
+                textStyle = style,
+                cursorBrush = SolidColor(c.ink),
+                decorationBox = { inner ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) BasicText("查找实例", style = style.copy(color = c.muted))
+                        inner()
+                    }
+                },
+            )
+            Box(Modifier.padding(start = 12.dp)) { Icon(Glyph.FIND, 16.dp, c.soft) }
+        }
+        Btn(
+            "只看异常",
+            kind = if (only) BtnKind.MAIN else BtnKind.NORMAL,
+            onClick = onToggleOnly,
+            small = true,
+            modifier = Modifier.semantics { selected = only }.k("find.only"),
+        )
+    }
+}

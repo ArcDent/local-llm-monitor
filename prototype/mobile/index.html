@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>手机软件样式稿 · local-llm-monitor</title>
+  <script>
+    // 样式稿常改，每次打开都取最新的文件，免得浏览器把新旧两版混着用
+    const fresh = name => `${name}?t=${Date.now()}`;
+    document.write(`<link rel="stylesheet" href="${fresh('style.css')}">`);
+  </script>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <aside class="demo" id="demo" aria-label="演示"></aside>
+    <main class="desk"><div class="phone" id="phone"></div></main>
+  </div>
+  <script src="vendor/preact.umd.js"></script>
+  <script src="vendor/hooks.umd.js"></script>
+  <script>
+    for (const name of ['core', 'data', 'strands', 'moves', 'app']) document.write(`<script src="${fresh(`${name}.js`)}"><\/script>`);
+  </script>
+</body>
+</html>

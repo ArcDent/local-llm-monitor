@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">arcLLMon</string>
+    <string name="alert_channel">异常提醒</string>
+    <string name="update_channel">更新手机软件</string>
+    <string name="update_ready">已下载，点按安装</string>
+    <color name="launcher_background">#1B1632</color>
+</resources>
