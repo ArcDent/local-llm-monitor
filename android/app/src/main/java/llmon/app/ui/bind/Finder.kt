@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import llmon.app.ui.frame.LocalNav
+import llmon.app.ui.frame.TURN
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.parts.flow
 
@@ -50,15 +52,16 @@ private fun cornersPath(box: Rect, arm: Float, radius: Float): Path {
 }
 
 @Composable
-internal fun Finder(target: Rect?, modifier: Modifier = Modifier, preview: @Composable BoxScope.() -> Unit = {}) {
+internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Boolean = false, preview: @Composable BoxScope.() -> Unit = {}) {
     val shape = RoundedCornerShape(10.dp)
     // 从别的画面直接打开扫码时，整页正在张开，取景孔不再单独张开一次。
     val nav = LocalNav.current
-    val reveal = remember { Animatable(if (nav.turn == null) 0f else 1f) }
+    val animate = nav.turn == null && rememberCoroutineScope().speedScale > 0f
+    val reveal = remember { Animatable(if (animate) 0f else 1f) }
     val lock = remember { Animatable(0f) }
     var goal by remember { mutableStateOf<Rect?>(null) }
 
-    LaunchedEffect(Unit) { reveal.animateTo(1f, tween(260, easing = flow)) }
+    LaunchedEffect(Unit) { reveal.animateTo(1f, tween(TURN, delayMillis = if (entering) 104 else 0, easing = flow)) }
     LaunchedEffect(target) {
         if (target == null) { goal = null; lock.snapTo(0f) } else {
             goal = target
@@ -68,11 +71,11 @@ internal fun Finder(target: Rect?, modifier: Modifier = Modifier, preview: @Comp
     }
 
     Box(
-        modifier.fillMaxWidth().height(350.dp).k("finder").clip(shape)
+        modifier.fillMaxWidth().height(350.dp).k("finder")
+            .clip(if (reveal.value < 1f) RevealShape(reveal.value) else shape)
             .background(FinderBg, shape).semantics { contentDescription = "相机取景" },
     ) {
-        val inner = if (reveal.value < 1f) Modifier.fillMaxSize().clip(RevealShape(reveal.value)) else Modifier.fillMaxSize()
-        Box(inner) {
+        Box(Modifier.fillMaxSize()) {
             preview()
             Canvas(Modifier.fillMaxSize()) {
                 val side = minOf(280.dp.toPx(), size.width, size.height)

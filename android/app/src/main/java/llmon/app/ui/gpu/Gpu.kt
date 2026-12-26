@@ -1,7 +1,9 @@
 package llmon.app.ui.gpu
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -10,11 +12,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -24,10 +30,12 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlinx.coroutines.launch
 import llmon.app.core.Gpu
 import llmon.app.core.Machine
 import llmon.app.core.Words
@@ -41,7 +49,9 @@ import llmon.app.ui.draw.LineChart
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.TURN
 import llmon.app.ui.frame.anchor
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
@@ -158,33 +168,37 @@ private fun GpuCard(
                         style = type(13, 450, c.soft, leading = 1.54f),
                     )
                 } else {
-                    for (part in parts) {
-                        val inst = machine.instances.find { it.id == part.instanceId }
-                        val barColor = inst?.let { c.lanes[it.color - 1] } ?: c.soft
-                        val name = inst?.name ?: part.instanceId
-                        val source = remember { MutableInteractionSource() }
-                        val pressed by source.collectIsPressedAsState()
-                        var bounds by remember { mutableStateOf<Rect?>(null) }
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                                .trackBounds { bounds = it }
-                                .edgeLine(c.line, top = false, bottom = true)
-                                .background(if (pressed) c.wash else Color.Transparent)
-                                .let {
-                                    if (inst != null) {
-                                        it.semantics { contentDescription = "$name 占显存 ${Words.gib(part.bytes)}，查看详情" }
-                                            .clickable(source, null, role = Role.Button) { onOpenDetail(part.instanceId, bounds) }
-                                    } else it
-                                }
-                                .k("gpu.$idx.part.${part.instanceId}")
-                                .padding(vertical = 6.dp),
-                            Arrangement.spacedBy(10.dp),
-                            Alignment.CenterVertically,
-                        ) {
-                            Box(Modifier.size(12.dp, 3.dp).background(barColor, RoundedCornerShape(2.dp)))
-                            BasicText(name.wrappable(), Modifier.weight(1f).k("gpu.$idx.part.${part.instanceId}.name"), style = type(14, 450, dimInk))
-                            BasicText(Words.gib(part.bytes), style = type(14, 450, dimInk))
-                            if (inst != null) Icon(Glyph.RIGHT, 16.dp, c.soft)
+                    val numMod = Modifier.widthIn(min = (62f * fs).dp)
+                    val numStyle = type(14, 450, dimInk).copy(textAlign = TextAlign.End)
+                    key(machine.id, gpu.id) {
+                        Rows(parts, key = { it.instanceId }) { _, part ->
+                            val inst = machine.instances.find { it.id == part.instanceId }
+                            val barColor = inst?.let { c.lanes[it.color - 1] } ?: c.soft
+                            val name = inst?.name ?: part.instanceId
+                            val source = remember { MutableInteractionSource() }
+                            val pressed by source.collectIsPressedAsState()
+                            var bounds by remember { mutableStateOf<Rect?>(null) }
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                    .trackBounds { bounds = it }
+                                    .edgeLine(c.line, top = false, bottom = true)
+                                    .background(if (pressed) c.wash else Color.Transparent)
+                                    .let {
+                                        if (inst != null) {
+                                            it.semantics { contentDescription = "$name 占显存 ${Words.gib(part.bytes)}，查看详情" }
+                                                .clickable(source, null, role = Role.Button) { onOpenDetail(part.instanceId, bounds) }
+                                        } else it
+                                    }
+                                    .k("gpu.$idx.part.${part.instanceId}")
+                                    .padding(vertical = 6.dp),
+                                Arrangement.spacedBy(10.dp),
+                                Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.size(12.dp, 3.dp).background(barColor, RoundedCornerShape(2.dp)))
+                                BasicText(name.wrappable(), Modifier.weight(1f).k("gpu.$idx.part.${part.instanceId}.name"), style = type(14, 450, dimInk))
+                                BasicText(Words.gib(part.bytes), numMod, style = numStyle, maxLines = 1, softWrap = false)
+                                if (inst != null) Icon(Glyph.RIGHT, 16.dp, c.soft)
+                            }
                         }
                     }
                     Row(
@@ -197,7 +211,7 @@ private fun GpuCard(
                         Box(Modifier.size(12.dp, 3.dp).background(c.soft, RoundedCornerShape(2.dp)))
                         BasicText("其他程序", Modifier.weight(1f).k("gpu.$idx.part.other.name"), style = type(14, 450, dimInk))
                         val otherText = gpu.otherBytes?.takeIf { it > 0L }?.let(Words::gib) ?: "不可用"
-                        BasicText(otherText, style = type(14, 450, dimInk))
+                        BasicText(otherText, numMod, style = numStyle, maxLines = 1, softWrap = false)
                     }
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 44.dp).k("gpu.$idx.part.free"),
@@ -206,7 +220,7 @@ private fun GpuCard(
                     ) {
                         Box(Modifier.size(12.dp, 1.5.dp).background(c.ink))
                         BasicText("剩余", Modifier.weight(1f).k("gpu.$idx.part.free.name"), style = type(14, 450, dimInk))
-                        BasicText(free?.let(Words::gib) ?: "不可用", style = type(14, 450, dimInk))
+                        BasicText(free?.let(Words::gib) ?: "不可用", numMod, style = numStyle, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -268,7 +282,8 @@ private fun GpuCard(
                     BasicText("显卡 ${gpu.index}", style = type(17, 600, c.ink, leading = 1.4f))
                     BasicText(gpu.name.wrappable(), style = type(14, 450, c.soft, leading = 1.412f))
                 }
-                Column(horizontalAlignment = Alignment.End) {
+                // 一直留出温度加过热提示两行的高度，提示出现时下面不动。
+                Column(Modifier.heightIn(min = ((28f * 1.14f + 13f * 1.6f) * fs).dp), horizontalAlignment = Alignment.End) {
                     val unitSize = with(density) { (13f * fs).dp.toSp() }
                     BasicText(
                         if (gpu.temperature == null) buildAnnotatedString { append("不可用") }
@@ -346,30 +361,135 @@ private fun GpuCard(
     }
 }
 
+private data class TrackTarget(val key: String, val weight: Float, val color: Color, val free: Boolean = false)
+
+private class TrackSlot(
+    val key: String,
+    color: Color,
+    val free: Boolean,
+    initialWeight: Float,
+    initialGap: Float,
+) {
+    var color by mutableStateOf(color)
+    val weight = Animatable(initialWeight)
+    val gap = Animatable(initialGap)
+    var targetWeight = initialWeight
+    var exiting = false
+}
+
 @Composable
 private fun VramTrack(gpu: Gpu, machine: Machine, used: Long?, free: Long?, modifier: Modifier = Modifier) {
     val c = LocalColors.current
-    val shape = RoundedCornerShape(4.dp)
-    Row(
-        modifier.fillMaxWidth().height(12.dp),
-        Arrangement.spacedBy(3.dp),
-        Alignment.CenterVertically,
-    ) {
+    val instant = rememberCoroutineScope().speedScale == 0f
+    val targets = buildList {
         val parts = gpu.parts
         if (parts == null) {
-            val u = (used ?: 0L).toFloat()
-            if (u > 0f) Box(Modifier.weight(u).height(8.dp).background(c.accent, shape))
+            val u = (used ?: 0L) / GiB.toFloat()
+            if (u > 0f) add(TrackTarget("used", u, c.accent))
         } else {
             for (part in parts) {
                 if (part.bytes <= 0L) continue
                 val inst = machine.instances.find { it.id == part.instanceId }
                 val color = inst?.let { c.lanes[it.color - 1] } ?: c.soft
-                Box(Modifier.weight(part.bytes.toFloat()).height(8.dp).background(color, shape))
+                add(TrackTarget("part:${part.instanceId}", part.bytes / GiB.toFloat(), color))
             }
-            val other = gpu.otherBytes ?: 0L
-            if (other > 0L) Box(Modifier.weight(other.toFloat()).height(8.dp).background(c.soft.copy(alpha = 0.55f), shape))
+            val other = (gpu.otherBytes ?: 0L) / GiB.toFloat()
+            if (other > 0f) add(TrackTarget("other", other, c.soft.copy(alpha = 0.55f)))
         }
-        val freeWeight = maxOf(0.001f, (free ?: 0L).toFloat())
-        Box(Modifier.weight(freeWeight).height(1.5.dp).background(c.ink))
+        add(TrackTarget("free", maxOf(0.001f, (free ?: 0L) / GiB.toFloat()), c.ink, free = true))
+    }
+
+    val slots = remember(machine.id, gpu.id) {
+        mutableStateListOf<TrackSlot>().apply {
+            targets.forEach { add(TrackSlot(it.key, it.color, it.free, it.weight, 1f)) }
+        }
+    }
+
+    // 合并新旧段：新出现的段从 0 长出来，消失的段留在原位收到 0 再去掉。
+    val targetKeys = remember(targets) { targets.map { it.key to it.weight } }
+    Snapshot.withoutReadObservation {
+        if (instant) {
+            val same = slots.size == targets.size && slots.indices.all {
+                slots[it].key == targets[it].key && !slots[it].exiting && slots[it].weight.value == targets[it].weight
+            }
+            if (!same) {
+                slots.clear()
+                targets.forEach { slots.add(TrackSlot(it.key, it.color, it.free, it.weight, 1f)) }
+            }
+            slots.forEachIndexed { i, slot -> slot.color = targets[i].color }
+        } else {
+            val existing = slots.associateBy { it.key }
+            val liveKeys = targets.mapTo(HashSet()) { it.key }
+            val exitingBefore = mutableMapOf<String, MutableList<TrackSlot>>()
+            val oldList = slots.toList()
+            for (i in oldList.indices) {
+                val s = oldList[i]
+                if (s.key !in liveKeys) {
+                    s.exiting = true
+                    s.targetWeight = 0f
+                    val anchor = oldList.subList(i + 1, oldList.size).firstOrNull { it.key in liveKeys }?.key ?: "free"
+                    exitingBefore.getOrPut(anchor) { mutableListOf() }.add(s)
+                }
+            }
+            val merged = buildList {
+                for (t in targets) {
+                    exitingBefore[t.key]?.let(::addAll)
+                    val prev = existing[t.key]
+                    if (prev != null) {
+                        prev.color = t.color
+                        prev.targetWeight = t.weight
+                        prev.exiting = false
+                        add(prev)
+                    } else {
+                        add(TrackSlot(t.key, t.color, t.free, initialWeight = 0f, initialGap = 0f).apply {
+                            targetWeight = t.weight
+                        })
+                    }
+                }
+            }
+            if (merged.size != slots.size || merged.indices.any { merged[it] !== slots[it] }) {
+                slots.clear()
+                slots.addAll(merged)
+            }
+        }
+    }
+
+    LaunchedEffect(machine.id, gpu.id, targetKeys, instant) {
+        if (instant) return@LaunchedEffect
+        val spec = tween<Float>(TURN, easing = flow)
+        for (slot in slots.toList()) {
+            launch {
+                val wJob = launch { slot.weight.animateTo(slot.targetWeight, spec) }
+                val gJob = launch { slot.gap.animateTo(if (slot.exiting) 0f else 1f, spec) }
+                wJob.join()
+                gJob.join()
+                if (slot.exiting) slots.remove(slot)
+            }
+        }
+    }
+
+    Canvas(modifier.fillMaxWidth().height(12.dp)) {
+        val totalWeight = slots.sumOf { it.weight.value.coerceAtLeast(0f).toDouble() }.toFloat()
+        if (totalWeight <= 0f) return@Canvas
+        val gapPx = 3.dp.toPx()
+        val barH = 8.dp.toPx()
+        val freeH = 1.5.dp.toPx()
+        val radius = CornerRadius(4.dp.toPx())
+        // 除「剩余」外，每段带着自己后面的 3dp 缝隙一起进出，避免增删段时跳缝。
+        val totalGaps = slots.sumOf { if (it.free) 0.0 else (gapPx * it.gap.value.coerceIn(0f, 1f)).toDouble() }.toFloat()
+        val usable = (size.width - totalGaps).coerceAtLeast(0f)
+        var x = 0f
+        for (slot in slots) {
+            val w = usable * (slot.weight.value.coerceAtLeast(0f) / totalWeight)
+            if (w > 0.1f) {
+                if (slot.free) {
+                    drawRect(slot.color, Offset(x, (size.height - freeH) / 2f), Size(w, freeH))
+                } else {
+                    drawRoundRect(slot.color, Offset(x, (size.height - barH) / 2f), Size(w, barH), radius)
+                }
+            }
+            x += w
+            if (!slot.free) x += gapPx * slot.gap.value.coerceIn(0f, 1f)
+        }
     }
 }

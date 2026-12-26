@@ -5,9 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,15 +17,19 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
+import kotlin.math.abs
 import kotlinx.coroutines.*
 import llmon.app.ui.*
 import llmon.app.ui.parts.*
@@ -59,10 +61,17 @@ internal fun Place.page() = when {
     else -> Page.Dash
 }
 
-internal class Turn(val bottom: Page, val top: Page, val closing: Boolean, val from: Rect?) {
+internal val Tab.dockX get() = (ordinal - 1) * 272f / 3
+
+internal class Turn(val bottom: Page, val top: Page, val closing: Boolean, val from: Rect?, var under: Turn? = null) {
     val q = Progress(if (closing) 1f else 0f)
     val tabs = bottom.tab() != null && top.tab() != null
     val forward = !tabs || top.tab()!! > bottom.tab()!!
+    private val startX: Float = under?.lineX ?: bottom.tab()?.dockX ?: 0f
+    private val endX = top.tab()?.dockX ?: 0f
+    private val startExtra: Float = under?.extra ?: 0f
+    val lineX: Float get() = mix(startX, endX, q.now)
+    val extra: Float get() = (startExtra + 4 * minOf(8f, abs(endX - startX) / 2) * q.now) * (1 - q.now)
     fun value(page: Page) = if (page == top) 1f else 0f
     fun covers(a: Page, b: Page) = (a == bottom && b == top) || (a == top && b == bottom)
 }
@@ -135,9 +144,14 @@ class Nav(start: Place = Place()) {
     private fun stop() { turn?.q?.set(0f); turn = null; dragging = false }
     private fun prepare(a: Page, b: Page, closing: Boolean) {
         if (turn?.covers(a, b) == true) return
-        stop()
+        val under = turn?.takeIf { it.tabs && a.tab() != null && b.tab() != null }
+        if (under == null) stop() else {
+            // 保留上一条揭开边线的位置，第四次点按时不再往下叠。
+            under.q.set(under.q.now)
+            under.under = null
+        }
         val top = if (closing) a else b
-        turn = Turn(if (closing) b else a, top, closing, if (top == Page.Bind) bindOrigin else origin)
+        turn = Turn(if (closing) b else a, top, closing, if (top == Page.Bind) bindOrigin else origin, under)
     }
 
     private fun settle(to: Page, done: () -> Unit = { turn = null }) {
@@ -145,7 +159,12 @@ class Nav(start: Place = Place()) {
         val move = turn
         val owner = scope
         if (move == null || owner == null) { done(); return }
-        move.q.go(owner, move.value(to), PAGE) { done() }
+        move.q.go(owner, move.value(to), PAGE) {
+            if (to == move.bottom && move.under != null) {
+                turn = move.under
+                settle(to, done)
+            } else done()
+        }
     }
 
     private fun go(next: Place, from: Rect? = null) {
@@ -332,35 +351,32 @@ private fun Pages(state: AppState, nav: Nav, send: (Action) -> Unit, home: Turn?
     }) {
         val lock = move != null || nav.discard
         Box(Modifier.fillMaxSize().then(if (lock) Modifier.locked() else Modifier)) {
+            val under = move?.under
             val pages = when {
                 home != null -> listOf(Page.Dash)
                 move == null -> listOf(current)
+                under != null -> listOf(under.bottom, under.top, move.top)
                 else -> listOf(move.bottom, move.top)
             }
             for (at in kept.filter { it !in pages } + pages) key(state.machine?.id.takeIf { at != Page.Bind }, at) {
-                Layer(at, move, state, at in pages, page)
+                Layer(at, if (at == under?.top) under else move, state, at in pages, page)
             }
         }
         Dock(state, nav, send, move, current == Page.Bind)
-        if (nav.discard) Discard(nav)
+        Discard(nav)
     }
 }
 
 @Composable
 private fun Discard(nav: Nav) {
-    val c = LocalColors.current
-    val shape = RoundedCornerShape(12.dp)
-    Box(Modifier.fillMaxSize().background(c.backdrop).pointerInput(nav) { detectTapGestures { nav.discard = false } }
-        .padding(horizontal = 20.dp).padding(bottom = LocalInsets.current.bottom + 12.dp), Alignment.BottomCenter) {
-        Column(Modifier.fillMaxWidth().shadow(12.dp, shape).background(c.surfaceElevated, shape).border(1.dp, c.frame, shape)
-            .pointerInput(Unit) { detectTapGestures { } }.semantics { dialog(); contentDescription = "放弃改动" }.padding(17.dp)) {
-            BasicText("放弃没保存的改动？", style = type(weight = 600))
-            Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(8.dp, Alignment.End)) {
-                Btn("取消", onClick = { nav.discard = false })
-                Btn("放弃", BtnKind.DANGER, { nav.discard = false; nav.dirty = false; nav.back() })
-            }
-        }
-    }
+    SureSheet(
+        open = nav.discard,
+        label = "放弃改动",
+        title = "放弃没保存的改动？",
+        confirmLabel = "放弃",
+        onDismiss = { nav.discard = false },
+        onConfirm = { nav.discard = false; nav.dirty = false; nav.back() },
+    )
 }
 
 @Composable
@@ -374,30 +390,42 @@ fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable
     val refresh by rememberUpdatedState(onRefresh)
     var ready by remember { mutableStateOf(false) }
     val enabled = onRefresh != null && page != Page.Bind && !nav.place.machinesMenu
-    val gesture = if (!enabled) Modifier else Modifier.pointerInput(scroll) {
-        awaitEachGesture {
-            val down = awaitFirstDown(false, PointerEventPass.Initial)
-            if (scroll.value != 0) return@awaitEachGesture
-            var buzzed = false
-            var active = false
-            while (true) {
-                val p = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
-                if (!p.pressed) {
-                    if (active && ready && !p.isConsumed) refresh?.invoke()
-                    break
-                }
-                val d = ((p.position.y - down.position.y) / density / 2).coerceIn(0f, 90f)
-                if (!active && (scroll.value > 0 || p.isConsumed)) break
-                if (d < 6 && !active) continue
-                active = true
-                p.consume()
+    val density = LocalDensity.current.density
+    val gesture = if (!enabled) Modifier else Modifier.nestedScroll(remember(scroll, density, haptic) {
+        object : NestedScrollConnection {
+            private var buzzed = false
+            private var pulling = false
+
+            private fun drag(y: Float): Offset {
+                val d = (pull.now * 90 + y / density / 2).coerceIn(0f, 90f)
+                pulling = d > 0f
                 pull.set(d / 90)
                 if (d > 56 && !buzzed) { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); buzzed = true }
                 ready = d > 56 || (ready && d >= 50)
+                return Offset(0f, y)
             }
-            if (active) pull.go(scope, 0f) { ready = false }
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.y >= 0 || !pulling) return Offset.Zero
+                return drag(maxOf(available.y, -pull.now * 180 * density))
+            }
+
+            // 日志框和整页都滚到顶后，只用手指还没被它们消耗的距离。
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.y <= 0 || scroll.value != 0) return Offset.Zero
+                return drag(available.y)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                buzzed = false
+                if (!pulling) return Velocity.Zero
+                pulling = false
+                if (ready) refresh?.invoke()
+                pull.go(scope, 0f) { ready = false }
+                return Velocity(0f, available.y)
+            }
         }
-    }
+    })
     Box(Modifier.fillMaxSize().then(gesture)) {
         Column(Modifier.fillMaxSize().graphicsLayer { translationY = pull.now * 90 * density }.verticalScroll(scroll)
             .padding(start = 20.dp, end = 20.dp, top = insets.top, bottom = insets.bottom + 88.dp), content = content)

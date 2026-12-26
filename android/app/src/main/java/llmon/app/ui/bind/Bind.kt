@@ -47,7 +47,6 @@ fun Bind(binding: Binding, state: AppState, send: (Action) -> Unit) {
     val nav = LocalNav.current
     val insets = LocalInsets.current
     val context = LocalContext.current
-    val scroll = rememberScrollState()
     val hasMachines = state.machines.isNotEmpty()
     val rekey = binding.rekey != null
 
@@ -61,12 +60,7 @@ fun Bind(binding: Binding, state: AppState, send: (Action) -> Unit) {
     }
     BackHandler(enabled = binding.step == BindStep.NOTICE) { send(Action.Notices(false)) }
 
-    LaunchedEffect(binding.step) { scroll.scrollTo(0) }
-
-    Column(
-        Modifier.fillMaxSize().imePadding().verticalScroll(scroll)
-            .padding(start = 20.dp, end = 20.dp, top = insets.top, bottom = insets.bottom + 24.dp),
-    ) {
+    Column(Modifier.fillMaxSize().imePadding()) {
         AnimatedContent(
             targetState = binding,
             transitionSpec = {
@@ -78,11 +72,14 @@ fun Bind(binding: Binding, state: AppState, send: (Action) -> Unit) {
             label = "bindSwap",
         ) { current ->
             val canBack = current.step != BindStep.NOTICE && (current.rekey != null || current.step != BindStep.HOME || hasMachines)
-            Column(Modifier.fillMaxWidth()) {
+            // 退场的步骤保留原滚动位置，新步骤从顶端开始。
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, top = insets.top, bottom = insets.bottom + 24.dp)) {
                 when (current.step) {
                     BindStep.HOME -> HomeStep(hasMachines, canBack, ::stepBack, ::goScan, send)
                     BindStep.PERMISSION -> PermissionStep(canBack, ::stepBack, send)
-                    BindStep.SCAN -> ScanStep(current, binding.step == BindStep.SCAN, canBack, ::stepBack, send)
+                    BindStep.SCAN -> ScanStep(current, binding.step == BindStep.SCAN,
+                        transition.currentState == EnterExitState.PreEnter, canBack, ::stepBack, send)
                     BindStep.MANUAL -> ManualStep(current, canBack, ::stepBack, send)
                     BindStep.VERIFY -> VerifyStep(current, canBack, ::stepBack, ::goScan, send)
                     BindStep.UPDATE -> UpdateStep(current, canBack, ::stepBack, { nav.back() }, send)
@@ -177,13 +174,13 @@ private fun PermissionStep(canBack: Boolean, onBack: () -> Unit, send: (Action) 
 }
 
 @Composable
-private fun ScanStep(binding: Binding, active: Boolean, canBack: Boolean, onBack: () -> Unit, send: (Action) -> Unit) {
+private fun ScanStep(binding: Binding, active: Boolean, entering: Boolean, canBack: Boolean, onBack: () -> Unit, send: (Action) -> Unit) {
     var cameraError by remember { mutableStateOf(false) }
     var resetToken by remember { mutableIntStateOf(0) }
 
     BindHeader("扫描二维码", canBack, onBack)
     Spacer(Modifier.height(28.dp))
-    Scanner(active, binding.error, resetToken, { send(Action.Scanned(it)) }, { cameraError = it })
+    Scanner(active, binding.error, resetToken, { send(Action.Scanned(it)) }, { cameraError = it }, entering = entering)
     Spacer(Modifier.height(20.dp))
     when {
         binding.error.isNotEmpty() -> {

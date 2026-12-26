@@ -3,8 +3,6 @@ package llmon.app.ui.parts
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -17,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
@@ -26,11 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import llmon.app.ui.Action
@@ -104,15 +99,15 @@ fun MenuItem(onClick: () -> Unit, modifier: Modifier = Modifier, selected: Boole
 }
 
 @Composable
-fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier) {
+fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier, open: Boolean = true) {
     val c = LocalColors.current
     val action = if (snack.undo) Action.Undo else snack.send
     val duration = if (snack.undo) 6500 else 3500
     val progress = remember(snack.key) { Animatable(1f) }
     val currentSend by rememberUpdatedState(send)
     // 关闭动画不能同时缩短用户可以点「撤销」的时间。
-    LaunchedEffect(snack.key) { delay(duration.toLong()); currentSend(Action.DismissSnack) }
-    if (action != null) LaunchedEffect(snack.key) { progress.animateTo(0f, tween(duration, easing = LinearEasing)) }
+    if (open) LaunchedEffect(snack.key) { delay(duration.toLong()); currentSend(Action.DismissSnack) }
+    if (open && action != null) LaunchedEffect(snack.key) { progress.animateTo(0f, tween(duration, easing = LinearEasing)) }
     Row(Modifier.padding(horizontal = 20.dp).then(modifier).fillMaxWidth().heightIn(min = 48.dp)
         .panel().semantics { liveRegion = LiveRegionMode.Polite }
         .drawBehind {
@@ -122,22 +117,10 @@ fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier
         if (action != null) {
             val source = remember { MutableInteractionSource() }
             val pressed by source.collectIsPressedAsState()
-            Box(Modifier.sizeIn(44.dp, 44.dp).tap(source, true) { send(action) }
+            Box(Modifier.sizeIn(44.dp, 44.dp).then(if (open) Modifier.tap(source, true) { send(action) } else Modifier)
                 .background(if (pressed) c.wash else Color.Transparent).padding(horizontal = 12.dp), Alignment.Center) {
                 BasicText(if (snack.undo) "撤销" else snack.action, style = type(14, 600, c.accent))
             }
         }
     }
-}
-
-@Composable
-fun Fold(open: Boolean, modifier: Modifier = Modifier, instant: Boolean = false, content: @Composable () -> Unit) {
-    val progress by animateFloatAsState(
-        if (open) 1f else 0f,
-        if (instant) snap() else tween(260, easing = flow),
-    )
-    if (open || progress > 0f) Box(modifier.clipToBounds().layout { measurable, constraints ->
-        val child = measurable.measure(constraints.copy(minHeight = 0))
-        layout(child.width, (child.height * progress).roundToInt()) { child.place(0, 0) }
-    }) { content() }
 }

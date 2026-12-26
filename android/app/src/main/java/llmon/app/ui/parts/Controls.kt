@@ -45,16 +45,17 @@ internal fun Modifier.tap(source: MutableInteractionSource, enabled: Boolean, on
 
 @Composable
 fun Pill(text: String, main: Boolean = false, onClick: () -> Unit, modifier: Modifier = Modifier,
-         textModifier: Modifier = Modifier) {
+         textModifier: Modifier = Modifier, enabled: Boolean = true) {
     val c = LocalColors.current
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
-    val color = if (main) c.onPrimary else LocalPillColor.current.takeUnless { it == Color.Unspecified } ?: c.ink
-    Box(modifier.sizeIn(48.dp, 48.dp).tap(source, true, onClick), contentAlignment = Alignment.Center) {
+    val fill = main && enabled
+    val color = if (!enabled) c.soft else if (main) c.onPrimary else LocalPillColor.current.takeUnless { it == Color.Unspecified } ?: c.ink
+    Box(modifier.sizeIn(48.dp, 48.dp).tap(source, enabled, onClick), contentAlignment = Alignment.Center) {
         val shape = RoundedCornerShape(99.dp)
-        Box(textModifier.heightIn(min = 34.dp).alpha(if (main && pressed) .88f else 1f)
-            .background(if (main) c.ink else if (pressed) c.wash else Color.Transparent, shape)
-            .border(1.dp, if (main) c.ink else c.controlLine, shape).padding(15.dp, 6.dp),
+        Box(textModifier.heightIn(min = 34.dp).alpha(if (fill && pressed) .88f else 1f)
+            .background(if (fill) c.ink else if (pressed && enabled) c.wash else Color.Transparent, shape)
+            .border(1.dp, if (!enabled) c.frame else if (main) c.ink else c.controlLine, shape).padding(15.dp, 6.dp),
             contentAlignment = Alignment.Center) {
             BasicText(text, style = type(13, 600, color, 1.4f))
         }

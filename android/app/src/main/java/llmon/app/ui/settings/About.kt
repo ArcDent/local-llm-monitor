@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,16 +44,27 @@ internal fun AboutSection(appVersion: String, update: Update, network: Network, 
 @Composable
 private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) {
     val c = LocalColors.current
+    val fs = LocalDensity.current.fontScale
     val step = update.step
+    val lock = step == UpdateStep.CHECKING
+    val rawMore = step !in setOf(UpdateStep.IDLE, UpdateStep.CHECKING, UpdateStep.LATEST)
+    // 出错或已有第二排时再点检查，检查期间先留着第二排，等结果回来再换。
+    val kept = remember { arrayOf<Update?>(null) }
+    if (rawMore) {
+        kept[0] = update
+    } else if (!lock) {
+        kept[0] = null
+    }
+    val view = if (lock && kept[0] != null) kept[0]!! else update
+    val hasMore = rawMore || (lock && kept[0] != null)
     val busy = step in setOf(UpdateStep.CHECKING, UpdateStep.LOADING, UpdateStep.VERIFYING, UpdateStep.INSTALLING)
-    val hasMore = step !in setOf(UpdateStep.IDLE, UpdateStep.CHECKING, UpdateStep.LATEST)
     val errorStep = step in setOf(
         UpdateStep.OFFLINE, UpdateStep.SOURCE_DOWN, UpdateStep.CUT,
         UpdateStep.NO_SPACE, UpdateStep.BAD_SUM, UpdateStep.BAD_SIGNATURE,
     )
-    val lastShown = remember { arrayOf(update) }
-    if (hasMore) lastShown[0] = update
-    val shown = if (hasMore) update else lastShown[0]
+    val lastShown = remember { arrayOf(view) }
+    if (hasMore) lastShown[0] = view
+    val shown = if (hasMore) view else lastShown[0]
     val shownStep = shown.step
     val wide = shownStep in setOf(UpdateStep.LOADING, UpdateStep.VERIFYING, UpdateStep.INSTALLING)
 
@@ -84,7 +96,7 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
             }
         }
 
-        Fold(open = hasMore, instant = errorStep) {
+        Fold(open = hasMore, arrive = if (errorStep) Arrive.NOW else Arrive.FOLD) {
             val mib = maxOf(1L, (shown.totalBytes + 524_288L) / 1_048_576L)
             val ratio = if (shown.totalBytes > 0L) (shown.gotBytes.toFloat() / shown.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
             val pct = (ratio * 100f).toInt()
@@ -113,7 +125,7 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
 
             @Composable
             fun act(label: String, main: Boolean = false, onClick: () -> Unit) {
-                Pill(label, main = main, onClick = onClick, modifier = Modifier.k("up.act"), textModifier = Modifier.k("up.act.text"))
+                Pill(label, main = main, onClick = onClick, modifier = Modifier.k("up.act"), textModifier = Modifier.k("up.act.text"), enabled = !lock)
             }
 
             if (wide) {
@@ -147,7 +159,7 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
                             )
                             BasicText(
                                 status,
-                                Modifier.widthIn(min = 34.dp).k("up.pct"),
+                                Modifier.widthIn(min = (54f * fs).dp).k("up.pct"),
                                 style = type(13, 450, c.soft).copy(textAlign = TextAlign.End),
                                 maxLines = 1,
                                 softWrap = false,
@@ -155,6 +167,9 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
                         }
                         if (shownStep == UpdateStep.LOADING) {
                             IconBtn(Glyph.CROSS, "取消下载", { send(Action.CancelDownload) }, size = 16.dp, modifier = Modifier.k("up.drop"))
+                        } else {
+                            // 核对和安装时占住取消按钮的空位，流线宽度保持不动。
+                            Spacer(Modifier.size(44.dp))
                         }
                     }
                 }
@@ -185,7 +200,7 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
                             UpdateStep.NOT_ALLOWED -> act("去授权", main = true) { send(Action.OpenSystemSettings(SystemPage.INSTALL)) }
                             UpdateStep.PAUSED -> {
                                 act("继续", main = true) { send(Action.Download) }
-                                IconBtn(Glyph.CROSS, "取消下载", { send(Action.CancelDownload) }, size = 16.dp, modifier = Modifier.k("up.drop"))
+                                IconBtn(Glyph.CROSS, "取消下载", { send(Action.CancelDownload) }, enabled = !lock, size = 16.dp, modifier = Modifier.k("up.drop"))
                             }
                             UpdateStep.READY -> act("安装", main = true) { send(Action.Install) }
                             UpdateStep.OFFLINE, UpdateStep.SOURCE_DOWN -> act("重试") { send(Action.CheckUpdate) }

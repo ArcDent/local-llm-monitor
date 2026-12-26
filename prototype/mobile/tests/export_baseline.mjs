@@ -57,7 +57,7 @@ function nameAll(phone) {
   // 页头
   const head = layer?.querySelector('.mh');
   one(head, '.mh-name span', 'head.name'); one(head, '.mh-name', 'head.machine', 'box'); one(head, '.fresh', 'head.fresh'); one(head, '.mh-route', 'head.route');
-  pick(layer, 'li.addr').forEach((li, i) => { name(li, `addr.${i}`, 'box'); one(li, 'b', `addr.${i}.url`); one(li, 'small', `addr.${i}.state`); one(li, '.addr-open', `addr.${i}.open`, 'box'); one(li, '.icon', `addr.${i}.more`, 'box'); });
+  pick(layer, '.addr').map(el => el.closest('li')).forEach((li, i) => { name(li, `addr.${i}`, 'box'); one(li, 'b', `addr.${i}.url`); one(li, 'small', `addr.${i}.state`); one(li, '.addr-open', `addr.${i}.open`, 'box'); one(li, '.icon', `addr.${i}.more`, 'box'); });
   pick(layer, '.note').forEach((el, i) => { name(el, `note.${i}`, 'note'); pick(el, '.pill').forEach((b, k) => { name(b, `note.${i}.act.${k}`, 'box'); name(b.firstElementChild, `note.${i}.act.${k}.text`); }); });
   // 看板
   pick(layer, '.todo > li').forEach((li, i) => { const key = li.classList.contains('quiet') ? 'todo.more' : `todo.${i}`; one(li, 'button', key, 'box'); one(li, 'b', `${key}.title`); one(li, key === 'todo.more' ? 'span' : 'small', `${key}.text`); });
@@ -86,7 +86,7 @@ function nameAll(phone) {
   // 实例详情
   if (layer && layer === App.layers.detail) {
     one(layer, '.d-head .state', 'state'); one(layer, '.d-head .small', 'since'); one(layer, '.fail', 'fail'); one(layer, '.log', 'log'); one(layer, '.d-cap', 'ribbon.cap'); one(layer, '.ribbon', 'ribbon', 'box');
-    const more = [...layer.children].find(el => el.matches('.pill')); name(more, 'log.more', 'box'); name(more?.firstElementChild, 'log.more.text');
+    const more = layer.querySelector('.fail-fold .pill'); name(more, 'log.more', 'box'); name(more?.firstElementChild, 'log.more.text');
     pick(layer, '.pair > div').forEach((el, k) => { const n = ['ttft', 'kv'][k]; one(el, '.label', `${n}.label`); one(el, '.num', n); one(el, '.why', `${n}.why`); });
     one(layer, '.facts h2', 'facts.title'); each(layer, '.facts dt', 'facts.key'); each(layer, '.facts dd', 'facts.value');
   }
@@ -98,8 +98,8 @@ function nameAll(phone) {
   const up = layer?.querySelector('.up');
   one(up, '.li.go', 'up', 'box'); one(up, '.li.go b', 'up.name'); one(up, '.li.go .right', 'up.right'); one(up, '.up-ver', 'up.version'); one(up, '.up-say', 'up.say');
   pick(up, '.up-act .pill').forEach(b => { name(b, 'up.act', 'box'); name(b.firstElementChild, 'up.act.text'); }); one(up, '.pour', 'up.pour', 'box'); one(up, '.up-load > span:last-child', 'up.pct'); one(up, '.up-act .icon', 'up.drop', 'box');
-  const pills = layer?.classList.contains('sub') ? pick(layer, '.section > .pill') : []; pills.forEach(b => { name(b, 'addr.add', 'box'); name(b.firstElementChild, 'addr.add.text'); });
-  each(layer, '.sub-li', () => 'temp', 'box'); one(layer, '.sub-li > span', 'temp.name'); one(layer, '.sub-li .right', 'temp.value');
+  const pills = layer?.classList.contains('sub') ? pick(layer, '.section .add-fold .pill') : []; pills.forEach(b => { name(b, 'addr.add', 'box'); name(b.firstElementChild, 'addr.add.text'); });
+  each(layer, '.swap:has(.sub-li)', () => 'temp', 'box'); one(layer, '.sub-li > span', 'temp.name'); one(layer, '.sub-li .right', 'temp.value');
   pick(layer, '.li[role=switch]').forEach((el, i) => { const n = `switch.${['failed', 'crash', 'exited', 'queue', 'slow', 'hot', 'lost'][i]}`; name(el, n, 'box'); one(el, 'span', `${n}.name`); one(el, '.switch', `${n}.knob`, 'box'); });
   pick(layer, '.li.go:not([data-row])').filter(el => !el.dataset.k).forEach((el, i) => { const n = ['rekey', 'unbind'][i]; name(el, n, 'box'); one(el, 'span', `${n}.name`); });
   // 绑定
@@ -122,7 +122,7 @@ function nameAll(phone) {
     if (!area) continue;
     const walk = document.createTreeWalker(area, NodeFilter.SHOW_TEXT);
     while (walk.nextNode()) { const p = walk.currentNode.parentElement; if (walk.currentNode.nodeValue.trim() && seen(p) && !p.closest('svg') && !p.closest('[data-kind=text], [data-kind=note], [data-kind=button], [data-kind=input]')) errors.push(`没起名字的文字：${walk.currentNode.nodeValue.trim().slice(0, 30)}`); }
-    area.querySelectorAll('button, input, [role=switch], canvas, svg.line').forEach(el => { if (seen(el) && !el.dataset.k) errors.push(`没起名字的控件：${el.tagName} ${el.className?.baseVal ?? el.className} ${(el.getAttribute('aria-label') || el.textContent).slice(0, 30)}`); });
+    area.querySelectorAll('button, input, [role=switch], canvas, svg.line').forEach(el => { if (seen(el) && !el.dataset.k && !el.closest('.swap[data-k]')) errors.push(`没起名字的控件：${el.tagName} ${el.className?.baseVal ?? el.className} ${(el.getAttribute('aria-label') || el.textContent).slice(0, 30)}`); });
   }
   return { layer, errors };
 }

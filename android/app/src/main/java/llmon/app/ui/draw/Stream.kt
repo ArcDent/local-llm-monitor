@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.Dp
 import kotlin.math.*
 import llmon.app.core.Words
 import llmon.app.ui.frame.Progress
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.theme.*
 
 class Lane(val color: Color, val series: List<Double?>, val past: List<Double?> = emptyList())
@@ -65,7 +66,10 @@ private fun threads(edges: Array<Edge?>, ink: Color): List<ThreadPath> {
     return bins.mapIndexedNotNull { i, path -> path?.let { ThreadPath(it, ink, i / 6f) } }
 }
 
-internal fun streamPlot(lanes: List<Lane>, width: Float, height: Float, previous: Double): StreamPlot {
+internal fun streamPlot(
+    lanes: List<Lane>, width: Float, height: Float, previous: Double,
+    lineScale: (Double) -> Double = { it },
+): StreamPlot {
     val n = lanes.maxOf { it.past.size + it.series.size }
     val raw = lanes.map { List(n - it.past.size - it.series.size) { null } + it.past + it.series }
     val avg = raw.map { it.soft() }
@@ -74,7 +78,8 @@ internal fun streamPlot(lanes: List<Lane>, width: Float, height: Float, previous
     val step = 10.0.pow(floor(log10(peak)))
     val high = if (peak > previous || peak < previous * .45) ceil(peak / step * 2) / 2 * step else previous
     val gap = if (lanes.size > 6) 3 else 6
-    val scale = maxOf(8f, height - 14 - gap * (lanes.size - 1)) / high
+    val available = maxOf(8f, height - 14 - gap * (lanes.size - 1))
+    val scale = lineScale(available / high)
     val edges = lanes.map { arrayOfNulls<Edge>(n) }
     for (i in 0 until n) {
         val x = (i - n + 90) * (width - 46) / 89
@@ -86,7 +91,7 @@ internal fun streamPlot(lanes: List<Lane>, width: Float, height: Float, previous
             y += thick + gap * here[k][i]
         }
     }
-    return StreamPlot(lanes.indices.flatMap { threads(edges[it], lanes[it].color) }, high, (high / 2 * scale).toFloat())
+    return StreamPlot(lanes.indices.flatMap { threads(edges[it], lanes[it].color) }, high, available / 2)
 }
 
 internal fun axisLabel(unit: Double): String {
@@ -98,12 +103,12 @@ internal fun axisLabel(unit: Double): String {
 
 @Composable
 fun Stream(lanes: List<Lane>, height: Dp, shift: Int, modifier: Modifier = Modifier) {
-    val slide = remember { Progress() }
     val high = remember { doubleArrayOf(0.0) }
-    var seen by remember { mutableIntStateOf(shift) }
-    LaunchedEffect(shift) {
-        if (seen != shift) { seen = shift; slide.set(1f); slide.go(this, 0f) }
-    }
+    val scale = remember { doubleArrayOf(0.0) }
+    val from = remember(shift) { scale[0] }
+    val animate = rememberCoroutineScope().speedScale > 0f && from > 0.0
+    val slide = remember(shift) { Progress(if (animate) 1f else 0f) }
+    LaunchedEffect(slide) { slide.go(this, 0f) }
     val ink = LocalColors.current.ink
     val font = type(12, 600, ink)
     val measurer = rememberTextMeasurer()
@@ -113,7 +118,12 @@ fun Stream(lanes: List<Lane>, height: Dp, shift: Int, modifier: Modifier = Modif
             if (data.isEmpty()) return@drawWithCache onDrawBehind { }
             val w = size.width / density; val h = size.height / density
             val right = w - 46
-            val plot = streamPlot(data, w, h, high[0])
+            val points = data.maxOf { it.past.size }
+            val plot = streamPlot(data, w, h, high[0]) { target ->
+                // 只在换刻度时逐帧重画线束。刻度数字和括号用新值。
+                scale[0] = if (from == target || from == 0.0) target else target + (from - target) * slide.now
+                scale[0]
+            }
             high[0] = plot.high
             val label = measurer.measure(axisLabel(plot.high / 2), font)
             val pos = Offset((right + 17) * density, (h - 4 - plot.tall / 2) * density - label.size.height / 2)
@@ -125,7 +135,7 @@ fun Stream(lanes: List<Lane>, height: Dp, shift: Int, modifier: Modifier = Modif
             onDrawBehind {
                 scale(density, Offset.Zero) {
                     clipRect(0f, 0f, right + 1.5f, h) {
-                        translate(left = slide.now * 3 * right / 89) {
+                        translate(left = slide.now * points * right / 89) {
                             for (p in plot.paths) drawPath(p.path, p.ink, p.alpha, style = stroke)
                         }
                     }

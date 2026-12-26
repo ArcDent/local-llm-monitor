@@ -2,7 +2,11 @@ package llmon.app.ui.theme
 
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.test.*
 import llmon.app.core.Look
+import llmon.app.loadScene
+import llmon.app.resource
+import llmon.app.ui.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,6 +22,42 @@ class LookTest {
             assertFalse(lookIsDark(Look.LIGHT, dark))
             assertTrue(lookIsDark(Look.DARK, dark))
         }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun delayedAndInterruptedSweep() = film(loadScene(resource("scenes/daily")).first, Place(Tab.SET)) {
+        test.mainClock.autoAdvance = false
+        fun colors(ms: Long): List<Color> {
+            test.mainClock.advanceTimeBy(ms)
+            val img = test.onRoot().captureToImage().toPixelMap()
+            return listOf(img[1070, 450], img[16, 2280])
+        }
+        fun click() {
+            test.onNodeWithTag("look", true).performClick()
+            colors(48)
+        }
+        fun saved(look: Look) {
+            test.runOnUiThread { state = state.copy(prefs = state.prefs.copy(look = look)) }
+            colors(32)
+        }
+        saved(Look.SYSTEM)
+        click(); saved(Look.DARK)
+        val half = colors(144)
+        click(); saved(Look.LIGHT)
+        val again = colors(48)
+        colors(640)
+        saved(Look.SYSTEM)
+        click(); colors(256); saved(Look.DARK)
+        val start = colors(48)
+        colors(640)
+        // 模拟保存失败，没有换色。超时后下一次直接换色不应再被照片遮住。
+        click(); colors(1000); saved(Look.LIGHT)
+        val end = colors(48)
+        assertEquals(4, sent.filterIsInstance<Action.ChangeLook>().size)
+        assertEquals(listOf(Colors.dark.page, Colors.light.page), half)
+        assertEquals(half, again)
+        assertEquals(listOf(Colors.light.page, Colors.light.page), start)
+        assertEquals(start, end)
     }
 
     @Test fun erasedLikeTheMockup() {

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import llmon.app.core.Words
@@ -26,15 +28,20 @@ import llmon.app.ui.theme.*
 @Composable
 fun App(state: AppState, nav: Nav, send: (Action) -> Unit) {
     val c = LocalColors.current
+    // 解绑会先删数据，当前机器变化还会重置换页。等推理机器页退完才把这次变化交给 Frame。
+    val last = remember(nav) { arrayOf(state) }
+    val leaving = nav.turn?.top as? Page.MachinePage
+    val shown = if (leaving != null && state.machines.none { it.id == leaving.machineId }) last[0] else state
+    SideEffect { last[0] = shown }
     Box(Modifier.fillMaxSize().background(c.page)) {
-        Frame(state, nav, send) { page ->
+        Frame(shown, nav, send) { page ->
             when (page) {
                 Page.Dash -> BoardPage(state, send)
                 Page.Gpus -> GpuPage(state, send)
                 Page.Settings -> SettingsPage(state, send)
                 is Page.Detail -> DetailPage(page.instanceId, state, send)
                 is Page.MachinePage -> {
-                    val target = state.machines.find { it.id == page.machineId }
+                    val target = shown.machines.find { it.id == page.machineId }
                     if (target != null) MachinePage(target, send)
                 }
                 Page.NoticePage -> NoticePage(state.prefs, state.noticesAllowed, send)

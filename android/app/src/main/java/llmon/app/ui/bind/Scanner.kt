@@ -164,6 +164,7 @@ internal fun Scanner(
     onScanned: (String) -> Unit,
     onCameraError: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    entering: Boolean = false,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -192,8 +193,9 @@ internal fun Scanner(
     // 照片里的二维码带着管理密钥，不能一直留在屏幕上。
     LaunchedEffect(rejected) { if (rejected.isNotEmpty()) { frozen = null; hitBounds = null } }
 
-    LaunchedEffect(active, hasPermission, done, lifecycleOwner) {
-        if (!active || !hasPermission || done) {
+    // 退场时先停识别，预览随旧画面一起释放。扫到有效码仍立即停相机。
+    LaunchedEffect(hasPermission, done, lifecycleOwner) {
+        if (!hasPermission || done) {
             surfaceRequest = null
             return@LaunchedEffect
         }
@@ -213,6 +215,7 @@ internal fun Scanner(
                     .build()
                 analysis.setAnalyzer(executor) { proxy ->
                     try {
+                        if (!currentActive) return@setAnalyzer
                         val hit = decoder.decode(proxy) ?: return@setAnalyzer
                         when (val outcome = gate.accept(hit)) {
                             is ScanOutcome.Valid -> {
@@ -261,7 +264,7 @@ internal fun Scanner(
         currentOnScanned(code)
     }
 
-    Finder(hitBounds, modifier.onSizeChanged { viewSize = it }) {
+    Finder(hitBounds, modifier.onSizeChanged { viewSize = it }, entering) {
         val snap = frozen
         val req = surfaceRequest
         if (snap != null) Image(snap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)

@@ -1,5 +1,7 @@
 package llmon.app.ui.settings
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,14 +26,17 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.hypot
 import llmon.app.core.AlertKind
 import llmon.app.core.Look
 import llmon.app.ui.*
 import llmon.app.ui.board.woes
 import llmon.app.ui.frame.LocalNav
+import llmon.app.ui.frame.PAGE
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.frame.anchor
+import llmon.app.ui.frame.mix
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -215,32 +220,72 @@ private fun LookButton(look: Look, onChange: (Look) -> Unit) {
 
 @Composable
 private fun LookIcon(look: Look, size: Dp, color: Color) {
+    val spec = tween<Float>(PAGE, easing = flow)
+    val coreScale by animateFloatAsState(if (look == Look.LIGHT) 0.52f else 1f, spec)
+    val bite by animateFloatAsState(if (look == Look.DARK) 1f else 0f, spec)
+    val halfScale by animateFloatAsState(if (look == Look.SYSTEM) 1f else 0f, spec)
+    val raysAngle by animateFloatAsState(
+        when (look) {
+            Look.LIGHT -> 0f
+            Look.DARK -> 45f
+            Look.SYSTEM -> -45f
+        },
+        spec,
+    )
+    val raysShow by animateFloatAsState(if (look == Look.LIGHT) 1f else 0f, spec)
+    val disc = remember { Path() }
+    val cut = remember { Path() }
+    val out = remember { Path() }
+
     Canvas(Modifier.size(size)) {
         scale(this.size.width / 20f, pivot = Offset.Zero) {
-            when (look) {
-                Look.LIGHT -> {
-                    drawCircle(color, 3.64f, Offset(10f, 10f))
+            val coreR = 7f * coreScale
+            val biteX = mix(15f, 4.6f, bite)
+            val biteY = mix(-12f, -3.6f, bite)
+            val hasBite = hypot(biteX, biteY) < coreR + 6.4f
+            val hasHalf = halfScale > 0.001f
+
+            if (!hasBite && !hasHalf) {
+                drawCircle(color, coreR, Offset(10f, 10f))
+            } else {
+                disc.rewind()
+                disc.addOval(Rect(10f - coreR, 10f - coreR, 10f + coreR, 10f + coreR))
+                var cur = disc
+                if (hasBite) {
+                    cut.rewind()
+                    cut.addOval(Rect(10f + biteX - 6.4f, 10f + biteY - 6.4f, 10f + biteX + 6.4f, 10f + biteY + 6.4f))
+                    out.rewind()
+                    out.op(cur, cut, PathOperation.Difference)
+                    cur = out
+                }
+                if (hasHalf) {
+                    val hr = 5.4f * halfScale
+                    cut.rewind()
+                    cut.moveTo(10f, 10f - hr)
+                    cut.arcTo(Rect(10f - hr, 10f - hr, 10f + hr, 10f + hr), -90f, -180f, false)
+                    cut.close()
+                    // 避免 op 的源和目标指向同一份 Path。
+                    val src = if (cur === out) {
+                        disc.rewind()
+                        disc.addPath(out)
+                        disc
+                    } else cur
+                    out.rewind()
+                    out.op(src, cut, PathOperation.Difference)
+                    cur = out
+                }
+                drawPath(cur, color)
+            }
+
+            if (raysShow > 0.001f) {
+                val raysScale = mix(0.55f, 1f, raysShow)
+                val rayColor = color.copy(alpha = color.alpha * raysShow)
+                scale(raysScale, pivot = Offset(10f, 10f)) {
                     for (i in 0 until 8) {
-                        rotate(i * 45f, Offset(10f, 10f)) {
-                            drawLine(color, Offset(10f, 1.9f), Offset(10f, 3.6f), 1.6f, StrokeCap.Round)
+                        rotate(raysAngle + i * 45f, Offset(10f, 10f)) {
+                            drawLine(rayColor, Offset(10f, 1.9f), Offset(10f, 3.6f), 1.6f, StrokeCap.Round)
                         }
                     }
-                }
-                Look.DARK -> {
-                    val disc = Path().apply { addOval(Rect(3f, 3f, 17f, 17f)) }
-                    val bite = Path().apply { addOval(Rect(8.2f, 0f, 21f, 12.8f)) }
-                    val crescent = Path().apply { op(disc, bite, PathOperation.Difference) }
-                    drawPath(crescent, color)
-                }
-                Look.SYSTEM -> {
-                    val disc = Path().apply { addOval(Rect(3f, 3f, 17f, 17f)) }
-                    val half = Path().apply {
-                        moveTo(10f, 4.6f)
-                        arcTo(Rect(4.6f, 4.6f, 15.4f, 15.4f), -90f, -180f, false)
-                        close()
-                    }
-                    val ring = Path().apply { op(disc, half, PathOperation.Difference) }
-                    drawPath(ring, color)
                 }
             }
         }
