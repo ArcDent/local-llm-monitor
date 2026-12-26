@@ -112,7 +112,7 @@ internal class SweepEraser(private val center: Offset, size: Size, dark: Boolean
 }
 
 private val sweepEase = CubicBezierEasing(.32f, .13f, .23f, 1f)
-private class Photo(val image: ImageBitmap, val center: Offset?, val home: Turn?) {
+private class Photo(val image: ImageBitmap, val center: Offset?, val home: Turn?, val colors: Colors) {
     val progress = home?.q ?: Progress()
 }
 
@@ -121,15 +121,19 @@ internal fun PictureFrame(state: AppState, content: @Composable (AppState, Turn?
     val layer = rememberGraphicsLayer()
     val scope = rememberCoroutineScope()
     val c = LocalColors.current
+    val colors by rememberUpdatedState(c)
     var photo by remember { mutableStateOf<Photo?>(null) }
     var capture by remember { mutableStateOf<Job?>(null) }
     // 存的是旧画面的像素，切换后输入框和滚动容器仍然只有一份。
     fun snapshot(center: Offset?, home: Turn?, change: () -> Unit) {
         capture?.cancel()
-        photo = null
-        if (scope.speedScale == 0f || layer.size.width == 0) change() else {
+        if (scope.speedScale == 0f || layer.size.width == 0) {
+            photo = null
+            change()
+        } else {
+            if (center == null) photo = null else photo?.progress?.let { it.set(it.now) }
             capture = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                photo = Photo(layer.toImageBitmap(), center, home)
+                photo = Photo(layer.toImageBitmap(), center, home, colors)
                 change()
             }
         }
@@ -149,10 +153,15 @@ internal fun PictureFrame(state: AppState, content: @Composable (AppState, Turn?
     }
     val old = photo
     val machineChange = old != null && old.center == null && old.home == null
-    LaunchedEffect(old) {
-        if (old != null) {
+    val waiting = old?.center != null && c === old.colors
+    LaunchedEffect(old, waiting) {
+        if (waiting) {
+            // 保存成功后换色会取消等待。存盘失败也不能让照片一直挡着页面。
+            delay(555)
+            if (photo === old) photo = null
+        } else if (old != null) {
             val ease = when { machineChange -> LinearEasing; old.home != null -> flow; else -> sweepEase }
-            old.progress.go(this, 1f, if (old.center == null) PAGE else 555, ease) { photo = null }
+            old.progress.go(this, 1f, if (old.center == null) PAGE else 555, ease) { if (photo === old) photo = null }
         }
     }
     val density = LocalDensity.current.density
@@ -161,19 +170,21 @@ internal fun PictureFrame(state: AppState, content: @Composable (AppState, Turn?
     CompositionLocalProvider(LocalSweep provides sweep) {
         val guard = if (machineChange || switching) Modifier.locked() else Modifier
         Box(Modifier.fillMaxSize().then(guard).background(c.page).drawWithContent {
-            layer.record { this@drawWithContent.drawContent() }
             val q = old?.progress?.now ?: 1f
-            layer.alpha = if (machineChange) into(q) else 1f
-            if (old?.home != null) drawImage(old.image)
-            drawLayer(layer)
-            if (old != null && old.home == null && q < 1f) {
-                if (eraser == null) drawImage(old.image, alpha = out(q)) else drawIntoCanvas {
+            layer.record {
+                this@drawWithContent.drawContent()
+                // 连点时，下一次要拍到尚未揭开的部分。
+                if (old != null && eraser != null && q < 1f) drawIntoCanvas {
                     it.saveLayer(size.toRect(), whole)
                     drawImage(old.image)
                     eraser.erase(it.nativeCanvas, q)
                     it.restore()
                 }
             }
+            layer.alpha = if (machineChange) into(q) else 1f
+            if (old?.home != null) drawImage(old.image)
+            drawLayer(layer)
+            if (machineChange && q < 1f) drawImage(old.image, alpha = out(q))
         }.graphicsLayer()) { content(shown, old?.home) }
     }
 }

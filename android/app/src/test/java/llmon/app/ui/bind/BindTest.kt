@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
 import androidx.test.platform.app.InstrumentationRegistry
@@ -28,6 +29,29 @@ import org.robolectric.Shadows.shadowOf
 @RunWith(RobolectricTestRunner::class)
 @OptIn(ExperimentalTestApi::class)
 class BindTest {
+    private fun step(step: BindStep) = AppState(binding = Binding(step))
+
+    @Test fun outgoingScanKeepsScroll() = film(step(BindStep.SCAN), height = 400) {
+        test.onNodeWithTag("act.0", true).performScrollTo()
+        val y = frames({ state = step(BindStep.MANUAL) }) { top("finder") }
+        assertTrue(y.first()!! < 100)
+        assertEquals(1, y.filterNotNull().distinct().size)
+        assertNull(y.last())
+        assertEquals(52f, top("title")!!, 1f)
+    }
+
+    @Test fun finderOpensWithFadeIn() = film(step(BindStep.HOME)) {
+        val width = frames({ state = step(BindStep.SCAN) }, 26) {
+            if (node("finder") == null) 0 else {
+                val img = test.onNodeWithTag("finder", true).captureToImage().toPixelMap()
+                (0 until img.width).count { img[it, img.height / 2].red < .92f }
+            }
+        }
+        assertTrue(width.last() > 900)
+        assertTrue(width[12] in 1..width.last() / 2)
+        assertSmooth("取景孔", width.map { it / 3f })
+    }
+
     private val still = object : MotionDurationScale { override val scaleFactor = 0f }
 
     private fun sampleMachine(id: String = "home-linux", urls: List<String> = listOf("http://192.168.1.20:8766")) = Machine(
