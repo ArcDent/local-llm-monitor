@@ -51,7 +51,7 @@ async function open(name) {
   p.mouse = (type, x, y, buttons = 0) => p.call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' && !buttons ? 'none' : 'left', buttons, clickCount: 1 });
   p.tap = async (text, scope) => {
     await p.evalJS('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(0))))'); // 展开从下一帧才开始
-    await p.until("![...document.querySelectorAll('.swap')].some(el => el.style.height)", '上一步收起完');
+    await p.until("![...document.querySelectorAll('.swap, .fold-box')].some(el => el.style.height)", '上一步收起完');
     const s = await p.evalJS(`T.spot(${JSON.stringify(text)}, ${JSON.stringify(scope || null)})`);
     assert(s, `找不到「${text}」，当前是 ${await p.evalJS("JSON.stringify(App.S.bind) + ' ' + [...T.phone.querySelectorAll('.layer.bind button, .ghost, .swap-ghost')].map(el => el.className + ':' + el.textContent).join('|').slice(0, 300)")}`); assert(s.hit, `「${text}」点不到，被 ${s.by} 挡着`); assert(!s.off, `「${text}」是禁用的`);
     await p.mouse('mousePressed', s.x, s.y, 1); await p.mouse('mouseReleased', s.x, s.y);
@@ -276,6 +276,258 @@ test('进下一层时悬浮栏跟着沉下去，返回手势能停在半路', as
   await p.go('settings'); const f = await p.evalJS(`(() => { const run = T.rec(620, () => ({ y: T.phone.querySelector('.dock').getBoundingClientRect().top - T.phone.getBoundingClientRect().top, p: App.wipe ? App.wipe.p : null })); T.find('通知').click(); return run; })()`); for (let i = 1; i < f.length; i++) assert(f[i].y >= f[i - 1].y - .5, '栏倒退了'); assert(f.at(-1).y > 844, '栏没沉下去');
   const b = await p.evalJS('(() => { const r = T.phone.getBoundingClientRect(); return { x: r.left, y: r.top }; })()'); const drag = async dx => { await p.mouse('mousePressed', b.x + 8, b.y + 400, 1); for (let i = 1; i <= 8; i++) { await p.mouse('mouseMoved', b.x + 8 + dx * i / 8, b.y + 400, 1); await sleep(24); } await sleep(120); const mid = await p.evalJS('App.wipe?.p'); await p.mouse('mouseMoved', b.x + 8 + dx, b.y + 400, 1); await p.mouse('mouseReleased', b.x + 8 + dx, b.y + 400); await sleep(560); return mid; };
   const a = await drag(80); assert(Math.abs(a - .75) < .03 && await p.evalJS("App.S.sub?.kind === 'notes' && !App.wipe"), `停在 ${a}`); await drag(210); assert(await p.evalJS("!App.S.sub && !App.S.subShown && App.S.topk === 'set' && Math.abs(T.phone.querySelector('.dock').getBoundingClientRect().bottom - T.phone.getBoundingClientRect().bottom + 36) < 1"), '没回到设置');
+});
+
+/* ---------- 突兀变换逐帧核对 ---------- */
+function checkSmooth(vals, dir, label) {
+  const from = vals[0], to = vals.at(-1), span = Math.abs(to - from);
+  assert(span > 1, `${label} 没动 (${from.toFixed(1)} -> ${to.toFixed(1)})`);
+  let maxStep = 0, back = 0;
+  for (let i = 1; i < vals.length; i++) {
+    const d = vals[i] - vals[i - 1];
+    maxStep = Math.max(maxStep, Math.abs(d));
+    if (dir > 0 && d < -0.6) back = Math.max(back, -d);
+    if (dir < 0 && d > 0.6) back = Math.max(back, d);
+  }
+  assert(maxStep <= span * 0.3, `${label} 单帧跳了 ${maxStep.toFixed(1)}/${span.toFixed(1)} (${(maxStep / span * 100).toFixed(0)}%)`);
+  assert(back === 0, `${label} 往回走了 ${back.toFixed(1)}`);
+}
+
+test('确认重启停止：名字和读数不跳行，图标错开淡入淡出，读数行高一致', async p => {
+  await p.go('daily');
+  const h = await p.evalJS("(() => { const g = document.querySelector('[data-inst=chatbot] .inst-read').getBoundingClientRect().height, i = document.querySelector('[data-inst=coder] .inst-read').getBoundingClientRect().height; return { g, i, diff: Math.abs(g - i) }; })()");
+  assert(h.diff < 0.5, `读数行高差了 ${h.diff.toFixed(2)}px (${h.g.toFixed(2)} vs ${h.i.toFixed(2)})`);
+  await p.go('crowd');
+  const id = 'qwen3-30b-a3b-instruct-2512-awq-long-ctx';
+  const r = await p.evalJS(`(async () => {
+    const row = document.querySelector('[data-inst=${id}]'); row.scrollIntoView({ block: 'center' });
+    const st = () => row.querySelector('.inst-top .state').getBoundingClientRect().top - row.getBoundingClientRect().top;
+    const before = st(), readW0 = row.querySelector('.inst-read').getBoundingClientRect().width, bodyW = row.querySelector('.inst-body').getBoundingClientRect().width;
+    const pads = [document.querySelector('[data-inst=draft-4b] .inst-top'), document.querySelector('[data-inst=rerank-v3] .inst-read'), document.querySelector('[data-inst=draft-4b] .inst-read')].map(el => getComputedStyle(el).paddingRight);
+    const readF = () => { const ops = row.querySelector('.inst-ops'), g = row.querySelector('.swap-ghost .inst-read'), ga = row.querySelector('.swap-ghost .inst-ask'), a = row.querySelector('.inst-ask'); return { sy: st(), opsO: ops ? +getComputedStyle(ops).opacity : null, gw: g?.getBoundingClientRect().width ?? null, gaw: ga?.getBoundingClientRect().width ?? null, aw: a?.getBoundingClientRect().width ?? null, h: row.getBoundingClientRect().height }; };
+    const oRec = T.rec(340, readF); row.querySelector('[aria-label^="重启"]').click(); const openF = await oRec; await new Promise(f => setTimeout(f, 40));
+    const cRec = T.rec(340, readF); row.querySelector('.inst-ask button').click(); const closeF = await cRec;
+    Object.assign(App.S.machines[0].insts.find(i => i.id === '${id}'), { state: 'stopped', gen: null, proc: 0, queue: 0, vram: 0 }); App.commit({});
+    return { before, afterStop: st(), readW0, bodyW, pads, openF, closeF };
+  })()`);
+  assert(Math.max(...r.openF.map(x => Math.abs(x.sy - r.before))) < 0.5 && Math.max(...r.closeF.map(x => Math.abs(x.sy - r.before))) < 0.5, '确认开合时状态跳行');
+  assert(Math.abs(r.afterStop - r.before) < 0.5 && r.pads.join() === '100px,52px,0px', `停止或留白不对: ${r.pads}`);
+  const gws = r.openF.map(x => x.gw).filter(v => v !== null), gaws = r.closeF.map(x => x.gaw).filter(v => v !== null);
+  assert(gws.length && gws.every(w => Math.abs(w - r.readW0) < 0.5) && gaws.length && gaws.every(w => Math.abs(w - r.bodyW) < 1) && Math.abs(r.openF.at(-1).aw - r.bodyW) < 1, '旧读数或确认框宽度跳了');
+  checkSmooth(r.openF.map(x => x.h), 1, '确认展开高度'); checkSmooth(r.closeF.map(x => x.h), -1, '确认收起高度');
+  const early = r.closeF.filter(x => x.t > 10 && x.t < 90);
+  assert(early.length && early.every(x => x.opsO < 0.05) && r.closeF.at(-1).opsO > 0.99 && r.openF.filter(x => x.t > 130).every(x => x.opsO < 0.05), '图标淡入淡出时机不对');
+  await p.go('viewer'); assert(await p.evalJS("getComputedStyle(document.querySelector('.inst .inst-top')).paddingRight") === '0px', '只读密钥留了空位');
+});
+
+test('设置编辑和添加地址、改提醒温度、关过热提示：平滑交接和展开收起', async p => {
+  await p.go('box');
+  const r = await p.evalJS(`(async () => {
+    const row2 = () => document.querySelectorAll('.addrs > li')[1].getBoundingClientRect().top, setV = v => { const i = document.querySelector('.editing input'); i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); };
+    const rO = T.rec(340, () => ({ y: row2() })); T.find('编辑 http://192.168.1.20:8766').click(); const focusEdit = document.activeElement.matches('.editing input'), openF = await rO;
+    setV('bad'); T.find('保存', '.editing').click(); const err0 = Boolean(document.querySelector('.editing .err'));
+    const rC = T.rec(340, () => ({ y: row2() })); T.find('取消', '.editing').click(); const cancelF = await rC;
+    T.find('编辑 http://192.168.1.20:8766').click(); await new Promise(f => setTimeout(f, 320)); setV('http://192.168.1.21:8766');
+    const rS = T.rec(340, () => ({ y: row2() })); T.find('保存', '.editing').click(); const saveF = await rS;
+    const addH = () => document.querySelector('.add-fold')?.getBoundingClientRect().height || 0, newH = () => document.querySelector('.addr-new')?.getBoundingClientRect().height || 0;
+    const rA = T.rec(340, () => ({ nh: newH(), ah: addH() })); T.find('添加地址').click(); const focusNew = document.activeElement.matches('.editing input'), addF = await rA;
+    const rAC = T.rec(340, () => ({ nh: newH(), ah: addH() })); T.find('取消', '.editing').click(); const addCF = await rAC;
+    return { focusEdit, focusNew, err0, openF, cancelF, saveF, addF, addCF };
+  })()`);
+  assert(r.focusEdit && r.focusNew && r.err0, '焦点或出错首帧不对');
+  checkSmooth(r.openF.map(x => x.y), 1, '编辑地址展开'); checkSmooth(r.cancelF.map(x => x.y), -1, '编辑地址取消'); checkSmooth(r.saveF.map(x => x.y), -1, '编辑地址保存');
+  checkSmooth(r.addF.map(x => x.nh), 1, '添加地址展开'); checkSmooth(r.addF.map(x => x.ah), -1, '添加地址按钮收起');
+  checkSmooth(r.addCF.map(x => x.nh), -1, '取消添加地址收起'); checkSmooth(r.addCF.map(x => x.ah), 1, '取消添加地址按钮展开');
+  await p.go('notes');
+  const n = await p.evalJS(`(async () => {
+    const ly = () => T.find('连不上推理机器').getBoundingClientRect().top, setV = v => { const i = document.querySelector('.editing input'); i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); };
+    const rO = T.rec(340, () => ({ y: ly() })); T.find('提醒温度').click(); const focusT = document.activeElement.matches('.editing input'), toF = await rO;
+    setV('10'); T.find('保存', '.editing').click(); const errT = Boolean(document.querySelector('.editing .err'));
+    const rC = T.rec(340, () => ({ y: ly() })); T.find('取消', '.editing').click(); const tcF = await rC;
+    T.find('提醒温度').click(); await new Promise(f => setTimeout(f, 320)); setV('80');
+    const rS = T.rec(340, () => ({ y: ly() })); T.find('保存', '.editing').click(); const tsF = await rS;
+    const hh = () => document.querySelector('.hot-hint')?.getBoundingClientRect().height || 0;
+    const rOff = T.rec(340, () => ({ h: hh(), y: ly() })); T.find('显卡过热').click(); const offF = await rOff;
+    const rOn = T.rec(340, () => ({ h: hh(), y: ly() })); T.find('显卡过热').click(); const onF = await rOn;
+    return { focusT, errT, toF, tcF, tsF, offF, onF };
+  })()`);
+  assert(n.focusT && n.errT, '改温度焦点或出错首帧不对');
+  checkSmooth(n.toF.map(x => x.y), 1, '改温度展开'); checkSmooth(n.tcF.map(x => x.y), -1, '改温度取消'); checkSmooth(n.tsF.map(x => x.y), -1, '改温度保存');
+  checkSmooth(n.offF.map(x => x.h), 1, '关过热提示展开'); checkSmooth(n.offF.map(x => x.y), 1, '关过热下方让位'); checkSmooth(n.onF.map(x => x.h), -1, '开过热提示收起');
+  const onY = n.onF.map(x => x.y), onSpan = onY[0] - onY.at(-1); // 按钮有 52px 最小高，收起只露顶部约 5.5px
+  assert(onSpan > 1 && Math.max(...onY.slice(1).map((v, i) => Math.abs(v - onY[i]))) < onSpan * 0.6 && onY.slice(1).every((v, i) => v <= onY[i] + 0.6), '开过热下方跳了');
+});
+
+test('地址换序和删除、撤销：平滑滑动和收起展开', async p => {
+  await p.go('box'); await p.tap('https://llm.example.com 的更多操作');
+  const mv = await p.evalJS("(() => { const by = u => [...document.querySelectorAll('.addrs .addr-open b')].find(b => b.textContent === u)?.closest('li'), rec = T.rec(340, () => ({ a: by('https://llm.example.com')?.getBoundingClientRect().top, b: by('http://192.168.1.20:8766')?.getBoundingClientRect().top })); T.find('移到最前', '.menu').click(); return rec; })()");
+  checkSmooth(mv.map(x => x.a), -1, '地址移到最前'); checkSmooth(mv.map(x => x.b), 1, '地址下移让位'); await sleep(60);
+  await p.tap('http://192.168.1.20:8766 的更多操作');
+  const del = await p.evalJS("(() => { const rec = T.rec(340, () => ({ y: document.querySelectorAll('.sub .section')[1].getBoundingClientRect().top })); T.find('删除', '.menu').click(); return rec; })()");
+  checkSmooth(del.map(x => x.y), -1, '删除地址收起'); await sleep(60);
+  const und = await p.evalJS("(() => { const rec = T.rec(340, () => ({ y: document.querySelectorAll('.sub .section')[1].getBoundingClientRect().top })); T.find('撤销', '.snack').click(); return rec; })()");
+  checkSmooth(und.map(x => x.y), 1, '撤销删除展开');
+});
+
+test('日志展开收起和整屏确认框：平滑高度、遮罩和弹窗进出', async p => {
+  await p.go('failed');
+  const lg = await p.evalJS(`(async () => {
+    const read = () => { const pre = document.querySelector('.log'), b = T.find('只看最后 5 行') || T.find('查看最近 200 行'); return { h: pre.getBoundingClientRect().height, by: b.getBoundingClientRect().top, pin: pre.scrollHeight - (pre.scrollTop + pre.clientHeight) }; };
+    const rO = T.rec(340, read); T.find('查看最近 200 行').click(); const lO = (T.find('只看最后 5 行') || T.find('查看最近 200 行')).textContent.trim(), openF = await rO;
+    const rC = T.rec(340, read); T.find('只看最后 5 行').click(); const lC = (T.find('只看最后 5 行') || T.find('查看最近 200 行')).textContent.trim(), closeF = await rC;
+    return { lO, lC, openF, closeF };
+  })()`);
+  assert(lg.lO === '只看最后 5 行' && lg.lC === '查看最近 200 行', '日志按钮字没当帧换');
+  checkSmooth(lg.openF.map(x => x.h), 1, '日志展开高度'); checkSmooth(lg.openF.map(x => x.by), 1, '日志展开按钮跟随');
+  checkSmooth(lg.closeF.map(x => x.h), -1, '日志收起高度'); checkSmooth(lg.closeF.map(x => x.by), -1, '日志收起按钮跟随');
+  assert(lg.openF.every(x => x.pin <= 3) && lg.closeF.every(x => x.pin <= 3), '日志展开收起途中没贴着末尾');
+  await p.go('box');
+  const dl = await p.evalJS(`(async () => {
+    const rIn = T.rec(240, () => { const bg = document.querySelector('.sure-bg'), box = document.querySelector('[role=alertdialog]'); return { bgO: bg ? +getComputedStyle(bg).opacity : 0, boxO: box ? +getComputedStyle(box).opacity : 0, dy: box ? new DOMMatrix(getComputedStyle(box).transform).m42 : null }; });
+    T.find('解除绑定').click(); const inF = await rIn;
+    const btn = T.find('取消', '[role=alertdialog]'), br = btn.getBoundingClientRect(), cx = br.left + br.width / 2, cy = br.top + br.height / 2;
+    const rOut = T.rec(200, () => ({ has: Boolean(document.querySelector('.sure-wrap[aria-hidden=true]')), hit: Boolean(document.elementFromPoint(cx, cy)?.closest('[role=alertdialog]')) }));
+    btn.click(); return { inF, outF: await rOut };
+  })()`);
+  const inF = dl.inF.filter(x => x.dy !== null), outLive = dl.outF.filter(x => x.has);
+  assert(inF.length > 4 && inF[0].dy > 8, '确认框没从下方 14 上移');
+  checkSmooth(inF.map(x => x.dy), -1, '确认框上移'); checkSmooth(inF.map(x => x.bgO * 100), 1, '确认框遮罩淡入'); checkSmooth(inF.map(x => x.boxO * 100), 1, '确认框内容淡入');
+  assert(outLive.length >= 3 && outLive.every(x => !x.hit) && !dl.outF.at(-1).has, '确认框淡出不对或可点击');
+});
+
+test('告警进出和断线恢复：含留白 260 平滑让位和收起', async p => {
+  await p.go('daily');
+  const a1 = await p.evalJS(`(async () => {
+    const fy = () => document.querySelector('.figs').getBoundingClientRect().top, y0 = fy();
+    const rIn = T.rec(340, () => ({ y: fy() })); App.DEMOS.find(d => d[0] === '开始排队')[1](); const yIn0 = fy(), inF = await rIn;
+    const rOut = T.rec(340, () => ({ y: fy() })); App.S.machines[0].alerts = []; App.commit({});
+    return { y0, yIn0, inF, outF: await rOut };
+  })()`);
+  assert(Math.abs(a1.yIn0 - a1.y0) < 1 && Math.abs(a1.outF.at(-1).y - a1.y0) < 1, `告警留白跳了: 首帧 ${(a1.yIn0 - a1.y0).toFixed(1)}px`);
+  checkSmooth([a1.y0, ...a1.inF.map(x => x.y)], 1, '首条告警含留白让位'); checkSmooth(a1.outF.map(x => x.y), -1, '最后一条告警含留白收起');
+  await p.go('alerts');
+  const a2 = await p.evalJS(`(async () => {
+    const fy = () => document.querySelector('.figs').getBoundingClientRect().top;
+    const rQ = T.rec(340, () => ({ y: fy() })); App.S.machines[0].alerts = App.S.machines[0].alerts.filter(a => a.kind !== 'queue'); App.commit({}); const qF = await rQ;
+    const rF = T.rec(340, () => ({ y: fy() })); App.S.machines[0].alerts = App.S.machines[0].alerts.filter(a => a.kind !== 'failed'); App.commit({});
+    return { qF, fF: await rF };
+  })()`);
+  checkSmooth(a2.qF.map(x => x.y), -1, '排队告警收起'); checkSmooth(a2.fF.map(x => x.y), -1, '故障告警恢复收起');
+  await p.go('daily');
+  const net = await p.evalJS(`(async () => {
+    const fy = () => document.querySelector('.figs').getBoundingClientRect().top, y0 = fy();
+    App.DEMOS.find(d => d[0] === '断开连接')[1](); const yDown0 = fy(), has0 = Boolean(document.querySelector('.note'));
+    await new Promise(f => setTimeout(f, 40));
+    const rUp = T.rec(340, () => ({ y: fy() })); App.DEMOS.find(d => d[0] === '恢复连接')[1]();
+    return { y0, yDown0, has0, upF: await rUp };
+  })()`);
+  assert(net.has0 && net.yDown0 > net.y0 + 40 && Math.abs(net.upF.at(-1).y - net.y0) < 1, '断线首帧或恢复留白不对');
+  checkSmooth(net.upF.map(x => x.y), -1, '断线提示恢复收起');
+});
+
+test('划掉已恢复记录和失败重启：滑出并 260 收高度，失败块 260 收起', async p => {
+  await p.go('recent'); await p.tap('24 小时内有 3 次异常'); await sleep(320);
+  const swipe = async (sel, label) => {
+    const b = await p.evalJS(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; })()`);
+    await p.mouse('mousePressed', b.x, b.y, 1); for (let i = 1; i <= 8; i++) await p.mouse('mouseMoved', b.x + i * 20, b.y, 1);
+    const recP = p.evalJS("T.rec(340, () => { const fly = document.querySelector('.past-drop > *, .past-wrap [data-rid]'); return { y: document.querySelector('.figs').getBoundingClientRect().top, fl: fly ? fly.getBoundingClientRect().left : null }; })");
+    await p.mouse('mouseReleased', b.x + 160, b.y); const f = await recP; checkSmooth(f.map(x => x.y), -1, label); return f;
+  };
+  const s32 = await swipe('.past li', '划掉 3 变 2'), xs = s32.map(x => x.fl).filter(v => v !== null);
+  assert(xs.length >= 3 && Math.max(...xs) > xs[0] + 40, '划掉后没继续滑出');
+  await swipe('.past li', '划掉 2 变 1'); await swipe('.past-line', '划掉 1 变 0');
+  await p.go('failed');
+  const fl = await p.evalJS(`(async () => {
+    const ry = () => document.querySelector('.ribbon').getBoundingClientRect().top, yFail = ry(), x = App.S.machines[0].insts[0];
+    const rec = T.rec(340, () => ({ y: ry() })); Object.assign(x, { state: 'starting', startAt: Data.now(), reason: '' }); App.commit({}); const f = await rec;
+    Object.assign(x, { state: 'failed', reason: Data.FAIL }); App.commit({}); return { yFail, yBack: ry(), f };
+  })()`);
+  checkSmooth(fl.f.map(x => x.y), -1, '失败块重启收起'); assert(Math.abs(fl.yBack - fl.yFail) < 1, '失败重新出现没 0ms 到位');
+});
+
+test('曲线首次出现和 15 分钟清空：看板流线图和详情曲线 260 展开收起', async p => {
+  await p.go('daily');
+  const df = await p.evalJS(`(async () => {
+    const gy = () => document.querySelector('.glance').getBoundingClientRect().top, saved = App.S.machines[0].insts.map(i => [...i.series]);
+    const ink = () => { const c = document.querySelector('.stream canvas'); if (!c || !c.width) return 0; const d = c.getContext('2d').getImageData(0, 0, Math.min(c.width, 400), c.height).data; let n = 0; for (let i = 3; i < d.length; i += 64) if (d[i] > 10) n++; return n; };
+    const rO = T.rec(340, () => ({ y: gy(), ink: ink() })); App.S.machines[0].insts.forEach(i => i.series.fill(null)); App.commit({ shift: App.S.shift + 1 }); const outF = await rO;
+    const rI = T.rec(340, () => ({ y: gy(), ink: ink() })); App.S.machines[0].insts.forEach((i, k) => i.series.splice(0, i.series.length, ...saved[k])); App.commit({ shift: App.S.shift + 1 });
+    return { outF, inF: await rI };
+  })()`);
+  checkSmooth(df.outF.map(x => x.y), -1, '流线图清空收起'); checkSmooth(df.inF.map(x => x.y), 1, '流线图首次出现展开');
+  assert(df.outF.filter(x => x.t > 50 && x.t < 180).every(x => x.ink > 0), '流线图收起途中画布空了');
+  await p.go('detail');
+  const dt = await p.evalJS(`(async () => {
+    const fy = () => document.querySelector('.facts').getBoundingClientRect().top, x = App.S.machines[0].insts[0], saved = [...x.series];
+    const rib = () => (document.querySelector('.ribbon path')?.getAttribute('d') || '').length;
+    const rO = T.rec(340, () => ({ y: fy(), d: rib() })); x.series.fill(null); App.commit({ shift: App.S.shift + 1 }); const outF = await rO;
+    const rI = T.rec(340, () => ({ y: fy(), d: rib() })); x.series.splice(0, x.series.length, ...saved); App.commit({ shift: App.S.shift + 1 });
+    return { outF, inF: await rI };
+  })()`);
+  checkSmooth(dt.outF.map(x => x.y), -1, '详情曲线清空收起'); checkSmooth(dt.inF.map(x => x.y), 1, '详情曲线首次出现展开');
+  assert(dt.outF.filter(x => x.t > 50 && x.t < 180).every(x => x.d > 20), '详情曲线收起途中线消失了');
+});
+
+test('显卡显存明细进出和过热提示：260 展开收起，数字定宽不换行，过热不推内容', async p => {
+  await p.go('gpu');
+  const hot = await p.evalJS("(() => { const py = () => document.querySelector('.pair').getBoundingClientRect().top, y0 = py(); App.S.machines[0].gpus[0].temp = 88; App.commit({}); return py() - y0; })()");
+  assert(Math.abs(hot) < 0.5, `过热提示推了下方 ${hot.toFixed(1)}px`);
+  await p.go('gpu');
+  const vm = await p.evalJS(`(async () => {
+    const g = App.S.machines[0].gpus[0], row = () => document.querySelector('.part[data-inst=chatbot]');
+    App.S.machines[0].insts[0].name = 'model-vram-edge-width-check-abc'; g.parts[0].gib = 12; App.commit({});
+    const w12 = row().querySelector('span').getBoundingClientRect().width, h12 = row().getBoundingClientRect().height;
+    g.parts[0].gib = 12.1; App.commit({});
+    const w121 = row().querySelector('span').getBoundingClientRect().width, h121 = row().getBoundingClientRect().height, num = row().querySelector('.part-num');
+    const numOk = Boolean(num && getComputedStyle(num).textAlign === 'right' && num.getBoundingClientRect().width >= 55);
+    const oy = () => [...document.querySelectorAll('.part')].find(el => el.textContent.includes('其他程序')).getBoundingClientRect().top, rem = g.parts[0];
+    const rO = T.rec(340, () => ({ y: oy() })); g.parts = g.parts.slice(1); App.commit({}); const outF = await rO;
+    const rI = T.rec(340, () => ({ y: oy() })); g.parts = [rem, ...g.parts]; App.commit({});
+    return { w12, w121, h12, h121, numOk, outF, inF: await rI };
+  })()`);
+  assert(vm.numOk && Math.abs(vm.w121 - vm.w12) < 0.5 && Math.abs(vm.h121 - vm.h12) < 0.5, '显存数字定宽或换行不对');
+  checkSmooth(vm.outF.map(x => x.y), -1, '显存明细离开收起'); checkSmooth(vm.inF.map(x => x.y), 1, '显存明细进入展开');
+});
+
+test('更新下载转核对和出错重试：流线宽度不变，检查时原排留位不跳', async p => {
+  await p.go('upload');
+  const up = await p.evalJS("(() => { const pw = () => document.querySelector('.pour').getBoundingClientRect().width, a = pw(); App.commit({ up: { st: 'verify', got: 0 } }); const b = pw(); App.commit({ up: { st: 'installing', got: 0 } }); return [a, b, pw()]; })()");
+  assert(Math.abs(up[1] - up[0]) < 0.5 && Math.abs(up[2] - up[0]) < 0.5, `流线宽度变了: ${up.map(v => v.toFixed(1))}`);
+  await p.go('upsource');
+  const re = await p.evalJS(`(async () => {
+    const more = () => document.querySelector('.up-more'), h0 = more().getBoundingClientRect().height;
+    const rec = T.rec(300, () => { const m = more(), b = m?.querySelector('button'); return { h: m ? m.getBoundingClientRect().height : 0, dis: b ? b.disabled : null, st: App.S.up.st }; });
+    T.find('重试', '.up').click(); return { h0, f: await rec };
+  })()`);
+  assert(re.f.every(x => Math.abs(x.h - re.h0) < 1) && re.f.filter(x => x.st === 'checking').every(x => x.dis === true), '重试检查时收起或按钮没禁用');
+  await p.until("App.S.up.st === 'new' && T.text('.up-more').includes('下载安装')", '结果回来换成新版本');
+});
+
+test('换页半途点第三标签、明暗半途再点：从眼前画面接着揭开', async p => {
+  await p.go('daily');
+  const tab = await p.evalJS(`(async () => {
+    const rec = T.rec(720, () => ({ a: new DOMMatrix(getComputedStyle(document.querySelector('.tabs .glider')).transform).m41 }));
+    App.switchTab('gpu'); await new Promise(f => setTimeout(f, 140));
+    const midP = App.wipe?.p; App.switchTab('set');
+    const snap = document.querySelector('.tab-snap'), ls = snap ? [...snap.querySelectorAll('.layer')] : [];
+    const ok = Boolean(snap && ls.some(el => el.querySelector('.figs')) && ls.some(el => el.style.clipPath && el.querySelector('.card')) && App.layers.set.style.clipPath);
+    const f = await rec; return { midP, ok, endOk: !document.querySelector('.tab-snap') && App.S.topk === 'set' && !App.wipe, f };
+  })()`);
+  assert(tab.midP > 0.1 && tab.midP < 0.95 && tab.ok && tab.endOk, `半途点第三标签不对: ${JSON.stringify({ midP: tab.midP, ok: tab.ok, endOk: tab.endOk })}`);
+  checkSmooth(tab.f.map(x => x.a), 1, '半途点第三标签选中线');
+  await p.go('daily');
+  const rev = await p.evalJS("(async () => { App.switchTab('gpu'); await new Promise(f => setTimeout(f, 140)); App.switchTab('dash'); const g = App.wipe?.goal, s = Boolean(document.querySelector('.tab-snap')); await new Promise(f => setTimeout(f, 450)); return g === 0 && !s && App.S.topk === 'dash' && !App.wipe; })()");
+  assert(rev, '半途点回原标签没沿原路退');
+  await p.go('settings'); await p.call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+  const th = await p.evalJS(`(async () => {
+    App.S.theme = 'auto'; App.commit({}); const btn = document.querySelector('.look');
+    btn.click(); await new Promise(f => setTimeout(f, 180)); btn.click(); await new Promise(f => setTimeout(f, 30));
+    const cur = document.querySelector('.fade-theme'), prev = cur?.querySelector('.fade-prev');
+    const ok = Boolean(cur?.dataset.theme === 'dark' && prev?.dataset.theme === 'light' && (prev.style.clipPath || '').includes('path('));
+    await new Promise(f => setTimeout(f, 700));
+    return ok && !document.querySelector('.fade-theme, .fade-prev') && T.phone.dataset.theme === 'light';
+  })()`);
+  assert(th, '明暗半途再点丢失未揭开画面或未清理');
 });
 
 /* ---------- 跑 ---------- */

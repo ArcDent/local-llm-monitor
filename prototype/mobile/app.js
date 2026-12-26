@@ -4,10 +4,10 @@
  */
 (function () {
   'use strict';
-  const { h, render, Fragment } = preact, { useRef, useState, useEffect, useLayoutEffect } = preactHooks;
-  const { TURN, PAGE, clamp, tween, animate, still, ease, FLOW, EXIT } = Motion;
+  const { h, render, Fragment, Component } = preact, { useRef, useState, useEffect, useLayoutEffect } = preactHooks;
+  const { TURN, PAGE, clamp, mix, tween, value, animate, still, ease, FLOW, EXIT } = Motion;
   const { Icon, Brand, Shape, Stream, Ribbon, Line, Pour } = Strands;
-  const { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, Fold, sweepTheme } = Moves;
+  const { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, Fold, Rows, sweepTheme } = Moves;
   const params = new URLSearchParams(location.search), phone = document.getElementById('phone'), $ = (q, root = phone) => root.querySelector(q);
 
   /* ---------- 状态 ---------- */
@@ -44,7 +44,7 @@
 
   /* ---------- 换页 ---------- */
   const layers = {}, ORDER = ['dash', 'gpu', 'set'];
-  let wipe = null, dock = null;
+  let wipe = null, dock = null, tabSnap = null;
   const midOf = el => { const box = phone.getBoundingClientRect(), r = el.getBoundingClientRect(); return [r.top - box.top, r.bottom - box.top]; };
   /** 前沿的轮廓从那一页的真实内容量出来，滚到哪里就按哪里算。 */
   function profile(key) {
@@ -53,13 +53,13 @@
     if (key === 'gpu') { const blocks = layer.querySelectorAll('.card').length === 1 ? layer.querySelectorAll('[data-block]') : layer.querySelectorAll('.card'); return { at: seen([...blocks]) }; }
     return { at: [0, ...[...layer.querySelectorAll('[data-step]')].map(el => midOf(el)[0]).filter(y => y > 0 && y < H)] };
   }
-  function settle() { wipe?.clear(); wipe = null; }
+  function settle() { wipe?.clear(); wipe = null; tabSnap?.remove(); tabSnap = null; }
   /** 剩下的路短，时间按比例缩短，换页、选中线、悬浮栏用同一个数，才能同一帧停下。 */
   const pace = left => { S.pace = left > .98 ? PAGE : Math.max(120, PAGE * left); };
   function switchTab(to) {
     if (S.busy) return;
     if (to === S.tab && !wipe) { const el = layers[to], from = el.scrollTop; if (from) { const run = tween(TURN, p => { el.scrollTop = from * (1 - p); }); for (const type of ['pointerdown', 'wheel']) el.addEventListener(type, () => run.cancel(), { once: true, passive: true }); } return; }
-    if (wipe && to === S.under) { // 半途点回去，沿原路退
+    if (wipe && !tabSnap && to === S.under) { // 半途点回去，沿原路退
       pace(wipe.p);
       commit({ tab: to, topk: to, under: S.topk });
       layers[to].style.zIndex = 1; layers[S.under].style.zIndex = 2;
@@ -67,11 +67,32 @@
       return;
     }
     if (to === S.tab) return;
-    if (wipe) { settle(); clearZ(); }
     const from = S.tab, dir = ORDER.indexOf(to) > ORDER.indexOf(from) ? 1 : -1;
+    let snap = null;
+    if (wipe && !still()) {
+      // 半途点第三个标签：把眼前没走完的底页和裁切中的顶页一起留作底图
+      snap = document.createElement('div');
+      snap.className = 'tab-snap'; snap.setAttribute('aria-hidden', 'true'); snap.inert = true;
+      const scrolls = [];
+      const addCopy = el => { if (!el) return; const c = shadow(el); c.classList.remove('rest', 'lock'); c.style.zIndex = ''; snap.append(c); scrolls.push([el, c]); };
+      if (tabSnap) {
+        const prevScrolls = [...tabSnap.querySelectorAll('.layer')].map(el => [el, el.scrollTop]);
+        snap.append(...tabSnap.childNodes);
+        prevScrolls.forEach(([el, top]) => scrolls.push([{ scrollTop: top }, el]));
+      } else {
+        const base = wipe.top === layers[S.under] ? layers[S.topk] : layers[S.under];
+        addCopy(base);
+      }
+      addCopy(wipe.top);
+      settle(); clearZ();
+      tabSnap = snap;
+      phone.append(snap);
+      scrolls.forEach(([src, dst]) => keepScroll(src, dst));
+    } else if (wipe) { settle(); clearZ(); }
     pace(1);
-    commit({ tab: to, topk: to, under: from, menu: null, ask: null });
-    layers[from].style.zIndex = 1; layers[to].style.zIndex = 2;
+    commit({ tab: to, topk: to, under: snap ? null : from, menu: null, ask: null });
+    if (!snap) layers[from].style.zIndex = 1;
+    layers[to].style.zIndex = 2;
     wipe = createWipe(phone, layers[to], to, { dir, ...profile(to) });
     wipe.go(1, () => { settle(); clearZ(); commit({ under: null }); });
   }
@@ -122,7 +143,7 @@
   /** 返回：先取消确认，再收展开的，再退页。 */
   function back() {
     if (S.menu) { closeMenu(); return true; }
-    if (S.ask) { commit({ ask: null }); return true; }
+    if (S.ask) { closeSure(); commit({ ask: null }); return true; }
     if (S.shade) { commit({ shade: null }); return true; }
     if (S.bind) { stepBack(); return true; }
     if (S.detail && S.open.log) { commit({ open: { ...S.open, log: false } }); return true; }
@@ -259,44 +280,170 @@
     const late = !at && Data.now() - x.checked > 45 * 60_000;
     const T = trouble(x, at);
     return h(Fragment, null,
-      T && h(Note, { tone: T[0], row: T[2].length > 0 && T[2].map(([name, fn]) => h(Pill, { key: name, onClick: fn }, name)) }, T[1]),
-      x.offline && !T && h(Note, { tone: x.away ? '' : 'bad', row: [h(Pill, { onClick: retry }, '重试'), !x.away && at !== 'detail' && h(Pill, { onClick: () => commit({ open: { ...S.open, addrs: true } }) }, '查看地址')] }, x.away ? `当前网络到不了 ${x.name}。请连接局域网或开启 Tailscale。` : `所有地址都连不上 ${x.name}。上次连接成功是 ${Data.clock(x.stale)}。`),
-      late && h(Note, { row: [h(Pill, { onClick: () => { x.checked = Data.now(); snack(x.offline ? '检查过了，还是连不上' : '检查过了，没有新问题'); } }, '立即检查'), h(Pill, { onClick: () => snack('会打开系统的电池设置') }, '查看系统设置')] }, `上次检查是 ${ago(x.checked)}前，提醒可能不及时。`));
+      h(Fold, { open: Boolean(T), snapIn: true }, T && h(Note, { tone: T[0], row: T[2].length > 0 && T[2].map(([name, fn]) => h(Pill, { key: name, onClick: fn }, name)) }, T[1])),
+      h(Fold, { open: Boolean(x.offline && !T), snapIn: true }, x.offline && !T && h(Note, { tone: x.away ? '' : 'bad', row: [h(Pill, { onClick: retry }, '重试'), !x.away && at !== 'detail' && h(Pill, { onClick: () => commit({ open: { ...S.open, addrs: true } }) }, '查看地址')] }, x.away ? `当前网络到不了 ${x.name}。请连接局域网或开启 Tailscale。` : `所有地址都连不上 ${x.name}。上次连接成功是 ${Data.clock(x.stale)}。`)),
+      h(Fold, { open: Boolean(late), snapIn: true }, late && h(Note, { row: [h(Pill, { onClick: () => { x.checked = Data.now(); snack(x.offline ? '检查过了，还是连不上' : '检查过了，没有新问题'); } }, '立即检查'), h(Pill, { onClick: () => snack('会打开系统的电池设置') }, '查看系统设置')] }, `上次检查是 ${ago(x.checked)}前，提醒可能不及时。`)));
   }
 
   /* ---------- 看板 ---------- */
-  /** 不急的告警：文字第一帧就在，下面的行用 260 让位。 */
-  function Room({ children }) {
-    const el = useRef(null), first = useRef(S.calm);
-    useLayoutEffect(() => {
-      if (first.current) return;
-      const box = el.current, tall = box.offsetHeight;
-      box.style.marginBottom = `${-tall}px`; box.style.position = 'relative'; box.style.zIndex = 1; box.style.background = 'var(--page)';
-      const run = tween(TURN, p => { box.style.marginBottom = `${-tall * (1 - p)}px`; }, () => { box.style.cssText = ''; });
-      return () => run.cancel();
-    }, []);
-    return h('li', { ref: el }, children);
+  /** 告警区：故障第一帧到位；不急的告警含外层留白和分隔线 260ms 让位；任意告警恢复 260ms 收起。 */
+  class TodoBox extends Component {
+    constructor(props) { super(props); this.runs = new Map(); this.drops = new Map(); this.wrapRun = null; this.wrapGhost = null; }
+    getSnapshotBeforeUpdate(prev) {
+      if (prev.scope !== this.props.scope || still() || S.calm || !this.wrap) return null;
+      const items = new Map(), order = [];
+      if (this.ul) for (const li of this.ul.querySelectorAll(':scope > li[data-aid]')) { order.push(li.dataset.aid); items.set(li.dataset.aid, { h: li.getBoundingClientRect().height, el: li }); }
+      return { order, items, wrapH: this.wrap.getBoundingClientRect().height, ulGhost: this.ul && !this.props.entries.length ? shadow(this.ul) : null, wasEmpty: !prev.entries.length };
+    }
+    componentDidUpdate(prev, _, snap) {
+      if (prev.scope !== this.props.scope) { this.end(); return; }
+      if (!snap || !this.wrap) return;
+      const nextEntries = this.props.entries, nextKeys = nextEntries.map(e => e.key), prevSet = new Set(snap.order), nextSet = new Set(nextKeys);
+      if (!nextKeys.length && snap.ulGhost) { // 最后一条消失，连同外层留白和分隔线一起收
+        this.end();
+        const wrap = this.wrap, ghost = snap.ulGhost, h0 = snap.wrapH;
+        ghost.style.pointerEvents = 'none'; wrap.append(ghost); wrap.style.overflow = 'hidden';
+        const step = p => { wrap.style.height = `${h0 * (1 - p)}px`; ghost.style.opacity = clamp((1 - p - .25) / .75, 0, 1); };
+        step(0); this.wrapGhost = ghost; this.wrapRun = tween(TURN, step, () => this.clearWrap()); return;
+      }
+      if (snap.wasEmpty && nextKeys.length && this.ul) {
+        const startH = this.wrapGhost ? this.wrap.getBoundingClientRect().height : 0;
+        this.clearWrap();
+        if (nextEntries.every(e => e.tone === 'warn')) { // 首条不急告警把外层 14 留白和分隔线一起算进让位高度
+          const ul = this.ul, mb = parseFloat(getComputedStyle(ul).marginBottom) || 0, fromMb = startH - ul.getBoundingClientRect().height;
+          ul.style.position = 'relative'; ul.style.zIndex = 1; ul.style.background = 'var(--page)';
+          const step = p => { ul.style.marginBottom = `${mix(fromMb, mb, p)}px`; };
+          step(0); this.wrapRun = tween(TURN, step, () => { ul.style.cssText = ''; this.wrapRun = null; });
+        }
+        return;
+      }
+      if (!this.ul) return;
+      const map = new Map();
+      for (const li of this.ul.querySelectorAll(':scope > li[data-aid]')) map.set(li.dataset.aid, li);
+      for (const e of nextEntries) {
+        if (prevSet.has(e.key) || e.tone !== 'warn') continue;
+        const li = map.get(e.key); if (!li) continue;
+        const d = this.drops.get(e.key), startH = d ? d.el.getBoundingClientRect().height : 0; d?.stop();
+        const tall = li.getBoundingClientRect().height;
+        li.style.position = 'relative'; li.style.zIndex = 1; li.style.background = 'var(--page)';
+        const step = p => { li.style.marginBottom = `${-(tall - startH) * (1 - p)}px`; };
+        step(0);
+        const run = tween(TURN, step, () => { li.style.cssText = ''; this.runs.delete(e.key); });
+        this.runs.set(e.key, { cancel: () => { run.cancel(); li.style.cssText = ''; } });
+      }
+      for (let i = 0; i < snap.order.length; i++) {
+        const k = snap.order[i]; if (nextSet.has(k)) continue;
+        const info = snap.items.get(k); if (!info) continue;
+        const ghost = shadow(info.el);
+        ghost.removeAttribute('data-aid'); ghost.style.overflow = 'hidden'; ghost.style.pointerEvents = 'none';
+        let ref = null;
+        for (let j = i + 1; j < snap.order.length; j++) { const after = map.get(snap.order[j]); if (after) { ref = after; break; } }
+        this.ul.insertBefore(ghost, ref);
+        const step = p => { ghost.style.height = `${info.h * (1 - p)}px`; ghost.style.opacity = clamp((1 - p - .25) / .75, 0, 1); };
+        step(0);
+        const clean = () => { ghost.remove(); this.drops.delete(k); };
+        const run = tween(TURN, step, clean);
+        this.drops.set(k, { el: ghost, stop: () => { run.cancel(); clean(); } });
+      }
+    }
+    clearWrap() { this.wrapRun?.cancel(); this.wrapRun = null; this.wrapGhost?.remove(); this.wrapGhost = null; if (this.wrap) this.wrap.style.cssText = ''; if (this.ul) this.ul.style.cssText = ''; }
+    end() { this.clearWrap(); this.runs.forEach(r => r.cancel()); this.runs.clear(); this.drops.forEach(d => d.stop()); this.drops.clear(); }
+    componentWillUnmount() { this.end(); }
+    render({ entries }) { return h('div', { class: 'todo-wrap', ref: el => { this.wrap = el; } }, entries.length > 0 && h('ul', { class: 'todo', 'aria-label': '要处理的事', ref: el => { this.ul = el; } }, entries.map(e => e.node))); }
   }
   function Todo({ x }) {
     const list = alerts(), rest = S.machines.filter((_, i) => i !== S.cur), more = rest.reduce((n, y) => n + y.alerts.length, 0), other = rest.filter(y => y.alerts.length).length;
-    if (!list.length && !more) return null;
-    return h('ul', { class: 'todo', 'aria-label': '要处理的事' },
-      list.map(a => { const tone = a.kind === 'queue' || a.kind === 'gpu' || a.kind === 'slow' ? 'warn' : 'bad'; return h(tone === 'bad' ? 'li' : Room, { key: a.id }, h('button', { class: tone, onClick: () => (a.kind === 'gpu' ? switchTab('gpu') : openDetail(a.inst)) }, h(Icon, { name: tone === 'bad' ? 'cross' : 'alert' }), h('span', null, h('b', null, a.title), h('small', null, a.text)), h(Icon, { name: 'right' }))); }),
-      more > 0 && h('li', { class: 'quiet', key: 'more' }, h('button', { class: 'soft', onClick: e => openMenu('machines', e) }, h('span', null, `另外 ${other} 台推理机器有 ${more} 项异常`), h(Icon, { name: 'right' }))));
+    const entries = list.map(a => {
+      const tone = a.kind === 'queue' || a.kind === 'gpu' || a.kind === 'slow' ? 'warn' : 'bad';
+      return { key: a.id, tone, node: h('li', { key: a.id, 'data-aid': a.id }, h('button', { class: tone, onClick: () => (a.kind === 'gpu' ? switchTab('gpu') : openDetail(a.inst)) }, h(Icon, { name: tone === 'bad' ? 'cross' : 'alert' }), h('span', null, h('b', null, a.title), h('small', null, a.text)), h(Icon, { name: 'right' }))) };
+    });
+    if (more > 0) entries.push({ key: 'more', tone: 'bad', node: h('li', { class: 'quiet', key: 'more', 'data-aid': 'more' }, h('button', { class: 'soft', onClick: e => openMenu('machines', e) }, h('span', null, `另外 ${other} 台推理机器有 ${more} 项异常`), h(Icon, { name: 'right' }))) });
+    return h(TodoBox, { entries, scope: `${S.scene}:${S.cur}:${S.v0}` });
   }
-  function Past({ x }) {
-    const list = x.recent.filter(r => !S.gone[r.id]), many = list.length > 1;
-    if (!list.length) return null;
-    const drop = (e, id) => { // 往旁边划掉
-      const li = e.currentTarget, x0 = e.clientX; let dx = 0;
-      const move = ev => { dx = ev.clientX - x0; if (Math.abs(dx) > 6) { li.style.transform = `translateX(${dx}px)`; li.style.opacity = 1 - Math.min(.8, Math.abs(dx) / 260); } };
-      const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); if (Math.abs(dx) > 110) commit({ gone: { ...S.gone, [id]: true } }); else if (dx) { const from = dx; tween(TURN, p => { li.style.transform = `translateX(${from * (1 - p)}px)`; li.style.opacity = ''; }, () => { li.style.transform = ''; }); } };
-      addEventListener('pointermove', move); addEventListener('pointerup', up);
-    };
-    if (!many) { const r = list[0]; return h('div', { class: 'past' }, h('div', { class: 'past-line', onPointerDown: e => drop(e, r.id) }, h(Icon, { name: 'check' }), h('span', null, `${r.inst} ${r.from} ${r.what}，${r.to} 已恢复`))); }
-    return h('div', { class: 'past' }, h('button', { class: 'past-line', 'aria-expanded': Boolean(S.open.past), onClick: () => commit({ open: { ...S.open, past: !S.open.past } }) }, h(Icon, { name: 'check' }), h('span', null, `24 小时内有 ${list.length} 次异常，都已恢复`), h('span', { class: 'turn', style: { flex: 'none' } }, h(Icon, { name: 'down' }))),
-      h(Fold, { open: Boolean(S.open.past) }, h('ul', null, list.map(r => h('li', { key: r.id, onPointerDown: e => drop(e, r.id) }, `${r.inst} ${r.what}`, h('small', null, `${r.from} 开始，${r.to} 恢复`))))));
+  /** 已恢复的异常：划过门槛后同向滑出并淡完，同时 260ms 收高度；两条变一条、一条变没有不瞬切结构。 */
+  class PastBox extends Component {
+    constructor(props) { super(props); this.fly = null; this.run = null; this.ghost = null; this.drops = new Set(); }
+    drop(e, id) {
+      const row = e.currentTarget, x0 = e.clientX; let dx = 0;
+      const move = ev => { dx = ev.clientX - x0; if (Math.abs(dx) > 6) { row.style.transform = `translateX(${dx}px)`; row.style.opacity = 1 - Math.min(.8, Math.abs(dx) / 260); } };
+      const up = () => {
+        removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+        if (Math.abs(dx) > 110) {
+          this.fly = { id, dx, o: 1 - Math.min(.8, Math.abs(dx) / 260), h: row.getBoundingClientRect().height };
+          commit({ gone: { ...S.gone, [id]: true } });
+        } else if (dx) {
+          const from = dx, o0 = +row.style.opacity || 1;
+          tween(TURN, p => { row.style.transform = `translateX(${from * (1 - p)}px)`; row.style.opacity = mix(o0, 1, p); }, () => { row.style.transform = row.style.opacity = ''; });
+        }
+      };
+      addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+    }
+    getSnapshotBeforeUpdate(prev) {
+      if (prev.scope !== this.props.scope || still() || S.calm || !this.box) { this.fly = null; return null; }
+      const fly = this.fly; this.fly = null;
+      if (!fly) return null;
+      const fromH = this.box.getBoundingClientRect().height, prevList = prev.list, nextList = this.props.list;
+      const idx = prevList.findIndex(r => r.id === fly.id);
+      if (prevList.length > 2 && nextList.length > 1) {
+        const li = this.box.querySelector(`li[data-rid="${fly.id}"]`);
+        return { kind: 'row', fly, idx, html: li ? li.innerHTML : '' };
+      }
+      return { kind: nextList.length ? 'swap' : 'last', fly, fromH, ghost: shadow(this.inner) };
+    }
+    componentDidUpdate(prev, _, snap) {
+      if (prev.scope !== this.props.scope) { this.end(); return; }
+      if (!snap || !this.box) return;
+      const W = phone.clientWidth, { id, dx, o } = snap.fly, dir = dx >= 0 ? 1 : -1;
+      if (snap.kind === 'row') {
+        const ul = this.box.querySelector('ul'); if (!ul) return;
+        const drop = document.createElement('div');
+        drop.className = 'past-drop'; drop.setAttribute('aria-hidden', 'true');
+        const item = document.createElement('div');
+        item.className = 'past-item'; item.innerHTML = snap.html;
+        drop.append(item);
+        ul.insertBefore(drop, ul.children[snap.idx] || null);
+        const step = p => { drop.style.height = `${snap.fly.h * (1 - p)}px`; item.style.transform = `translateX(${mix(dx, dir * W, p)}px)`; item.style.opacity = o * (1 - clamp(p / .6, 0, 1)); };
+        step(0);
+        const clean = () => { drop.remove(); this.drops.delete(stop); };
+        const run = tween(TURN, step, clean);
+        const stop = () => { run.cancel(); clean(); };
+        this.drops.add(stop);
+        return;
+      }
+      this.clearMain();
+      const box = this.box, inner = this.inner, toH = snap.kind === 'last' ? 0 : box.getBoundingClientRect().height;
+      const ghost = snap.ghost; ghost.classList.add('swap-ghost');
+      const flew = ghost.querySelector(`[data-rid="${id}"]`);
+      const others = snap.kind === 'swap' ? [...ghost.querySelectorAll('.past-line, li')].filter(el => el !== flew) : [];
+      box.append(ghost);
+      box.style.overflow = 'hidden';
+      this.ghost = ghost;
+      const step = t => {
+        const q = ease.flow(t);
+        box.style.height = `${mix(snap.fromH, toH, q)}px`;
+        if (flew) { flew.style.transform = `translateX(${mix(dx, dir * W, q)}px)`; flew.style.opacity = o * (1 - clamp(t / .6, 0, 1)); }
+        if (snap.kind === 'swap') {
+          const fo = 1 - clamp(t / .4, 0, 1);
+          others.forEach(el => { el.style.opacity = fo; });
+          inner.style.opacity = clamp((t - .4) / .6, 0, 1);
+        }
+      };
+      step(0);
+      this.run = tween(TURN, step, () => this.clearMain(), ease.linear);
+    }
+    clearMain() { this.run?.cancel(); this.run = null; this.ghost?.remove(); this.ghost = null; if (this.box) this.box.style.cssText = ''; if (this.inner) this.inner.style.opacity = ''; }
+    end() { this.clearMain(); this.drops.forEach(fn => fn()); this.drops.clear(); }
+    componentWillUnmount() { this.end(); }
+    render({ list }) {
+      const many = list.length > 1;
+      return h('div', { class: 'past-wrap', ref: el => { this.box = el; } }, h('div', { ref: el => { this.inner = el; } },
+        !list.length ? null
+          : !many ? h('div', { class: 'past' }, h('div', { class: 'past-line', 'data-rid': list[0].id, onPointerDown: e => this.drop(e, list[0].id) }, h(Icon, { name: 'check' }), h('span', null, `${list[0].inst} ${list[0].from} ${list[0].what}，${list[0].to} 已恢复`)))
+            : h('div', { class: 'past' }, h('button', { class: 'past-line', 'aria-expanded': Boolean(S.open.past), onClick: () => commit({ open: { ...S.open, past: !S.open.past } }) }, h(Icon, { name: 'check' }), h('span', null, `24 小时内有 ${list.length} 次异常，都已恢复`), h('span', { class: 'turn', style: { flex: 'none' } }, h(Icon, { name: 'down' }))),
+                h(Fold, { open: Boolean(S.open.past) }, h('ul', null, list.map(r => h('li', { key: r.id, 'data-rid': r.id, onPointerDown: e => this.drop(e, r.id) }, `${r.inst} ${r.what}`, h('small', null, `${r.from} 开始，${r.to} 恢复`))))))));
+    }
   }
+  const Past = ({ x }) => h(PastBox, { list: x.recent.filter(r => !S.gone[r.id]), scope: `${S.scene}:${S.cur}:${S.v0}` });
   const total = (x, key) => x.insts.reduce((n, i) => n + (i.state === 'running' ? i[key] || 0 : 0), 0);
   function Figures({ x }) {
     const queue = total(x, 'queue'), bad = x.insts.some(i => i.queueAlert);
@@ -308,8 +455,12 @@
     const shown = x.insts.filter(i => i.series.some(v => v !== null)), sum = shown.length > 8;
     const add = key => shown[0]?.[key]?.map((_, k) => shown.reduce((n, i) => n + (i[key]?.[k] || 0), 0));
     const lanes = sum ? [{ color: 'var(--ink)', series: add('series'), past: add('past') }] : shown;
-    if (!shown.length) return null;
-    return h('div', { style: { position: 'relative' } }, sum && h('span', { class: 'sum small', style: { position: 'absolute', zIndex: 1, top: '10px' } }, `${shown.length} 个实例合计`), h(Stream, { lanes, height: S.tall, version: S.scene + S.cur + S.v0, shift: S.shift, theme: S.dark, label: '最近 15 分钟的生成吞吐' }));
+    // 收起时继续画最后一份：复制最后一组非空序列，防止原地清空冲掉画面
+    const keep = useRef(null), scope = `${S.scene}:${S.cur}:${S.v0}`;
+    if (shown.length) keep.current = { scope, sum, count: shown.length, lanes: lanes.map(l => ({ color: l.color, series: [...l.series], past: l.past ? [...l.past] : undefined })), shift: S.shift };
+    const cur = keep.current?.scope === scope ? keep.current : null;
+    return h(Fold, { key: scope, open: shown.length > 0, cls: 'flow-fold' },
+      cur && h('div', { style: { position: 'relative' } }, cur.sum && h('span', { class: 'sum small', style: { position: 'absolute', zIndex: 1, top: '10px' } }, `${cur.count} 个实例合计`), h(Stream, { lanes: cur.lanes, height: S.tall, version: scope, shift: cur.shift, theme: S.dark, label: '最近 15 分钟的生成吞吐' })));
   }
   function Glance({ x }) {
     if (!x.gpus.length) return h('p', { class: 'glance soft' }, '没有读到显卡');
@@ -321,7 +472,7 @@
     const a = S.ask?.id === x.id && !S.detail ? S.ask : null, act = S.doing[x.id], why = S.why[x.id], on = x.state === 'running', can = (on || x.state === 'starting') && m().key !== 'read';
     const read = act ? h('div', { class: 'inst-read' }, DOING[act]) : why ? h('div', { class: 'inst-read warn' }, why) : on ? h('div', { class: 'inst-read' }, idle(x) ? h('span', null, '空闲') : h('span', null, h('b', null, tok(x.gen)), ' tok/s'), h('span', { class: x.queue ? `hot ${x.queueAlert ? 'warn' : ''}` : '' }, x.queueAlert && h(Icon, { name: 'alert', size: 13 }), `排队 ${x.queue ?? '不可用'}`), h('span', null, `显存 ${gib(x.vram)}`))
       : x.state === 'starting' ? h('div', { class: 'inst-read' }, `已用 ${secs(x.startAt)}，可以离开`) : h('div', { class: `inst-read ${x.state === 'failed' ? 'bad' : ''}` }, x.state === 'failed' ? x.short : x.reason || `停了 ${ago(x.since)}`);
-    return h('li', { key: x.id, 'data-inst': x.id, class: `inst ${can ? '' : 'still'} ${on ? '' : 'off'} ${x.state === 'starting' ? 'one' : ''} ${a ? 'asking' : ''}`, style: { '--c': x.color } }, h('i'),
+    return h('li', { key: x.id, 'data-inst': x.id, class: `inst ${can ? '' : 'still'} ${m().key === 'read' ? 'ro' : ''} ${on ? '' : 'off'} ${x.state === 'starting' ? 'one' : ''} ${a ? 'asking' : ''}`, style: { '--c': x.color } }, h('i'),
       h('button', { class: 'inst-open', 'aria-label': `${x.name}，${NAMES[x.state]}，查看详情`, onClick: () => openDetail(x.id), disabled: Boolean(a) }),
       h('div', { class: 'inst-body' }, h('div', { class: 'inst-top' }, h('b', null, x.name), h(State, { x })),
         h(Swap, { k: a ? 'ask' : 'read' }, a ? h('div', { class: 'inst-ask' }, h('p', null, askText(x, a)), h('div', { class: 'row' }, h('button', { class: 'btn sm', onClick: () => commit({ ask: null }) }, '取消'), h('button', { class: 'btn main sm', onClick: () => run(x.id, a.what) }, `确认${OPS[a.what]}`))) : read)),
@@ -330,7 +481,7 @@
   function Dash({ x }) {
     if (x.loading) return layer('dash', '', h(Head, { x }), h('p', { class: 'empty', role: 'status' }, `正在连接 ${x.name}`));
     const find = x.insts.length > 8, list = x.insts.filter(i => (!S.q || i.name.toLowerCase().includes(S.q.toLowerCase())) && (!S.only || ['failed', 'disconnected', 'unavailable'].includes(i.state) || i.queueAlert));
-    return layer('dash', x.offline ? 'late' : '', h(Head, { x }), h(Lost, { x }), h(Todo, { x }), h(Past, { x }), h(Figures, { x }), h(Flow, { x }), h(Glance, { x }),
+    return layer('dash', x.offline ? 'late' : '', h(Head, { x }), h(Lost, { key: `${x.id}:${S.v0}`, x }), h(Todo, { x }), h(Past, { x }), h(Figures, { x }), h(Flow, { x }), h(Glance, { x }),
       find && h('div', { class: 'search' }, h('label', null, h(Icon, { name: 'find' }), h('input', { placeholder: '查找实例', value: S.q, 'aria-label': '查找实例', onInput: e => commit({ q: e.currentTarget.value }) })), h('button', { class: `btn sm ${S.only ? 'main' : ''}`, 'aria-pressed': S.only, onClick: () => commit({ only: !S.only }) }, '只看异常')),
       x.insts.length ? h('ul', { class: 'insts' }, list.map(i => h(Row, { x: i, key: i.id }))) : h('p', { class: 'empty' }, '还没有生产实例，请在网页开启生产。'), find && !list.length && h('p', { class: 'empty' }, '没有符合的实例'));
   }
@@ -343,26 +494,68 @@
       h('div', { 'data-block': '', class: 'pair', style: one ? null : { marginTop: 0 } }, h(Num, { label: '功耗', v: Math.round(g.power), unit: 'W' }), h(Num, { label: '利用率', v: Math.round(g.util * 100), unit: '%' })),
       h('div', { 'data-block': '', class: 'vram' }, h('div', { class: 'vram-head' }, h('b', null, '显存'), h('span', null, `${gib(used)} / ${g.total} GiB`)),
         h('div', { class: 'track' }, g.legacy ? h('span', { class: 'used', style: { flexGrow: used } }) : [g.parts.map(p => h('span', { key: p.id, style: { flexGrow: p.gib, background: name(p.id)?.color } })), h('span', { key: 'o', class: 'other', style: { flexGrow: g.other } })], h('span', { class: 'free', style: { flexGrow: Math.max(.001, g.total - used) } })),
-        g.legacy ? h('p', { class: 'small soft' }, '每个实例在这张卡上占多少，现在读不到。') : [g.parts.map(p => h('button', { class: 'part', key: p.id, 'data-inst': p.id, onClick: () => openDetail(p.id) }, h('i', { style: { '--c': name(p.id)?.color } }), h('span', null, name(p.id)?.name || p.id), gib(p.gib), h(Icon, { name: 'right', cls: 'soft' }))), h('div', { class: 'part', key: 'o' }, h('i'), h('span', null, '其他程序'), g.other ? gib(g.other) : '不可用'), h('div', { class: 'part', key: 'f' }, h('i', { style: { height: '1.5px', background: 'var(--ink)' } }), h('span', null, '剩余'), gib(g.total - used))]),
+        g.legacy ? h('p', { class: 'small soft' }, '每个实例在这张卡上占多少，现在读不到。')
+          : h(Rows, { cls: 'vram-parts', scope: `${S.scene}:${S.cur}:${S.v0}:${g.id}`, attr: 'inst', tail: ':scope > .part-other', ids: g.parts.map(p => p.id), calm: S.calm },
+              g.parts.map(p => h('button', { class: 'part', key: p.id, 'data-inst': p.id, onClick: () => openDetail(p.id) }, h('i', { style: { '--c': name(p.id)?.color } }), h('span', null, name(p.id)?.name || p.id), h('span', { class: 'part-num' }, gib(p.gib)), h(Icon, { name: 'right', cls: 'soft' }))),
+              h('div', { class: 'part part-other', key: 'o' }, h('i'), h('span', null, '其他程序'), h('span', { class: 'part-num' }, g.other ? gib(g.other) : '不可用')),
+              h('div', { class: 'part', key: 'f' }, h('i', { style: { height: '1.5px', background: 'var(--ink)' } }), h('span', null, '剩余'), h('span', { class: 'part-num' }, gib(g.total - used))))),
       g.legacy ? h('div', { class: 'plot' }, h('div', { class: 'plot-head' }, h('span', null, '最近 15 分钟'), h('span', null, '不可用')))
         : [h('div', { 'data-block': '', class: 'plot', key: 'u' }, h('div', { class: 'plot-head' }, h('span', null, '利用率'), h('span', null, '100%')), h(Line, { values: g.utils, low: 0, high: 100 })), h('div', { 'data-block': '', class: 'plot', key: 't' }, h('div', { class: 'plot-head' }, h('span', null, '温度'), h('span', null, '100°C')), h(Line, { values: g.temps, low: 30, high: 100, limit: S.prefs.temp }), h('div', { class: 'axis' }, h('span', null, Data.clock(Data.now() - 900_000)), h('span', null, '现在')))]);
     if (one) return h('section', { class: 'card' }, h('div', { class: 'card-main', 'data-block': '' }, h('h2', null, `显卡 ${g.index}`, h('span', null, g.name)), h('div', { class: 'temp' }, h('span', null, g.temp === null ? '不可用' : Math.round(g.temp), h('i', null, ' °C')), hot && h('small', null, h(Icon, { name: 'alert', size: 13 }), `超过 ${S.prefs.temp}°C`))), body);
     return h('section', { class: 'card' }, h('button', { class: 'card-head', 'aria-expanded': Boolean(open), onClick: () => commit({ open: { ...S.open, [g.id]: !open } }) }, h('span', null, h('b', null, `显卡 ${g.index}　`, h('span', { class: 'soft', style: { fontWeight: 450 } }, g.name)), h('small', null, h('span', { class: hot ? 'warn' : '' }, hot && h(Icon, { name: 'alert', size: 12 }), g.temp === null ? '温度不可用' : `${Math.round(g.temp)}°C${hot ? `，超过 ${S.prefs.temp}°C` : ''}`), h('span', null, `${Math.round(g.power)} W`), h('span', null, pct(g.util)), h('span', null, `${Math.round(used)} / ${g.total} GiB`))), h('span', { class: 'turn', style: { flex: 'none' } }, h(Icon, { name: 'down' }))), h(Fold, { open: Boolean(open) }, body));
   }
-  const Gpus = ({ x }) => layer('gpu', x.offline ? 'late' : '', h(Head, { x }), h(Lost, { x, at: 'gpu' }), x.loading ? h('p', { class: 'empty' }, `正在连接 ${x.name}`) : x.gpus.length ? x.gpus.map(g => h(Card, { key: g.id, g, x, one: x.gpus.length === 1 })) : h('p', { class: 'empty' }, '没有读到显卡'));
+  const Gpus = ({ x }) => layer('gpu', x.offline ? 'late' : '', h(Head, { x }), h(Lost, { key: `${x.id}:${S.v0}`, x, at: 'gpu' }), x.loading ? h('p', { class: 'empty' }, `正在连接 ${x.name}`) : x.gpus.length ? x.gpus.map(g => h(Card, { key: g.id, g, x, one: x.gpus.length === 1 })) : h('p', { class: 'empty' }, '没有读到显卡'));
+
+  /** 日志展开和收起：高度 260ms 走，中途和两端都贴着最后一行。 */
+  function LogBox({ lines, open }) {
+    const pre = useRef(null), run = useRef(null), shortH = useRef(0), openRef = useRef(open);
+    const [full, setFull] = useState(open);
+    openRef.current = open;
+    const showFull = open || full;
+    useLayoutEffect(() => {
+      const el = pre.current; if (!el) return;
+      if (!showFull) { shortH.current = el.offsetHeight; return; }
+      if (open && !full) setFull(true);
+      const paint = p => {
+        if (!pre.current) return;
+        const box = pre.current;
+        box.style.height = p >= 1 && openRef.current ? '' : `${mix(shortH.current || 120, 260, p)}px`;
+        box.style.overflow = p >= 1 && openRef.current ? '' : 'hidden';
+        box.scrollTop = box.scrollHeight;
+      };
+      run.current ??= value(open ? 0 : 1, paint);
+      paint(run.current.now);
+      if (run.current.goal !== (open ? 1 : 0)) {
+        run.current.go(open ? 1 : 0, TURN, () => {
+          if (!pre.current) return;
+          pre.current.style.height = pre.current.style.overflow = '';
+          if (openRef.current) pre.current.scrollTop = pre.current.scrollHeight;
+          else setFull(false);
+        });
+      }
+    }, [open, showFull]);
+    useEffect(() => () => run.current?.stop(), []);
+    return h('pre', { class: `log ${open ? 'long' : ''}`, ref: pre }, (showFull ? lines : lines.slice(-5)).join('\n'));
+  }
 
   /* ---------- 实例详情 ---------- */
   function Detail() {
     const x = it(S.shown);
+    const keepHist = useRef(null);
     if (!x) return layer('detail', '');
     const on = x.state === 'running', bad = x.state === 'failed', why = S.why[x.id], hist = x.series.some(v => v !== null), log = S.open.log;
-    return layer('detail', m().offline ? 'late' : '', h('div', { class: 'bar-top' }, h('button', { class: 'icon', 'aria-label': '返回看板', onClick: () => back() }, h(Icon, { name: 'left', size: 20 })), m().offline && h(Fresh, { x: m() })), h(Lost, { x: m(), at: 'detail' }),
+    const scope = `${S.scene}:${S.cur}:${S.v0}:${x.id}`;
+    if (hist) keepHist.current = { scope, series: [...x.series], color: x.color, live: on, ver: S.v0 + S.shift, ttft: x.ttft, kv: x.kv, noQueue: x.noQueue, kvNote: x.kvNote };
+    const hData = keepHist.current?.scope === scope ? keepHist.current : null;
+    return layer('detail', m().offline ? 'late' : '', h('div', { class: 'bar-top' }, h('button', { class: 'icon', 'aria-label': '返回看板', onClick: () => back() }, h(Icon, { name: 'left', size: 20 })), m().offline && h(Fresh, { x: m() })), h(Lost, { key: scope, x: m(), at: 'detail' }),
       h('div', { class: 'd-head' }, h('h1', null, x.name), h('div', null, h(State, { x }), on && h('span', { class: 'small soft' }, `　${ago(x.since)}`), x.state === 'starting' && h('span', { class: 'small soft' }, `　已用 ${secs(x.startAt)}，可以离开`))),
       why && h('p', { class: 'warn', style: { marginTop: '10px' }, role: 'status' }, why),
-      bad && h(Fragment, null, h('div', { class: 'fail', role: 'alert' }, x.reason), h('pre', { class: `log ${log ? 'long' : ''}`, ref: el => { if (el && log && !el.dataset.end) { el.scrollTop = el.scrollHeight; el.dataset.end = 1; } else if (el && !log) delete el.dataset.end; } }, (log ? x.log : x.log.slice(-5)).join('\n')), h(Pill, { 'aria-expanded': Boolean(log), onClick: () => commit({ open: { ...S.open, log: !log } }) }, log ? '只看最后 5 行' : '查看最近 200 行')),
+      h(Fold, { key: `fail-${scope}`, open: bad, snapIn: true, cls: 'fail-fold' }, bad && h(Fragment, null, h('div', { class: 'fail', role: 'alert' }, x.reason), h(LogBox, { lines: x.log, open: Boolean(log) }), h(Pill, { 'aria-expanded': Boolean(log), onClick: () => commit({ open: { ...S.open, log: !log } }) }, log ? '只看最后 5 行' : '查看最近 200 行'))),
       x.blocked && h(Note, null, `${x.state === 'running' ? '现在能继续用，停下后不能再启动' : '暂时不能启动'}。${x.blocked}。请在网页处理后重试。`),
-      hist && h(Fragment, null, h(Ribbon, { series: x.series, color: x.color, live: on, version: S.v0 + S.shift }), h('p', { class: 'd-cap' }, '最近 15 分钟的生成吞吐')),
-      hist && h('div', { class: 'pair' }, h(Num, { label: '首 token 延迟', v: on ? ms(x.ttft).split(' ')[0] : null, unit: ms(x.ttft).split(' ')[1], why: x.noQueue ? '不含排队时间' : '含排队时间' }), h(Num, { label: 'KV 缓存占用', v: on ? Math.round(x.kv * 100) : null, unit: '%', why: x.kvNote })),
+      h(Fold, { key: `hist-${scope}`, open: hist, cls: 'hist-fold' }, hData && h(Fragment, null,
+        h(Ribbon, { series: hData.series, color: hData.color, live: hData.live, version: hData.ver }),
+        h('p', { class: 'd-cap' }, '最近 15 分钟的生成吞吐'),
+        h('div', { class: 'pair' }, h(Num, { label: '首 token 延迟', v: hData.live ? ms(hData.ttft).split(' ')[0] : null, unit: ms(hData.ttft).split(' ')[1], why: hData.noQueue ? '不含排队时间' : '含排队时间' }), h(Num, { label: 'KV 缓存占用', v: hData.live ? Math.round(hData.kv * 100) : null, unit: '%', why: hData.kvNote })))),
       h('dl', { class: 'facts' }, h('h2', null, '基本信息'), [['框架版本', x.fw], ['模型', x.model], ['直连地址', x.addr], ['模型标识', x.ids.join('、')], ['修订', `#${x.rev}`], ['重启次数', `${x.restarts} 次`]].map(([k, v]) => h('div', { key: k }, h('dt', null, k), h('dd', null, v)))));
   }
 
@@ -393,6 +586,9 @@
   }
 
   /* ---------- 要打字的东西：在原位改，框下面保存。点一下的东西马上生效，能撤销 ---------- */
+  // 地址对象用 WeakMap 记稳定键，不污染对象字段，保存改 URL 时 Swap 和换序动画不断链
+  const addrKeys = new WeakMap(); let addrSeq = 0;
+  const addrKey = a => { let k = addrKeys.get(a); if (!k) addrKeys.set(a, k = ++addrSeq); return k; };
   const setAddrs = list => { const x = box(), using = x.addrs[x.route]?.url; x.addrs = list; x.route = Math.max(0, list.findIndex(a => a.url === using)); };
   const beginEdit = edit => { if (S.edit && dirty()) { snack('先保存或取消正在改的这一项'); return; } commit({ edit: { ...edit, was: edit.text, err: '' } }); const el = $('.editing input'); el?.focus({ preventScroll: true }); el?.setSelectionRange?.(el.value.length, el.value.length); };
   function dirty() { return Boolean(S.edit) && S.edit.text !== S.edit.was; }
@@ -404,21 +600,30 @@
     if (!/^https?:\/\/[^/\s.:]+[^/\s]*$/.test(url)) { commit({ edit: { ...S.edit, err: '要写成 http://地址:端口 或 https://域名' } }); return; }
     if (list.some((a, k) => a.url === url && !(what === 'addr' && k === i))) { commit({ edit: { ...S.edit, err: '已经有这个地址了' } }); return; }
     const one = { url, kind: url.startsWith('https') ? 'domain' : /\/\/100\./.test(url) ? 'ts' : 'lan', state: 'trying' };
+    if (what === 'addr') addrKeys.set(one, addrKey(list[i]));
     undoable(what === 'new' ? '已添加地址' : '已改地址', () => { setAddrs(what === 'new' ? [...list, one] : list.map((a, k) => (k === i ? one : a))); S.edit = null; });
     later(1400, () => { if (one.state === 'trying') { one.state = 'never'; paint(); } });
   }
-  const EditBox = ({ label, mode }) => h('form', { class: 'editing', onSubmit: saveEdit }, h('input', { class: 'text', value: S.edit.text, 'aria-label': label, 'aria-invalid': Boolean(S.edit.err), inputMode: mode, enterKeyHint: 'done', autoCapitalize: 'off', spellcheck: false, onInput: e => commit({ edit: { ...S.edit, text: e.currentTarget.value, err: '' } }) }), S.edit.err && h('span', { class: 'err', role: 'alert' }, h(Icon, { name: 'cross', size: 12 }), S.edit.err), h('div', { class: 'row' }, h(Pill, { type: 'button', onClick: () => commit({ edit: null }) }, '取消'), h(Pill, { main: true }, '保存')));
+  function EditBox({ label, mode }) {
+    const kept = useRef(S.edit);
+    if (S.edit) kept.current = S.edit;
+    const ed = S.edit || kept.current || { text: '', err: '' };
+    return h('form', { class: 'editing', onSubmit: saveEdit }, h('input', { class: 'text', value: ed.text, 'aria-label': label, 'aria-invalid': Boolean(ed.err), inputMode: mode, enterKeyHint: 'done', autoCapitalize: 'off', spellcheck: false, onInput: e => commit({ edit: { ...S.edit, text: e.currentTarget.value, err: '' } }) }), ed.err && h('span', { class: 'err', role: 'alert' }, h(Icon, { name: 'cross', size: 12 }), ed.err), h('div', { class: 'row' }, h(Pill, { type: 'button', onClick: () => commit({ edit: null }) }, '取消'), h(Pill, { main: true }, '保存')));
+  }
   const BackBar = () => h('div', { class: 'bar-top' }, h('button', { class: 'icon', 'aria-label': '返回设置', onClick: () => back() }, h(Icon, { name: 'left', size: 20 })));
 
   function BoxPage() {
     const x = box(), t = x && trouble(x), ed = S.edit;
     if (!x) return layer('sub', 'sub');
     return layer('sub', 'sub', h(BackBar), h('h1', null, x.name), h('p', { class: 'small soft', style: { marginTop: '4px' } }, `${{ read: '只读', full: '完全' }[x.key] || '看和启停'} · ${x.version}`, late(x) && h('span', { class: 'warn' }, `，${ago(x.checked)}没检查`)),
-      t ? h(Note, { tone: t[0] }, t[1]) : x.offline && h(Note, { tone: 'bad' }, `所有地址都连不上 ${x.name}。上次连接成功是 ${Data.clock(x.stale)}。`),
+      h(Fold, { key: `${x.id}:${S.v0}`, open: Boolean(t || x.offline), snapIn: true, cls: 'sub-lost' }, t ? h(Note, { tone: t[0] }, t[1]) : x.offline && h(Note, { tone: 'bad' }, `所有地址都连不上 ${x.name}。上次连接成功是 ${Data.clock(x.stale)}。`)),
       h('section', { class: 'section' }, h('h2', { class: 'cap' }, '地址'),
-        h('ul', { class: 'addrs' }, x.addrs.map((a, i) => { const [shape, text, tone] = addrState(a), using = !x.offline && i === x.route; return ed?.what === 'addr' && ed.i === i ? h('li', { key: `e${i}` }, h(EditBox, { label: '地址' })) : h('li', { class: 'addr', key: a.url }, h('button', { class: 'addr-open', 'aria-label': `编辑 ${a.url}`, onClick: () => beginEdit({ what: 'addr', i, text: a.url }) }, h('b', null, a.url), h('small', { class: tone }, shape === 'dots' ? h(Icon, { name: 'dots', size: 12 }) : shape === 'running' ? h(Icon, { name: 'check', size: 12 }) : h(Shape, { state: shape }), using ? '当前使用' : text)), x.addrs.length > 1 && h('button', { class: 'icon', 'aria-label': `${a.url} 的更多操作`, onClick: e => openMenu('addr', e, i) }, h(Icon, { name: 'more' }))); }),
-          ed?.what === 'new' && h('li', { key: 'new' }, h(EditBox, { label: '新地址' }))),
-        ed?.what !== 'new' && x.addrs.length < 5 && h(Pill, { onClick: () => beginEdit({ what: 'new', text: 'https://' }) }, '添加地址')),
+        h(Rows, { tag: 'ul', cls: 'addrs', scope: x.id, attr: 'ak', tail: ':scope > .addr-new', dropCls: 'addr-drop', ids: x.addrs.map(a => String(addrKey(a))), flip: true, calm: S.calm }, x.addrs.map((a, i) => {
+          const [shape, text, tone] = addrState(a), using = !x.offline && i === x.route, editing = ed?.what === 'addr' && ed.i === i, k = addrKey(a);
+          return h('li', { key: k, 'data-ak': k }, h(Swap, { k: editing ? 'edit' : 'view' }, editing ? h(EditBox, { label: '地址' })
+            : h('div', { class: 'addr' }, h('button', { class: 'addr-open', 'aria-label': `编辑 ${a.url}`, onClick: () => beginEdit({ what: 'addr', i, text: a.url }) }, h('b', null, a.url), h('small', { class: tone }, shape === 'dots' ? h(Icon, { name: 'dots', size: 12 }) : shape === 'running' ? h(Icon, { name: 'check', size: 12 }) : h(Shape, { state: shape }), using ? '当前使用' : text)), x.addrs.length > 1 && h('button', { class: 'icon', 'aria-label': `${a.url} 的更多操作`, onClick: e => openMenu('addr', e, i) }, h(Icon, { name: 'more' })))));
+        }), h(Fold, { key: 'new', open: ed?.what === 'new', cls: 'addr-new', tag: 'li' }, h(EditBox, { label: '新地址' }))),
+        h(Fold, { open: ed?.what !== 'new' && x.addrs.length < 5, cls: 'add-fold' }, h(Pill, { onClick: () => beginEdit({ what: 'new', text: 'https://' }) }, '添加地址'))),
       h('section', { class: 'section' }, h('div', { class: 'list' }, h('button', { class: 'li go', onClick: e => startBind('scan', 'key', e) }, h('span', null, '更换管理密钥'), h(Icon, { name: 'right' })), h('button', { class: 'li go bad', onClick: () => commit({ ask: { id: 'unbind' } }) }, h('span', null, '解除绑定')))));
   }
   function NotesPage() {
@@ -426,7 +631,7 @@
     return layer('sub', 'sub', h(BackBar), h('h1', null, '通知'), h('p', { class: 'small soft', style: { marginTop: '4px' } }, '所有推理机器共用'),
       S.noPerm && h(Note, { row: h(Pill, { onClick: () => { commit({ noPerm: false }); snack('会打开系统的通知设置'); } }, '去设置') }, '系统没有允许这个软件发通知，下面的开关暂时不起作用。'),
       h('div', { class: 'list', style: { marginTop: '20px' } }, KINDS.map(([k, name]) => h(Fragment, { key: k }, h('button', { class: 'li', role: 'switch', 'aria-checked': S.prefs[k], onClick: () => toggle(k, name) }, h('span', null, name), h('span', { class: 'switch' })),
-        k === 'hot' && (S.edit?.what === 'temp' ? h('div', { class: 'li temp-edit' }, h(EditBox, { label: '提醒温度，°C', mode: 'numeric' })) : h('button', { class: 'li sub-li', disabled: !S.prefs.hot, onClick: () => beginEdit({ what: 'temp', text: String(S.prefs.temp) }) }, h('span', null, '提醒温度', !S.prefs.hot && h('small', null, '打开「显卡过热」后才能改')), h('span', { class: 'right' }, `${S.prefs.temp}°C`)))))));
+        k === 'hot' && h(Swap, { k: S.edit?.what === 'temp' ? 'edit' : 'view' }, S.edit?.what === 'temp' ? h('div', { class: 'li temp-edit' }, h(EditBox, { label: '提醒温度，°C', mode: 'numeric' })) : h('button', { class: 'li sub-li', disabled: !S.prefs.hot, onClick: () => beginEdit({ what: 'temp', text: String(S.prefs.temp) }) }, h('span', null, '提醒温度', h(Fold, { open: !S.prefs.hot, cls: 'hot-hint' }, h('small', null, '打开「显卡过热」后才能改'))), h('span', { class: 'right' }, `${S.prefs.temp}°C`)))))));
   }
 
   /* ---------- 更新手机软件：都在版本那一行里走完 ---------- */
@@ -435,8 +640,9 @@
   const upLater = (ms, fn) => { const mine = upRun; later(ms, () => { if (mine === upRun) fn(); }); };
   const goUp = patch => { upRun++; setUp(patch); };
   function checkUp() {
-    goUp({ st: 'checking' });
-    upLater(900, () => { if (S.net === 'off') goUp({ st: 'error', why: 'offline' }); else if (S.ver === NEW.v) { goUp({ st: 'latest' }); upLater(3500, () => goUp({ st: 'idle' })); } else goUp({ st: 'new' }); });
+    const keep = !['idle', 'latest', 'checking'].includes(S.up.st) ? { st: S.up.st, why: S.up.why } : S.up.keep || null;
+    goUp({ st: 'checking', keep });
+    upLater(900, () => { if (S.net === 'off') goUp({ st: 'error', why: 'offline', keep: null }); else if (S.ver === NEW.v) { goUp({ st: 'latest', keep: null }); upLater(3500, () => goUp({ st: 'idle', keep: null })); } else goUp({ st: 'new', keep: null }); });
   }
   /** 点一次「更新」就一路走到装好。只有第一次要去系统里允许安装。 */
   function startUp() {
@@ -463,25 +669,28 @@
   function reopen() { settle(); sink(0); undos = []; S.askSystem = false; commit({ shade: null, ver: NEW.v, up: { st: 'idle' }, sub: null, subShown: null, edit: null, detail: null, shown: null, under: null, tab: 'dash', topk: 'dash' }); snack(`已更新到 ${NEW.v}`); }
   /** 照 clauderc 的「检查更新」：整行点了就查，有话要说时在这一行下面展开，左边是版本，右边是下一步。 */
   function Update() {
-    const u = S.up, act = (name, onClick, main) => h(Pill, { key: name, main, onClick }, name), ver = h('b', { class: 'up-ver' }, NEW.v);
+    const u = S.up, lock = u.st === 'checking', view = lock && u.keep ? u.keep : u;
+    const act = (name, onClick, main) => h(Pill, { key: name, main, disabled: lock, onClick }, name), ver = h('b', { class: 'up-ver' }, NEW.v);
     const say = (tone, text) => h('p', { class: `up-say ${tone}`, role: 'alert' }, tone && h(Icon, { name: tone === 'bad' ? 'cross' : 'alert', size: 14 }), text), again = got => () => { S.up.auto = true; if (got !== undefined) S.up.got = got; download(); };
     const pct = Math.floor((u.got || 0) / NEW.size * 100), drop = h('button', { class: 'icon', key: 'x', 'aria-label': '取消下载', onClick: () => goUp({ st: 'new', got: 0, auto: false }) }, h(Icon, { name: 'cross', size: 16 }));
+    // 核对和安装时占住取消按钮的空位，流线宽度保持不动
+    const slot = h('span', { class: 'up-slot', key: 'slot', 'aria-hidden': 'true' });
     const bar = (text, calm) => h('span', { class: 'up-load', key: 'bar' }, h(Pour, { p: calm ? 1 : (u.got || 0) / NEW.size, calm, label: calm ? text : '下载进度' }), h('span', { role: calm ? 'status' : undefined }, text));
     const [left, right] = ({
       new: () => [ver, act(S.net === 'cell' ? `用 ${NEW.size} MiB 流量下载` : '下载安装', startUp, true)],
       allow: () => [say('', '要先允许安装应用'), act('去授权', () => commit({ shade: 'allow' }), true)],
       load: () => [ver, [bar(`${pct}%`), drop]],
       paused: () => [say('', '换成流量了，已暂停'), [act('继续', () => { S.up.cellOk = true; download(); }, true), drop]],
-      verify: () => [ver, [bar('正在核对', true)]],
-      installing: () => [ver, [bar('正在安装', true)]],
+      verify: () => [ver, [bar('正在核对', true), slot]],
+      installing: () => [ver, [bar('正在安装', true), slot]],
       ready: () => [ver, act('安装', install, true)],
-      error: () => ({ offline: [say('warn', '手机没有联网'), act('重试', checkUp)], source: [say('warn', '连不上 GitHub'), act('重试', checkUp)], cut: [say('warn', '下载中断'), act('继续下载', again())], space: [say('warn', '手机空间不够'), act('重试', again())] })[u.why],
+      error: () => ({ offline: [say('warn', '手机没有联网'), act('重试', checkUp)], source: [say('warn', '连不上 GitHub'), act('重试', checkUp)], cut: [say('warn', '下载中断'), act('继续下载', again())], space: [say('warn', '手机空间不够'), act('重试', again())] })[view.why],
       badsum: () => [say('bad', '安装包核对不过，已删除'), act('重新下载', again(0))],
       badsign: () => [say('bad', '签名不一致'), act('去下载页', () => snack('会用浏览器打开 GitHub 的发布页'))],
-    }[u.st] || (() => []))();
+    }[view.st] || (() => []))();
     const busy = ['checking', 'load', 'verify', 'installing'].includes(u.st);
     return h('div', { class: 'up', 'data-row': 'up' }, h('button', { class: 'li go', disabled: busy, onClick: checkUp }, h('span', null, h('b', null, '检查更新')), u.st === 'checking' ? h('span', { class: 'right', role: 'status' }, '正在检查') : u.st === 'latest' ? h('span', { class: 'right good', role: 'status' }, h(Icon, { name: 'check', size: 14 }), '已是最新') : left && !busy && h('span', { class: 'right' }, h(Icon, { name: 'restart', size: 16 }))),
-      h(Fold, { open: Boolean(left) }, h('div', { class: 'up-more' }, left, h('span', { class: `up-act ${['load', 'verify', 'installing'].includes(u.st) ? 'wide' : ''}` }, right))));
+      h(Fold, { open: Boolean(left) }, h('div', { class: 'up-more' }, left, h('span', { class: `up-act ${['load', 'verify', 'installing'].includes(view.st) ? 'wide' : ''}` }, right))));
   }
 
   /* ---------- 绑定 ---------- */
@@ -588,11 +797,26 @@
     const low = n.top > phone.clientHeight - 230;
     return h(Fragment, null, h('div', { class: 'menu-shade', onClick: closeMenu }), h('div', { ref: el, class: `menu ${n.kind === 'machines' ? 'machines' : 'acts-menu'}`, role: 'menu', style: { [low ? 'bottom' : 'top']: `${(low ? n.bottom : n.top) + 6}px`, ...(n.kind === 'machines' ? { left: '20px' } : { right: `${Math.max(12, n.right)}px` }) } }, body));
   }
+  function closeSure() { const el = $('.sure-wrap'); if (el) leave(el, [{ opacity: 1 }, { opacity: 0 }], 120); }
   /** 盖住整屏的确认：解除绑定，和没保存就返回。 */
   function Sure({ label, title, text, yes, go }) {
-    const el = useRef(null);
-    useEffect(() => { el.current.querySelector('button').focus({ preventScroll: true }); }, []);
-    return h('div', { class: 'menu-shade', ref: el, style: { background: 'var(--backdrop)', display: 'grid', alignItems: 'end', padding: '0 20px 36px', zIndex: 41 }, onClick: e => { if (e.target === e.currentTarget) commit({ ask: null }); } }, h('div', { class: 'save', role: 'alertdialog', 'aria-label': label, style: { padding: '16px' } }, h('b', null, title), text && h('p', { style: { marginTop: '6px' } }, text), h('div', { class: 'row', style: { marginTop: '14px' } }, h('button', { class: 'btn', onClick: () => commit({ ask: null }) }, '取消'), h('button', { class: 'btn danger', onClick: go }, yes))));
+    const bg = useRef(null), box = useRef(null);
+    useLayoutEffect(() => {
+      const step = p => {
+        if (!bg.current || !box.current) return;
+        bg.current.style.opacity = p >= 1 ? '' : p;
+        box.current.style.opacity = p >= 1 ? '' : p;
+        box.current.style.transform = p >= 1 ? '' : `translateY(${(1 - p) * 14}px)`;
+      };
+      step(0);
+      const run = tween(170, step);
+      return () => run.cancel();
+    }, []);
+    useEffect(() => { box.current?.querySelector('button')?.focus({ preventScroll: true }); }, []);
+    const cancel = () => { closeSure(); commit({ ask: null }); };
+    return h('div', { class: 'sure-wrap' },
+      h('div', { class: 'sure-bg', ref: bg, onClick: cancel }),
+      h('div', { class: 'save', ref: box, role: 'alertdialog', 'aria-label': label }, h('b', null, title), text && h('p', { style: { marginTop: '6px' } }, text), h('div', { class: 'row', style: { marginTop: '14px' } }, h('button', { class: 'btn', onClick: cancel }, '取消'), h('button', { class: 'btn danger', onClick: () => { closeSure(); go(); } }, yes))));
   }
   function unbind() {
     const x = box(), cur = m(), left = S.machines.filter(y => y !== x);

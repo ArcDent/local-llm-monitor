@@ -90,8 +90,11 @@
     copy.style.pointerEvents = 'none';
     el.parentElement.append(copy);
     keepScroll(el, copy);
-    animate(copy, frames, { duration: ms, easing: EXIT, fill: 'forwards' });
-    setTimeout(() => copy.remove(), ms * rate());
+    const anim = animate(copy, frames, { duration: ms, easing: EXIT, fill: 'forwards' });
+    let timer = 0;
+    const off = Motion.onChange(() => { if (still()) drop(); });
+    const drop = () => { clearTimeout(timer); off(); anim.cancel(); copy.remove(); };
+    timer = setTimeout(drop, ms * rate());
   }
 
   /* ---------- 内容交接：旧的前四成淡完，新的后六成显出，高度同时走到位 ---------- */
@@ -101,23 +104,26 @@
   class Swap extends Component {
     getSnapshotBeforeUpdate(prev) {
       if (prev.k === this.props.k || still() || this.props.now) return null;
-      return { k: prev.k, tall: this.box.offsetHeight, ghost: shadow(this.inner), o: this.run ? +this.inner.style.opacity || 0 : 1 };
+      return { k: prev.k, tall: this.box.getBoundingClientRect().height, ghost: shadow(this.inner), o: this.run ? +this.inner.style.opacity || 0 : 1 };
     }
     componentDidUpdate(prev, _, snap) {
       if (prev.k !== this.props.k && !snap) { this.end(); return; }
       if (!snap) return;
       const same = this.ghost && this.gk === this.props.k ? +this.ghost.style.opacity || 0 : 0;
       this.end();
-      const { box, inner } = this, to = inner.offsetHeight;
+      const { box, inner } = this, to = box.getBoundingClientRect().height;
       snap.ghost.classList.add('swap-ghost');
       this.ghost = snap.ghost; this.gk = snap.k;
       box.append(snap.ghost);
       box.style.overflow = 'hidden';
-      this.run = tween(TURN, t => {
+      const step = t => {
         box.style.height = `${mix(snap.tall, to, ease.flow(t))}px`;
         snap.ghost.style.opacity = out(snap.o, t);
         inner.style.opacity = into(same, t);
-      }, () => this.end(), ease.linear);
+      };
+      // 第一帧先落回旧高度和不透明度，避免在 rAF 前闪一帧终态
+      step(0);
+      this.run = tween(TURN, step, () => this.end(), ease.linear);
     }
     end() {
       this.run?.cancel(); this.run = null;
@@ -205,25 +211,97 @@
   }
 
   /** 展开和收起。半途反向从当前高度接着走。收完才把内容拿掉。 */
-  function Fold({ open, children, cls = '', rise }) {
+  function Fold({ open, children, cls = '', rise, fresh, snapIn, tag = 'div' }) {
     const box = useRef(null), inner = useRef(null), run = useRef(null), last = useRef(children);
-    const [here, setHere] = useState(open);
+    const init = useRef(open && !fresh), openRef = useRef(open);
+    const [kept, setKept] = useState(open);
+    openRef.current = open;
     if (open) last.current = children;
-    if (open && !here) setHere(true);
+    const show = open || kept;
+    const paint = p => {
+      if (!box.current || !inner.current) return;
+      box.current.style.height = p >= 1 ? '' : `${p * inner.current.getBoundingClientRect().height}px`;
+      box.current.style.overflow = p >= 1 || rise ? '' : 'hidden';
+      box.current.style.pointerEvents = openRef.current ? '' : 'none';
+      inner.current.style.opacity = p >= 1 ? '' : clamp((p - .25) / .75, 0, 1);
+      if (rise) inner.current.style.transform = p >= 1 ? '' : `translateY(${(1 - p) * 14}px)`;
+    };
     useLayoutEffect(() => {
+      if (open && !kept) setKept(true);
       if (!box.current) return;
-      run.current ??= value(open && !rise ? 1 : 0, p => {
-        if (!box.current || !inner.current) return;
-        box.current.style.height = p >= 1 ? '' : `${p * inner.current.offsetHeight}px`;
-        box.current.style.overflow = p >= 1 || rise ? '' : 'hidden';
-        inner.current.style.opacity = p >= 1 ? '' : clamp((p - .25) / .75, 0, 1);
-        if (rise) inner.current.style.transform = p >= 1 ? '' : `translateY(${(1 - p) * 14}px)`;
-      });
-      if (run.current.goal !== (open ? 1 : 0)) run.current.go(open ? 1 : 0, TURN, () => { if (!open) setHere(false); });
-    }, [open, here]);
+      run.current ??= value((init.current || (open && snapIn)) && !rise ? 1 : 0, paint);
+      if (open && snapIn) { run.current.set(1); return; }
+      // 刚挂载或半途转向时立刻同步当前高度，避免首帧闪到终态
+      paint(run.current.now);
+      if (run.current.goal !== (open ? 1 : 0)) run.current.go(open ? 1 : 0, TURN, () => { if (!openRef.current) setKept(false); });
+    }, [open, show]);
     useEffect(() => () => run.current?.stop(), []);
-    if (!here) return null;
-    return h('div', { ref: box, class: cls }, h('div', { ref: inner }, open ? children : last.current));
+    if (!show) return null;
+    return h(tag, { ref: box, class: `fold-box ${cls}`, 'aria-hidden': open ? undefined : 'true', inert: !open || undefined }, h('div', { ref: inner, class: 'fold-in' }, open ? children : last.current));
+  }
+
+  /** 列表行的进出和换序：新增 260 展开，删掉留影子 260 收起，开启 flip 时换序 260 滑到新位置。 */
+  class Rows extends Component {
+    constructor(props) { super(props); this.runs = new Map(); this.drops = new Map(); }
+    getSnapshotBeforeUpdate(prev) {
+      if (prev.scope !== this.props.scope || still() || this.props.calm || !this.box) return null;
+      const base = this.box.getBoundingClientRect().top, order = [], items = new Map();
+      for (const el of this.box.querySelectorAll(`:scope > [data-${this.props.attr}]`)) {
+        const k = el.dataset[this.props.attr];
+        order.push(k);
+        items.set(k, { top: el.getBoundingClientRect().top - base, h: el.getBoundingClientRect().height, el });
+      }
+      return { order, items };
+    }
+    componentDidUpdate(prev, _, snap) {
+      if (prev.scope !== this.props.scope) { this.end(); return; }
+      if (!snap || !this.box) return;
+      const { attr, ids, tail, flip, dropCls } = this.props, prevSet = new Set(snap.order), nextSet = new Set(ids), map = new Map();
+      for (const el of this.box.querySelectorAll(`:scope > [data-${attr}]`)) map.set(el.dataset[attr], el);
+      const base = this.box.getBoundingClientRect().top;
+      for (const k of ids) {
+        if (prevSet.has(k)) continue;
+        const el = map.get(k); if (!el) continue;
+        const d = this.drops.get(k), fromH = d ? d.el.getBoundingClientRect().height : 0, fromO = d ? +d.el.style.opacity || 0 : 0;
+        d?.stop(); this.stopKey(k);
+        const toH = el.getBoundingClientRect().height;
+        el.style.overflow = 'hidden'; el.style.minHeight = '0';
+        const step = p => { el.style.height = `${mix(fromH, toH, p)}px`; el.style.opacity = mix(fromO, 1, clamp((p - .25) / .75, 0, 1)); };
+        step(0);
+        const clear = () => { el.style.height = el.style.overflow = el.style.opacity = el.style.minHeight = ''; };
+        const run = tween(TURN, step, () => { clear(); this.runs.delete(k); });
+        this.runs.set(k, { cancel: () => { run.cancel(); clear(); } });
+      }
+      for (let i = 0; i < snap.order.length; i++) {
+        const k = snap.order[i]; if (nextSet.has(k)) continue;
+        const info = snap.items.get(k); if (!info) continue;
+        const ghost = shadow(info.el);
+        if (dropCls) ghost.className = dropCls;
+        ghost.removeAttribute(`data-${attr}`); ghost.style.overflow = 'hidden'; ghost.style.minHeight = '0'; ghost.style.pointerEvents = 'none';
+        let ref = tail ? this.box.querySelector(tail) : null;
+        for (let j = i + 1; j < snap.order.length; j++) { const after = map.get(snap.order[j]); if (after) { ref = after; break; } }
+        this.box.insertBefore(ghost, ref);
+        const step = p => { ghost.style.height = `${info.h * (1 - p)}px`; ghost.style.opacity = clamp((1 - p - .25) / .75, 0, 1); };
+        step(0);
+        const clean = () => { ghost.remove(); this.drops.delete(k); };
+        const run = tween(TURN, step, clean);
+        this.drops.set(k, { el: ghost, stop: () => { run.cancel(); clean(); } });
+      }
+      if (flip && snap.order.filter(k => nextSet.has(k)).join() !== ids.filter(k => prevSet.has(k)).join()) {
+        for (const k of ids) {
+          const el = map.get(k), old = snap.items.get(k); if (!el || !old) continue;
+          this.stopKey(k);
+          const dy = old.top - (el.getBoundingClientRect().top - base); if (Math.abs(dy) < .5) continue;
+          el.style.transform = `translateY(${dy}px)`;
+          const run = tween(TURN, p => { el.style.transform = `translateY(${dy * (1 - p)}px)`; }, () => { el.style.transform = ''; this.runs.delete(k); });
+          this.runs.set(k, { cancel: () => { run.cancel(); el.style.transform = ''; } });
+        }
+      }
+    }
+    stopKey(k) { this.runs.get(k)?.cancel(); this.runs.delete(k); }
+    end() { this.runs.forEach(r => r.cancel()); this.runs.clear(); this.drops.forEach(d => d.stop()); this.drops.clear(); }
+    componentWillUnmount() { this.end(); }
+    render({ tag = 'div', cls = '', children }) { return h(tag, { class: cls, ref: el => { this.box = el; } }, children); }
   }
 
   /* ---------- 明暗：照网页 themeSweep.ts，从点击处展开，旧画面盖在上面一点点让开 ---------- */
@@ -245,21 +323,37 @@
   }
   let sweeping = null;
   function sweepTheme(phone, x, y, dark, apply) {
-    sweeping?.();
-    if (still()) { apply(); return; }
+    if (still()) { sweeping?.cancel(); apply(); return; }
+    const prev = sweeping ? sweeping.freeze() : null;
+    const prevScrolls = prev ? [...prev.querySelectorAll('.layer')].map(el => [el, el.scrollTop]) : [];
     const old = document.createElement('div');
     old.className = 'fade-theme'; old.dataset.theme = dark ? 'light' : 'dark'; old.style.background = 'var(--page)'; old.style.color = 'var(--ink)';
     const live = [...phone.children].filter(el => !el.classList.contains('fade-theme'));
     const copies = live.map(shadow);
     old.append(...copies);
+    if (prev) old.append(prev);
     phone.append(old);
     live.forEach((el, i) => keepScroll(el, copies[i]));
+    prevScrolls.forEach(([el, top]) => { el.scrollTop = top; });
     apply();
     const anim = old.animate(sweepFrames(x, y, phone.clientWidth, phone.clientHeight, dark), { duration: 555 * rate(), fill: 'both', easing: 'cubic-bezier(.32,.13,.23,1)' });
-    const end = () => { anim.cancel(); old.remove(); if (sweeping === end) sweeping = null; };
-    sweeping = end;
-    anim.finished.then(end, () => {});
+    const off = Motion.onChange(() => { if (still()) ctrl.cancel(); });
+    const ctrl = {
+      cancel() { off(); anim.cancel(); old.remove(); if (sweeping === ctrl) sweeping = null; },
+      freeze() {
+        off();
+        // 没走完又点时，连同未揭开的部分一起定格当旧画面
+        const clip = getComputedStyle(old).clipPath;
+        anim.cancel();
+        old.className = 'fade-prev';
+        old.style.clipPath = clip && clip !== 'none' ? clip : '';
+        if (sweeping === ctrl) sweeping = null;
+        return old;
+      },
+    };
+    sweeping = ctrl;
+    anim.finished.then(() => ctrl.cancel(), () => {});
   }
 
-  root.Moves = { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, Fold, sweepTheme };
+  root.Moves = { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, Fold, Rows, sweepTheme };
 })(window);
