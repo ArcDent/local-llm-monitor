@@ -102,7 +102,7 @@ class MonitoringTest {
         kvNote: String = "包含留在槽里供复用的提示缓存",
     ) = Instance(
         id = id, name = name, state = state, framework = "llama.cpp b13302", model = "model.gguf",
-        address = "100.64.0.10:8200", modelIds = listOf(id), revision = 18,
+        address = "100.64.0.10:8081", modelIds = listOf(id), revision = 18,
         generation = gen, prompt = prompt, processing = proc, queued = queued, queueAlert = queueAlert,
         vramBytes = vramGiB?.times(giB), ttftMs = ttftMs, ttftWithQueue = ttftWithQueue,
         kvRatio = kvRatio, kvNote = kvNote, since = nowMs - 3_600_000L, restarts = 0,

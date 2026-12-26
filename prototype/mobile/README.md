@@ -35,7 +35,7 @@
 | `strands.js` | 流线图、曲线、图标和状态图形 |
 | `core.js` | 动画底层，做法和 `web/src/motion/core.ts` 一样 |
 | `tests/verify.mjs` | 上面说的检查 |
-| `tests/export_baseline.mjs` | 导出安卓测试要用的核对数据，加 `--check` 只比较。改了样式稿要重新导出 |
+| `tests/export_baseline.mjs` | 导出安卓测试要用的核对数据，改了样式稿要重新导出，加 `--check` 看有没有漏 |
 | `vendor/` | Preact，从 `web/node_modules` 复制 |
 
 交互、界面、动效的定稿在 `.local/手机软件/`，那个目录不进版本库。

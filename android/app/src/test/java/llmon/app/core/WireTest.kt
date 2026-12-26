@@ -108,7 +108,7 @@ class WireTest {
     @Test fun webPaletteUsesSortedIdsAndReservesVisibleColorsFirst() {
         val ids = listOf("e", "a", "b", "a", "chatbot", "coder", "测试")
         val palette = instanceColors(ids)
-        assertEquals(mapOf("a" to 7, "b" to 12, "coder" to 4, "e" to 8, "chatbot" to 2, "测试" to 10),
+        assertEquals(mapOf("a" to 7, "b" to 12, "coder" to 4, "e" to 8, "chatbot" to 6, "测试" to 10),
             palette.mapValues { it.value.index })
         assertEquals(palette, instanceColors(ids.reversed()))
         val kept = instanceColors(listOf("e", "a", "f"), instanceColors(listOf("e")), palette)

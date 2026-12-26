@@ -1,7 +1,8 @@
 // 从手机样式稿导出核对数据，安卓测试拿它比较画面和动效。样式稿本身不用改。
 // 用法：node prototype/mobile/tests/export_baseline.mjs          重新导出
-//       node prototype/mobile/tests/export_baseline.mjs --check  只比较，样式稿改了却没重新导出时报错
+//       node prototype/mobile/tests/export_baseline.mjs --check  样式稿改了却没重新导出时报错，不开浏览器
 // 控件的名字集中写在下面的 nameAll 里，安卓那边用同样的名字当测试标签。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -13,6 +14,23 @@ const root = fileURLToPath(new URL('../..', import.meta.url)), out = path.join(r
 const SKIP = ['lan', 'notify', 'icons']; // lan 要目标 API 37 才会出现，另外两个是系统的画面
 const LAYOUTS = [360, 390, 430].flatMap(w => [1, 1.3].map(fs => ({ w, fs })));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
+
+/**
+ * 样式稿和导出结果每个文件的指纹。--check 只比它，不重新量：字的宽度跟着系统自带的中文字体走，
+ * macOS 26 和 27 就差 0.5 到 1 像素，换台电脑重新量必定对不上。
+ */
+function stamp() {
+  const list = (dir, keep) => fs.readdirSync(path.join(root, dir), { recursive: true }).map(f => path.posix.join(dir, f.replaceAll(path.sep, '/'))).filter(keep);
+  const files = [...list('mobile', f => /\.(html|css|js)$/.test(f)), 'mobile/tests/export_baseline.mjs', 'restyle/fonts/hanken-grotesk.woff2'].map(f => [f, path.join(root, f)]);
+  for (const f of fs.readdirSync(out, { recursive: true })) if (f.endsWith('.json') && f !== 'stamp.json') files.push([`baseline/${f.replaceAll(path.sep, '/')}`, path.join(out, f)]);
+  return Object.fromEntries(files.sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, file]) => [name, crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')]));
+}
+if (process.argv.includes('--check')) {
+  const file = path.join(out, 'stamp.json'), old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}, now = stamp();
+  const changed = [...new Set([...Object.keys(old), ...Object.keys(now)])].filter(f => old[f] !== now[f]);
+  console.log(changed.length ? `✗ 上次导出以后变了：${changed.join('、')}\n确认改动后重新运行 node prototype/mobile/tests/export_baseline.mjs` : `${Object.keys(now).length} 个文件都对得上`);
+  process.exit(changed.length ? 1 : 0);
+}
 
 /** 时钟停在固定的一刻，随机数用固定的种子，两次导出才会一样。step 为真时动画也由脚本一帧一帧往前推。 */
 const FREEZE = step => `(() => {
@@ -254,21 +272,9 @@ function build(layouts, motion) {
 let code = 0;
 try {
   const [motion, ...layouts] = await Promise.all([motionOf(), ...LAYOUTS.map(layoutOf)]), files = build(layouts, motion);
-  if (process.argv.includes('--check')) {
-    for (const [name, text] of Object.entries(files)) {
-      const file = path.join(out, name), old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-      if (old === text) continue;
-      code = 1;
-      const a = old.split('\n'), b = text.split('\n'), at = b.findIndex((l, i) => l !== a[i]), head = b.slice(0, at + 1).reverse().find(l => /^ {2}"/.test(l))?.match(/"([^"]+)"/)?.[1] || '';
-      console.log(`✗ ${name.replace(/^scenes\/|\.json$/g, '')}，${head}，${b[at]?.trim().match(/^"([^"]+)"/)?.[1] || ''}\n    原来 ${(a[at] || '没有').trim().slice(0, 160)}\n    现在 ${(b[at] || '没有').trim().slice(0, 160)}`);
-    }
-    const extra = fs.existsSync(path.join(out, 'scenes')) ? fs.readdirSync(path.join(out, 'scenes')).filter(f => !files[`scenes/${f}`]) : [];
-    if (extra.length) { code = 1; console.log(`✗ 样式稿里已经没有的场景：${extra.join('、')}`); }
-    console.log(code ? '样式稿和导出的数据对不上，确认改动后重新运行 node prototype/mobile/tests/export_baseline.mjs' : `${Object.keys(files).length} 个文件都对得上`);
-  } else {
-    fs.rmSync(out, { recursive: true, force: true }); // 整个目录都是这个脚本生成的
-    for (const [name, text] of Object.entries(files)) { const file = path.join(out, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
-    console.log(`导出 ${Object.keys(files).length} 个文件到 ${path.relative(process.cwd(), out)}`);
-  }
+  fs.rmSync(out, { recursive: true, force: true }); // 整个目录都是这个脚本生成的
+  for (const [name, text] of Object.entries(files)) { const file = path.join(out, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
+  fs.writeFileSync(path.join(out, 'stamp.json'), `${JSON.stringify(stamp(), null, 1)}\n`);
+  console.log(`导出 ${Object.keys(files).length} 个文件到 ${path.relative(process.cwd(), out)}`);
 } catch (e) { code = 1; console.error(e.message); }
 server.close(); await sleep(0); process.exit(code);

@@ -63,7 +63,7 @@ run('daily list: states, long name, search', {}, `
 r => r.n === 20 && r.long && r.states.every(n => n > 0) && r.hit === 3 && r.miss && r.title === '模型标识 20 个');
 run('daily list: move, rename, remove, add', {}, `
   await menu('chat', '换给别的实例'); const says = $('.entry-inline .field-hint').textContent; await click('确认换给它', 700);
-  const moved = rows().find(r => r.startsWith('chat'));
+  const moved = rows().find(r => r.startsWith('chat '));
   await menu('chat', '改名'); type($('#rn-chat'), 'CHATBOT'); await click('确认改名', 200); const clash = $('.entry-inline .bad-fg:not([hidden])').textContent;
   type($('#rn-chat'), 'chat-v2'); await click('确认改名', 700); const renamed = rows().some(r => r.startsWith('chat-v2'));
   await menu('chat-v2', '去掉'); await click('确认去掉', 800); const gone = !rows().some(r => r.startsWith('chat-v2')), focus = document.activeElement.textContent;
