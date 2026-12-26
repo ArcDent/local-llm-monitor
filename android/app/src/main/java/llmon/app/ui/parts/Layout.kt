@@ -1,6 +1,7 @@
 package llmon.app.ui.parts
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,8 +13,8 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,6 +24,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -47,6 +49,9 @@ import llmon.app.core.AddressState
 import llmon.app.core.AddressView
 import llmon.app.core.RunState
 import llmon.app.core.label
+import llmon.app.ui.frame.Progress
+import llmon.app.ui.frame.locked
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.theme.*
 
@@ -236,8 +241,11 @@ fun InlineEdit(
     }
 }
 
+private val sheetExit = CubicBezierEasing(0.4f, 0f, 1f, 1f)
+
 @Composable
 fun SureSheet(
+    open: Boolean,
     label: String,
     title: String,
     text: String = "",
@@ -247,22 +255,59 @@ fun SureSheet(
 ) {
     val c = LocalColors.current
     val insets = LocalInsets.current
+    val scope = rememberCoroutineScope()
+    val fade = remember { Progress(if (open) 1f else 0f) }
+    val rise = remember { Progress(if (open) 1f else 0f) }
+    val was = remember { booleanArrayOf(open) }
+    if (open != was[0]) {
+        was[0] = open
+        Snapshot.withoutReadObservation {
+            if (open) {
+                if (fade.now == 0f) rise.set(0f)
+                if (scope.speedScale == 0f) {
+                    fade.set(1f)
+                    rise.set(1f)
+                }
+            } else {
+                // 关闭时停在眼前的位置淡出，不再往下退。
+                rise.set(rise.now)
+                if (scope.speedScale == 0f) fade.set(0f)
+            }
+        }
+    }
+    LaunchedEffect(open) {
+        if (open) {
+            fade.go(scope, 1f, 170, flow)
+            rise.go(scope, 1f, 170, flow)
+        } else {
+            fade.go(scope, 0f, 120, sheetExit)
+        }
+    }
+    val there by remember { derivedStateOf { fade.now > 0f } }
+    if (!open && !there) return
+
     val shape = RoundedCornerShape(12.dp)
     val shadow = if (c === Colors.dark) Shadow(40.dp, Color(0x85070510), offset = DpOffset(0.dp, 16.dp))
     else Shadow(32.dp, Color(0x1F151B2B), offset = DpOffset(0.dp, 12.dp))
-    BackHandler(onBack = onDismiss)
-    Box(
-        Modifier.fillMaxSize().background(c.backdrop)
-            .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }
-            .padding(start = 20.dp, end = 20.dp, bottom = insets.bottom + 36.dp),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
+    BackHandler(enabled = open, onBack = onDismiss)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+        Box(
+            Modifier.matchParentSize()
+                .graphicsLayer { alpha = fade.now }
+                .background(c.backdrop)
+                .then(if (open) Modifier.pointerInput(onDismiss) { detectTapGestures { onDismiss() } } else Modifier),
+        )
         Column(
             Modifier.fillMaxWidth()
-                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(start = 20.dp, end = 20.dp, bottom = insets.bottom + 36.dp)
+                .graphicsLayer {
+                    alpha = fade.now
+                    translationY = (1f - rise.now) * 14.dp.toPx()
+                }
+                .then(if (open) Modifier.pointerInput(Unit) { detectTapGestures { } } else Modifier.locked())
                 .dropShadow(shape, shadow).clip(shape)
                 .background(c.surfaceElevated, shape).border(1.dp, c.frame, shape)
-                .semantics { contentDescription = label }
+                .semantics { dialog(); contentDescription = label }
                 .padding(16.dp),
         ) {
             BasicText(title.wrappable(), style = type(14, 600, c.ink))
@@ -272,8 +317,8 @@ fun SureSheet(
                 Arrangement.spacedBy(8.dp, Alignment.End),
                 Alignment.CenterVertically,
             ) {
-                Btn("取消", BtnKind.NORMAL, onDismiss)
-                Btn(confirmLabel, BtnKind.DANGER, onConfirm)
+                Btn("取消", BtnKind.NORMAL, { if (open) onDismiss() })
+                Btn(confirmLabel, BtnKind.DANGER, { if (open) onConfirm() })
             }
         }
     }

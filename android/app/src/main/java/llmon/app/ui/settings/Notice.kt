@@ -32,6 +32,11 @@ private val noticeKinds = listOf(
     Triple(AlertKind.LOST, "lost", "连不上推理机器"),
 )
 
+private sealed interface TempSlot {
+    data class View(val hotAt: Int, val on: Boolean) : TempSlot
+    data class Edit(val text: String, val error: String) : TempSlot
+}
+
 @Composable
 fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
     val nav = LocalNav.current
@@ -103,43 +108,45 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
                     }
 
                     if (kind == AlertKind.HOT) {
-                        if (editingTemp) {
-                            Box(Modifier.fillMaxWidth().edgeLine(c.line, top = true)) {
-                                InlineEdit(
-                                    value = tempText,
+                        val slot: TempSlot = if (editingTemp) TempSlot.Edit(tempText, tempError) else TempSlot.View(prefs.hotAt, on)
+                        Swap(slot, Modifier.fillMaxWidth(), key = { it is TempSlot.Edit }) { s ->
+                            when (s) {
+                                is TempSlot.Edit -> InlineEdit(
+                                    value = s.text,
                                     label = "提醒温度，°C",
-                                    error = tempError,
-                                    onChange = { tempText = it; tempError = "" },
-                                    onCancel = { editingTemp = false; tempError = "" },
-                                    onSave = ::saveTemp,
+                                    error = s.error,
+                                    onChange = { if (editingTemp) { tempText = it; tempError = "" } },
+                                    onCancel = { if (editingTemp) { editingTemp = false; tempError = "" } },
+                                    onSave = { if (editingTemp) saveTemp() },
                                     numeric = true,
-                                    topDivider = false,
+                                    topDivider = true,
                                 )
-                            }
-                        } else {
-                            val tempSource = remember { MutableInteractionSource() }
-                            val fg = if (on) c.ink else c.soft
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                    .edgeLine(c.line, top = true)
-                                    .semantics { contentDescription = "提醒温度 ${prefs.hotAt}°C" }
-                                    .clickable(tempSource, null, enabled = on, role = Role.Button) {
-                                        tempText = prefs.hotAt.toString()
-                                        tempError = ""
-                                        editingTemp = true
-                                    }
-                                    .k("temp")
-                                    .padding(start = 16.dp),
-                                Arrangement.spacedBy(12.dp),
-                                Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                    BasicText("提醒温度", Modifier.k("temp.name"), style = type(14, 450, fg))
-                                    if (!on) {
-                                        BasicText("打开「显卡过热」后才能改", style = type(13, 450, c.soft, leading = 1.5f))
+                                is TempSlot.View -> {
+                                    val tempSource = remember { MutableInteractionSource() }
+                                    val fg = if (s.on) c.ink else c.soft
+                                    Row(
+                                        Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                            .edgeLine(c.line, top = true)
+                                            .semantics { contentDescription = "提醒温度 ${s.hotAt}°C" }
+                                            .clickable(tempSource, null, enabled = s.on && !editingTemp, role = Role.Button) {
+                                                tempText = prefs.hotAt.toString()
+                                                tempError = ""
+                                                editingTemp = true
+                                            }
+                                            .k("temp")
+                                            .padding(start = 16.dp),
+                                        Arrangement.spacedBy(12.dp),
+                                        Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                            BasicText("提醒温度", Modifier.k("temp.name"), style = type(14, 450, fg))
+                                            Fold(!s.on) {
+                                                BasicText("打开「显卡过热」后才能改", style = type(13, 450, c.soft, leading = 1.5f))
+                                            }
+                                        }
+                                        BasicText("${s.hotAt}°C", Modifier.k("temp.value"), style = type(14, 450, fg))
                                     }
                                 }
-                                BasicText("${prefs.hotAt}°C", Modifier.k("temp.value"), style = type(14, 450, fg))
                             }
                         }
                     }

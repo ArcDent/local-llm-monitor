@@ -1,6 +1,8 @@
 package llmon.app.ui.frame
 
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -22,7 +24,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
-import kotlin.math.abs
 import llmon.app.core.*
 import llmon.app.ui.*
 import llmon.app.ui.parts.*
@@ -63,56 +64,66 @@ private fun AppState.bar(page: Page): Bar {
 // 外壳按缓动后的进度变形，内容在原时间的前四成退完，后六成显出。
 private val unflow = CubicBezierEasing(.16f, .32f, 1f, .24f)
 
+private class DockStart(val box: RoundRect, val bar: Bar, val alpha: Float) {
+    val q = Progress()
+}
+
 @Composable
 internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?, binding: Boolean) {
     val density = LocalDensity.current
     val c = LocalColors.current
-    val page = nav.place.page()
-    val hidden = WindowInsets.ime.getBottom(density) > 0 || binding && move?.top != Page.Bind ||
-        nav.place.sub != null && move == null
+    val still = rememberCoroutineScope().speedScale == 0f
+    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val ime by animateFloatAsState(if (keyboard) 1f else 0f, tween(TURN, easing = flow))
+    val sunk by remember { derivedStateOf { ime == 1f } }
+    val hidden = keyboard && (still || sunk) || binding && move?.top != Page.Bind ||
+        nav.place.sub != null && (move == null || move.top == Page.Bind)
     val height = (48 + 16 * density.fontScale).dp
-    val current = state.bar(page)
-    var base by remember { mutableStateOf(current) }
-    var other by remember { mutableStateOf<Bar?>(null) }
-    val local = remember { Progress() }
-    val instant = rememberCoroutineScope().speedScale == 0f || current.instance?.state == RunState.FAILED && current.mode == Mode.OFF
-    LaunchedEffect(current.mode, move, instant) {
-        when {
-            move != null || instant -> { base = current; other = null; local.set(0f) }
-            current.mode != base.mode -> {
-                if (other == null) local.set(0f)
-                other = current
-                local.go(this, 1f) { base = current; other = null }
-            }
-            other != null -> local.go(this, 0f) { other = null }
-        }
-    }
-    val lower = when {
-        move != null -> state.bar(move.bottom)
-        instant || base.mode == current.mode -> current
-        else -> base
-    }
-    val upper = when {
-        move != null -> state.bar(move.top).takeIf { it.mode != lower.mode }
-        instant -> null
-        else -> other
-    }
+    val current = state.bar(nav.place.page())
+    val instant = still || current.instance?.state == RunState.FAILED && current.mode == Mode.OFF
+    val previous = remember { arrayOf(current) }
+    SideEffect { previous[0] = current }
+    var start by remember { mutableStateOf<DockStart?>(null) }
+    val local = start.takeIf { move == null && !instant }
+    val end = if (instant || previous[0].mode == current.mode) current else previous[0]
+    val lower = move?.let { state.bar(it.bottom) } ?: local?.bar?.takeIf { it.mode != end.mode } ?: end
+    val upper = (move?.let { state.bar(it.top) } ?: end).takeIf { it.mode != lower.mode }
     val bars = listOfNotNull(lower, upper)
-    val progress = move?.q ?: local
+    val progress = move?.q?.takeIf { upper != null } ?: local?.q
     val sink = move?.takeIf { it.top is Page.MachinePage || it.top == Page.NoticePage || it.top == Page.Bind }
     fun away() = if (move?.bottom == Page.Bind) 1 - move.q.now else sink?.q?.now ?: 0f
-    val locked = nav.dragging || (move != null && !move.tabs) || upper != null || nav.discard || nav.place.machinesMenu
-    val sizes = remember(bars.size) { Array(bars.size) { Size.Zero } }
+    val locked = keyboard || nav.dragging || (move != null && !move.tabs) || progress != null || nav.discard || nav.place.machinesMenu
+    val sizes = remember { mutableStateMapOf<Mode, Size>() }
     // 场景基准的大字号与默认字号共用 32dp 的圆角。
     fun radius(bar: Bar) = if (bar.mode == Mode.CONFIRM) 12.dp else 32.dp
     val shape = RoundedCornerShape(radius(lower))
     fun bounds(size: Size) = with(density) {
-        dockBox(size, sizes[0], sizes[1], radius(lower).toPx(), radius(bars.last()).toPx(), progress.now)
+        val box = local?.box
+        val a = if (box == null) sizes[lower.mode] ?: Size.Zero else Size(box.width, box.height)
+        val b = sizes[bars.last().mode] ?: a
+        dockBox(size, a, b, box?.topLeftCornerRadius?.x ?: radius(lower).toPx(), radius(bars.last()).toPx(), progress?.now ?: 1f)
+    }
+    fun opacity(bar: Bar): Float {
+        val q = progress?.now ?: return 1f
+        val back = move?.closing == true
+        val t = unflow.transform(if (back) 1 - q else q)
+        if (upper == null) return if (local != null && local.alpha > 0f) mix(local.alpha, 1f, t) else into(t)
+        val outgoing = if (back) upper else lower
+        return if (bar === outgoing) (local?.alpha ?: 1f) * out(t) else into(t)
+    }
+    LaunchedEffect(current.mode, move, instant) {
+        if (move == null && end.mode != current.mode) {
+            // 两段淡出淡入不重叠，打断时至多只有一份内容可见。
+            val visible = bars.maxBy { opacity(it) }
+            val next = DockStart(bounds(Size.Zero), visible, opacity(visible))
+            start = next
+            next.q.go(this, 1f) { start = null }
+        } else start = null
     }
     val border = remember { Path() }
     Box(Modifier.fillMaxSize().padding(bottom = LocalInsets.current.bottom + 12.dp), Alignment.BottomCenter) {
         if (!hidden) {
-            val shell = if (upper == null) Modifier.shadow(10.dp, shape).background(c.surfaceElevated, shape)
+            val shell = if (progress == null) Modifier.shadow(10.dp, shape).background(c.surfaceElevated, shape)
                 .border(1.dp, c.frame, shape) else Modifier.graphicsLayer {
                 this.shape = DockShape(bounds(size))
                 shadowElevation = 10.dp.toPx()
@@ -123,16 +134,17 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
                 border.addRoundRect(bounds(size))
                 drawPath(border, c.frame, style = Stroke(2.dp.toPx()))
             }
-            Box(Modifier.padding(horizontal = 20.dp).graphicsLayer { translationY = away() * (if (move?.bottom == Page.Bind) 100 else 130).dp.toPx() }.k("dock")
+            // 原内容已经淡完时，新内容可能比眼前的外壳小，仍要留足裁切空间。
+            val space = local?.box?.let {
+                with(density) { Modifier.sizeIn(minWidth = it.width.toDp(), minHeight = it.height.toDp()) }
+            } ?: Modifier
+            Box(Modifier.padding(horizontal = 20.dp).then(space).graphicsLayer {
+                val travel = (if (move?.bottom == Page.Bind) 100 else 130).dp.toPx()
+                translationY = maxOf(away() * travel, if (still) 0f else ime * 100.dp.toPx())
+            }.k("dock")
                 .then(shell).then(if (locked) Modifier.locked() else Modifier), Alignment.BottomCenter) {
-                bars.forEachIndexed { index, bar -> key(bar.mode) {
-                    val body = Modifier.onSizeChanged { sizes[index] = it.toSize() }.graphicsLayer {
-                        if (upper != null) {
-                            val back = move?.closing == true
-                            val t = unflow.transform(if (back) 1 - progress.now else progress.now)
-                            alpha = if ((index == 0) != back) out(t) else into(t)
-                        } else alpha = 1f
-                    }
+                bars.forEach { bar -> key(bar.mode) {
+                    val body = Modifier.onSizeChanged { sizes[bar.mode] = it.toSize() }.graphicsLayer { alpha = opacity(bar) }
                     if (bar.mode == Mode.CONFIRM) Confirm(bar, send, body)
                     else Box(body.width(288.dp).heightIn(min = height).padding(8.dp), Alignment.Center) {
                         if (bar.mode == Mode.TABS) Tabs(state, nav, height - 16.dp)
@@ -141,10 +153,22 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
                 } }
             }
         }
-        state.snack?.let { snack -> SnackBar(snack, send, Modifier.graphicsLayer {
-            val h = if (upper == null) sizes[0].height else mix(sizes[0].height, sizes[1].height, progress.now)
-            translationY = if (hidden) 0f else -(h + 8.dp.toPx()) * (1 - away())
-        }) }
+        val snack = state.snack
+        val rise = remember { Progress() }
+        var last by remember { mutableStateOf<Snack?>(null) }
+        if (snack != null) SideEffect { last = snack }
+        LaunchedEffect(snack != null, still) {
+            rise.go(this, if (snack != null) 1f else 0f) { if (snack == null) last = null }
+        }
+        (snack ?: last.takeUnless { still })?.let {
+            SnackBar(it, send, Modifier.graphicsLayer {
+                val down = maxOf(away(), if (still) 0f else ime)
+                val lift = if (hidden) 0f else (bounds(size).height + 8.dp.toPx()) * (1 - down)
+                val p = if (still) 1f else rise.now
+                translationY = (1 - p) * 14.dp.toPx() - lift
+                alpha = ((p - .25f) / .75f).coerceIn(0f, 1f)
+            }, open = snack != null)
+        }
     }
 }
 
@@ -232,12 +256,8 @@ private fun Tabs(state: AppState, nav: Nav, height: Dp) {
     val move = nav.turn?.takeIf { it.tabs }
     Box(Modifier.height(height).fillMaxWidth(), Alignment.BottomCenter) {
         Spacer(Modifier.offset(y = 2.dp).graphicsLayer {
-            val step = 272.dp.toPx() / 3
-            val a = ((move?.bottom?.tab() ?: current).ordinal - 1) * step
-            val b = ((move?.top?.tab() ?: current).ordinal - 1) * step
-            val q = move?.q?.now ?: 1f
-            translationX = mix(a, b, q)
-            scaleX = 1 + 4 * minOf(8.dp.toPx(), abs(b - a) / 2) * q * (1 - q) / size.width
+            translationX = (move?.lineX ?: current.dockX).dp.toPx()
+            scaleX = 1 + (move?.extra ?: 0f).dp.toPx() / size.width
         }.k("dock.line").size(32.dp, 3.dp).background(c.accent, RoundedCornerShape(2.dp)))
     }
 }
