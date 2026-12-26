@@ -12,7 +12,7 @@ on:
     - cron: "17 11 * * 1,4"
 
 jobs:
-  # 依赖包的代码只在 race 和 dist 两段运行，这两段没有发布权限
+  # 依赖包的代码只在 race、dist 和 android 里运行，这三个任务没有发布权限
   race:
     name: Go 竞态测试
     runs-on: ubuntu-latest
@@ -75,9 +75,99 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  android:
+    name: 安卓测试和构建
+    if: github.event_name == 'push'
+    # 样式稿按字量位置，换了中文字体会和导出时的尺寸不同
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # GitHub 的机器上 sdkmanager 不在 PATH 里
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"'
+      - run: node prototype/mobile/tests/export_baseline.mjs --check
+      - run: ./gradlew --no-watch-fs :app:testDebugUnitTest
+        working-directory: android
+
+      - name: 构建未签名的安装包
+        working-directory: android
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF_TYPE != tag ]]; then
+            ./gradlew --no-watch-fs :app:assembleRelease
+            exit
+          fi
+          version=$(bash tools/version.sh "$GITHUB_REF_NAME")
+          { read -r version_name; read -r code; } <<< "$version"
+          ./gradlew --no-watch-fs :app:assembleRelease -PversionName="$version_name" -PversionCode="$code"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging app/build/outputs/apk/release/app-release-unsigned.apk |
+            grep -F "package: name='llmon.app' versionCode='$code' versionName='$version_name'"
+
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          overwrite: true
+
+  android-sign:
+    name: 签名并核对证书
+    needs: android
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /android/tools/sign.sh
+            /android/signing-cert.sha256
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned
+          path: unsigned
+
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"'
+
+      - name: 签名
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/build-tools/36.0.0:$PATH"
+          bash android/tools/sign.sh unsigned/app-release-unsigned.apk local-llm-monitor-android.apk
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-signed
+          path: local-llm-monitor-android.apk
+          if-no-files-found: error
+          overwrite: true
+
   release:
     name: 建 GitHub Release
-    needs: [race, dist]
+    needs: [race, dist, android-sign]
     if: github.ref_type == 'tag'
     concurrency:
       group: release-${{ github.ref }}
@@ -90,6 +180,14 @@ jobs:
         with:
           name: dist
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-signed
+          path: dist
+
+      - run: shasum -a 256 local-llm-monitor-android.apk >> SHA256SUMS
+        working-directory: dist
 
       - name: 建 Release
         run: |

@@ -75,6 +75,45 @@ If you lose the remote access token, run this on the machine to issue a new one 
 local-llm-monitor remote reset-token
 ```
 
+## Android App
+
+Check on your models from an Android phone, start, stop, or restart them, and get notified when something goes wrong. Requires Android 14 or later, and a `local-llm-monitor` version on your machine that includes the management API. The app is currently in Simplified Chinese.
+
+### Install and Update
+
+Open the [latest release](https://github.com/ArcDent/local-llm-monitor/releases/latest) in your phone's browser, download `local-llm-monitor-android.apk`, and open it to install. Android asks once whether your browser may install apps.
+
+Later updates are one tap away under **检查更新** (Check for updates) in the app's **设置** (Settings) tab. Paired machines and settings are kept.
+
+### Pair a Machine
+
+1. In the web UI, open **本机与设置** (Settings) → **管理 API** (Management API). Choose **给手机用** (For a phone) and **其他设备也能用** (Other devices too), select the addresses your phone can reach, and click **开启并新建** (Enable and create). A QR code appears.
+2. In the app, tap **扫码绑定** (Scan to pair) and point the camera at the code.
+3. Check the machine name and permission, then tap **绑定** (Pair).
+
+If you can't scan, tap **手动填写** (Enter manually) and type the address and management key shown in the web UI. Addresses are either `http://private-ip:port` or `https://your-domain`.
+
+Traffic between the phone and your machine is always encrypted, even for `http` private addresses. The key is stored encrypted on the phone, so you need to pair again after switching phones.
+
+### Use It Away from Home
+
+A LAN address only works at home. To connect from elsewhere, open the machine in the app's **设置** (Settings) tab, tap **添加地址** (Add address), and use one of these:
+
+- **Tailscale**: Sign in to the same Tailscale account on both devices, enable the Tailscale address for the management API in the web UI, and add that address.
+- **Your own domain**: Set up forwarding as described in the [management API guide](api.md#经自己的域名从外面用) (Simplified Chinese), allow the domain on the key, and add the `https://` address.
+
+With several addresses saved, the app picks one that works.
+
+### Notifications
+
+After pairing, tap **开启通知** (Turn on notifications). Android asks about notifications and then about running in the background. Allow both, or checks may not run on time.
+
+While the app is closed, it checks about every 15 minutes, so alerts can arrive late, especially when the phone has been idle. Models you stop yourself never trigger an alert.
+
+### Lost Your Phone?
+
+Revoke its key under **管理 API** in the web UI. It stops working immediately, and your models keep running.
+
 ## Take Over Existing Services
 
 If you already run llama.cpp as user-level systemd services, open the **Takeover** (`接管`) page in the web UI to bring them under management:
