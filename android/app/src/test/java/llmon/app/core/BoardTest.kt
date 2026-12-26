@@ -6,7 +6,7 @@ import java.time.ZoneOffset
 
 class BoardTest {
     private val idle = Instance("z", "chatbot", RunState.RUNNING, generation = 0.0, prompt = 0.0, processing = 0, queued = 0)
-    private val machine = Machine("m", "fedora", instances = listOf(idle))
+    private val machine = Machine("m", "home", instances = listOf(idle))
 
     @Test fun allFourAreRequiredForIdle() {
         assertTrue(Board.of(machine, 1000).rows.single().idle)

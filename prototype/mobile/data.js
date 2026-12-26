@@ -42,7 +42,7 @@
   function inst(name, extra) {
     serial++;
     const it = {
-      id: name, name, state: 'running', fw: 'llama.cpp b13302', model: `${name}.gguf`, addr: '100.64.0.10:8200', ids: [name], rev: 18,
+      id: name, name, state: 'running', fw: 'llama.cpp b13302', model: `${name}.gguf`, addr: '100.64.0.10:8081', ids: [name], rev: 18,
       gen: 0, prompt: 0, proc: 0, queue: 0, vram: 4, ttft: 640, noQueue: true, kv: .18, kvNote: '含留着复用的提示缓存', restarts: 0,
       since: now() - 86_400_000 * 1.4, reason: '', log: [], blocked: '', color: `var(--c${(serial - 1) % 12 + 1})`, ...extra,
     };
@@ -64,7 +64,7 @@
 
   const chatbot = extra => inst('chatbot', { gen: 46, prompt: 347, proc: 2, vram: 8, ttft: 1500, kv: .31, ids: ['chat', 'chatbot'], model: 'Qwen3-8B-Instruct-Q4_K_M.gguf', ...extra });
   const coder = extra => inst('coder', { gen: 0, vram: 10, ttft: 820, kv: .06, fw: 'vLLM 0.35.0', noQueue: false, kvNote: '只算正在处理的请求', addr: '127.0.0.1:18001', model: 'Qwen3-Coder-14B-AWQ', ...extra });
-  const q4 = extra => inst('q4-test', { state: 'stopped', vram: 0, gen: null, model: 'Qwen3-30B-A3B-Q4_K_M.gguf', addr: '100.64.0.10:8199', since: now() - 86_400_000 * 2, ...extra });
+  const q4 = extra => inst('q4-test', { state: 'stopped', vram: 0, gen: null, model: 'Qwen3-30B-A3B-Q4_K_M.gguf', addr: '100.64.0.10:8082', since: now() - 86_400_000 * 2, ...extra });
   const daily = () => { serial = 0; return machine('home-linux', { insts: [chatbot(), coder(), q4()], gpus: [gpu(0, { parts: [{ id: 'chatbot', gib: 8 }, { id: 'coder', gib: 10 }] })] }); };
 
   const FAIL = '显存不足，还差 2.6 GiB。上下文长度 32768 需要 6.3 GiB 的 KV 缓存，显卡 0 只剩 3.7 GiB。';

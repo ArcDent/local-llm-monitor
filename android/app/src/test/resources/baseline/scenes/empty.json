@@ -23,7 +23,7 @@
   },
   "360x1": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":256,"h":48},
-    "head.name": {"kind":"text","x":20,"y":53,"w":80.8,"h":22,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":53,"w":85,"h":22,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":288,"y":54.8,"w":52,"h":17,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":92.8,"w":52,"h":17,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":137,"w":65,"h":17,"lines":["总生成吞吐"]},
@@ -42,7 +42,7 @@
   },
   "360x1.3": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":240.4,"h":48},
-    "head.name": {"kind":"text","x":20,"y":48.6,"w":105.1,"h":29,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":48.6,"w":110.5,"h":29,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":272.4,"y":52.7,"w":67.6,"h":22,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":91,"w":67.6,"h":22,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":138,"w":84.5,"h":22,"lines":["总生成吞吐"]},
@@ -61,7 +61,7 @@
   },
   "390x1": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":286,"h":48},
-    "head.name": {"kind":"text","x":20,"y":53,"w":80.8,"h":22,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":53,"w":85,"h":22,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":318,"y":54.8,"w":52,"h":17,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":92.8,"w":52,"h":17,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":137,"w":65,"h":17,"lines":["总生成吞吐"]},
@@ -80,7 +80,7 @@
   },
   "390x1.3": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":270.4,"h":48},
-    "head.name": {"kind":"text","x":20,"y":48.6,"w":105.1,"h":29,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":48.6,"w":110.5,"h":29,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":302.4,"y":52.7,"w":67.6,"h":22,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":91,"w":67.6,"h":22,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":138,"w":84.5,"h":22,"lines":["总生成吞吐"]},
@@ -99,7 +99,7 @@
   },
   "430x1": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":326,"h":48},
-    "head.name": {"kind":"text","x":20,"y":53,"w":80.8,"h":22,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":53,"w":85,"h":22,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":358,"y":54.8,"w":52,"h":17,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":92.8,"w":52,"h":17,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":137,"w":65,"h":17,"lines":["总生成吞吐"]},
@@ -118,7 +118,7 @@
   },
   "430x1.3": {
     "head.machine": {"kind":"box","x":20,"y":40,"w":310.4,"h":48},
-    "head.name": {"kind":"text","x":20,"y":48.6,"w":105.1,"h":29,"lines":["home-linux"]},
+    "head.name": {"kind":"text","x":20,"y":48.6,"w":110.5,"h":29,"lines":["home-linux"]},
     "head.fresh": {"kind":"text","x":342.4,"y":52.7,"w":67.6,"h":22,"lines":["刚刚更新"]},
     "head.route": {"kind":"text","x":20,"y":91,"w":67.6,"h":22,"lines":["经局域网"]},
     "fig.gen.label": {"kind":"text","x":20,"y":138,"w":84.5,"h":22,"lines":["总生成吞吐"]},

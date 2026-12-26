@@ -77,7 +77,7 @@ python3 tools/measure.py --serial <设备号>
 node ../prototype/mobile/tests/export_baseline.mjs
 ```
 
-只想看两边对不对得上，在后面加 `--check`。
+加 `--check` 只检查样式稿改过之后有没有重新导出，流水线跑的就是这一条。字的宽度跟着系统自带的中文字体走，换一台电脑导出，个别数字会差 1 个点以内。
 
 ## 签名文件
 

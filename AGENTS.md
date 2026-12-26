@@ -20,6 +20,6 @@
   - Linux 集成测试交叉编译检查：`GOOS=linux go test -tags linux_integration -c -o /dev/null ./internal/{systemd,unitgen,instance,takeover,telemetry,platform} ./cmd/local-llm-monitor`
   - 前端类型检查、单测与构建：`npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build`
 - 禁止自动 `git commit` / `git push`，禁止写入明文凭证。
-- 生产机 `home-linux` 的部署、重启和实机操作：
+- 生产机的部署、重启和实机操作，机器名见 `HANDOFF.md`：
   - 用户开口要求时才做，升级按 `llm-monitor-upgrade` skill。
   - 用户没要求时，归入清单「待你执行」。
