@@ -1,0 +1,12 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="scenes"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_scenes"
+        android:shortcutLongLabel="@string/shortcut_scenes">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="llmon.app.debug"
+            android:targetClass="llmon.app.ScenesActivity" />
+    </shortcut>
+</shortcuts>

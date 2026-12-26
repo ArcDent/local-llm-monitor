@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 只为测试更新：模拟器里 10.0.2.2 就是电脑，那台小服务器没有证书。 -->
+    <application android:networkSecurityConfig="@xml/test_network" />
+</manifest>

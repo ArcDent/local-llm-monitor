@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- 原图的环连描边直径为 51.25，放到 108 的画布上取 64。 -->
+    <group android:translateX="22" android:translateY="22" android:pivotX="32" android:pivotY="32"
+        android:scaleX="1.24878" android:scaleY="1.24878">
+        <path android:fillColor="#A79CFF" android:pathData="M11.28 28.6C15 26.2 19.5 24.8 24.5 24.8S36.5 29.6 42.5 29.6S49.5 28.8 52.53 27.6A21 21 0 1 1 11.28 28.6Z" />
+        <path android:fillColor="#5B67F0" android:pathData="M11.47 36.4C15 34 19.5 32.6 24.5 32.6S36.5 37.4 42.5 37.4S49.5 36.4 52.78 35A21 21 0 0 1 11.47 36.4Z" />
+        <path android:strokeColor="#F2F4F8" android:strokeWidth="6.25" android:strokeLineCap="round"
+            android:pathData="M49.73 18.15A22.5 22.5 0 1 1 38.95 10.6" />
+    </group>
+</vector>

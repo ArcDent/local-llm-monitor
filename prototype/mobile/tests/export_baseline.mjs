@@ -1,0 +1,274 @@
+// 从手机样式稿导出核对数据，安卓测试拿它比较画面和动效。样式稿本身不用改。
+// 用法：node prototype/mobile/tests/export_baseline.mjs          重新导出
+//       node prototype/mobile/tests/export_baseline.mjs --check  只比较，样式稿改了却没重新导出时报错
+// 控件的名字集中写在下面的 nameAll 里，安卓那边用同样的名字当测试标签。
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startTest, openPage, sleep } from '../../tests/browser.mjs';
+
+const root = fileURLToPath(new URL('../..', import.meta.url)), out = path.join(root, '../android/app/src/test/resources/baseline');
+const SKIP = ['lan', 'notify', 'icons']; // lan 要目标 API 37 才会出现，另外两个是系统的画面
+const LAYOUTS = [360, 390, 430].flatMap(w => [1, 1.3].map(fs => ({ w, fs })));
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
+
+/** 时钟停在固定的一刻，随机数用固定的种子，两次导出才会一样。step 为真时动画也由脚本一帧一帧往前推。 */
+const FREEZE = step => `(() => {
+  let at = 0, seed = 7, id = 0; const queue = new Map();
+  performance.now = () => at;
+  Math.random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  if (${step}) {
+    window.requestAnimationFrame = fn => { queue.set(++id, fn); return id; };
+    window.cancelAnimationFrame = n => queue.delete(n);
+    window.advance = (ms, frame = 1000 / 120) => { const end = at + ms; while (at < end - 1e-6) { at = Math.min(end, at + frame); const now = [...queue.values()]; queue.clear(); now.forEach(fn => fn(at)); } };
+  }
+})()`;
+
+/* ---------- 下面两段在页面里运行 ---------- */
+function nameAll(phone) {
+  const used = new Map(), errors = [], pick = (box, q) => (box ? [...box.querySelectorAll(q)] : []);
+  const name = (el, key, kind = 'text') => { if (!el) return; if (el.dataset.k) return; if (used.has(key)) errors.push(`名字重复：${key}`); used.set(key, el); el.dataset.k = key; el.dataset.kind = kind; };
+  const each = (box, q, key, kind) => pick(box, q).forEach((el, i) => name(el, typeof key === 'function' ? key(el, i) : `${key}.${i}`, kind));
+  const one = (box, q, key, kind) => name(box?.querySelector(q), key, kind);
+  phone.querySelectorAll('[data-k]').forEach(el => { delete el.dataset.k; });
+  const layer = [...phone.querySelectorAll('.layer:not(.rest)')].at(-1), dock = phone.querySelector('.dock:not([hidden]):not([inert])'), menu = phone.querySelector('.menu');
+
+  one(layer, '.bar-top .icon', 'back', 'box'); one(layer, '.bar-top .fresh', 'head.fresh');
+  // 页头
+  const head = layer?.querySelector('.mh');
+  one(head, '.mh-name span', 'head.name'); one(head, '.mh-name', 'head.machine', 'box'); one(head, '.fresh', 'head.fresh'); one(head, '.mh-route', 'head.route');
+  pick(layer, 'li.addr').forEach((li, i) => { name(li, `addr.${i}`, 'box'); one(li, 'b', `addr.${i}.url`); one(li, 'small', `addr.${i}.state`); one(li, '.addr-open', `addr.${i}.open`, 'box'); one(li, '.icon', `addr.${i}.more`, 'box'); });
+  pick(layer, '.note').forEach((el, i) => { name(el, `note.${i}`, 'note'); pick(el, '.pill').forEach((b, k) => { name(b, `note.${i}.act.${k}`, 'box'); name(b.firstElementChild, `note.${i}.act.${k}.text`); }); });
+  // 看板
+  pick(layer, '.todo > li').forEach((li, i) => { const key = li.classList.contains('quiet') ? 'todo.more' : `todo.${i}`; one(li, 'button', key, 'box'); one(li, 'b', `${key}.title`); one(li, key === 'todo.more' ? 'span' : 'small', `${key}.text`); });
+  const past = layer?.querySelector('.past');
+  one(past, '.past-line', 'past', 'box'); one(past, '.past-line > span', 'past.text'); each(past, 'li', 'past.item');
+  pick(layer, '.figs > div').forEach((el, i) => { const key = ['fig.gen', 'fig.proc', 'fig.queue'][i]; one(el, '.label', `${key}.label`); one(el, '.num', key); });
+  one(layer, '.sum', 'stream.sum'); one(layer, '.stream canvas', 'stream', 'box'); each(layer, '.stream figcaption span', 'stream.axis');
+  const glance = layer?.querySelector('.glance');
+  if (glance?.tagName === 'P') name(glance, 'glance.text'); else { name(glance, 'glance', 'box'); one(glance, 'span:first-child', 'glance.hot'); one(glance, 'span:nth-child(2)', 'glance.free'); }
+  one(layer, '.search label', 'find', 'box'); one(layer, '.search input', 'find.input', 'input'); one(layer, '.search .btn', 'find.only', 'button');
+  pick(layer, 'li.inst').forEach(li => {
+    const key = `inst.${li.dataset.inst}`; name(li, key, 'box'); one(li, '.inst-open', `${key}.open`, 'box'); one(li, '.inst-top b', `${key}.name`); one(li, '.state', `${key}.state`);
+    const read = li.querySelector('.inst-read'), parts = pick(read, ':scope > span'); if (parts.length) parts.forEach((el, i) => name(el, `${key}.${['gen', 'queue', 'vram'][i]}`)); else name(read, `${key}.read`);
+    pick(li, '.inst-ops .icon').forEach(b => name(b, `${key}.${b.getAttribute('aria-label').startsWith('重启') ? 'restart' : 'stop'}`, 'box'));
+  });
+  each(layer, 'p.empty', 'empty');
+  // 显卡
+  pick(layer, 'section.card').forEach((card, i) => {
+    const key = `gpu.${i}`; one(card, '.card-main h2', `${key}.name`); one(card, '.temp > span', `${key}.temp`); one(card, '.temp > small', `${key}.over`);
+    one(card, '.card-head', key, 'box'); one(card, '.card-head b', `${key}.name`); each(card, '.card-head small > span', `${key}.sum`);
+    pick(card, '.pair > div').forEach((el, k) => { const n = `${key}.${['power', 'util'][k]}`; one(el, '.label', `${n}.label`); one(el, '.num', n); });
+    each(card, '.vram-head > *', `${key}.vram`); one(card, '.track', `${key}.track`, 'box'); one(card, '.vram > p', `${key}.nosplit`);
+    pick(card, '.part').forEach((el, k, all) => { const n = `${key}.part.${el.dataset.inst || (k === all.length - 1 ? 'free' : 'other')}`; name(el, n, 'note'); one(el, 'span', `${n}.name`); });
+    pick(card, '.plot').forEach((el, k) => { const n = `${key}.plot.${k}`; each(el, '.plot-head span', `${n}.head`); one(el, 'svg.line', n, 'box'); each(el, '.axis span', `${n}.axis`); });
+  });
+  // 实例详情
+  if (layer && layer === App.layers.detail) {
+    one(layer, '.d-head .state', 'state'); one(layer, '.d-head .small', 'since'); one(layer, '.fail', 'fail'); one(layer, '.log', 'log'); one(layer, '.d-cap', 'ribbon.cap'); one(layer, '.ribbon', 'ribbon', 'box');
+    const more = [...layer.children].find(el => el.matches('.pill')); name(more, 'log.more', 'box'); name(more?.firstElementChild, 'log.more.text');
+    pick(layer, '.pair > div').forEach((el, k) => { const n = ['ttft', 'kv'][k]; one(el, '.label', `${n}.label`); one(el, '.num', n); one(el, '.why', `${n}.why`); });
+    one(layer, '.facts h2', 'facts.title'); each(layer, '.facts dt', 'facts.key'); each(layer, '.facts dd', 'facts.value');
+  }
+  // 设置和它的下一层
+  one(layer, 'h1', 'title'); one(layer, '.look', 'look', 'box'); one(layer, '.look > span', 'look.text'); one(layer, ':scope > p.small', 'sub');
+  each(layer, 'h2.cap', 'cap'); one(layer, '.sec-head .pill', 'cap.act', 'box'); one(layer, '.sec-head .pill span', 'cap.act.text');
+  pick(layer, '.li.go[data-row]').forEach(el => { const n = `row.${el.dataset.row}`; name(el, n, 'box'); one(el, 'b', `${n}.name`); one(el, 'small', `${n}.tag`); one(el, '.right', `${n}.right`); });
+  one(layer, '.about', 'about', 'box'); one(layer, '.about b', 'about.name'); one(layer, '.about .right', 'about.version');
+  const up = layer?.querySelector('.up');
+  one(up, '.li.go', 'up', 'box'); one(up, '.li.go b', 'up.name'); one(up, '.li.go .right', 'up.right'); one(up, '.up-ver', 'up.version'); one(up, '.up-say', 'up.say');
+  pick(up, '.up-act .pill').forEach(b => { name(b, 'up.act', 'box'); name(b.firstElementChild, 'up.act.text'); }); one(up, '.pour', 'up.pour', 'box'); one(up, '.up-load > span:last-child', 'up.pct'); one(up, '.up-act .icon', 'up.drop', 'box');
+  const pills = layer?.classList.contains('sub') ? pick(layer, '.section > .pill') : []; pills.forEach(b => { name(b, 'addr.add', 'box'); name(b.firstElementChild, 'addr.add.text'); });
+  each(layer, '.sub-li', () => 'temp', 'box'); one(layer, '.sub-li > span', 'temp.name'); one(layer, '.sub-li .right', 'temp.value');
+  pick(layer, '.li[role=switch]').forEach((el, i) => { const n = `switch.${['failed', 'crash', 'exited', 'queue', 'slow', 'hot', 'lost'][i]}`; name(el, n, 'box'); one(el, 'span', `${n}.name`); one(el, '.switch', `${n}.knob`, 'box'); });
+  pick(layer, '.li.go:not([data-row])').filter(el => !el.dataset.k).forEach((el, i) => { const n = ['rekey', 'unbind'][i]; name(el, n, 'box'); one(el, 'span', `${n}.name`); });
+  // 绑定
+  if (layer?.classList.contains('bind')) {
+    each(layer, 'p.soft', (el, i) => (i ? `lead.${i}` : 'lead')); each(layer, 'p.err', 'err'); one(layer, '.finder', 'finder', 'box');
+    pick(layer, '.pill').filter(b => !b.dataset.k).forEach(b => { name(b, 'rescan', 'box'); name(b.firstElementChild, 'rescan.text'); });
+    pick(layer, '.field').forEach((el, i) => { one(el, 'span', `field.${i}.label`); one(el, 'input', `field.${i}`, 'input'); }); pick(layer, '.kv').forEach((el, i) => { name(el.children[0], `kv.${i}.key`); name(el.children[1], `kv.${i}.value`); });
+    pick(layer, '.diff').forEach((el, i) => { one(el, 'b', `diff.${i}.name`); each(el, 'p', `diff.${i}`); }); each(layer, '.stack .btn', 'act', 'button');
+  }
+  // 悬浮栏和菜单
+  if (dock) {
+    name(dock, 'dock', 'box'); pick(dock, '.tabs button').forEach((b, i) => { name(b, `tab.${['dash', 'gpu', 'set'][i]}`, 'button'); one(b, '.spot', `tab.${['dash', 'gpu', 'set'][i]}.spot`, 'box'); });
+    one(dock, '.glider', 'dock.line', 'box'); each(dock, '.acts .btn', 'dock.act', 'button'); one(dock, '.acts p', 'dock.text');
+  }
+  if (menu) { name(menu, 'menu', 'box'); pick(menu, '[role=menuitem]').forEach((el, i) => { name(el, `menu.${i}`, 'box'); one(el, 'b', `menu.${i}.name`); one(el, 'small', `menu.${i}.text`); one(el, ':scope > span:nth-of-type(2)', `menu.${i}.right`); }); }
+
+  // 看得见的字和能点的东西，都要在某个有名字的控件里
+  const seen = el => el.checkVisibility({ visibilityProperty: true }) && el.getBoundingClientRect().width > 0;
+  for (const area of [layer, dock, menu]) {
+    if (!area) continue;
+    const walk = document.createTreeWalker(area, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) { const p = walk.currentNode.parentElement; if (walk.currentNode.nodeValue.trim() && seen(p) && !p.closest('svg') && !p.closest('[data-kind=text], [data-kind=note], [data-kind=button], [data-kind=input]')) errors.push(`没起名字的文字：${walk.currentNode.nodeValue.trim().slice(0, 30)}`); }
+    area.querySelectorAll('button, input, [role=switch], canvas, svg.line').forEach(el => { if (seen(el) && !el.dataset.k) errors.push(`没起名字的控件：${el.tagName} ${el.className?.baseVal ?? el.className} ${(el.getAttribute('aria-label') || el.textContent).slice(0, 30)}`); });
+  }
+  return { layer, errors };
+}
+
+function measure(phone, layer, tokens) {
+  const box = phone.getBoundingClientRect(), r1 = v => Math.round(v * 10) / 10, nodes = {};
+  const own = el => { // 这个控件自己的字：不含图标，也不含里面另外起了名字的控件
+    const list = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) { const p = walk.currentNode.parentElement; if (!p.closest('svg') && p.closest('[data-k]') === el && walk.currentNode.nodeValue) list.push(walk.currentNode); }
+    return list;
+  };
+  const token = (el, prop) => { const theme = phone.closest('[data-theme]'), was = theme.dataset.theme, read = t => { theme.dataset.theme = t; return getComputedStyle(el)[prop]; }, pair = `${read('light')}|${read('dark')}`; theme.dataset.theme = was; return pair.startsWith('rgba(0, 0, 0, 0)|') ? undefined : tokens[pair] || pair; };
+  phone.querySelectorAll('[data-k]').forEach(el => {
+    const r = el.getBoundingClientRect(); if (!r.width && !r.height) return;
+    const inPage = layer?.contains(el), top = inPage ? layer.getBoundingClientRect().top - layer.scrollTop : box.top, n = nodes[el.dataset.k] = { kind: el.dataset.kind }, place = q => { n.x = r1(q.left - box.left); n.y = r1(q.top - top); n.w = r1(q.right - q.left); n.h = r1(q.bottom - q.top); };
+    if (!inPage) n.over = true; // 位置按整屏算，不随页面滚动
+    if (n.kind !== 'text') place(r);
+    if (n.kind === 'input') { n.text = el.type === 'password' ? el.placeholder : el.value || el.placeholder; }
+    const parts = own(el);
+    if (parts.length) {
+      const lines = [];
+      for (const node of parts) for (let i = 0; i < node.length; i++) { // 一个字一个字量，才知道在哪里换行
+        const range = document.createRange(); range.setStart(node, i); range.setEnd(node, i + 1);
+        const q = range.getClientRects()[0]; if (!q) { continue; }
+        const line = lines.at(-1), mid = (q.top + q.bottom) / 2;
+        if (line && mid > line.top && mid < line.bottom) { line.text += node.nodeValue[i]; line.left = Math.min(line.left, q.left); line.right = Math.max(line.right, q.right); line.top = Math.min(line.top, q.top); line.bottom = Math.max(line.bottom, q.bottom); } else lines.push({ text: node.nodeValue[i], left: q.left, right: q.right, top: q.top, bottom: q.bottom });
+      }
+      const rect = { left: Math.min(...lines.map(l => l.left)), right: Math.max(...lines.map(l => l.right)), top: Math.min(...lines.map(l => l.top)), bottom: Math.max(...lines.map(l => l.bottom)) };
+      if (n.kind === 'text') place(rect); else n.tx = [rect.left - box.left, rect.top - top, rect.right - rect.left, rect.bottom - rect.top].map(r1);
+      n.lines = lines.map(l => l.text.trim());
+    }
+    if (tokens) { // 颜色和字只量一次，不随宽度变
+      const s = getComputedStyle(el); let fade = 1; for (let p = el; p && p !== phone; p = p.parentElement) fade *= +getComputedStyle(p).opacity;
+      if (n.lines || n.kind === 'input') { const lead = parts[0]?.parentElement || el, f = getComputedStyle(lead); Object.assign(n, { ink: token(lead, 'color'), size: parseFloat(f.fontSize), weight: +f.fontWeight }); }
+      const fill = token(el, 'backgroundColor'); if (fill) n.fill = fill;
+      if (n.kind !== 'text') { if (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none') n.line = token(el, 'borderTopColor'); const radius = parseFloat(s.borderTopLeftRadius); if (radius) n.radius = radius; }
+      if (fade < 1) n.fade = Math.round(fade * 100) / 100;
+    }
+  });
+  return nodes;
+}
+
+/* ---------- 导出 ---------- */
+const server = http.createServer((req, res) => {
+  const file = path.join(root, path.normalize(decodeURIComponent(req.url.split('?')[0])));
+  if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' }); fs.createReadStream(file).pipe(res);
+});
+await new Promise(done => server.listen(0, '127.0.0.1', done));
+const base = `http://127.0.0.1:${server.address().port}`;
+async function open(query, step) {
+  const t = await startTest(), p = await openPage(t.browser, base, os.tmpdir(), 60);
+  await p.setVP(1240, 940); await p.call('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Shanghai' });
+  await p.call('Page.addScriptToEvaluateOnNewDocument', { source: FREEZE(step) });
+  await p.nav(`mobile/index.html?theme=light&frozen&${query}`);
+  await p.evalJS("document.fonts.load('600 16px Hanken').then(() => document.fonts.ready).then(() => 0)");
+  p.close = t.close; return p;
+}
+
+/** 样式里用到的颜色变量，浅色和深色各是多少。 */
+const readTheme = p => p.evalJS(`(() => {
+  const css = [...document.styleSheets].flatMap(s => [...s.cssRules]).find(r => r.selectorText === '.phone, .stage'), phone = document.getElementById('phone'), theme = phone.closest('[data-theme]'), was = theme.dataset.theme, probe = document.createElement('i'), out = {};
+  phone.append(probe);
+  for (const key of [...css.style].filter(k => k.startsWith('--') && CSS.supports('color', css.style.getPropertyValue(k)))) { const read = t => { theme.dataset.theme = t; probe.style.color = 'var(' + key + ')'; return getComputedStyle(probe).color; }; out[key.slice(2)] = [read('light'), read('dark')]; }
+  probe.remove(); theme.dataset.theme = was; return out;
+})()`);
+
+async function layoutOf({ w, fs: size }) {
+  const p = await open(`motion=off&w=${w}&fs=${size}`), full = w === 390 && size === 1;
+  try {
+    const theme = await readTheme(p), tokens = {};
+    for (const [key, [a, b]] of Object.entries(theme)) tokens[`${a}|${b}`] ??= key;
+    const scenes = await p.evalJS(`(async () => {
+      const nameAll = ${nameAll}, measure = ${measure}, phone = document.getElementById('phone'), out = {};
+      for (const { id } of Data.SCENES) {
+        if (${JSON.stringify(SKIP)}.includes(id)) continue;
+        App.load(id); await new Promise(done => setTimeout(done, 60));
+        const { layer, errors } = nameAll(phone);
+        out[id] = { errors, nodes: measure(phone, layer, ${full} ? ${JSON.stringify(tokens)} : null), tall: layer ? layer.scrollHeight : 0 };
+      }
+      return out;
+    })()`);
+    if (p.pageErrors.length) throw new Error(p.pageErrors[0]);
+    const input = full && await p.evalJS(`Object.fromEntries(Data.SCENES.filter(s => !${JSON.stringify(SKIP)}.includes(s.id)).map(s => [s.id, { name: s.name, group: s.group, ...s.make() }]))`);
+    return { w, fs: size, theme, scenes, input, now: await p.evalJS('Data.now()') };
+  } finally { await p.close(); }
+}
+
+/** 动效：输入固定，把换页轮廓、悬浮栏、流线在每一步的坐标记下来。 */
+async function motionOf() {
+  const p = await open('motion=normal&w=390&fs=1', true);
+  try {
+    return await p.evalJS(`(async () => {
+      const wait = ms => new Promise(done => setTimeout(done, ms)), phone = document.getElementById('phone'), steps = Array.from({ length: 11 }, (_, i) => i / 10), out = { size: [phone.clientWidth, phone.clientHeight], wipes: [], dock: [], pour: [], ribbon: [] };
+      // 换页轮廓
+      const at = { dash: [246], gpu: [[96, 170], [196, 268], [292, 520], [548, 660], [684, 812]], set: [0, 150, 276, 372], detail: [420], box: [208], notes: [318], bind: [186, 300] };
+      const top = document.createElement('div'); phone.append(top);
+      for (const [kind, list] of Object.entries(at)) for (const dir of ['dash', 'gpu', 'set'].includes(kind) ? [1, -1] : [1]) {
+        const wipe = Moves.createWipe(phone, top, kind, { dir, at: list, color: 'red' });
+        out.wipes.push({ kind, dir, at: list, steps: steps.map(q => { wipe.set(q); return { q, clip: top.style.clipPath.slice(6, -2), line: phone.querySelector('.edge path').getAttribute('d') }; }) }); wipe.clear();
+      }
+      // 另外两种高度的详情：所点那一行贴着上边、贴着下边
+      for (const y of [60, 800]) { const wipe = Moves.createWipe(phone, top, 'detail', { at: [y], color: 'red' }); out.wipes.push({ kind: 'detail', dir: 1, at: [y], steps: steps.map(q => { wipe.set(q); return { q, clip: top.style.clipPath.slice(6, -2), line: phone.querySelector('.edge path').getAttribute('d') }; }) }); wipe.clear(); }
+      top.remove();
+      // 悬浮栏变成确认框，再变回来
+      App.load('detail'); await wait(150); advance(600);
+      const dock = phone.querySelector('.dock'), rect = () => { const r = dock.getBoundingClientRect(), b = phone.getBoundingClientRect(); return { x: r.left - b.left, y: r.top - b.top, w: r.width, h: r.height, r: parseFloat(dock.style.borderRadius) }; };
+      const film = async (name, act) => { const list = [{ t: 0, ...rect() }]; act(); await wait(0); for (let i = 1; i <= 13; i++) { advance(20); list.push({ t: i * 20, ...rect() }); } out.dock.push({ name, frames: list }); advance(400); };
+      const press = text => [...dock.querySelectorAll('.dock-in:not(.ghost) button')].find(b => b.textContent === text).click();
+      await film('重启的确认框展开', () => press('重启')); await film('取消，收回去', () => press('取消'));
+      // 看板流线图：把画布上的每一笔记下来
+      const P = window.Path2D, strokes = []; window.Path2D = class extends P { constructor() { super(); this.pts = []; } moveTo(x, y) { super.moveTo(x, y); this.pts.push('M' + x.toFixed(2) + ' ' + y.toFixed(2)); } lineTo(x, y) { super.lineTo(x, y); this.pts.push('L' + x.toFixed(2) + ' ' + y.toFixed(2)); } };
+      const ctx = CanvasRenderingContext2D.prototype, stroke = ctx.stroke, texts = [], fillText = ctx.fillText; ctx.stroke = function (path) { if (path?.pts) strokes.push({ ink: this.strokeStyle, alpha: +this.globalAlpha.toFixed(3), width: this.lineWidth, d: path.pts.join('') }); return stroke.apply(this, arguments); }; ctx.fillText = function (t, x, y) { texts.push([t, x, +y.toFixed(2)]); return fillText.apply(this, arguments); };
+      for (const id of ['daily', 'crowd', 'alerts']) { App.load(id); await wait(80); advance(20); strokes.length = texts.length = 0; Object.assign(App.S, { v0: App.S.v0 + 1 }); App.commit({}); const c = phone.querySelector('.stream canvas'); (out.stream ??= []).push({ scene: id, w: parseFloat(c.style.width), h: parseFloat(c.style.height), strokes: strokes.splice(0), unit: texts.at(-1) }); }
+      window.Path2D = P; ctx.stroke = stroke; ctx.fillText = fillText;
+      // 详情里的九根线：运行中，和停止后收成一根
+      for (const id of ['detail', 'failed']) { App.load(id); await wait(80); advance(600); const box = App.layers.detail.querySelector('.ribbon'); out.ribbon.push({ scene: id, h: box.clientHeight, view: box.querySelector('svg').getAttribute('viewBox'), lines: [...box.querySelectorAll('path')].map(el => el.getAttribute('d')) }); }
+      // 下载流线：每 100 毫秒来一段数据，再停 1 秒，最后收成一根
+      const host = document.createElement('div'); host.style.cssText = 'display:grid;width:222px'; phone.append(host);
+      const show = (got, calm) => preact.render(preact.h(Strands.Pour, { p: got, calm, label: '下载进度' }), host), snap = note => out.pour.push({ note, w: 222, lines: [...host.querySelectorAll('path[stroke-opacity]')].map(el => el.getAttribute('d')), rest: host.querySelector('.rest-line').getAttribute('d'), glint: host.querySelector('.glint').getAttribute('d'), glintAlpha: +(+host.querySelector('.glint').style.opacity).toFixed(4), dot: +host.querySelector('circle').getAttribute('cx'), dotAlpha: +(+host.querySelector('circle').style.opacity).toFixed(4) });
+      show(.1, false); await wait(150); advance(1000 / 60); snap('第一帧');
+      for (let i = 1; i <= 10; i++) { show(.1 + i * .05, false); advance(100, 1000 / 60); if (i === 5 || i === 10) snap('下了 ' + i * 100 + ' 毫秒'); }
+      advance(1000, 1000 / 60); snap('停了 1 秒没有数据'); show(1, true); advance(130, 1000 / 60); snap('开始核对 130 毫秒'); advance(470, 1000 / 60); snap('核对 600 毫秒');
+      preact.render(null, host); host.remove();
+      return out;
+    })()`);
+  } finally { await p.close(); }
+}
+
+function build(layouts, motion) {
+  const main = layouts.find(l => l.w === 390 && l.fs === 1), files = {}, ids = Object.keys(main.scenes), errors = [];
+  for (const l of layouts) for (const id of ids) for (const e of l.scenes[id].errors) errors.push(`${id}，${l.w} 宽 ${l.fs} 倍：${e}`);
+  if (errors.length) throw new Error([...new Set(errors)].join('\n'));
+  const one = v => JSON.stringify(v), rows = obj => `{\n${Object.entries(obj).map(([k, v]) => `    ${one(k)}: ${one(v)}`).join(',\n')}\n  }`;
+  files['index.json'] = `{\n  "now": ${main.now}, "top": 40, "bottom": 24,\n  "scenes": ${one(ids)},\n  "theme": ${rows(main.theme)}\n}\n`;
+  for (const id of ids) {
+    const { name, group, machines, ui = {} } = main.input[id], style = {}, places = {};
+    for (const [key, { ink, size, weight, fill, line, radius, fade }] of Object.entries(main.scenes[id].nodes)) style[key] = { ink, size, weight, fill, line, radius, fade };
+    for (const l of layouts) places[`${l.w}x${l.fs}`] = Object.fromEntries(Object.entries(l.scenes[id].nodes).map(([key, { ink, size, weight, fill, line, radius, fade, ...rest }]) => [key, rest]));
+    files[`scenes/${id}.json`] = `{\n  "name": ${one(name)}, "group": ${one(group)},\n  "ui": ${one(ui)},\n  "machines": ${one(machines)},\n  "style": ${rows(style)},\n${Object.entries(places).map(([k, v]) => `  "${k}": ${rows(v)}`).join(',\n')}\n}\n`;
+  }
+  const list = (key, all) => `  "${key}": [\n${all.map(v => `    ${one(v)}`).join(',\n')}\n  ]`;
+  files['motion.json'] = `{\n  "size": ${one(motion.size)},\n${['wipes', 'dock', 'stream', 'ribbon', 'pour'].map(k => list(k, motion[k])).join(',\n')}\n}\n`;
+  return files;
+}
+
+let code = 0;
+try {
+  const [motion, ...layouts] = await Promise.all([motionOf(), ...LAYOUTS.map(layoutOf)]), files = build(layouts, motion);
+  if (process.argv.includes('--check')) {
+    for (const [name, text] of Object.entries(files)) {
+      const file = path.join(out, name), old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+      if (old === text) continue;
+      code = 1;
+      const a = old.split('\n'), b = text.split('\n'), at = b.findIndex((l, i) => l !== a[i]), head = b.slice(0, at + 1).reverse().find(l => /^ {2}"/.test(l))?.match(/"([^"]+)"/)?.[1] || '';
+      console.log(`✗ ${name.replace(/^scenes\/|\.json$/g, '')}，${head}，${b[at]?.trim().match(/^"([^"]+)"/)?.[1] || ''}\n    原来 ${(a[at] || '没有').trim().slice(0, 160)}\n    现在 ${(b[at] || '没有').trim().slice(0, 160)}`);
+    }
+    const extra = fs.existsSync(path.join(out, 'scenes')) ? fs.readdirSync(path.join(out, 'scenes')).filter(f => !files[`scenes/${f}`]) : [];
+    if (extra.length) { code = 1; console.log(`✗ 样式稿里已经没有的场景：${extra.join('、')}`); }
+    console.log(code ? '样式稿和导出的数据对不上，确认改动后重新运行 node prototype/mobile/tests/export_baseline.mjs' : `${Object.keys(files).length} 个文件都对得上`);
+  } else {
+    fs.rmSync(out, { recursive: true, force: true }); // 整个目录都是这个脚本生成的
+    for (const [name, text] of Object.entries(files)) { const file = path.join(out, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
+    console.log(`导出 ${Object.keys(files).length} 个文件到 ${path.relative(process.cwd(), out)}`);
+  }
+} catch (e) { code = 1; console.error(e.message); }
+server.close(); await sleep(0); process.exit(code);

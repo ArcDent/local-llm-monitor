@@ -43,6 +43,7 @@
 - **Five inference frameworks in one place**: Install, switch, and run multiple versions of llama.cpp, SGLang, KTransformers, vLLM, and Strata side by side from the web UI. Register frameworks already on your machine, or smoothly take over existing systemd-managed llama.cpp services without changing their address or API key.
 - **One OpenAI-compatible endpoint for all models**: Point your chat apps and tools to a single fixed address and pick models by ID. Swap a model ID to another running instance in the web UI with zero changes on the client side.
 - **Reliable background services**: Managed via user-level systemd with ordered startup on boot, automatic restart on crashes, configuration revision history, and one-click rollback. Restarting, upgrading, or even uninstalling `local-llm-monitor` never stops your running models or unified endpoint.
+- **Android app**: Scan a QR code to pair, then check throughput, VRAM, and every running model from your phone. Start, stop, or restart models, and get notified when one fails to launch, keeps crashing, or a GPU overheats. The app is currently in Simplified Chinese.
 - **Remote access and automation**: Open the web UI securely from your phone or other computers over Tailscale or TLS. Automate everything locally with the `llmon` CLI or remotely through a scoped management API for scripts and agents.
 
 <picture>
@@ -112,6 +113,7 @@ Requires Linux with systemd, or WSL2 with systemd enabled, on `x86_64` or `arm64
 | --- | --- |
 | [Usage Guide · Unified Endpoint](docs/guide.md#unified-endpoint) | Serve all models behind one OpenAI-compatible address, swap models live, or adopt an existing address |
 | [Usage Guide · Remote Access](docs/guide.md#remote-access) | Open the web UI from phones and other machines over Tailscale or TLS |
+| [Usage Guide · Android App](docs/guide.md#android-app) | Install, pair by QR code, connect from outside, and receive alerts; requires Android 14 or later |
 | [Usage Guide · Take Over Existing Services](docs/guide.md#take-over-existing-services) | Bring existing systemd llama.cpp services under management without changing address or API key |
 | [CLI & Management API](docs/api.md) | Operate via the local `llmon` CLI or scoped HTTP keys for scripts and agents, plus [API Reference](docs/api-reference.md) (Simplified Chinese) |
 | [Building & Releasing](docs/development.md) | For developers: build from source and cut releases (Simplified Chinese) |

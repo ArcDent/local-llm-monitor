@@ -1,0 +1,68 @@
+{
+  "name": "手动填写", "group": "绑定",
+  "ui": {"bind":{"step":"manual"}},
+  "machines": [],
+  "style": {
+    "back": {"radius":50},
+    "title": {"ink":"ink","size":26,"weight":550},
+    "field.0.label": {"ink":"ink","size":14,"weight":500},
+    "field.0": {"ink":"ink","size":16,"weight":450,"fill":"surface","line":"control-line","radius":6},
+    "field.1.label": {"ink":"ink","size":14,"weight":500},
+    "field.1": {"ink":"ink","size":16,"weight":450,"fill":"surface","line":"control-line","radius":6},
+    "act.0": {"ink":"page","size":14,"weight":600,"fill":"ink","line":"ink","radius":6}
+  },
+  "360x1": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":143,"w":83.7,"h":18,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":170,"w":320,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":235,"w":56,"h":18,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":262,"w":320,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":334,"w":320,"h":48,"tx":[166,348,28,18],"lines":["连接"]}
+  },
+  "360x1.3": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":154.3,"w":108.8,"h":24,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":186.9,"w":320,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":252.9,"w":72.8,"h":24,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":285.5,"w":320,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":357.5,"w":320,"h":48,"tx":[161.8,369.2,36.4,24],"lines":["连接"]}
+  },
+  "390x1": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":143,"w":83.7,"h":18,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":170,"w":350,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":235,"w":56,"h":18,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":262,"w":350,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":334,"w":350,"h":48,"tx":[181,348,28,18],"lines":["连接"]}
+  },
+  "390x1.3": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":154.3,"w":108.8,"h":24,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":186.9,"w":350,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":252.9,"w":72.8,"h":24,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":285.5,"w":350,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":357.5,"w":350,"h":48,"tx":[176.8,369.2,36.4,24],"lines":["连接"]}
+  },
+  "430x1": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":143,"w":83.7,"h":18,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":170,"w":390,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":235,"w":56,"h":18,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":262,"w":390,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":334,"w":390,"h":48,"tx":[201,348,28,18],"lines":["连接"]}
+  },
+  "430x1.3": {
+    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
+    "field.0.label": {"kind":"text","x":20,"y":154.3,"w":108.8,"h":24,"lines":["管理 API 地址"]},
+    "field.0": {"kind":"input","x":20,"y":186.9,"w":390,"h":48,"text":"https://llm.example.com"},
+    "field.1.label": {"kind":"text","x":20,"y":252.9,"w":72.8,"h":24,"lines":["管理密钥"]},
+    "field.1": {"kind":"input","x":20,"y":285.5,"w":390,"h":48,"text":"llmon_ 开头"},
+    "act.0": {"kind":"button","x":20,"y":357.5,"w":390,"h":48,"tx":[196.8,369.2,36.4,24],"lines":["连接"]}
+  }
+}
