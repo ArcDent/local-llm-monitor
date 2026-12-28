@@ -18,6 +18,7 @@ import llmon.app.ui.frame.Frame
 import llmon.app.ui.frame.Nav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.gpu.GpuPage
+import llmon.app.ui.ops.*
 import llmon.app.ui.parts.AnimatedPopMenu
 import llmon.app.ui.parts.MenuItem
 import llmon.app.ui.settings.MachinePage
@@ -37,6 +38,17 @@ fun App(state: AppState, nav: Nav, send: (Action) -> Unit) {
         Frame(shown, nav, send) { page ->
             when (page) {
                 Page.Dash -> BoardPage(state, send)
+                Page.Ops -> OpsHomePage(state, send)
+                is Page.OpsSub -> when (val sub = page.sub) {
+                    Sub.Launch -> LaunchPage(state, send)
+                    Sub.Forward -> ForwardPage(state, send)
+                    is Sub.Models -> ModelsPage(sub.initialSegment, state, send)
+                    is Sub.Frameworks -> FrameworksPage(sub.initialSegment, state, send)
+                    Sub.Takeover -> TakeoverPage(state, send)
+                    Sub.Autostart -> AutostartPage(state, send)
+                    Sub.Tasks -> TasksPage(state, send)
+                    is Sub.MachinePage, Sub.NoticePage -> Unit
+                }
                 Page.Gpus -> GpuPage(state, send)
                 Page.Settings -> SettingsPage(state, send)
                 is Page.Detail -> DetailPage(page.instanceId, state, send)

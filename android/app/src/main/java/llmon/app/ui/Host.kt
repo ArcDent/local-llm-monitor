@@ -41,7 +41,7 @@ fun Host(source: Source, nav: Nav, clock: Clock = LocalClock.current, send: (Act
         WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
     )
     LlmonTheme(dark) {
-        CompositionLocalProvider(LocalClock provides clock, LocalInsets provides insets) {
+        CompositionLocalProvider(LocalClock provides clock, LocalInsets provides insets, LocalOps provides source.ops) {
             App(state, nav, send)
             ReportDrawn()
         }

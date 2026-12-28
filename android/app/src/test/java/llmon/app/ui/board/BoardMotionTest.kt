@@ -70,6 +70,8 @@ class BoardMotionTest {
     @Test fun heldRowWaitsForRelease() = film(board(machine)) {
         val tag = "inst.${machine.instances.first().id}"
         val row = test.onNodeWithTag(tag, true)
+        test.onNodeWithTag("inst.${machine.instances.last().id}", true).performScrollTo()
+        test.waitForIdle()
         row.performTouchInput { down(center) }
         val fault = hot.copy(kind = AlertKind.FAILED, id = "failure")
         val past = PastAlert("past", "示例", "排过队", 1, 2)
@@ -87,11 +89,11 @@ class BoardMotionTest {
     @Test fun pressAfterScrollStaysPut() = film(board(machine), height = 570) {
         val tag = "inst.${machine.instances.first().id}"
         val before = top(tag)!!
-        test.onNodeWithTag("stream", true).performTouchInput { swipeUp(durationMillis = 300) }
+        val row = test.onNodeWithTag(tag, true)
+        test.onNodeWithTag("inst.${machine.instances.last().id}", true).performScrollTo()
         test.waitForIdle()
         val scrolled = top(tag)!!
         assertTrue("$before $scrolled", scrolled < before - 50)
-        val row = test.onNodeWithTag(tag, true)
         test.mainClock.autoAdvance = false
         row.performTouchInput { down(center) }
         val hold = frames({ state = board(warning) }) { top(tag)!! }

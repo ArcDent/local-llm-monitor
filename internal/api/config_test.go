@@ -1,8 +1,10 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"log/slog"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -84,6 +86,69 @@ func TestConfigRoundTrip(t *testing.T) {
 	}
 }
 
+func TestManualEditDiff(t *testing.T) {
+	const diff = `-ExecStart=/demo --api-key synthetic-key
+-ExecStart=/demo --api-key "synthetic-arg-first \
+-# 注释
+-  synthetic-arg-last" --max-tokens 128
++Environment="HF_TOKEN=synthetic token"
++Environment="HTTPS_PROXY=https://synthetic:password@example.org"
++Authorization: Bearer synthetic-bearer`
+	const clean = `-ExecStart=/demo --api-key [已隐藏]
+-ExecStart=/demo --api-key [已隐藏] --max-tokens 128
++Environment="HF_TOKEN=[已隐藏]"
++Environment="HTTPS_PROXY=https://[已隐藏]@example.org"
++Authorization: Bearer [已隐藏]`
+	const dropIn = "/demo.service.d/extra.conf"
+	const report = `+++ ` + dropIn + ` (drop-in)
++Environment=HTTP_PROXY=synthetic:pass@proxy.invalid:8080
++Environment='HF_TOKEN=synthetic-one synthetic-two'
++Environment='DB_PASSWORD=synthetic-env-first \
++; 注释
++  synthetic-env-last'
++Environment=HTTP_PROXY=synthetic-user:synthetic-proxy-first \
++  # 注释
++  synthetic-proxy-last@proxy.invalid:8080
++ExecStart=/demo --hf-token \
++    synthetic-three`
+	const cleanReport = `+++ ` + dropIn + ` (drop-in)
++Environment=HTTP_PROXY=[已隐藏]@proxy.invalid:8080
++Environment='HF_TOKEN=[已隐藏]'
++Environment='DB_PASSWORD=[已隐藏]'
++Environment=HTTP_PROXY=[已隐藏]@proxy.invalid:8080
++ExecStart=/demo --hf-token \
++    [已隐藏]`
+	const combined = clean + "\n强制覆盖时将停用以下覆盖文件：\n" + dropIn
+	const path = "/instances/{id}/config"
+	r := httptest.NewRequest("PATCH", "/api/v1/instances/demo/config", nil)
+	for _, tc := range []struct {
+		diff, report string
+		paths        []string
+		want         any
+	}{
+		{diff, "", nil, object{"diff": clean}},
+		{diff, "旧差异", nil, object{"diff": clean + "\n旧差异"}},
+		{diff, report, []string{dropIn}, object{"diff": combined + "\n" + cleanReport}},
+		{diff, "", []string{dropIn}, object{"diff": combined}},
+		{"", diff, nil, object{"diff": clean}},
+		{"", "", nil, nil},
+	} {
+		edit := &instance.ManualEditError{Diff: tc.diff}
+		edit.Report.Diff = tc.report
+		edit.Report.DropInPaths = tc.paths
+		w := httptest.NewRecorder()
+		reply(w, r, nil, fullError(path, edit))
+		out := expect(t, w, 409, "manual_edit")
+		details, ok := out["details"]
+		if ok != (tc.want != nil) || !reflect.DeepEqual(details, tc.want) || strings.Contains(w.Body.String(), "synthetic") {
+			t.Fatal("人工修改差异的来源或脱敏结果不对")
+		}
+	}
+	w := httptest.NewRecorder()
+	reply(w, r, nil, fullError(path, instance.ErrFrameworkChanged))
+	expect(t, w, 409, "conflict")
+}
+
 func TestConfigRequests(t *testing.T) {
 	s, _ := fixture(t)
 	h := s.handler(address)
@@ -92,6 +157,16 @@ func TestConfigRequests(t *testing.T) {
 	run := func(method, suffix, body string, status int, code string) object {
 		t.Helper()
 		return expect(t, call(h, method, path+suffix, body, token, address), status, code)
+	}
+	if got := run("GET", "/demo/config", "", 200, ""); got["base_revision_id"] != "r1" || got["last_healthy_revision_id"] != "" {
+		t.Fatal("没有成功启动记录时最近成功修订应为空")
+	}
+	check(t, s.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE instances SET last_healthy_revision_id=current_revision_id WHERE id='i1'`)
+		return err
+	}))
+	if got := run("GET", "/demo/config", "", 200, ""); got["last_healthy_revision_id"] != "r1" {
+		t.Fatal("配置中缺少最近成功修订")
 	}
 	for _, tc := range [][3]string{{"PATCH", "/demo/config", `{"config":{}}`}, {"POST", "/i1/rollback", `{"last_healthy":true}`}, {"DELETE", "/i1", ""}} {
 		if run(tc[0], tc[1], tc[2], 428, "revision_required")["error"] != "请先读取这个生产实例，把 current_revision_id 填进 base_revision_id" {

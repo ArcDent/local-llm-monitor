@@ -175,7 +175,7 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 }
             }
 
-            Column(Modifier.fillMaxWidth().padding(top = 32.dp)) {
+            Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
                 BasicText("地址", Modifier.padding(bottom = 4.dp).k("cap.0"), style = type(13, 500, c.soft, leading = 1.54f))
                 Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp)) {
                     val used = HashSet<Int>(machine.addresses.size)
@@ -265,7 +265,7 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 }
             }
 
-            Column(Modifier.fillMaxWidth().padding(top = 32.dp)) {
+            Column(Modifier.fillMaxWidth().padding(top = 28.dp)) {
                 val rekeySource = remember { MutableInteractionSource() }
                 val rekeyPressed by rekeySource.collectIsPressedAsState()
                 Row(

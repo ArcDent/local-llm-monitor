@@ -1,5 +1,7 @@
 package llmon.app.core
 
+val Machine.running: List<Instance> get() = instances.filter { it.state == RunState.RUNNING }
+
 data class Board(
     val generation: Double?, val processing: Int?, val queued: Int?,
     val rows: List<Row>, val otherMachines: Int, val otherAlerts: Int,
@@ -12,7 +14,7 @@ data class Board(
 
     companion object {
         fun of(machine: Machine, now: Long, machines: List<Machine> = emptyList()): Board {
-            val live = machine.instances.filter { it.state == RunState.RUNNING }
+            val live = machine.running
             // 和网页一样把读得到的加起来，一个都读不到才算不可用。
             val quiet = !machine.loading && machine.instances.all { it.state != RunState.DISCONNECTED && it.state != RunState.UNAVAILABLE }
             fun total(read: (Instance) -> Double?): Double? {

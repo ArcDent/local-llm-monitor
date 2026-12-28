@@ -25,6 +25,7 @@ class LiveSource(
     private val changes = MutableStateFlow(AppState(appVersion = appVersion))
     override val state = changes.asStateFlow()
     internal val readers = mutableMapOf<String, Readings>()
+    override val ops = LiveOpsGateway(OpsController(this))
     private val current get() = readers[saved.current]
     internal var saved = Snapshot()
         private set
@@ -43,17 +44,25 @@ class LiveSource(
 
     init {
         scope.launch {
+            var opsJob: Job? = null
             store.data.collect { next ->
                 val before = saved
                 saved = next
                 for (id in readers.keys - next.machines.map { it.id }.toSet()) {
                     readers.remove(id)?.stop()
+                    ops.clear(id, remove = true)
                     router.reset(id)
                     undos.removeAll { it.id == id }
                 }
                 // 后台检查会清掉已经恢复的，下次画面更新时按存下来的重新判断。
                 seen = emptySet()
                 sync(before.prefs.hotAt != next.prefs.hotAt)
+                if (before.current != next.current) {
+                    opsJob?.cancel()
+                    opsJob = next.current?.let { id ->
+                        launch { ops.state(id).collect { changes.value = changes.value.copy(ops = it) } }
+                    }
+                }
                 loaded.complete(Unit)
             }
         }
@@ -71,6 +80,8 @@ class LiveSource(
         val update = updater?.state?.value ?: Update()
         var next = changes.value.copy(machines = saved.machines.mapNotNull { readers[it.id]?.machine },
             current = saved.machines.indexOfFirst { it.id == saved.current }.coerceAtLeast(0), prefs = saved.prefs,
+            // 切换推理机器时，同一帧就要换掉上一台的管理数据。
+            ops = current?.let { ops.state(it.id).value } ?: OpsSnapshot(),
             network = network.value.network, binding = page, update = update)
         next = current?.controls?.show(next) ?: next.copy(ask = null, checking = emptySet(), doing = emptyMap(), notes = emptyMap())
         if (update.step != UpdateStep.READY) offered = ""
@@ -148,6 +159,14 @@ class LiveSource(
         if (update) snack("已更新绑定")
     }
 
+    fun setMetrics(metrics: List<MetricId> = DEFAULT_METRICS) = scope.launch {
+        store.edit { it.copy(prefs = it.prefs.copy(metrics = metrics.distinct())) }
+    }
+
+    fun setMetricRange(range: MetricRange = MetricRange.M15) = scope.launch {
+        store.edit { it.copy(prefs = it.prefs.copy(metricRange = range)) }
+    }
+
     private fun settings(action: Action) = scope.launch {
         edits.withLock {
             if (action == Action.Undo) {
@@ -219,6 +238,9 @@ class LiveSource(
             Action.CancelAsk -> controls?.cancelAsk()
             is Action.Reread -> controls?.reread(action.instanceId)
             is Action.Mute, is Action.HotAt, is Action.ChangeLook, is Action.SaveAddresses, is Action.Unbind, Action.Undo -> settings(action)
+            is Action.SetMetrics -> setMetrics(action.metrics)
+            is Action.SetMetricRange -> setMetricRange(action.range)
+            is Action.ShowSnack -> snack(action.text)
             is Action.StartBinding -> {
                 controls?.cancelAsk()
                 updater?.leave()
@@ -245,4 +267,87 @@ class LiveSource(
             Action.DismissSnack -> { changes.value = changes.value.copy(snack = null); render() }
         }
     }
+}
+
+class LiveOpsGateway internal constructor(private val controller: OpsController) : OpsGateway {
+    override fun state(machineId: String) = controller.state(machineId)
+    internal fun clear(id: String, remove: Boolean = false) = controller.clear(id, remove)
+    internal suspend fun readForward(machineId: String, silent: Boolean) = controller.readForward(machineId, silent)
+    internal suspend fun readTasks(machineId: String, silent: Boolean) = controller.readTasks(machineId, silent)
+
+    override suspend fun instanceConfig(machineId: String, id: String) = controller.instanceConfig(machineId, id)
+    override suspend fun instanceCommand(machineId: String, id: String) = controller.instanceCommand(machineId, id)
+    override suspend fun instanceLogs(machineId: String, id: String, lines: Int) = controller.instanceLogs(machineId, id, lines)
+    override suspend fun instanceRevisions(machineId: String, id: String) = controller.instanceRevisions(machineId, id)
+    override suspend fun previewInstance(machineId: String, config: InstanceConfig) = controller.previewInstance(machineId, config)
+    override suspend fun createInstance(machineId: String, config: InstanceConfig, modelIds: List<String>,
+                                        summary: String, ignoreResourceWarning: Boolean) =
+        controller.createInstance(machineId, config, modelIds, summary, ignoreResourceWarning)
+    override suspend fun patchInstanceConfig(machineId: String, id: String, doc: InstanceConfigDoc,
+                                             summary: String, overwriteManualEdit: Boolean) =
+        controller.patchInstanceConfig(machineId, id, doc, summary, overwriteManualEdit)
+    override suspend fun setDisplayName(machineId: String, id: String, displayName: String) =
+        controller.setDisplayName(machineId, id, displayName)
+    override suspend fun setModelIds(machineId: String, id: String, modelIds: List<String>,
+                                     baseModelIds: List<String>, move: Map<String, String>) =
+        controller.setModelIds(machineId, id, modelIds, baseModelIds, move)
+    override suspend fun rollbackInstance(machineId: String, id: String, baseRevisionId: String,
+                                          revisionId: String, lastHealthy: Boolean, overwriteManualEdit: Boolean) =
+        controller.rollbackInstance(machineId, id, baseRevisionId, revisionId, lastHealthy, overwriteManualEdit)
+    override suspend fun changePort(machineId: String, id: String, start: Boolean) = controller.changePort(machineId, id, start)
+    override suspend fun deleteInstance(machineId: String, id: String, baseRevisionId: String) =
+        controller.deleteInstance(machineId, id, baseRevisionId)
+    override suspend fun setAutostartOrder(machineId: String, items: List<AutostartItem>) =
+        controller.setAutostartOrder(machineId, items)
+
+    override suspend fun forward(machineId: String) = controller.forward(machineId)
+    override suspend fun updateForward(machineId: String, patch: ForwardPatch) = controller.updateForward(machineId, patch)
+    override suspend fun restartForward(machineId: String) = controller.restartForward(machineId)
+    override suspend fun adoptForward(machineId: String, instance: String, baseRevisionId: String, modelIds: List<String>) =
+        controller.adoptForward(machineId, instance, baseRevisionId, modelIds)
+
+    override suspend fun modelDirs(machineId: String) = controller.modelDirs(machineId)
+    override suspend fun setModelDirs(machineId: String, dirs: List<ModelDir>, baseRevision: String) =
+        controller.setModelDirs(machineId, dirs, baseRevision)
+    override suspend fun models(machineId: String) = controller.models(machineId)
+    override suspend fun recommendModel(machineId: String, config: InstanceConfig) = controller.recommendModel(machineId, config)
+    override suspend fun estimateModel(machineId: String, config: InstanceConfig) = controller.estimateModel(machineId, config)
+    override suspend fun strataModels(machineId: String, frameworkVersionId: String) =
+        controller.strataModels(machineId, frameworkVersionId)
+    override suspend fun scanStrata(machineId: String, frameworkVersionId: String, path: String) =
+        controller.scanStrata(machineId, frameworkVersionId, path)
+    override suspend fun prepareStrata(machineId: String, request: StrataPreparation) = controller.prepareStrata(machineId, request)
+
+    override suspend fun frameworks(machineId: String) = controller.frameworks(machineId)
+    override suspend fun frameworkDetail(machineId: String, id: String) = controller.frameworkDetail(machineId, id)
+    override suspend fun registerFramework(machineId: String, candidate: InstalledFramework) =
+        controller.registerFramework(machineId, candidate)
+    override suspend fun refreshFramework(machineId: String, id: String, force: Boolean) =
+        controller.refreshFramework(machineId, id, force)
+    override suspend fun deleteFramework(machineId: String, id: String) = controller.deleteFramework(machineId, id)
+    override suspend fun installedFrameworks(machineId: String, framework: String) =
+        controller.installedFrameworks(machineId, framework)
+    override suspend fun frameworkReleases(machineId: String, framework: String, refresh: Boolean) =
+        controller.frameworkReleases(machineId, framework, refresh)
+    override suspend fun frameworkDir(machineId: String) = controller.frameworkDir(machineId)
+    override suspend fun setFrameworkDir(machineId: String, dir: String) = controller.setFrameworkDir(machineId, dir)
+    override suspend fun downloadFramework(machineId: String, framework: String, tag: String, assetId: Long?, indexPreset: String?) =
+        controller.downloadFramework(machineId, framework, tag, assetId, indexPreset)
+
+    override suspend fun takeoverServices(machineId: String) = controller.takeoverServices(machineId)
+    override suspend fun previewTakeover(machineId: String, unitName: String) = controller.previewTakeover(machineId, unitName)
+    override suspend fun switchTakeover(machineId: String, previewId: String, acceptDifferences: Boolean, healthTimeoutSec: Int) =
+        controller.switchTakeover(machineId, previewId, acceptDifferences, healthTimeoutSec)
+    override suspend fun restoreTakeover(machineId: String, taskId: String) = controller.restoreTakeover(machineId, taskId)
+
+    override suspend fun tasks(machineId: String) = controller.tasks(machineId)
+    override suspend fun task(machineId: String, id: String) = controller.task(machineId, id)
+    override suspend fun cancelTask(machineId: String, id: String) = controller.cancelTask(machineId, id)
+    override suspend fun retryTask(machineId: String, id: String) = controller.retryTask(machineId, id)
+
+    override suspend fun host(machineId: String) = controller.host(machineId)
+    override suspend fun reprobeHost(machineId: String) = controller.reprobeHost(machineId)
+    override suspend fun gpuSettings(machineId: String) = controller.gpuSettings(machineId)
+    override suspend fun updateGpuSetting(machineId: String, id: String, monitored: Boolean?, note: String?, processFilter: String?) =
+        controller.updateGpuSetting(machineId, id, monitored, note, processFilter)
 }

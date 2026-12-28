@@ -80,7 +80,8 @@ data class Snapshot(
 }
 
 @Serializable
-private data class Settings(val muted: Set<AlertKind> = emptySet(), val hotAt: Int = 85, val look: Look = Look.SYSTEM)
+private data class Settings(val muted: Set<AlertKind> = emptySet(), val hotAt: Int = 85, val look: Look = Look.SYSTEM,
+                            val metrics: List<String>? = null, val metricRange: String = "15m")
 
 @Serializable
 private data class Document(
@@ -97,7 +98,9 @@ private object SnapshotJson : Serializer<Snapshot> {
         return try {
             val doc = json.decodeFromString<Document>(text)
             with(doc) {
-                Snapshot(machines, current, Prefs(prefs.muted, prefs.hotAt, prefs.look),
+                val metrics = prefs.metrics?.mapNotNull { key -> MetricId.entries.find { it.key == key } } ?: DEFAULT_METRICS
+                val range = MetricRange.entries.find { it.apiValue == prefs.metricRange } ?: MetricRange.M15
+                Snapshot(machines, current, Prefs(prefs.muted, prefs.hotAt, prefs.look, metrics, range),
                     Memory.decode(memory.toString()), askedBackground)
             }
         } catch (_: RuntimeException) {
@@ -106,7 +109,7 @@ private object SnapshotJson : Serializer<Snapshot> {
     }
 
     override suspend fun writeTo(t: Snapshot, output: OutputStream) {
-        val prefs = Settings(t.prefs.muted, t.prefs.hotAt, t.prefs.look)
+        val prefs = with(t.prefs) { Settings(muted, hotAt, look, metrics.map { it.key }, metricRange.apiValue) }
         val doc = Document(machines = t.machines, current = t.current, prefs = prefs,
             memory = json.parseToJsonElement(t.memory.encode()).jsonObject, askedBackground = t.askedBackground)
         output.write(json.encodeToString(doc).encodeToByteArray())

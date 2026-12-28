@@ -148,6 +148,35 @@ func TestRecommendationFields(t *testing.T) {
 	}
 }
 
+func TestForwardPathsByScope(t *testing.T) {
+	s, _ := fixture(t)
+	check(t, s.Store.SetSetting(t.Context(), "forward", `{"listen":"127.0.0.1:8000","tls_cert":"/demo/cert","tls_key":"/demo/tls-key","key_file":"/demo/key"}`))
+	h := s.handler(address)
+	for _, scope := range []string{"read", "operate", "full", "local"} {
+		handler, token, host := h, "", address
+		if scope == "local" {
+			handler, host = s.Control(), "ctl"
+		} else {
+			token, _ = issue(t, s, scope, scope)
+		}
+		w := call(handler, "GET", "/api/v1/forward", "", token, host)
+		out := expect(t, w, 200, "")
+		if out["outdated"] != false {
+			t.Fatal(scope, out)
+		}
+		for field, path := range map[string]string{"key_file": "/demo/key", "tls_cert": "/demo/cert", "tls_key": "/demo/tls-key"} {
+			got, ok := out[field]
+			if scope == "full" || scope == "local" {
+				if got != path {
+					t.Errorf("%s 未返回正确的 %s 路径", scope, field)
+				}
+			} else if ok || strings.Contains(w.Body.String(), path) {
+				t.Errorf("%s 不应看到 %s 路径", scope, field)
+			}
+		}
+	}
+}
+
 func TestForwardPatchAndAudit(t *testing.T) {
 	s, _ := fixture(t)
 	h := s.handler(address)

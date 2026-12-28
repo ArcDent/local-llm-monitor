@@ -2,6 +2,7 @@ package llmon.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.SemanticsActions
@@ -93,17 +94,18 @@ class PagesMotionTest {
             assertSmooth("显存条段宽变化", resizeFrames)
 
             // 2. 新出现的段从 0 长出来。
+            val q4Color = Colors.light.lanes[m.instances.first { it.id == "q4-test" }.color - 1]
             val added = withParts(
                 listOf(GpuPart("chatbot", 14 * giB), GpuPart("coder", 4 * giB), GpuPart("q4-test", 4 * giB)),
                 usedGiB = 23,
             )
-            val enterFrames = frames(act = { state = added }, count = 24) { barWidthDp(Colors.light.lanes[2]) }
+            val enterFrames = frames(act = { state = added }, count = 24) { barWidthDp(q4Color) }
             assertEquals("新增段起点应为 0：$enterFrames", 0f, enterFrames.first(), 0.5f)
             assertTrue("新增段应长到目标宽：$enterFrames", enterFrames.last() > 30f)
             assertSmooth("显存条新增段", enterFrames)
 
             // 3. 消失的段收到 0 再去掉。
-            val exitFrames = frames(act = { state = resized }, count = 24) { barWidthDp(Colors.light.lanes[2]) }
+            val exitFrames = frames(act = { state = resized }, count = 24) { barWidthDp(q4Color) }
             assertTrue("消失前应有宽度：$exitFrames", exitFrames.first() > 30f)
             assertEquals("消失后应收到 0：$exitFrames", 0f, exitFrames.last(), 0.5f)
             assertSmooth("显存条消失段", exitFrames)
@@ -539,7 +541,11 @@ class PagesMotionTest {
             test.waitForIdle()
             val cancelAgain = test.onNodeWithText("取消").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
             test.mainClock.autoAdvance = false
-            test.runOnUiThread { cancelAgain() }
+            // Robolectric 下直接触发 SemanticsActions 不会自动冲刷 Snapshot 通知，须主动通知重组再推帧。
+            test.runOnUiThread {
+                cancelAgain()
+                Snapshot.sendApplyNotifications()
+            }
             repeat(3) { test.mainClock.advanceTimeByFrame() }
             test.runOnUiThread { test.activity!!.onBackPressedDispatcher.onBackPressed() }
             test.mainClock.autoAdvance = true
@@ -629,7 +635,7 @@ class PagesMotionTest {
             val baseOther = top("gpu.0.part.other")!!
 
             // 1. 新增实例行 260ms 展开
-            val added = withGpu(listOf(GpuPart("chatbot", 8 * giB), GpuPart("coder", 10 * giB), GpuPart("q4-test", 3 * giB)))
+            val added = withGpu(g0.parts.orEmpty() + GpuPart("q4-test", 3 * giB))
             val addFrames = frames({ state = added }) { top("gpu.0.part.other") }
             assertSmooth("显存明细新增实例", addFrames)
             assertTrue("新增实例后其他程序应下移约 44dp：$addFrames", addFrames.last()!! - baseOther > 40f)

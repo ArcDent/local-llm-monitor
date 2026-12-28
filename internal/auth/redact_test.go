@@ -59,8 +59,70 @@ func TestScrubTextKeepsTokenCounts(t *testing.T) {
 	}
 }
 
+func TestScrubSystemdCredentials(t *testing.T) {
+	for text, want := range map[string]string{
+		`Environment='HTTP_PROXY=user:two words@proxy.invalid'`: `Environment='HTTP_PROXY=[已隐藏]@proxy.invalid'`,
+		`HTTPS_PROXY="https://user:two words@proxy.invalid"`:    `HTTPS_PROXY="https://[已隐藏]@proxy.invalid"`,
+		`Environment='HF_TOKEN=part1 part2' DEBUG=1`:            `Environment='HF_TOKEN=[已隐藏]' DEBUG=1`,
+		"--hf-token \\\n    synthetic-value --ctx-size 4096":    "--hf-token \\\n    [已隐藏] --ctx-size 4096",
+		"+ExecStart=/demo --api-key \\\r\n+\t'synthetic value'": "+ExecStart=/demo --api-key \\\r\n+\t[已隐藏]",
+	} {
+		if got := ScrubText(text); got != want {
+			t.Errorf("%q 脱敏为 %q，期望 %q", text, got, want)
+		}
+	}
+}
+
+func TestScrubSystemdContinuations(t *testing.T) {
+	for text, want := range map[string]string{
+		`Environment='DB_PASSWORD=synthetic-first \
+  synthetic-last' DEBUG=1`: `Environment='DB_PASSWORD=[已隐藏]' DEBUG=1`,
+		`+Environment="HF_TOKEN=synthetic-first\
++  # 注释里的 " 不结束赋值
++; 另一行注释
++  synthetic-middle \
++  synthetic-last"`: `+Environment="HF_TOKEN=[已隐藏]"`,
+		`-ExecStart=/demo --api-key "synthetic-first \
+-# 注释
+-  synthetic-last" --max-tokens 128`: `-ExecStart=/demo --api-key [已隐藏] --max-tokens 128`,
+		`ExecStart=/demo --api-key "Bearer \
+  synthetic-last" --bucket-time-to-first-token 0.5`: `ExecStart=/demo --api-key [已隐藏] --bucket-time-to-first-token 0.5`,
+		"--hf-token \\\r\n; 注释\r\n  'synthetic-first \\\r\n  synthetic-last'": "--hf-token \\\r\n; 注释\r\n  [已隐藏]",
+		`Environment="HTTP_PROXY=synthetic-user:synthetic-first \
+  synthetic-last@proxy.invalid:8080"`: `Environment="HTTP_PROXY=[已隐藏]@proxy.invalid:8080"`,
+		`+Environment=HTTP_PROXY=synthetic-user:synthetic-first \
++  ; 注释
++  synthetic-last=synthetic-end@proxy.invalid DEBUG=1`: `+Environment=HTTP_PROXY=[已隐藏]@proxy.invalid DEBUG=1`,
+		`Environment=HTTPS_PROXY=https://synthetic-user:synthetic-first\
+synthetic-last@proxy.invalid`: `Environment=HTTPS_PROXY=https://[已隐藏]@proxy.invalid`,
+		`Environment=HTTP_PROXY=proxy.invalid \
+  HTTPS_PROXY=https://synthetic-user:synthetic-pass@proxy.invalid`: `Environment=HTTP_PROXY=proxy.invalid \
+  HTTPS_PROXY=https://[已隐藏]@proxy.invalid`,
+	} {
+		if got := ScrubText(text); got != want {
+			t.Errorf("%q 脱敏为 %q，期望 %q", text, got, want)
+		}
+	}
+	const keep = `+ExecStart=/demo --max-tokens 128 \
++# 注释
++  --bucket-time-to-first-token 0.5
+Environment=HTTP_PROXY=proxy.invalid
+another@example.org
+普通文本 "第一行
+第二行"`
+	if got := ScrubText(keep); got != keep {
+		t.Errorf("误改了非敏感文本：%q", got)
+	}
+}
+
 func TestProxyRedaction(t *testing.T) {
 	for _, key := range []string{"HTTP_PROXY", "https_proxy", "ALL_PROXY"} {
+		for _, prefix := range []string{"", "socks5://"} {
+			text := key + "=" + prefix + "user:synthetic@pass@proxy.invalid:8080"
+			if got := ScrubText(text); got != key+"="+prefix+"[已隐藏]@proxy.invalid:8080" {
+				t.Errorf("代理地址脱敏结果不对：%q", got)
+			}
+		}
 		for _, value := range []string{"http://user:pass@10.0.0.1:8080", "user:pass@host:8080", "http://user:pa'ss@host"} {
 			if !IsSensitiveEnv(key, value) {
 				t.Errorf("%s 带用户信息未识别为敏感", key)

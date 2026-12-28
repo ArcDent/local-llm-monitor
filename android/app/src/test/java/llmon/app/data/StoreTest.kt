@@ -108,4 +108,21 @@ class StoreTest {
                 "device_database", "device_sharedpref"), domains)
         }
     }
+
+    @Test fun metricKeysAndRangeRoundTrip() = runBlocking {
+        file.writeText("""{"prefs":{"hotAt":91}}""")
+        withStore { assertEquals(DEFAULT_METRICS, it.data.first().prefs.metrics) }
+        file.writeText("""{"prefs":{"metrics":["power","unknown","ttft"],"metricRange":"future"}}""")
+        withStore { store ->
+            val prefs = store.data.first().prefs
+            assertEquals(listOf(MetricId.POWER, MetricId.TTFT), prefs.metrics)
+            assertEquals(MetricRange.M15, prefs.metricRange)
+            store.edit { it.copy(prefs = prefs.copy(metrics = emptyList(), metricRange = MetricRange.H24)) }
+            Unit
+        }
+        withStore { store ->
+            assertTrue(store.data.first().prefs.metrics.isEmpty())
+            assertEquals(MetricRange.H24, store.data.first().prefs.metricRange)
+        }
+    }
 }

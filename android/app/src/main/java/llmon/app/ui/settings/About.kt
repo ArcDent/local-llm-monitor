@@ -34,7 +34,7 @@ internal fun AboutSection(appVersion: String, update: Update, network: Network, 
             Alignment.CenterVertically,
         ) {
             BasicText("local-llm-monitor", Modifier.k("about.name"), style = type(15, 600, c.ink))
-            BasicText(appVersion, Modifier.k("about.version"), style = type(14, 450, c.soft))
+            BasicText(appVersion, Modifier.k("about.version"), style = type(13, 450, c.soft))
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
         UpdateRow(update, network, send)
@@ -103,7 +103,7 @@ private fun UpdateRow(update: Update, network: Network, send: (Action) -> Unit) 
 
             @Composable
             fun ver() {
-                BasicText(shown.version, Modifier.k("up.version"), style = type(14, 600, c.ink))
+                BasicText(shown.version, Modifier.k("up.version"), style = type(15, 600, c.ink))
             }
 
             @Composable

@@ -329,4 +329,54 @@ class BindTest {
         assertFalse(bytes.containsBytes("llmon_k3f9a2bc".toByteArray(Charsets.UTF_8)))
         assertFalse(bytes.containsBytes("llmon_k3f9a2bc".toByteArray(Charsets.UTF_16LE)))
     }
+
+    @Test fun verifyStepRecommendsFullScopeAndWarnsWeakScopes() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val addresses = listOf(AddressView("http://192.168.1.20:8766", Via.LAN, AddressState.OK))
+        var state by mutableStateOf(
+            AppState(
+                binding = Binding(
+                    step = BindStep.VERIFY,
+                    name = "home-linux",
+                    scope = Scope.FULL,
+                    addresses = addresses,
+                ),
+            ),
+        )
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    App(state, remember { Nav() }) {}
+                }
+            }
+        }
+        onNodeWithTag("kv.1.value", useUnmergedTree = true).assertTextEquals("完全（推荐 · 可看状态、启停并管理实例、端口与模型）")
+        onNodeWithTag("note.0", useUnmergedTree = true).assertDoesNotExist()
+
+        runOnIdle {
+            state = AppState(
+                binding = Binding(
+                    step = BindStep.VERIFY,
+                    name = "home-linux",
+                    scope = Scope.OPERATE,
+                    addresses = addresses,
+                ),
+            )
+        }
+        onNodeWithTag("kv.1.value", useUnmergedTree = true).assertTextEquals("看和启停")
+        onNodeWithTag("note.0", useUnmergedTree = true).assertExists()
+        onNodeWithText("这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", useUnmergedTree = true).assertExists()
+
+        runOnIdle {
+            state = AppState(
+                binding = Binding(
+                    step = BindStep.VERIFY,
+                    name = "home-linux",
+                    scope = Scope.READ,
+                    addresses = addresses,
+                ),
+            )
+        }
+        onNodeWithTag("kv.1.value", useUnmergedTree = true).assertTextEquals("只读")
+        onNodeWithText("这把管理密钥只能查看状态和日志，不能启停或修改配置。", useUnmergedTree = true).assertExists()
+    }
 }

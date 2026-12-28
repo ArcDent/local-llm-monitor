@@ -24,13 +24,13 @@ class BaselineTest {
             }
             Spacer(Modifier.height(4.dp))
             BasicText("手动填写", Modifier.k("title"), style = type(26, 550, leading = 1.31f))
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
             Field("管理 API 地址", "https://llm.example.com", {}, modifier = Modifier.k("field.0"),
                 labelModifier = Modifier.k("field.0.label"))
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
             Field("管理密钥", "", {}, password = true, placeholder = "llmon_ 开头",
                 modifier = Modifier.k("field.1"), labelModifier = Modifier.k("field.1.label"))
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
             Btn("连接", BtnKind.MAIN, {}, wide = true, modifier = Modifier.offset(x = shift.dp).k("act.0"))
         }
     }
@@ -39,15 +39,18 @@ class BaselineTest {
         var maxError = 0f
         for (width in listOf(360, 390, 430)) for (scale in listOf(1f, 1.3f)) for (dark in listOf(false, true)) {
             val field = Baseline.check("manual", width, scale, dark) { manual() }
-            val note = Baseline.check("key", width, scale, dark, only = listOf("note.")) {
-                Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + 96.dp)) {
-                    Note(Tone.BAD, "管理密钥不对或已吊销。请在网页新建一把。", Modifier.k("note.0")) {
-                        Pill("更换管理密钥", onClick = {}, modifier = Modifier.k("note.0.act.0"),
-                            textModifier = Modifier.k("note.0.act.0.text"))
-                    }
+            val noteTop = if (scale == 1f) 202.dp else 214.5.dp
+            val note = Baseline.check("verify", width, scale, dark, only = listOf("note.")) {
+                Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + noteTop)) {
+                    Note(Tone.WARN, "这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", Modifier.k("note.0"))
                 }
             }
-            maxError = maxOf(maxError, field, note)
+            val readonlyNote = Baseline.check("readonly", width, scale, dark, only = listOf("note.")) {
+                Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + noteTop)) {
+                    Note(Tone.WARN, "这把管理密钥只能查看状态和日志，不能启停或修改配置。", Modifier.k("note.0"))
+                }
+            }
+            maxError = maxOf(maxError, field, note, readonlyNote)
         }
         println("文字宽度最大绝对误差 ${maxError}dp")
     }

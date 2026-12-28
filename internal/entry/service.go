@@ -22,14 +22,14 @@ import (
 func readKey(path string) (string, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("找不到统一端口密钥文件，请检查路径：%w", err)
+		return "", errors.New("找不到统一端口密钥文件，请检查路径配置")
 	}
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&^0600 != 0 || fi.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return "", errors.New("请选择当前用户所有的普通密钥文件，权限不能宽于 0600")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("无法读取统一端口密钥文件，请检查权限：%w", err)
+		return "", errors.New("无法读取统一端口密钥文件，请检查文件权限")
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if k := strings.TrimSpace(line); k != "" && !strings.HasPrefix(k, "#") {

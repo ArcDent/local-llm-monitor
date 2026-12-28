@@ -32,7 +32,7 @@ func (s *Server) hardware(ctx context.Context, latest bool) (object, error) {
 	}
 	cards := []object{}
 	for pos, g := range h.GPUs {
-		card := object{"index": g.Index, "name": nil, "total_vram_bytes": nil, "used_vram_bytes": nil}
+		card := object{"index": g.Index, "name": nil, "monitored": g.Monitored, "total_vram_bytes": nil, "used_vram_bytes": nil}
 		if g.Name != "" {
 			card["name"] = g.Name
 		}
@@ -94,7 +94,7 @@ func gpuInstances(processes []telemetry.HostGPUProcess) []object {
 func (s *Server) host(r *http.Request, _ *key) (any, error) { return s.hardware(r.Context(), false) }
 
 var metricNames = map[string]string{
-	"generation_throughput": "generation_tps", "prompt_throughput": "prompt_tps", "kv_ratio": "kv_cache_ratio",
+	"generation_throughput": "generation_tps", "prompt_throughput": "prompt_tps", "generation_speed": "generation_speed", "kv_ratio": "kv_cache_ratio",
 	"requests_processing": "requests_processing", "requests_queued": "requests_queued", "cpu_pct": "cpu_cores",
 	"memory_bytes": "memory_bytes", "vram_bytes": "vram_bytes", "utilization_pct": "utilization", "power_watts": "power_watts",
 	"temperature_c": "temperature_c", "vram_used_bytes": "used_vram_bytes", "memory_used_bytes": "used_bytes",
@@ -119,7 +119,11 @@ func (s *Server) latest(r *http.Request, _ *key) (any, error) {
 	items := []object{}
 	byID := map[string]object{}
 	for _, i := range list {
-		row := object{"id": i.ID, "name": i.Config.Name, "generation_tps": nil, "prompt_tps": nil, "requests_processing": nil, "requests_queued": nil, "ttft_ms": nil, "itl_ms": nil, "kv_cache_ratio": nil, "vram_bytes": nil, "memory_bytes": nil, "cpu_cores": nil}
+		row := object{
+			"id": i.ID, "name": i.Config.Name, "generation_tps": nil, "prompt_tps": nil, "generation_speed": nil,
+			"requests_processing": nil, "requests_queued": nil, "ttft_ms": nil, "itl_ms": nil,
+			"kv_cache_ratio": nil, "vram_bytes": nil, "memory_bytes": nil, "cpu_cores": nil,
+		}
 		items = append(items, row)
 		byID[i.ID] = row
 	}
@@ -128,6 +132,7 @@ func (s *Server) latest(r *http.Request, _ *key) (any, error) {
 		return nil, err
 	}
 	var ts any
+	fromMetric := map[string]bool{}
 	for _, e := range events {
 		if len(e.Metrics) > 0 {
 			ts = e.TS
@@ -136,6 +141,13 @@ func (s *Server) latest(r *http.Request, _ *key) (any, error) {
 			v := value(m.Metric, m.Value)
 			switch m.ObjectType {
 			case "instance":
+				// 缺失的采样不能盖掉从请求补算的生成速度。
+				if m.Metric == "generation_speed" {
+					if v == nil {
+						continue
+					}
+					fromMetric[m.ObjectID] = true
+				}
 				if row := byID[m.ObjectID]; row != nil && metricNames[m.Metric] != "" {
 					row[metricNames[m.Metric]] = v
 				}
@@ -155,6 +167,9 @@ func (s *Server) latest(r *http.Request, _ *key) (any, error) {
 		for _, p := range e.Requests {
 			if row := byID[p.InstanceID]; row != nil {
 				row["ttft_ms"], row["itl_ms"] = p.TTFTMs, p.ITLMs
+				if !fromMetric[p.InstanceID] && p.PredictedTokens > 0 && p.EvalMs != nil && *p.EvalMs > 0 {
+					row["generation_speed"] = new(float64(p.PredictedTokens) * 1000 / *p.EvalMs)
+				}
 			}
 		}
 	}

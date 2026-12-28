@@ -79,7 +79,7 @@ class MotionTest {
     @Test fun dock() {
         val error = ErrorDp("悬浮栏")
         for ((i, film) in motion.list("dock").withIndex()) {
-            val a = Size(288f, 64f); val b = Size(350f, 135f)
+            val a = Size(312f, 64f); val b = Size(350f, 135f)
             for (frame in film.list("frames")) {
                 val t = frame.num("t")
                 val q = flow.transform(t / TURN)
@@ -90,5 +90,51 @@ class MotionTest {
             }
         }
         error.report()
+    }
+
+    @Test fun opsWipeMatchesEraserAndDiffersFromOtherTopLevelWipes() {
+        val size = Size(390f, 844f)
+        val opsAnchors = listOf(Rect(0f, 150f, 390f, 210f), Rect(0f, 340f, 390f, 460f), Rect(0f, 570f, 390f, 650f))
+        // 验证 OPS 揭开轮廓（带锚点和空锚点兜底，正向与反向）与 WipeEraser 严格一致。
+        for (anchors in listOf(opsAnchors, emptyList())) {
+            for (forward in listOf(true, false)) {
+                for (q in listOf(0.2f, 0.5f, 0.8f)) {
+                    val expected = outline(WipeKind.OPS, q, size, anchors, forward)
+                    sameShape("OPS forward=$forward q=$q n=${anchors.size}", size, expected) {
+                        WipeEraser().erase(it, WipeKind.OPS, q, size, 1f, anchors, forward)
+                    }
+                }
+            }
+        }
+        // 验证四个顶层页揭开形状在 q=0.5 处两两互异。
+        val shapes = listOf(
+            WipeKind.DASH to listOf(Rect(0f, 200f, 390f, 360f)),
+            WipeKind.OPS to opsAnchors,
+            WipeKind.GPU to listOf(Rect(0f, 96f, 390f, 170f), Rect(0f, 196f, 390f, 268f), Rect(0f, 292f, 390f, 520f)),
+            WipeKind.SETTINGS to listOf(Rect.Zero, Rect(0f, 150f, 390f, 150f), Rect(0f, 276f, 390f, 276f), Rect(0f, 372f, 390f, 372f)),
+        ).map { (kind, anchors) ->
+            val p = outline(kind, 0.5f, size, anchors, true)
+            val m = PathMeasure().apply { setPath(p, false) }
+            kind to List(32) { i -> m.getPosition(m.length * i / 32f) }
+        }
+        for (i in shapes.indices) for (j in i + 1 until shapes.size) {
+            val (k1, pts1) = shapes[i]
+            val (k2, pts2) = shapes[j]
+            val maxDist = pts1.zip(pts2).maxOf { (a, b) -> (a - b).getDistance() }
+            assertTrue("$k1 与 $k2 揭开前缘应明显不同（最大差 ${maxDist}dp）", maxDist > 8f)
+        }
+    }
+
+    @Test fun fourTabDockMorph() {
+        val a = Size(312f, 64f)
+        val b = Size(350f, 135f)
+        for (step in 0..10) {
+            val q = flow.transform(step / 10f)
+            val rect = dockBox(Size(390f, 808f), a, b, 32f, 12f, q)
+            assertEquals(808f, rect.bottom, 0f)
+            assertEquals(390f / 2f, (rect.left + rect.right) / 2f, 0.01f)
+            assertTrue(rect.width in 312f..350f)
+            assertTrue(rect.height in 64f..135f)
+        }
     }
 }

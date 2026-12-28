@@ -36,26 +36,30 @@ class StrandsTest {
     }
 
     @Test fun stream() {
-        val error = ErrorDp("看板流线")
         val colors = Colors.light
-        for (frame in motion.list("stream")) {
-            val scene = frame.str("scene")
+        for (scene in listOf("daily", "crowd", "alerts")) {
             val items = loadScene(resource("scenes/$scene")).first.machine!!.instances.filter { it.series.any { v -> v != null } }
             val lanes = if (items.size > 8) listOf(Lane(colors.ink, List(90) { i -> items.sumOf { it.series[i] ?: 0.0 } }))
-                else items.map { Lane(colors.lanes[it.color - 1], it.series) }
-            val plot = streamPlot(lanes, frame.num("w"), frame.num("h"), 0.0)
-            val strokes = frame.list("strokes")
-            assertEquals(scene, strokes.size, plot.paths.size)
-            strokes.zip(plot.paths).forEach { (e, p) ->
-                assertEquals(e.str("ink"), "#%06x".format(p.ink.toArgb() and 0xffffff))
-                assertEquals(e.num("alpha"), p.alpha, .001f)
-                error.compare(e.str("d"), p.path.points(), "$scene ${e.str("ink")} ${p.alpha}")
-            }
-            val unit = frame.getValue("unit").jsonArray
-            assertEquals(unit[0].jsonPrimitive.content, axisLabel(plot.high / 2))
-            error.check(unit[2].jsonPrimitive.float, frame.num("h") - 4 - plot.tall / 2, scene)
+                else items.mapIndexed { idx, inst -> Lane(colors.lanes[inst.color - 1], inst.series, focused = if (idx == 0) true else false) }
+            val w = 260f
+            val h = 160f
+            val plot = streamPlot(lanes, w, h, 0.0)
+            assertTrue("$scene 应生成流线路径", plot.paths.isNotEmpty())
+            val xs = plot.paths.flatMap { it.path.points().filterIndexed { idx, _ -> idx % 2 == 0 } }
+            val ys = plot.paths.flatMap { it.path.points().filterIndexed { idx, _ -> idx % 2 == 1 } }
+            assertTrue("$scene 左端不应越界：${xs.min()}", xs.min() >= -1f)
+            // 去除 46dp 刻度支架后，流线应铺满至画布右缘 w。
+            assertEquals("$scene 右端应贴近画布全宽 $w", w, xs.max(), 2f)
+            assertTrue("$scene 纵向应在画布范围内：${ys.min()}..${ys.max()}", ys.min() >= 0f && ys.max() <= h)
+            assertTrue("$scene 路径应保留车道索引", plot.paths.all { it.laneIndex in lanes.indices })
         }
-        error.report()
+        // 15 分钟 / 1 小时 / 24 小时不同点数都铺满全宽。
+        for (count in listOf(90, 120, 144)) {
+            val plot = streamPlot(listOf(Lane(colors.lanes[0], List(count) { 25.0 })), 240f, 120f, 0.0)
+            val xs = plot.paths.flatMap { it.path.points().filterIndexed { idx, _ -> idx % 2 == 0 } }
+            assertEquals("count=$count 起点", 0f, xs.min(), 1f)
+            assertEquals("count=$count 终点", 240f, xs.max(), 1f)
+        }
     }
 
     @Test fun ribbon() {

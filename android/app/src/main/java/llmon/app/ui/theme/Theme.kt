@@ -25,9 +25,11 @@ class Colors private constructor(dark: Boolean) {
     val line = if (dark) Color(0xFF31304B) else Color(0xFFD5DCE8)
     val frame = if (dark) Color(0xFF474363) else Color(0xFFBDC8DB)
     val controlLine = if (dark) Color(0xFF7C7D9F) else Color(0xFF727E98)
+    val controlHover = if (dark) Color(0xFF9BA6C2) else Color(0xFF4E5A75)
     val focus = if (dark) Color(0xFFA79CFF) else Color(0xFF3D4CD6)
     val accent = if (dark) Color(0xFFA79CFF) else Color(0xFF3D4CD6)
     val onPrimary = if (dark) Color(0xFF1B1632) else Color(0xFFF2F4F8)
+    val onDanger = if (dark) Color(0xFF1B1632) else Color(0xFFFFFFFF)
     val onAccent = if (dark) Color(0xFF151129) else Color(0xFFFFFFFF)
     val good = if (dark) Color(0xFF5BD6A3) else Color(0xFF0F7650)
     val goodFg = if (dark) Color(0xFF5BD6A3) else Color(0xFF0F6D4B)
@@ -35,6 +37,13 @@ class Colors private constructor(dark: Boolean) {
     val warnFg = if (dark) Color(0xFFF5BE58) else Color(0xFF8C5000)
     val bad = if (dark) Color(0xFFFF7B89) else Color(0xFFC41E3A)
     val badFg = if (dark) Color(0xFFFF7B89) else Color(0xFFB51A35)
+    val badgeNeutralBg = if (dark) Color(0xFF2B2648) else Color(0xFFE7ECF4)
+    val badgeAccentBg = if (dark) Color(0xFF2C274C) else Color(0xFFEDEFFB)
+    val badgeGoodBg = if (dark) Color(0xFF272B45) else Color(0xFFEAF2F2)
+    val badgeWarnBg = if (dark) Color(0xFF322940) else Color(0xFFF3F0EC)
+    val badgeBadBg = if (dark) Color(0xFF322543) else Color(0xFFF6ECF0)
+    val bannerAccentBg = if (dark) Color(0xFF221D3C) else Color(0xFFE9ECF6)
+    val bannerGoodBg = if (dark) Color(0xFF1E2038) else Color(0xFFE7F0F0)
     val bannerBadBg = if (dark) Color(0xFF261B36) else Color(0xFFEFEAF0)
     val bannerWarnBg = if (dark) Color(0xFF261E34) else Color(0xFFEEECEB)
     val backdrop = if (dark) Color(0xA8080612) else Color(0x61111727)
@@ -68,9 +77,11 @@ fun Colors.named(token: String): Color = when (token) {
     "line" -> line
     "frame" -> frame
     "control-line" -> controlLine
+    "control-hover" -> controlHover
     "focus" -> focus
     "accent" -> accent
     "on-primary" -> onPrimary
+    "on-danger" -> onDanger
     "on-accent" -> onAccent
     "good" -> good
     "good-fg" -> goodFg
@@ -78,6 +89,13 @@ fun Colors.named(token: String): Color = when (token) {
     "warn-fg" -> warnFg
     "bad" -> bad
     "bad-fg" -> badFg
+    "badge-neutral-bg" -> badgeNeutralBg
+    "badge-accent-bg" -> badgeAccentBg
+    "badge-good-bg" -> badgeGoodBg
+    "badge-warn-bg" -> badgeWarnBg
+    "badge-bad-bg" -> badgeBadBg
+    "banner-accent-bg" -> bannerAccentBg
+    "banner-good-bg" -> bannerGoodBg
     "banner-bad-bg" -> bannerBadBg
     "banner-warn-bg" -> bannerWarnBg
     "backdrop" -> backdrop

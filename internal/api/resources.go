@@ -25,7 +25,7 @@ import (
 	"local-llm-monitor/internal/telemetry"
 )
 
-func (s *Server) forward(r *http.Request, _ *key) (any, error) {
+func (s *Server) forward(r *http.Request, k *key) (any, error) {
 	v, err := s.Entry.Info(r.Context())
 	if err != nil {
 		return nil, err
@@ -55,7 +55,14 @@ func (s *Server) forward(r *http.Request, _ *key) (any, error) {
 		}
 		items = append(items, object{"model_id": m.ModelID, "instance_id": m.InstanceID, "instance_name": i.Config.Name, "state": cmp.Or(states[i.ID], "off")})
 	}
-	return object{"enabled": v.Config.Enabled, "listen": v.Config.Listen, "suggested_listen": v.SuggestedListen, "active": active, "state": state, "reason": auth.ScrubText(reason), "models": items}, nil
+	out := object{
+		"enabled": v.Config.Enabled, "listen": v.Config.Listen, "suggested_listen": v.SuggestedListen,
+		"active": active, "state": state, "reason": auth.ScrubText(reason), "models": items, "outdated": v.Outdated,
+	}
+	if r.Method == http.MethodGet && (k == nil || k.Scope == "full") {
+		out["key_file"], out["tls_cert"], out["tls_key"] = v.Config.KeyFile, v.Config.TLSCert, v.Config.TLSKey
+	}
+	return out, nil
 }
 
 type accepted object

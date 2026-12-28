@@ -292,6 +292,29 @@ func TestKeyChangedDuringRead(t *testing.T) {
 	}
 }
 
+func TestNextStartAction(t *testing.T) {
+	s, _ := fixture(t)
+	h := s.Control()
+	const path = "/api/v1/instances"
+	for _, tc := range []struct{ reason, action string }{
+		{"", ""},
+		{framework.StrataModelReason, "resave"},
+		{"框架版本不再支持参数 --old", "edit"},
+	} {
+		check(t, s.Store.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(`UPDATE instances SET next_start_blocked_reason=? WHERE id='i1'`, tc.reason)
+			return err
+		}))
+		list := expect(t, call(h, "GET", path, "", "", "ctl"), 200, "")
+		detail := expect(t, call(h, "GET", path+"/i1", "", "", "ctl"), 200, "")
+		for _, row := range []object{list["instances"].([]any)[0].(object), detail} {
+			if row["next_start_action"] != tc.action || row["next_start_blocked_reason"] != tc.reason {
+				t.Fatal(tc, row)
+			}
+		}
+	}
+}
+
 func TestRevisionSummary(t *testing.T) {
 	s, m := fixture(t)
 	check(t, s.Store.Write(t.Context(), func(tx *sql.Tx) error {

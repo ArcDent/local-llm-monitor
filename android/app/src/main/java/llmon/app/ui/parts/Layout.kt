@@ -352,11 +352,11 @@ fun MetricCell(
                     }
                 },
                 Modifier.k(tag),
-                style = type(24, 360, color, leading = 1.2f),
+                style = type(22, 360, color, leading = 1.2f),
             )
         }
         if (why.isNotEmpty()) {
-            BasicText(why, Modifier.k("$tag.why"), style = type(13, 450, c.soft, leading = 1.45f))
+            BasicText(why, Modifier.k("$tag.why"), style = type(12.5f, 450, c.soft, leading = 1.45f))
         }
     }
 }
