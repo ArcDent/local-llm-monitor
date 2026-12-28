@@ -157,4 +157,18 @@ class SettingsTest {
         onNodeWithText("立即检查").performClick()
         assertEquals(listOf<Action>(Action.CheckNow), sent)
     }
+
+    @Test fun dashMetricsRowJumpsToBoardAndOpensPicker() = show(Place(Tab.SET)) {
+        onNodeWithTag("row.dash-metrics.name", useUnmergedTree = true).assertTextEquals("看板指标默认组合")
+        onNode(
+            hasAnyAncestor(hasTestTag("row.dash-metrics.right")) and
+                hasText("已选 ${state.prefs.metrics.size} / ${MetricId.entries.size} 项"),
+            useUnmergedTree = true,
+        ).assertExists()
+        onNodeWithTag("row.dash-metrics", useUnmergedTree = true).performClick()
+        waitForIdle()
+        onNodeWithTag("metrics.title", useUnmergedTree = true).assertExists()
+        onNodeWithTag("metrics.pick").assertTextEquals("完成")
+        onNodeWithTag("metrics.preset.0", useUnmergedTree = true).assertExists()
+    }
 }

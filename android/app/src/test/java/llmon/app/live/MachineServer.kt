@@ -74,6 +74,8 @@ internal class MachineServer(val id: String = "home-linux", val access: Scope = 
                 val q4 = """{"id":"q4-test","state":"${if (starting) "starting" else "stopped"}"}"""
                 val history = if (recent) """{"kind":"queue","id":"past","since":3,"ended_at":4}""" else ""
                 return MockResponse.Builder().body(when (path) {
+                    "forward" -> """{"enabled":false,"listen":"","state":"off","models":[]}"""
+                    "tasks" -> """{"tasks":[]}"""
                     "instances" -> """{"instances":[${if (removed) q4 else "$chatbot,$q4"}]}"""
                     "instances/chatbot" -> """{"id":"chatbot","state":"$state","invocation_id":"$batch","failure":{"summary":"显存不足","log_tail":"末一\n末二"}}"""
                     "instances/chatbot/logs" -> {

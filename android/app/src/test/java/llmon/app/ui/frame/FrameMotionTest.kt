@@ -2,15 +2,32 @@ package llmon.app.ui.frame
 
 import android.graphics.Insets
 import android.view.WindowInsets
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.v2.runAndroidComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import kotlin.math.abs
+import llmon.app.MainActivity
 import llmon.app.core.*
 import llmon.app.loadScene
 import llmon.app.resource
 import llmon.app.ui.*
+import llmon.app.ui.theme.Insets as BarInsets
+import llmon.app.ui.theme.LlmonTheme
+import llmon.app.ui.theme.LocalInsets
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -134,11 +151,11 @@ class FrameMotionTest {
         val set = node("tab.set")!!.config[SemanticsActions.OnClick].action!!
         fun x() = node("dock.line")!!.positionInRoot.x / 3
         frames({ gpu() }, 8) { x() }
-        val next = frames({ set() }) { x() to node("inst.chatbot")?.boundsInRoot?.height }
+        val next = frames({ set() }) { x() to node("stream")?.boundsInRoot?.height }
         assertEquals(next.first().first, next[1].first, 1f)
         assertSmooth("选中线", next.map { it.first })
-        assertTrue(next.take(23).all { (it.second ?: 0f) > 0 })
-        assertTrue((next.last().second ?: 0f) == 0f)
+        assertTrue("前 23 帧底页应在：$next", next.take(23).all { (it.second ?: 0f) > 0 })
+        assertTrue("结束时底页应消失：$next", (next.last().second ?: 0f) == 0f)
     }
 
     private fun unbind(index: Int, last: Boolean = false) {
@@ -157,4 +174,57 @@ class FrameMotionTest {
     @Test fun unbindCurrent() = unbind(0)
     @Test fun unbindOther() = unbind(1)
     @Test fun unbindLast() = unbind(0, last = true)
+
+    @Test fun opsSubAndDetailDirtySinkDockSmoothly() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+    ) {
+        val nav = Nav()
+        runOnUiThread {
+            activity!!.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(3f)) {
+                    LlmonTheme(false) {
+                        CompositionLocalProvider(LocalInsets provides BarInsets(40.dp, 14.dp)) {
+                            Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(390.dp, 800.dp)) {
+                                Frame(daily, nav, {}) { }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        fun dockTop() = onAllNodesWithTag("dock", useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()?.positionInRoot?.y?.div(3f)
+        fun record(count: Int = 28, act: () -> Unit): List<Float?> {
+            mainClock.autoAdvance = false
+            val out = mutableListOf(dockTop())
+            runOnUiThread(act)
+            repeat(count) { mainClock.advanceTimeByFrame(); out += dockTop() }
+            mainClock.autoAdvance = true
+            return out
+        }
+
+        // 进入管理子页，悬浮栏平滑下沉并在结束后隐藏；返回时平滑升回。
+        val opsDown = record { nav.openSub(Sub.Launch, Rect(0f, 200f, 390f, 260f)) }
+        val opsDownVisible = opsDown.filterNotNull()
+        assertTrue("进入管理子页应平滑下沉：$opsDownVisible", opsDownVisible.last() > opsDownVisible.first() + 80f)
+        assertSmooth("管理子页下沉", opsDownVisible)
+        assertNull("管理子页动画结束后应隐藏悬浮栏", opsDown.last())
+
+        val opsUp = record { nav.back() }.filterNotNull()
+        assertTrue("退出管理子页应平滑升回：$opsUp", opsUp.first() > opsUp.last() + 80f)
+        assertSmooth("管理子页升回", opsUp)
+
+        // 详情页有未保存改动（nav.dirty = true）时悬浮栏平滑下沉隐藏，取消 dirty 后平滑升回。
+        runOnIdle { nav.openDetail("chatbot") }
+        waitForIdle()
+        val dirtyDown = record { nav.dirty = true }
+        val dirtyDownVisible = dirtyDown.filterNotNull()
+        assertTrue("详情脏态应平滑下沉：$dirtyDownVisible", dirtyDownVisible.last() > dirtyDownVisible.first() + 80f)
+        assertSmooth("详情脏态下沉", dirtyDownVisible)
+        assertNull("详情脏态下沉完应隐藏悬浮栏", dirtyDown.last())
+
+        val dirtyUp = record { nav.dirty = false }.filterNotNull()
+        assertTrue("详情清除脏态应平滑升回：$dirtyUp", dirtyUp.first() > dirtyUp.last() + 80f)
+        assertSmooth("详情脏态升回", dirtyUp)
+    }
 }

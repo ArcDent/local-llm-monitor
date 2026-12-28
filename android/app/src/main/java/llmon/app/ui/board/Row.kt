@@ -244,6 +244,13 @@ internal fun InstanceRow(
                                         Modifier.alignByBaseline().k("inst.${inst.id}.vram"),
                                         style = type(13, 450, c.soft, leading = 1.7f),
                                     )
+                                    if (shownInst.revisionPending) {
+                                        BasicText(
+                                            "待重启生效",
+                                            Modifier.alignByBaseline().k("inst.${inst.id}.pending"),
+                                            style = type(13, 500, c.warnFg, leading = 1.7f),
+                                        )
+                                    }
                                 }
                             }
                             shownStarting -> {

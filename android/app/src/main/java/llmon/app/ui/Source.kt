@@ -1,23 +1,96 @@
 package llmon.app.ui
 
+import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import llmon.app.core.AddressView
-import llmon.app.core.AlertKind
-import llmon.app.core.Ask
-import llmon.app.core.Look
-import llmon.app.core.Machine
-import llmon.app.core.Network
-import llmon.app.core.Op
-import llmon.app.core.Prefs
-import llmon.app.core.Scope
+import llmon.app.core.*
+import llmon.app.net.Reply
 
 /** 画面只通过它读数据、发操作。假数据和真实数据各有一个实现。 */
 interface Source {
     val state: StateFlow<AppState>
+    val ops: OpsGateway get() = NoopOpsGateway
     fun send(action: Action)
     /** 画面看得见时一直运行，取消就停止读取。 */
     suspend fun live()
 }
+
+private val offline = Reply.Err(Failure.Offline)
+
+/** 每次操作都带上画面里的推理机器编号。小样和预览默认返回离线。 */
+interface OpsGateway {
+    fun state(machineId: String): StateFlow<OpsSnapshot>
+
+    suspend fun instanceConfig(machineId: String, id: String): Reply<InstanceConfigDoc> = offline
+    suspend fun instanceCommand(machineId: String, id: String): Reply<String> = offline
+    suspend fun instanceRevisions(machineId: String, id: String): Reply<List<InstanceRevision>> = offline
+    suspend fun instanceLogs(machineId: String, id: String, lines: Int = 200): Reply<List<String>> = offline
+    suspend fun previewInstance(machineId: String, config: InstanceConfig): Reply<String> = offline
+    suspend fun createInstance(machineId: String, config: InstanceConfig,
+                               modelIds: List<String> = listOf(config.name), summary: String = "",
+                               ignoreResourceWarning: Boolean = false): Reply<Wire.Item> = offline
+    suspend fun patchInstanceConfig(machineId: String, id: String, doc: InstanceConfigDoc, summary: String = "",
+                                    overwriteManualEdit: Boolean = false): Reply<Wire.Item> = offline
+    suspend fun setDisplayName(machineId: String, id: String, displayName: String): Reply<Wire.Item> = offline
+    suspend fun setModelIds(machineId: String, id: String, modelIds: List<String>, baseModelIds: List<String>,
+                            move: Map<String, String> = emptyMap()): Reply<List<String>> = offline
+    suspend fun rollbackInstance(machineId: String, id: String, baseRevisionId: String, revisionId: String = "",
+                                 lastHealthy: Boolean = false, overwriteManualEdit: Boolean = false): Reply<Wire.Item> = offline
+    suspend fun changePort(machineId: String, id: String, start: Boolean = false): Reply<Wire.Item> = offline
+    suspend fun deleteInstance(machineId: String, id: String, baseRevisionId: String): Reply<Unit> = offline
+    suspend fun setAutostartOrder(machineId: String, items: List<AutostartItem>): Reply<List<Wire.Item>> = offline
+
+    suspend fun forward(machineId: String): Reply<ForwardInfo> = offline
+    suspend fun updateForward(machineId: String, patch: ForwardPatch): Reply<ForwardInfo> = offline
+    suspend fun restartForward(machineId: String): Reply<ForwardInfo> = offline
+    suspend fun adoptForward(machineId: String, instance: String, baseRevisionId: String,
+                             modelIds: List<String>): Reply<BgTask> = offline
+
+    suspend fun modelDirs(machineId: String): Reply<ModelDirsDoc> = offline
+    suspend fun setModelDirs(machineId: String, dirs: List<ModelDir>, baseRevision: String): Reply<ModelDirsDoc> = offline
+    suspend fun models(machineId: String): Reply<ModelScan> = offline
+    suspend fun recommendModel(machineId: String, config: InstanceConfig): Reply<RecommendResult> = offline
+    suspend fun estimateModel(machineId: String, config: InstanceConfig): Reply<EstimateResult> = offline
+    suspend fun strataModels(machineId: String, frameworkVersionId: String): Reply<StrataCatalog> = offline
+    suspend fun scanStrata(machineId: String, frameworkVersionId: String, path: String): Reply<StrataScan> = offline
+    suspend fun prepareStrata(machineId: String, request: StrataPreparation): Reply<BgTask> = offline
+
+    suspend fun frameworks(machineId: String): Reply<List<FrameworkVersion>> = offline
+    suspend fun frameworkDetail(machineId: String, id: String): Reply<FrameworkVersion> = offline
+    suspend fun registerFramework(machineId: String, candidate: InstalledFramework): Reply<FrameworkVersion> = offline
+    suspend fun refreshFramework(machineId: String, id: String, force: Boolean = false): Reply<FrameworkVersion> = offline
+    suspend fun deleteFramework(machineId: String, id: String): Reply<Unit> = offline
+    suspend fun installedFrameworks(machineId: String, framework: String = ""): Reply<FrameworkScan> = offline
+    suspend fun frameworkReleases(machineId: String, framework: String, refresh: Boolean = false): Reply<FrameworkReleases> = offline
+    suspend fun frameworkDir(machineId: String): Reply<FrameworkDirDoc> = offline
+    suspend fun setFrameworkDir(machineId: String, dir: String): Reply<FrameworkDirDoc> = offline
+    suspend fun downloadFramework(machineId: String, framework: String, tag: String, assetId: Long? = null,
+                                  indexPreset: String? = null): Reply<BgTask> = offline
+
+    suspend fun takeoverServices(machineId: String): Reply<List<TakeoverService>> = offline
+    suspend fun previewTakeover(machineId: String, unitName: String): Reply<TakeoverPreview> = offline
+    suspend fun switchTakeover(machineId: String, previewId: String, acceptDifferences: Boolean,
+                               healthTimeoutSec: Int = 0): Reply<BgTask> = offline
+    suspend fun restoreTakeover(machineId: String, taskId: String): Reply<BgTask> = offline
+
+    suspend fun tasks(machineId: String): Reply<List<BgTask>> = offline
+    suspend fun task(machineId: String, id: String): Reply<BgTask> = offline
+    suspend fun cancelTask(machineId: String, id: String): Reply<BgTask> = offline
+    suspend fun retryTask(machineId: String, id: String): Reply<BgTask> = offline
+
+    suspend fun host(machineId: String): Reply<HostInfo> = offline
+    suspend fun reprobeHost(machineId: String): Reply<HostInfo> = offline
+    suspend fun gpuSettings(machineId: String): Reply<List<GpuPref>> = offline
+    suspend fun updateGpuSetting(machineId: String, id: String, monitored: Boolean? = null,
+                                 note: String? = null, processFilter: String? = null): Reply<List<GpuPref>> = offline
+}
+
+object NoopOpsGateway : OpsGateway {
+    private val empty = MutableStateFlow(OpsSnapshot())
+    override fun state(machineId: String): StateFlow<OpsSnapshot> = empty
+}
+
+val LocalOps = staticCompositionLocalOf<OpsGateway> { NoopOpsGateway }
 
 enum class BindStep { HOME, PERMISSION, SCAN, MANUAL, VERIFY, UPDATE, NOTICE }
 
@@ -62,6 +135,7 @@ data class AppState(
     val binding: Binding? = null,
     val update: Update = Update(),
     val snack: Snack? = null,
+    val ops: OpsSnapshot = OpsSnapshot(),
 ) {
     val machine: Machine? get() = machines.getOrNull(current)
 }
@@ -83,6 +157,8 @@ sealed interface Action {
     data class Mute(val kind: AlertKind, val muted: Boolean) : Action
     data class HotAt(val celsius: Int) : Action
     data class ChangeLook(val look: Look) : Action
+    data class SetMetrics(val metrics: List<MetricId>) : Action
+    data class SetMetricRange(val range: MetricRange) : Action
     data object Undo : Action
 
     data class StartBinding(val step: BindStep, val rekey: String? = null) : Action
@@ -102,6 +178,7 @@ sealed interface Action {
     data object UpdateSeen : Action
 
     data class OpenSystemSettings(val page: SystemPage) : Action
+    data class ShowSnack(val text: String) : Action
     data object DismissSnack : Action
 }
 

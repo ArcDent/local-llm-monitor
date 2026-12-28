@@ -13,7 +13,9 @@ import kotlin.math.roundToLong
 /** 数字和时间怎么写。规则照样式稿 app.js 里的同名函数。 */
 object Words {
     // %.1f 按十进制写法进位，网页按二进制的实际值进位，1.15 会差 0.1。
-    private fun tenth(v: Double) = BigDecimal(v).setScale(1, RoundingMode.HALF_UP).toPlainString()
+    internal fun tenth(v: Double) = BigDecimal(v).setScale(1, RoundingMode.HALF_UP).toPlainString()
+
+    fun code2(name: String): String = name.filter { it.isLetterOrDigit() }.take(2).uppercase(Locale.ROOT).take(2)
 
     fun tokens(v: Double): String = when {
         v >= 10_000 -> "${tenth(v / 1000)}K"

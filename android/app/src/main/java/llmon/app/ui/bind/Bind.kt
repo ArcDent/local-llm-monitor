@@ -111,7 +111,7 @@ private fun ErrText(text: String) {
 
 @Composable
 private fun ActionStack(content: @Composable ColumnScope.() -> Unit) {
-    Spacer(Modifier.height(24.dp))
+    Spacer(Modifier.height(20.dp))
     Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
 }
 
@@ -203,10 +203,10 @@ private fun ManualStep(binding: Binding, canBack: Boolean, onBack: () -> Unit, s
     var key by remember { mutableStateOf("") }
 
     BindHeader("手动填写", canBack, onBack)
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
     Field("管理 API 地址", url, { url = it }, binding.urlError, placeholder = "https://llm.example.com",
         modifier = Modifier.k("field.0"), labelModifier = Modifier.k("field.0.label"))
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
     Field("管理密钥", key, { key = it }, binding.keyError, password = true, placeholder = "llmon_ 开头",
         modifier = Modifier.k("field.1"), labelModifier = Modifier.k("field.1.label"))
     if (binding.error.isNotEmpty()) {
@@ -220,7 +220,14 @@ private fun ManualStep(binding: Binding, canBack: Boolean, onBack: () -> Unit, s
 }
 
 @Composable
-private fun KvRow(key: String, value: String, index: Int, valueWeight: Int, bottomDivider: Boolean) {
+private fun KvRow(
+    key: String,
+    value: String,
+    index: Int,
+    valueWeight: Int,
+    bottomDivider: Boolean,
+    valueColor: Color = LocalColors.current.ink,
+) {
     val c = LocalColors.current
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -233,7 +240,7 @@ private fun KvRow(key: String, value: String, index: Int, valueWeight: Int, bott
         Box(Modifier.weight(1f), contentAlignment = Alignment.TopEnd) {
             if (value.isNotEmpty()) {
                 BasicText(value.wrappable(), Modifier.k("kv.$index.value"),
-                    style = type(14, valueWeight, c.ink).copy(textAlign = TextAlign.End))
+                    style = type(14, valueWeight, valueColor).copy(textAlign = TextAlign.End))
             }
         }
     }
@@ -250,15 +257,28 @@ private fun VerifyStep(binding: Binding, canBack: Boolean, onBack: () -> Unit, o
     }
     val firstOk = binding.addresses.indexOfFirst { it.state == AddressState.OK }
     val canBind = !binding.busy && binding.name.isNotEmpty() && firstOk >= 0
+    val scopeText = when (binding.scope) {
+        Scope.FULL -> "完全（推荐 · 可看状态、启停并管理实例、端口与模型）"
+        Scope.OPERATE -> scopeLabel(Scope.OPERATE)
+        Scope.READ -> scopeLabel(Scope.READ)
+        null -> ""
+    }
 
     BindHeader("核对", canBack, onBack)
     Spacer(Modifier.height(20.dp))
     KvRow("推理机器", nameText, 0, valueWeight = 600, bottomDivider = true)
-    KvRow("密钥权限", binding.scope?.let(::scopeLabel).orEmpty(), 1, valueWeight = 450, bottomDivider = false)
+    KvRow(
+        key = "密钥权限",
+        value = scopeText,
+        index = 1,
+        valueWeight = 450,
+        bottomDivider = false,
+        valueColor = if (binding.scope == Scope.FULL) c.goodFg else c.ink,
+    )
 
     when (binding.scope) {
-        Scope.FULL -> Note(Tone.WARN, "这把密钥的权限比手机需要的大，还能改参数、删除生产实例。建议在网页新建一把「看和启停」的。", Modifier.k("note.0"))
-        Scope.READ -> Note(Tone.WARN, "这把管理密钥只能查看状态和日志，不能启动、停止或重启生产实例。", Modifier.k("note.0"))
+        Scope.OPERATE -> Note(Tone.WARN, "这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", Modifier.k("note.0"))
+        Scope.READ -> Note(Tone.WARN, "这把管理密钥只能查看状态和日志，不能启停或修改配置。", Modifier.k("note.0"))
         else -> Unit
     }
 
@@ -290,12 +310,12 @@ private fun DiffRow(label: String, value: String, tag: String, valueColor: Color
     // 网格两列高取较高一列，首行基线对齐但不像 Row.alignByBaseline 那样把行高撑大。
     Layout(
         content = {
-            BasicText(label, style = type(13, 450, c.soft, leading = 1.7f))
+            BasicText(label, style = type(13, 450, c.soft, leading = 1.54f))
             BasicText(value.wrappable(), style = type(14, 450, valueColor))
         },
         modifier = Modifier.fillMaxWidth().k(tag),
     ) { measurables, constraints ->
-        val col = 44.dp.roundToPx()
+        val col = 48.dp.roundToPx()
         val left = measurables[0].measure(constraints.copy(minWidth = col, maxWidth = col, minHeight = 0))
         val right = measurables[1].measure(constraints.copy(minWidth = 0, maxWidth = (constraints.maxWidth - col).coerceAtLeast(0), minHeight = 0))
         val dy = left[FirstBaseline] - right[FirstBaseline]
@@ -311,10 +331,10 @@ private fun UpdateStep(binding: Binding, canBack: Boolean, onBack: () -> Unit, o
     val c = LocalColors.current
     BindHeader("更新绑定", canBack, onBack)
     Spacer(Modifier.height(12.dp))
-    BasicText("这台 ${binding.name} 已经绑定过。下面几项和手机上的不一样。".wrappable(), Modifier.k("lead"), style = type(14, 450, c.soft))
+    BasicText("这台推理机器已经绑定过，下面几项和手机上保存的不同。".wrappable(), Modifier.k("lead"), style = type(14, 450, c.soft))
     Spacer(Modifier.height(16.dp))
     binding.diffs.forEachIndexed { i, diff ->
-        Column(Modifier.fillMaxWidth().edgeLine(c.line, top = false, bottom = true).padding(top = 12.dp, bottom = 13.dp)) {
+        Column(Modifier.fillMaxWidth().edgeLine(c.line, top = false, bottom = true).padding(top = 10.dp, bottom = 11.dp)) {
             BasicText(diff.name, Modifier.k("diff.$i.name"), style = type(14, 500, c.ink))
             Spacer(Modifier.height(4.dp))
             DiffRow("原来", diff.old, "diff.$i.0", c.soft)

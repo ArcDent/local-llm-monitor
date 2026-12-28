@@ -74,8 +74,8 @@ fun MachineHead(
     val zone = LocalClock.current.zone
     val late = machine.isOffline()
 
-    // 多台机器时在样式稿里 mh 为 display:contents，不套 96dp 的最小高度。
-    Column(if (many) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(min = 96.dp)) {
+    // 多台机器时在样式稿里 mh 为 display:contents，不套 92dp 的最小高度。
+    Column(if (many) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(min = 92.dp)) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp),
             Arrangement.spacedBy(12.dp),

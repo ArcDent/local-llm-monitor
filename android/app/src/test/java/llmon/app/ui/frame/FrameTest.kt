@@ -36,19 +36,117 @@ class FrameTest {
     private val row = Rect(0f, 180f, 320f, 280f)
     private val state = loadScene(resource("scenes/daily")).first
 
-    @Test fun layout() {
-        var maxError = 0f
-        for (id in listOf("daily", "detail", "failed", "blocked", "gpu", "settings", "box", "bind")) {
-            val (loaded, start) = loadScene(resource("scenes/$id"))
-            val data = loaded.copy(prefs = Prefs(look = Look.SYSTEM))
-            for (width in listOf(360, 390, 430)) for (scale in listOf(1f, 1.3f)) {
-                val diff = Baseline.check(id, width, scale, dark = width == 430 && scale == 1.3f, only = listOf("dock", "tab.")) {
-                    Frame(data, remember { Nav(start) }, {}) { }
+    @Test fun layout() = runAndroidComposeUiTest<MainActivity>(effectContext = object : MotionDurationScale {
+        override val scaleFactor = 0f
+    }) {
+        val blockedMachine = state.machine!!.copy(
+            instances = state.machine!!.instances.mapIndexed { i, inst ->
+                if (i == 0) inst.copy(state = RunState.STOPPED, blocked = "需要重新保存配置") else inst
+            },
+            tasks = listOf(BgTask("t1", "download", "下载框架", "running", "下载中", 50, 100)),
+        )
+        val failedTaskMachine = blockedMachine.copy(
+            tasks = listOf(
+                BgTask("t1", "download", "下载框架", "running", "下载中", 50, 100),
+                BgTask("t2", "prepare", "准备模型", "failed", "校验失败"),
+            ),
+        )
+        var screenWidth by mutableIntStateOf(360)
+        var fontScale by mutableFloatStateOf(1f)
+        var dark by mutableStateOf(false)
+        var data by mutableStateOf(state.copy(machines = listOf(blockedMachine)))
+        var nav by mutableStateOf(Nav())
+        runOnUiThread {
+            activity!!.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(3f, fontScale), LocalInsets provides Insets(40.dp, 24.dp)) {
+                    LlmonTheme(dark) {
+                        Box(Modifier.wrapContentSize(unbounded = true).requiredSize(screenWidth.dp, 844.dp)) {
+                            Frame(data, nav, {}) { }
+                        }
+                    }
                 }
-                maxError = maxOf(maxError, diff)
             }
         }
-        println("悬浮栏文字宽度最大误差 ${maxError}dp")
+        val wasInspect = androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+        androidx.compose.ui.platform.isDebugInspectorInfoEnabled = true
+        try {
+            // 4 格悬浮栏在 360/390/430 宽 × 1x/1.3x 字号及明暗模式下宽 312dp 居中不溢出，每格 74dp，滑块 32dp。
+            for (width in listOf(360, 390, 430)) for (scale in listOf(1f, 1.3f)) {
+                runOnIdle { screenWidth = width; fontScale = scale; dark = width == 430 && scale == 1.3f; nav = Nav() }
+                waitForIdle()
+                val dockNode = onNodeWithTag("dock", useUnmergedTree = true).fetchSemanticsNode()
+                assertEquals("width=$width scale=$scale dock 宽", 312f, dockNode.size.width / 3f, 1f)
+                assertEquals("width=$width scale=$scale dock 居中", (width - 312f) / 2f, dockNode.boundsInRoot.left / 3f, 1f)
+                val tabs = listOf("tab.dash" to "看板", "tab.ops" to "管理", "tab.gpu" to "显卡", "tab.set" to "设置")
+                val centers = tabs.map { (tag, label) ->
+                    onNodeWithText(label, useUnmergedTree = true).assertExists()
+                    val n = onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
+                    assertEquals("$tag 宽", 74f, n.size.width / 3f, 1f)
+                    assertTrue("$tag 高 >= 48dp", n.size.height / 3f >= 48f - 0.5f)
+                    (n.boundsInRoot.left + n.boundsInRoot.right) / 6f
+                }
+                assertTrue("4 个标签应从左到右排列：$centers", centers.zipWithNext().all { (a, b) -> b - a in 73f..75f })
+                val line = onNodeWithTag("dock.line", useUnmergedTree = true).fetchSemanticsNode()
+                assertEquals(32f, line.size.width / 3f, 1f)
+                assertEquals(centers[0], (line.boundsInRoot.left + line.boundsInRoot.right) / 6f, 1f)
+            }
+
+            // 管理标签圆点：进行中为 accent，失败优先为 bad。
+            runOnIdle { screenWidth = 390; fontScale = 1f; dark = false; data = state.copy(machines = listOf(blockedMachine)); nav = Nav() }
+            waitForIdle()
+            val activeSpot = onNodeWithTag("tab.ops.spot", useUnmergedTree = true).fetchSemanticsNode()
+            assertEquals(Colors.light.accent, Paint(activeSpot).fill)
+
+            runOnIdle { data = state.copy(machines = listOf(failedTaskMachine)) }
+            waitForIdle()
+            val failedSpot = onNodeWithTag("tab.ops.spot", useUnmergedTree = true).fetchSemanticsNode()
+            assertEquals(Colors.light.bad, Paint(failedSpot).fill)
+
+            // 切到管理、显卡、设置后滑块对准各自中心。
+            val dockCenter = 390f / 2f
+            for (tab in Tab.entries) {
+                runOnIdle { nav.show(tab) }
+                waitForIdle()
+                val line = onNodeWithTag("dock.line", useUnmergedTree = true).fetchSemanticsNode()
+                val lineCenter = (line.boundsInRoot.left + line.boundsInRoot.right) / 6f
+                assertEquals("$tab 滑块中心", dockCenter + tab.dockX, lineCenter, 1f)
+            }
+
+            // Mode.BLOCKED 新文案为「请先处理配置」。
+            runOnIdle { nav = Nav(Place(detail = "chatbot")) }
+            waitForIdle()
+            onNodeWithText("请先处理配置").assertExists()
+            onNodeWithText("要先在网页处理").assertDoesNotExist()
+
+            // Page.Detail 且 nav.dirty == true 时悬浮栏自动隐藏，清除 dirty 后恢复。
+            runOnIdle { nav.dirty = true }
+            waitForIdle()
+            onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(0)
+            runOnIdle { nav.dirty = false }
+            waitForIdle()
+            onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(1)
+
+            // Page.Detail 且 nav.sheetOpen == true 时悬浮栏自动隐藏，切换机器时清回 false。
+            runOnIdle { nav.sheetOpen = true }
+            waitForIdle()
+            onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(0)
+            runOnIdle { nav.sheetOpen = false }
+            waitForIdle()
+            onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(1)
+            runOnIdle {
+                nav.sheetOpen = true
+                data = state.copy(machines = listOf(blockedMachine.copy(id = "other-machine")))
+            }
+            waitForIdle()
+            assertFalse("切换机器后应重置 nav.sheetOpen", nav.sheetOpen)
+
+            // Page.OpsSub 进入时悬浮栏隐藏。
+            runOnIdle { nav = Nav(Place(Tab.OPS, sub = Sub.Launch)) }
+            waitForIdle()
+            onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(0)
+        } finally {
+            androidx.compose.ui.platform.isDebugInspectorInfoEnabled = wasInspect
+        }
     }
 
     @Test fun measuredConfirmation() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
@@ -289,7 +387,7 @@ class FrameTest {
         onNodeWithText("看板").assertIsDisplayed()
     }
 
-    /** 三个标签页停下来后就都搭好，来回换不再重新搭，藏着的也点不到。 */
+    /** 四个标签页停下来后就都搭好，来回换不再重新搭，藏着的也点不到。 */
     @Test fun tabsStayBuiltAfterSettling() = runAndroidComposeUiTest<MainActivity> {
         val daily = loadScene(resource("scenes/daily")).first
         val built = mutableMapOf<Page, Int>()
@@ -304,17 +402,18 @@ class FrameTest {
                 }
             }
         }
-        mainClock.advanceTimeBy(1500)
+        mainClock.advanceTimeBy(2000)
         waitForIdle()
-        assertEquals(mapOf<Page, Int>(Page.Dash to 1, Page.Gpus to 1, Page.Settings to 1), built.toMap())
+        val expected = mapOf<Page, Int>(Page.Dash to 1, Page.Ops to 1, Page.Gpus to 1, Page.Settings to 1)
+        assertEquals(expected, built.toMap())
         onNodeWithText("页 ${Page.Settings}").assertDoesNotExist()
-        for (tab in listOf(Tab.GPU, Tab.SET, Tab.GPU, Tab.DASH, Tab.SET)) {
+        for (tab in listOf(Tab.OPS, Tab.GPU, Tab.SET, Tab.OPS, Tab.DASH, Tab.SET)) {
             runOnIdle { nav.show(tab) }
             mainClock.advanceTimeBy(500)
         }
         waitForIdle()
         onNodeWithText("页 ${Page.Settings}").assertExists()
         onNodeWithText("页 ${Page.Dash}").assertDoesNotExist()
-        assertEquals(mapOf<Page, Int>(Page.Dash to 1, Page.Gpus to 1, Page.Settings to 1), built.toMap())
+        assertEquals(expected, built.toMap())
     }
 }

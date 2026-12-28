@@ -52,9 +52,20 @@ data class Instance(
     val warning: String = "",
     /** 1 到 12，对应主题里的 c1 到 c12。 */
     val color: Int = 1,
-    /** 最近 15 分钟的生成吞吐，10 秒一个点。past 是刚移出左边的几个点，只给左移动画用。 */
+    /** 所选时间范围的生成吞吐。只有 15 分钟范围保留移出左边的点，供左移动画使用。 */
     val series: List<Double?> = emptyList(),
     val past: List<Double?> = emptyList(),
+    val serviceName: String = "",
+    val generationSpeed: Double? = null,
+    val itlMs: Double? = null,
+    val memoryBytes: Long? = null,
+    val cpuCores: Double? = null,
+    val revisionPending: Boolean = false,
+    val autostart: Boolean = false,
+    val portInUse: Boolean = false,
+    val requiresKey: Boolean = false,
+    val nextStartAction: String = "",
+    val metricSeries: Map<MetricId, List<Double?>> = emptyMap(),
 )
 
 data class GpuPart(val instanceId: String, val bytes: Long)
@@ -73,6 +84,10 @@ data class Gpu(
     val otherBytes: Long? = null,
     val temperatures: List<Double?> = emptyList(),
     val utilizations: List<Double?> = emptyList(),
+    val monitored: Boolean = true,
+    val note: String = "",
+    val powerSeries: List<Double?> = emptyList(),
+    val vramUsedSeries: List<Double?> = emptyList(),
 )
 
 enum class AlertKind { FAILED, CRASH_LOOP, EXITED, QUEUE, SLOW, HOT, LOST }
@@ -101,6 +116,13 @@ data class Machine(
     val gpus: List<Gpu> = emptyList(),
     val alerts: List<Alert> = emptyList(),
     val past: List<PastAlert> = emptyList(),
+    val memoryTotalBytes: Long? = null,
+    val memoryUsedBytes: Long? = null,
+    val memoryUsedSeries: List<Double?> = emptyList(),
+    val cpuUtilization: Double? = null,
+    val cpuSeries: List<Double?> = emptyList(),
+    val forward: ForwardInfo? = null,
+    val tasks: List<BgTask> = emptyList(),
 )
 
 enum class Look { SYSTEM, LIGHT, DARK }
@@ -114,7 +136,8 @@ enum class Op(val label: String, val doing: String) {
     ABORT("停止加载", "正在停止加载"),
 }
 
-data class Prefs(val muted: Set<AlertKind> = emptySet(), val hotAt: Int = 85, val look: Look = Look.SYSTEM)
+data class Prefs(val muted: Set<AlertKind> = emptySet(), val hotAt: Int = 85, val look: Look = Look.SYSTEM,
+                 val metrics: List<MetricId> = DEFAULT_METRICS, val metricRange: MetricRange = MetricRange.M15)
 
 /** 等用户确认的启停。请求数是最近一次读到的，读不到是 null。 */
 data class Ask(val instanceId: String, val op: Op, val processing: Int?, val queued: Int?) {

@@ -15,8 +15,12 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.resume
 
 sealed interface Reply<out T> {
-    data class Ok<T>(val value: T) : Reply<T>
-    data class Err(val failure: Failure, val error: String = "", val retryAfterMs: Long = 0) : Reply<Nothing> {
+    data class Ok<T>(val value: T) : Reply<T> {
+        override fun toString() = "Ok"
+    }
+    data class Err(val failure: Failure, val error: String = "", val retryAfterMs: Long = 0,
+                   val details: JsonObject? = null) : Reply<Nothing> {
+        override fun toString() = "Err($failure)"
         // 启停提交后遇到这两种情况只能查状态，不能当成明确拒绝。
         val noReply get() = failure == Failure.Closed || failure == Failure.Timeout
     }
@@ -38,7 +42,7 @@ private fun Response.rejection(text: String): Reply.Err {
     // 服务端报错都写明原因，没写的来自中间的代理或隧道，等于没连上推理机器。
     // 401、404、429 另有含义：密钥不对、版本太旧、要等一等。
     if (reason.isBlank() && code !in setOf(401, 404, 429)) return Reply.Err(Failure.Closed)
-    return Reply.Err(Failure.Http(code, reason), field("error"), retryAfterMs())
+    return Reply.Err(Failure.Http(code, reason), field("error"), retryAfterMs(), fields?.get("details") as? JsonObject)
 }
 
 internal suspend fun <T> OkHttpClient.exchange(request: Request, address: Address, bound: Boolean,
@@ -67,7 +71,7 @@ internal suspend fun <T> OkHttpClient.exchange(request: Request, address: Addres
                         val source = it.body.source()
                         if (source.request(4L shl 20)) throw IOException()
                         val text = source.buffer.readUtf8()
-                        if (it.code != 200) it.rejection(text) else Reply.Ok(decode(text))
+                        if (it.code !in 200..299) it.rejection(text) else Reply.Ok(decode(text))
                     }
                 } catch (e: IOException) {
                     return onFailure(call, e)
@@ -101,11 +105,22 @@ class MachineApi internal constructor(
     // 关加密连接要先发一段告别数据，在主线程上做会被系统直接结束软件。
     override fun close() { client.dispatcher.executorService.execute { client.connectionPool.evictAll() } }
 
-    private suspend fun <T> get(url: HttpUrl.Builder, decode: (String) -> T) =
+    internal suspend fun <T> get(url: HttpUrl.Builder, decode: (String) -> T) =
         client.exchange(Request.Builder().url(url.build()).build(), address, bound, decode = decode)
 
-    private fun path(path: String) = base.newBuilder().addPathSegments(path)
-    private fun item(id: String) = path("instances").addPathSegment(id)
+    private suspend fun <T> send(method: String, url: HttpUrl.Builder, body: JsonObject?, decode: (String) -> T): Reply<T> {
+        val request = Request.Builder().url(url.build()).method(method, body?.let { Command(it.toString()) }).build()
+        return commands.exchange(request, address, bound, Failure.Closed, decode)
+    }
+
+    internal suspend fun <T> post(url: HttpUrl.Builder, body: JsonObject = buildJsonObject {}, decode: (String) -> T) =
+        send("POST", url, body, decode)
+    internal suspend fun <T> put(url: HttpUrl.Builder, body: JsonObject, decode: (String) -> T) = send("PUT", url, body, decode)
+    internal suspend fun <T> patch(url: HttpUrl.Builder, body: JsonObject, decode: (String) -> T) = send("PATCH", url, body, decode)
+    internal suspend fun delete(url: HttpUrl.Builder) = send("DELETE", url, null) { Unit }
+
+    internal fun path(path: String) = base.newBuilder().addPathSegments(path)
+    internal fun item(id: String) = path("instances").addPathSegment(id)
 
     suspend fun info(): Reply<Wire.Info> {
         val result = get(path("info"), Wire::info)
@@ -122,8 +137,8 @@ class MachineApi internal constructor(
     suspend fun instance(id: String) = get(item(id), Wire::instance)
     suspend fun alerts() = get(path("alerts"), Wire::alerts)
     suspend fun latest() = get(path("metrics/latest"), Wire::latest)
-    suspend fun range() = get(path("metrics/range").addQueryParameter("range", "15m")
-        .addQueryParameter("max_points", "90"), Wire::range)
+    suspend fun range(window: MetricRange = MetricRange.M15) = get(path("metrics/range")
+        .addQueryParameter("range", window.apiValue).addQueryParameter("max_points", window.maxPoints.toString()), Wire::range)
 
     suspend fun logs(id: String, lines: Int) = get(item(id).addPathSegment("logs")
         .addQueryParameter("lines", lines.toString())) { text ->
@@ -137,9 +152,8 @@ class MachineApi internal constructor(
         val body = buildJsonObject {
             put("invocation_id", invocationId)
             put("base_revision_id", revisionId)
-        }.toString()
-        val request = Request.Builder().url(item(id).addPathSegment(verb).build()).post(Command(body)).build()
-        return commands.exchange(request, address, bound, Failure.Closed) { text ->
+        }
+        return post(item(id).addPathSegment(verb), body) { text ->
             Wire.instance(text).also { require(it.id.isNotBlank()) }
         }
     }

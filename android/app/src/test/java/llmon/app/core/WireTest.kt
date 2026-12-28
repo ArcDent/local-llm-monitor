@@ -152,4 +152,54 @@ class WireTest {
         for ((want, failures) in cases) for (failure in failures) assertEquals(failure.toString(), want, troubleOf(failure))
         assertEquals("无法确认这台推理机器，请检查地址和管理密钥", Failure.Unverified(false).bindingMessage)
     }
+
+    @Test fun gpuSettingsFillOnlyMissingMonitoringFlags() {
+        val prefs = listOf(GpuPref("gpu-a", false, "A"), GpuPref("gpu-b", true, "B"))
+        assertNull(latest.gpus.first().monitored)
+        val old = machineView(info, items, alerts, latest, range, gpuSettings = prefs)
+        assertEquals(listOf(false, true), old.gpus.map { it.monitored })
+        val data = Wire.latest("""{"gpus":[{"id":"gpu-a","index":1,"monitored":true},
+            {"id":"gpu-b","index":0,"monitored":false}]}""")
+        val current = machineView(info, items, alerts, data, range, gpuSettings = prefs)
+        assertEquals(listOf(true, false), current.gpus.map { it.monitored })
+        assertEquals(listOf("A", "B"), current.gpus.map { it.note })
+    }
+
+    @Test fun extendedReadingsAndOldResponses() {
+        val old = machineView(info, items, alerts, latest, range)
+        val row = old.instances.first()
+        assertNull(row.generationSpeed)
+        assertEquals("", row.nextStartAction)
+        assertTrue(old.gpus.all { it.monitored })
+        assertEquals("service", row.serviceName)
+        assertTrue(row.revisionPending && row.autostart && row.portInUse && row.requiresKey)
+        assertEquals(5.0, row.itlMs)
+        assertEquals(4321098765L, row.memoryBytes)
+        assertEquals(1.5, row.cpuCores)
+        val data = Wire.latest("""{"ts":4,"instances":[{"id":"z","generation_speed":33}],
+            "gpus":[{"id":"g","index":0,"monitored":false}],"cpu_utilization":0.2,
+            "memory":{"total_bytes":9000000000,"used_bytes":3000000000}}""")
+        val x = Wire.instance("""{"id":"z","state":"running","next_start_action":"resave"}""")
+        val curves = Wire.range("""{"series":[
+            {"kind":"instance","id":"z","metric":"generation_speed","points":[[1,21],[2,null]]},
+            {"kind":"instance","id":"z","metric":"ttft_ms","points":[[2,12]]},
+            {"kind":"host","id":"system","metric":"used_bytes","points":[[1,400]]},
+            {"kind":"host","id":"system","metric":"cpu_utilization","points":[[1,0.25]]},
+            {"kind":"gpu","id":"g","metric":"used_vram_bytes","points":[[1,500]]},
+            {"kind":"gpu","id":"g","metric":"power_watts","points":[[1,44]]}]}""")
+        val m = machineView(info, listOf(x), alerts, data, curves, gpuSettings = listOf(GpuPref("g", false, "显卡 A")))
+        assertEquals(33.0, m.instances.single().generationSpeed)
+        assertEquals("resave", m.instances.single().nextStartAction)
+        assertEquals(listOf(21.0, null), m.instances.single().metricSeries[MetricId.GENERATION_SPEED])
+        assertEquals(listOf(null, 12.0), m.instances.single().metricSeries[MetricId.TTFT])
+        assertEquals(9000000000L, m.memoryTotalBytes)
+        assertEquals(3000000000L, m.memoryUsedBytes)
+        assertEquals(0.2, m.cpuUtilization)
+        assertEquals(listOf(.25), m.cpuSeries)
+        assertEquals(listOf(400.0), m.memoryUsedSeries)
+        assertFalse(m.gpus.single().monitored)
+        assertEquals("显卡 A", m.gpus.single().note)
+        assertEquals(listOf(44.0), m.gpus.single().powerSeries)
+        assertEquals(listOf(500.0), m.gpus.single().vramUsedSeries)
+    }
 }

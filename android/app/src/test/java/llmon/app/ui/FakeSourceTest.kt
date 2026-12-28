@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.runTest
 import llmon.app.FakeSource
 import llmon.app.PrefsStore
 import llmon.app.core.*
+import llmon.app.net.Reply
+import llmon.app.net.conflict
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -101,7 +103,7 @@ class FakeSourceTest {
         val fake = FakeSource(::readBaseline, MemoryPrefsStore(), this)
         assertTrue(fake.listScenes().any { it.group == "绑定" })
 
-        fake.load("bind")
+        fake.load("manual")
         fake.send(Action.Scanned("https://example.com"))
         assertEquals("这不是绑定推理机器的二维码。请扫描网页新建管理密钥时显示的二维码。", fake.state.value.binding?.error)
 
@@ -135,5 +137,87 @@ class FakeSourceTest {
         assertNull(fake.state.value.binding)
         assertEquals(1, fake.state.value.machines.size)
         assertEquals("已更新绑定", fake.state.value.snack?.text)
+    }
+
+    @Test fun fakeOpsGatewaySupportsFullManagementFlow() = runTest {
+        val fake = FakeSource(::readBaseline, MemoryPrefsStore(), this)
+        fake.load("daily")
+        val mid = fake.state.value.machine!!.id
+        val ops = fake.ops
+
+        // 1. 改显示名与模型标识（含冲突检测与移交）
+        assertTrue(ops.setDisplayName(mid, "chatbot", "对话主助手") is Reply.Ok)
+        assertEquals("对话主助手", fake.state.value.machine!!.instances.first { it.id == "chatbot" }.name)
+
+        val conflict = ops.setModelIds(mid, "chatbot", listOf("chat", "coder"), listOf("chat", "chatbot"))
+        assertTrue("占用其他实例模型标识应返回 409 冲突", conflict is Reply.Err && conflict.conflict()?.taken?.single()?.modelId == "coder")
+        assertTrue(ops.setModelIds(mid, "chatbot", listOf("chat", "coder"), listOf("chat", "chatbot"), move = mapOf("coder" to "coder")) is Reply.Ok)
+        assertTrue("coder" in fake.state.value.machine!!.instances.first { it.id == "chatbot" }.modelIds)
+        assertFalse("coder" in fake.state.value.machine!!.instances.first { it.id == "coder" }.modelIds)
+
+        // 2. 配置读写、保存新修订、换空闲端口与创建实例
+        val cfgDoc = (ops.instanceConfig(mid, "chatbot") as Reply.Ok).value
+        val patched = ops.patchInstanceConfig(mid, "chatbot", cfgDoc.copy(config = cfgDoc.config.copy(listenPort = 18081)), summary = "改端口测试")
+        assertTrue(patched is Reply.Ok)
+        assertEquals("100.64.0.10:18081", fake.state.value.machine!!.instances.first { it.id == "chatbot" }.address)
+
+        val portChanged = ops.changePort(mid, "chatbot", start = false)
+        assertTrue(portChanged is Reply.Ok)
+        assertTrue(fake.state.value.machine!!.instances.first { it.id == "chatbot" }.address.startsWith("127.0.0.1:"))
+
+        val created = ops.createInstance(mid, InstanceConfig(name = "new-qa", frameworkVersionId = "fw-llama", modelPath = "/srv/models/gguf/Qwen3-8B-Instruct-Q4_K_M.gguf", autostart = true), listOf("new-qa"))
+        assertTrue(created is Reply.Ok)
+        assertTrue(fake.state.value.machine!!.instances.any { it.id == "new-qa" })
+
+        // 3. 统一端口切换与接过地址
+        val fwdOff = (ops.updateForward(mid, ForwardPatch(enabled = false)) as Reply.Ok).value
+        assertFalse(fwdOff.enabled)
+        val adoptTask = (ops.adoptForward(mid, "chatbot", "rev-1", listOf("chat-unified")) as Reply.Ok).value
+        assertEquals("adopt", adoptTask.kind)
+        assertTrue(fake.state.value.machine!!.forward!!.enabled)
+
+        // 4. 模型目录增删、Strata 准备、框架刷新与安装
+        val dirs = (ops.modelDirs(mid) as Reply.Ok).value
+        val nextDirs = (ops.setModelDirs(mid, dirs.dirs + ModelDir("/mnt/extra-models"), dirs.revision) as Reply.Ok).value
+        assertEquals(dirs.dirs.size + 1, nextDirs.dirs.size)
+
+        val prep = (ops.prepareStrata(mid, StrataPreparation("fw-strata", "qwen3-moe", "30B-A3B-Q4", "/srv/models/gguf", "official")) as Reply.Ok).value
+        assertEquals("prepare", prep.kind)
+        assertTrue(ops.refreshFramework(mid, "fw-llama") is Reply.Ok)
+        val dl = (ops.downloadFramework(mid, "llama.cpp", "b13325") as Reply.Ok).value
+        assertEquals("download", dl.kind)
+
+        // 5. 接管预览与切换、开机自启顺序
+        val preview = (ops.previewTakeover(mid, "llama-legacy-chat.service") as Reply.Ok).value
+        val switched = (ops.switchTakeover(mid, preview.previewId, acceptDifferences = true) as Reply.Ok).value
+        assertEquals("takeover", switched.kind)
+        assertTrue(fake.state.value.machine!!.instances.any { it.id == "llama-legacy-chat" })
+
+        val autostart = ops.setAutostartOrder(mid, listOf(
+            AutostartItem("coder", "rev-18", true, 10),
+            AutostartItem("chatbot", "rev-18", false, 20),
+        ))
+        assertTrue(autostart is Reply.Ok)
+        assertEquals("coder", fake.state.value.machine!!.instances.first().id)
+        assertFalse(fake.state.value.machine!!.instances.first { it.id == "chatbot" }.autostart)
+
+        // 6. 取消与重试后台任务
+        val cancelled = (ops.cancelTask(mid, dl.id) as Reply.Ok).value
+        assertEquals("cancelled", cancelled.state)
+        val retried = (ops.retryTask(mid, dl.id) as Reply.Ok).value
+        assertEquals("running", retried.state)
+
+        // 7. 显卡监控开关与备注
+        val updatedGpus = (ops.updateGpuSetting(mid, "gpu-0", monitored = false, note = "临时维护") as Reply.Ok).value
+        assertFalse(updatedGpus.first { it.id == "gpu-0" }.monitored)
+        assertEquals("临时维护", updatedGpus.first { it.id == "gpu-0" }.note)
+        assertFalse(fake.state.value.machine!!.gpus.first().monitored)
+        assertEquals("临时维护", fake.state.value.machine!!.gpus.first().note)
+
+        // 8. 非失败实例日志与 lastHealthyRevisionId
+        val logs = (ops.instanceLogs(mid, "chatbot", 200) as Reply.Ok).value
+        assertTrue("instanceLogs 应返回模拟日志行", logs.isNotEmpty())
+        val updatedCfg = (ops.instanceConfig(mid, "chatbot") as Reply.Ok).value
+        assertTrue("instanceConfig 应返回合理的 lastHealthyRevisionId", updatedCfg.lastHealthyRevisionId.isNotEmpty())
     }
 }

@@ -17,6 +17,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     val controls = Controls(this)
     val id = saved.id
     private var route: Route? = null
+    private var pickWaiter: CompletableDeferred<Unit>? = null
     private var net = app.network.value
     private var current = false
     private var job: Job? = null
@@ -32,6 +33,9 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     private var alerts = emptyAlerts
     private var latest: Wire.Latest? = null
     private var range = emptyList<Wire.Series>()
+    private var window = app.saved.prefs.metricRange
+    private var extras: Job? = null
+    private var activeTasks: Job? = null
     private var past = emptyMap<String, List<Double?>>()
     private class Diagnosis(val batch: String, var problem: Wire.Problem? = null, var log: List<String>? = null)
     private val failures = mutableMapOf<String, Diagnosis>()
@@ -49,13 +53,50 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     private val connection get() = route?.api?.takeIf { app.visible != null && net == app.network.value && !trouble.terminal }
     val api get() = connection?.takeIf { app.elapsed() >= retryAt }
 
+    suspend fun awaitApi(): MachineApi? {
+        if (route == null && !trouble.terminal && trouble != Trouble.AWAY && app.visible != null) {
+            val waiter = pickWaiter ?: CompletableDeferred<Unit>().also { pickWaiter = it }
+            withTimeoutOrNull(5_000) { waiter.await() }
+        }
+        return api
+    }
+
+    private fun finishPick() {
+        val waiter = pickWaiter
+        pickWaiter = null
+        waiter?.complete(Unit)
+    }
+
     private fun views() = addresses.mapIndexed { i, a ->
         AddressView(a.url, a.via, if (saved.addresses[i].connected) AddressState.OK else AddressState.NEVER)
     }
 
+    private fun clearOps(scope: Scope) {
+        app.ops.clear(id)
+        machine = machine.copy(scope = scope, forward = null, tasks = emptyList(), gpus = machine.gpus.map { it.copy(note = "") })
+    }
+
+    suspend fun refreshScope(client: MachineApi) {
+        val link = route?.takeIf { it.api === client } ?: return
+        val info = (client.info() as? Reply.Ok)?.value ?: return
+        if (route !== link || info.scope >= machine.scope) return
+        clearOps(info.scope)
+        app.render()
+        edit { it.copy(scope = info.scope) }.join()
+    }
+
     fun sync(next: SavedMachine, selected: Boolean, prefsChanged: Boolean) {
-        val changed = next.ciphertext.value != saved.ciphertext.value || next.addresses.map { it.url } != addresses.map { it.url }
+        val keyChanged = next.ciphertext.value != saved.ciphertext.value ||
+            (next.scope != saved.scope && next.scope != machine.scope)
+        val changed = keyChanged || next.addresses.map { it.url } != addresses.map { it.url }
         val switched = current != selected
+        val rangeChanged = window != app.saved.prefs.metricRange
+        if (rangeChanged) {
+            window = app.saved.prefs.metricRange
+            range = emptyList()
+            past = emptyMap()
+        }
+        if (keyChanged) clearOps(next.scope)
         val network = net != app.network.value
         saved = next
         current = selected
@@ -73,16 +114,19 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         if (machine.addresses.isEmpty() || changed || network) machine = machine.copy(addresses = views())
         machine = machine.copy(checkedAt = next.checkedAt ?: next.connectedAt ?: 0,
             past = machine.past.filterNot { it.id in next.dismissed })
-        if (prefsChanged) compose()
+        if (prefsChanged || rangeChanged) compose()
         if (switched) {
-            if (!current) showDetail(null)
+            if (!current) {
+                stopExtras()
+                showDetail(null)
+            }
             if (!current) controls.cancelAsk() else if (trouble.terminal) fail(trouble)
             expiry?.cancel()
             // 第一次切到这台，先写正在连接，等这次连接的结果。
             if (current && lastRead == null && !trouble.terminal) machine = machine.copy(trouble = Trouble.NONE)
             fresh = false
         }
-        if (app.visible != null && (job == null || changed || switched || network)) {
+        if (app.visible != null && (job == null || changed || switched || network || current && rangeChanged)) {
             // 切回来或回到前台，都重新给 10 秒去读，不能一上来就说数据过期。
             if (current && lastRead != null && (switched || job == null)) {
                 lastTick = app.elapsed()
@@ -104,27 +148,35 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         restart()
     }
 
+    private fun stopExtras() {
+        extras?.cancel()
+        activeTasks?.cancel()
+    }
+
     private fun disconnect() {
+        stopExtras()
         detailJob?.cancel()
         route?.api?.close()
         route = null
+        finishPick()
     }
 
     fun stop() {
+        stopExtras()
         showDetail(null)
         job?.cancel()
         job = null
         expiry?.cancel()
         // 关掉空闲连接，同一网络回到前台仍用原先选中的地址。
-        if (id in app.readers) route?.api?.close() else disconnect()
+        if (id in app.readers && route != null) route?.api?.close() else disconnect()
         if (connected) saveTime()
         connected = false
         fresh = false
     }
 
-    private fun edit(change: (SavedMachine) -> SavedMachine) {
+    private fun edit(change: (SavedMachine) -> SavedMachine): Job {
         val key = saved.ciphertext
-        app.scope.launch { app.store.edit { s -> s.update(id) { if (it.ciphertext.value == key.value) change(it) else it } } }
+        return app.scope.launch { app.store.edit { s -> s.update(id) { if (it.ciphertext.value == key.value) change(it) else it } } }
     }
 
     private fun saveTime() {
@@ -187,6 +239,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         machine = machine.copy(route = addresses.indexOf(picked?.address), addresses = result.attempts.mapIndexed { i, a ->
             if (a.state == AddressState.NEVER && a.reason == null || a.reason?.limited == true) seen[i] else a.view()
         })
+        if (picked != null && machine.scope != picked.info.scope) clearOps(picked.info.scope)
         route = picked
         if (picked == null) {
             if (result.failure?.limited == true) pause(result.failure) else fail(result.trouble)
@@ -204,6 +257,8 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         var nextRead = 0L
         var nextAlerts = 0L
         var nextRange = 0L
+        // 蜂窝网络先完成看板首屏，下一轮再读管理摘要。
+        var nextOps = if (net.network == Network.CELLULAR) app.elapsed() + 5_000 else 0L
         var retried = false
         while (currentCoroutineContext().isActive && !trouble.terminal) {
             val due = when {
@@ -213,10 +268,14 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
             }
             delay(maxOf(due, retryAt) - app.elapsed())
             if (app.elapsed() < retryAt) continue
-            if (route == null && !pick()) {
-                if (trouble == Trouble.AWAY || trouble.terminal) return
-                if (retryAt <= app.elapsed()) delay(if (current || controls.querying) 5_000 else 60_000)
-                continue
+            if (route == null) {
+                val picked = pick()
+                finishPick()
+                if (!picked) {
+                    if (trouble == Trouble.AWAY || trouble.terminal) return
+                    if (retryAt <= app.elapsed()) delay(if (current || controls.querying) 5_000 else 60_000)
+                    continue
+                }
             }
             val link = route ?: return
             val t = app.elapsed()
@@ -228,6 +287,18 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
             if (read) nextRead = t + if (net.network == Network.CELLULAR) 5_000 else 2_000
             val errors = round(link, read, issues, curves)
             if (link !== route) return
+            if (current && fresh && errors.isEmpty() && t >= nextOps) {
+                nextOps = t + 30_000
+                // 旧版不支持这些读取，失败或超时不应拖住看板轮询。
+                extras?.cancel()
+                extras = app.visible?.launch {
+                    launch { app.ops.readForward(id, silent = true) }
+                    if (activeTasks?.isActive != true) {
+                        app.ops.readTasks(id, silent = true)
+                        watchTasks()
+                    }
+                }
+            }
             errors.firstOrNull { troubleOf(it.failure).terminal }?.let { return fail(troubleOf(it.failure)) }
             errors.filter { it.limited }.forEach(::pause)
             if (errors.any { it.noReply || troubleOf(it.failure) == Trouble.UNREACHABLE }) {
@@ -241,9 +312,32 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         }
     }
 
+    private fun watchTasks() {
+        if (!current || activeTasks?.isActive == true || machine.tasks.none { it.isActive }) return
+        activeTasks = app.visible?.launch {
+            while (machine.tasks.any { it.isActive }) {
+                delay(3_000)
+                if (machine.tasks.any { it.isActive }) app.ops.readTasks(id, silent = true)
+            }
+        }
+    }
+
+    fun opsChanged(gpuChanged: Boolean) {
+        val snapshot = app.ops.state(id).value
+        // 任务进度更新时，不能用上一次读取的显卡设置盖掉更新的采样。
+        val gpus = if (!gpuChanged) machine.gpus else machine.gpus.map { gpu ->
+            val pref = snapshot.gpuSettings.find { it.id == gpu.id }
+            if (pref == null) gpu else gpu.copy(monitored = pref.monitored, note = pref.note)
+        }
+        machine = machine.copy(forward = snapshot.forward, tasks = snapshot.tasks, gpus = gpus)
+        watchTasks()
+        app.render()
+    }
+
     private suspend fun round(link: Route, read: Boolean, issues: Boolean, curves: Boolean) = coroutineScope {
         val a = if (issues) async { link.api.alerts() } else null
-        val r = if (curves) async { link.api.range() } else null
+        val requested = window
+        val r = if (curves) async { link.api.range(requested) } else null
         val m = if (!current && issues && !read) async { link.api.latest() } else null
         val checking = controls.queries
         val status = if (read) fresh(link.api) else null
@@ -256,7 +350,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
                     alerts = report.value
                     trimDismissed()
                 }
-                if (series is Reply.Ok) shift(series.value)
+                if (series is Reply.Ok && requested == window) shift(series.value)
                 if (status is Reply.Err && !status.limited) {
                     val cause = troubleOf(status.failure)
                     fail(if (cause == Trouble.NONE) Trouble.UNREACHABLE else cause)
@@ -280,6 +374,10 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     }
 
     private fun shift(next: List<Wire.Series>) {
+        if (window != MetricRange.M15) {
+            range = next
+            return
+        }
         val starts = next.filter { it.kind == "instance" && it.metric == "generation_tps" }
             .associate { it.id to it.points.firstOrNull()?.ts }
         past = range.filter { it.kind == "instance" && it.metric == "generation_tps" }.associate { old ->
@@ -336,8 +434,11 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
             colors = palette
             edit { it.copy(colors = palette.mapValues { entry -> entry.value.slot }) }
         }
-        val view = machineView(info, items, alerts, data, range, app.saved.prefs, machine, colors)
-        machine = view.copy(addresses = machine.addresses, route = machine.route, checkedAt = machine.checkedAt,
+        val snapshot = app.ops.state(id).value
+        val view = machineView(info, items, alerts, data, range, app.saved.prefs, machine, colors,
+            snapshot.forward, snapshot.tasks, snapshot.gpuSettings)
+        // 建连时读取的权限可能已过期，不能盖掉 403 后重新核对的权限。
+        machine = view.copy(scope = machine.scope, addresses = machine.addresses, route = machine.route, checkedAt = machine.checkedAt,
             trouble = machine.trouble, staleSince = machine.staleSince, past = view.past.filterNot { it.id in saved.dismissed },
             instances = view.instances.map {
                 val failure = failures[it.id]

@@ -5,7 +5,7 @@ import androidx.compose.ui.graphics.Path
 import kotlin.math.abs
 import kotlin.math.sqrt
 
-enum class WipeKind { DASH, GPU, SETTINGS, DETAIL, MACHINE, NOTICES, BIND }
+enum class WipeKind { DASH, OPS, GPU, SETTINGS, DETAIL, MACHINE, NOTICES, BIND }
 
 /** 大小和锚点都按 dp 算，避免屏幕密度改变弧线的幅度。 */
 fun outline(kind: WipeKind, q: Float, size: Size, anchors: List<Rect>, forward: Boolean): Path {
@@ -54,6 +54,27 @@ private fun edge(kind: WipeKind, q: Float, size: Size, anchors: List<Rect>, forw
                 val u = (y - a.y) / 160
                 val v = maxOf(0f, 1 - u * u)
                 56 * v * v
+            }
+            WipeKind.OPS -> {
+                var d = 0f
+                if (anchors.isEmpty()) {
+                    for (cy in floatArrayOf(h * .28f, h * .62f)) {
+                        val u = (y - cy) / 92f
+                        if (abs(u) < 1f) {
+                            val v = 1f - u * u
+                            d = maxOf(d, 42f * v * v)
+                        }
+                    }
+                } else {
+                    for (i in anchors.indices) {
+                        val u = (y - anchors[i].center.y) / 92f
+                        if (abs(u) < 1f) {
+                            val v = 1f - u * u
+                            d = maxOf(d, 42f * v * v)
+                        }
+                    }
+                }
+                d
             }
             WipeKind.GPU -> {
                 var d = 0f

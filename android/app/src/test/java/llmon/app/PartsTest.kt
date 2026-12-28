@@ -66,7 +66,7 @@ class PartsTest {
         assertNull(paint("start").fill)
         assertEquals(.4f, paint("disabled").fade)
         tag("restart").assertContentDescriptionEquals("重启 chatbot")
-        tag("save").assertHeightIsEqualTo(48.dp)
+        tag("save").assertHeightIsEqualTo(44.dp)
         tag("save.text").assertHeightIsEqualTo(34.dp)
         for (id in listOf("start", "disabled")) tag(id).assertIsNotEnabled().performTouchInput { click() }
         assertEquals(0, taps)

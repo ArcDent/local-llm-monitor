@@ -74,9 +74,11 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     val c = LocalColors.current
     val still = rememberCoroutineScope().speedScale == 0f
     val keyboard = WindowInsets.ime.getBottom(density) > 0
-    val ime by animateFloatAsState(if (keyboard) 1f else 0f, tween(TURN, easing = flow))
-    val sunk by remember { derivedStateOf { ime == 1f } }
-    val hidden = keyboard && (still || sunk) || binding && move?.top != Page.Bind ||
+    val detailDirty = nav.place.detail != null && nav.dirty
+    val overlay = keyboard || detailDirty || nav.sheetOpen
+    val overlaySink by animateFloatAsState(if (overlay) 1f else 0f, tween(TURN, easing = flow))
+    val sunk by remember { derivedStateOf { overlaySink == 1f } }
+    val hidden = overlay && (still || sunk) || binding && move?.top != Page.Bind ||
         nav.place.sub != null && (move == null || move.top == Page.Bind)
     val height = (48 + 16 * density.fontScale).dp
     val current = state.bar(nav.place.page())
@@ -90,9 +92,9 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     val upper = (move?.let { state.bar(it.top) } ?: end).takeIf { it.mode != lower.mode }
     val bars = listOfNotNull(lower, upper)
     val progress = move?.q?.takeIf { upper != null } ?: local?.q
-    val sink = move?.takeIf { it.top is Page.MachinePage || it.top == Page.NoticePage || it.top == Page.Bind }
+    val sink = move?.takeIf { it.top is Page.OpsSub || it.top is Page.MachinePage || it.top == Page.NoticePage || it.top == Page.Bind }
     fun away() = if (move?.bottom == Page.Bind) 1 - move.q.now else sink?.q?.now ?: 0f
-    val locked = keyboard || nav.dragging || (move != null && !move.tabs) || progress != null || nav.discard || nav.place.machinesMenu
+    val locked = overlay || nav.dragging || (move != null && !move.tabs) || progress != null || nav.discard || nav.place.machinesMenu
     val sizes = remember { mutableStateMapOf<Mode, Size>() }
     // 场景基准的大字号与默认字号共用 32dp 的圆角。
     fun radius(bar: Bar) = if (bar.mode == Mode.CONFIRM) 12.dp else 32.dp
@@ -140,13 +142,13 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
             } ?: Modifier
             Box(Modifier.padding(horizontal = 20.dp).then(space).graphicsLayer {
                 val travel = (if (move?.bottom == Page.Bind) 100 else 130).dp.toPx()
-                translationY = maxOf(away() * travel, if (still) 0f else ime * 100.dp.toPx())
+                translationY = maxOf(away() * travel, if (still) 0f else overlaySink * 100.dp.toPx())
             }.k("dock")
                 .then(shell).then(if (locked) Modifier.locked() else Modifier), Alignment.BottomCenter) {
                 bars.forEach { bar -> key(bar.mode) {
                     val body = Modifier.onSizeChanged { sizes[bar.mode] = it.toSize() }.graphicsLayer { alpha = opacity(bar) }
                     if (bar.mode == Mode.CONFIRM) Confirm(bar, send, body)
-                    else Box(body.width(288.dp).heightIn(min = height).padding(8.dp), Alignment.Center) {
+                    else Box(body.width(312.dp).heightIn(min = height).padding(8.dp), Alignment.Center) {
                         if (bar.mode == Mode.TABS) Tabs(state, nav, height - 16.dp)
                         else Actions(bar, send, Modifier.heightIn(min = height - 16.dp))
                     }
@@ -162,7 +164,7 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
         }
         (snack ?: last.takeUnless { still })?.let {
             SnackBar(it, send, Modifier.graphicsLayer {
-                val down = maxOf(away(), if (still) 0f else ime)
+                val down = maxOf(away(), if (still) 0f else overlaySink)
                 val lift = if (hidden) 0f else (bounds(size).height + 8.dp.toPx()) * (1 - down)
                 val p = if (still) 1f else rise.now
                 translationY = (1 - p) * 14.dp.toPx() - lift
@@ -204,7 +206,7 @@ private fun Actions(bar: Bar, send: (Action) -> Unit, modifier: Modifier) {
             Mode.OFF -> button(Op.START)
             Mode.BLOCKED -> {
                 button(Op.START)
-                BasicText("要先在网页处理", Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = type(13, 450, c.soft, 1.4f))
+                BasicText("请先处理配置", Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = type(13, 450, c.soft, 1.4f))
             }
             Mode.RETRY -> {
                 BasicText(item.reason.ifEmpty { item.state.label }.wrappable(), Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = type(13, leading = 1.4f))
@@ -226,13 +228,21 @@ private fun Tabs(state: AppState, nav: Nav, height: Dp) {
     val alerts = state.machine?.alerts.orEmpty().filter { a -> a.kind != AlertKind.HOT ||
         (state.machine?.gpus?.find { it.index == a.gpuIndex }?.temperature ?: 0.0) >= state.prefs.hotAt }
     val todo = alerts.filter { it.kind != AlertKind.HOT }
+    val tasks = state.machine?.tasks.orEmpty()
+    val taskFailed = tasks.any { it.isFailed }
+    val taskActive = tasks.any { it.isActive }
     val fresh = alerts.isEmpty() && !state.update.seen && state.update.step in listOf(UpdateStep.AVAILABLE, UpdateStep.NOT_ALLOWED, UpdateStep.READY)
     val current = nav.place.tab
     Row(Modifier.fillMaxWidth().height(height)) {
         for (tab in Tab.entries) {
-            val name = when (tab) { Tab.DASH -> "看板"; Tab.GPU -> "显卡"; Tab.SET -> "设置" }
+            val name = when (tab) { Tab.DASH -> "看板"; Tab.OPS -> "管理"; Tab.GPU -> "显卡"; Tab.SET -> "设置" }
             val note = when (tab) {
                 Tab.DASH -> if (todo.isNotEmpty()) "，${Words.tokens(todo.size.toDouble())} 件事要处理" else ""
+                Tab.OPS -> when {
+                    taskFailed -> "，有任务失败"
+                    taskActive -> "，有任务进行中"
+                    else -> ""
+                }
                 Tab.GPU -> if (alerts.size > todo.size) "，显卡过热" else ""
                 Tab.SET -> if (fresh) "，手机软件有新版本" else ""
             }
@@ -242,13 +252,26 @@ private fun Tabs(state: AppState, nav: Nav, height: Dp) {
                 .semantics { selected = active; contentDescription = name + note }
                 .clickable(null, null, role = Role.Tab) { nav.show(tab) }, Alignment.Center) {
                 Column(Modifier.padding(bottom = 5.dp), Arrangement.spacedBy(2.dp), Alignment.CenterHorizontally) {
-                    if (tab == Tab.DASH) Brand() else Icon(if (tab == Tab.GPU) Glyph.GPU else Glyph.SETTINGS, 20.dp, color)
-                    BasicText(name, style = type(13, if (active) 600 else 500, color, 1.38f))
-                }
-                if (note.isNotEmpty()) {
-                    val spot = if (tab == Tab.GPU || todo.all { it.kind == AlertKind.QUEUE }) c.warn else c.bad
-                    Box(Modifier.offset(10.dp, (3 - 21 * LocalDensity.current.fontScale).dp).drawBehind { drawCircle(c.surfaceElevated, 5.dp.toPx()) }
-                        .k("tab.${tab.name.lowercase()}.spot").size(6.dp).background(spot, CircleShape))
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        when (tab) {
+                            Tab.DASH -> Brand()
+                            Tab.OPS -> Icon(Glyph.OPS, 20.dp, color)
+                            Tab.GPU -> Icon(Glyph.GPU, 20.dp, color)
+                            Tab.SET -> Icon(Glyph.SETTINGS, 20.dp, color)
+                        }
+                        if (note.isNotEmpty()) {
+                            val spot = when (tab) {
+                                Tab.OPS -> if (taskFailed) c.bad else c.accent
+                                Tab.GPU -> c.warn
+                                Tab.DASH -> if (todo.all { it.kind == AlertKind.QUEUE }) c.warn else c.bad
+                                Tab.SET -> c.bad
+                            }
+                            Box(Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-2).dp)
+                                .drawBehind { drawCircle(c.surfaceElevated, 5.dp.toPx()) }
+                                .k("tab.${tab.name.lowercase()}.spot").size(6.dp).background(spot, CircleShape))
+                        }
+                    }
+                    BasicText(name, style = type(12.5f, if (active) 600 else 500, color, 1.35f))
                 }
             }
         }

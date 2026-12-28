@@ -51,13 +51,13 @@ fun Pill(text: String, main: Boolean = false, onClick: () -> Unit, modifier: Mod
     val pressed by source.collectIsPressedAsState()
     val fill = main && enabled
     val color = if (!enabled) c.soft else if (main) c.onPrimary else LocalPillColor.current.takeUnless { it == Color.Unspecified } ?: c.ink
-    Box(modifier.sizeIn(48.dp, 48.dp).tap(source, enabled, onClick), contentAlignment = Alignment.Center) {
+    Box(modifier.sizeIn(44.dp, 44.dp).tap(source, enabled, onClick), contentAlignment = Alignment.Center) {
         val shape = RoundedCornerShape(99.dp)
         Box(textModifier.heightIn(min = 34.dp).alpha(if (fill && pressed) .88f else 1f)
             .background(if (fill) c.ink else if (pressed && enabled) c.wash else Color.Transparent, shape)
-            .border(1.dp, if (!enabled) c.frame else if (main) c.ink else c.controlLine, shape).padding(15.dp, 6.dp),
+            .border(1.dp, if (!enabled) c.frame else if (main) c.ink else c.controlLine, shape).padding(14.dp, 6.dp),
             contentAlignment = Alignment.Center) {
-            BasicText(text, style = type(13, 600, color, 1.4f))
+            BasicText(text, style = type(13, 600, color, 1.35f))
         }
     }
 }
@@ -103,9 +103,9 @@ fun Field(label: String, value: String, onChange: (String) -> Unit, error: Strin
     val source = remember { MutableInteractionSource() }
     val focused by source.collectIsFocusedAsState()
     val shape = RoundedCornerShape(6.dp)
-    val style = type(16)
+    val style = type(15)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        BasicText(label, labelModifier, style = type(weight = 500))
+        BasicText(label, labelModifier, style = type(13.5f, 500))
         BasicTextField(value, onChange, modifier.fillMaxWidth().heightIn(min = 48.dp)
             .semantics { contentDescription = label; if (error.isNotEmpty()) error(error) }
             .drawBehind {
@@ -125,7 +125,7 @@ fun Field(label: String, value: String, onChange: (String) -> Unit, error: Strin
             })
         if (error.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Glyph.CROSS, 12.dp, c.badFg)
-            BasicText(error, style = type(color = c.badFg))
+            BasicText(error, style = type(13.5f, color = c.badFg))
         }
     }
 }
@@ -153,7 +153,7 @@ fun Note(tone: Tone = Tone.WARN, text: String, modifier: Modifier = Modifier,
             Size(3.dp.toPx(), size.height - 30.dp.toPx()), CornerRadius(2.dp.toPx()))
     }.padding(start = 15.dp, top = 12.dp, bottom = 14.dp)) {
         BasicText(text.wrappable(), style = type(color = color))
-        if (actions != null) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        if (actions != null) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             CompositionLocalProvider(LocalPillColor provides color, content = actions)
         }
     }

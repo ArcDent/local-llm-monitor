@@ -37,9 +37,11 @@ import llmon.app.ui.theme.*
 
 sealed interface Page {
     data object Dash : Page
+    data object Ops : Page
+    data class OpsSub(val sub: Sub) : Page
     data object Gpus : Page
     data object Settings : Page
-    data class Detail(val instanceId: String) : Page
+    data class Detail(val instanceId: String, val initialTab: String = "over") : Page
     data class MachinePage(val machineId: String) : Page
     data object NoticePage : Page
     data object Bind : Page
@@ -47,6 +49,7 @@ sealed interface Page {
 
 internal fun Page.tab() = when (this) {
     Page.Dash -> Tab.DASH
+    Page.Ops -> Tab.OPS
     Page.Gpus -> Tab.GPU
     Page.Settings -> Tab.SET
     else -> null
@@ -55,13 +58,15 @@ internal fun Page.tab() = when (this) {
 internal fun Place.page() = when {
     sub is Sub.MachinePage -> Page.MachinePage(sub.machineId)
     sub is Sub.NoticePage -> Page.NoticePage
-    detail != null -> Page.Detail(detail)
+    sub != null -> Page.OpsSub(sub)
+    detail != null -> Page.Detail(detail, detailTab)
+    tab == Tab.OPS -> Page.Ops
     tab == Tab.GPU -> Page.Gpus
     tab == Tab.SET -> Page.Settings
     else -> Page.Dash
 }
 
-internal val Tab.dockX get() = (ordinal - 1) * 272f / 3
+internal val Tab.dockX get() = (ordinal - 1.5f) * 74f
 
 internal class Turn(val bottom: Page, val top: Page, val closing: Boolean, val from: Rect?, var under: Turn? = null) {
     val q = Progress(if (closing) 1f else 0f)
@@ -81,6 +86,8 @@ class Nav(start: Place = Place()) {
     var place by mutableStateOf(start)
         private set
     var dirty by mutableStateOf(false)
+    var sheetOpen by mutableStateOf(false)
+    var openMetricPicker by mutableStateOf(false)
     internal var discard by mutableStateOf(false)
     internal var turn by mutableStateOf<Turn?>(null)
         private set
@@ -101,7 +108,7 @@ class Nav(start: Place = Place()) {
     private val current get() = if (state?.binding != null) Page.Bind else place.page()
     private val parent get() = when {
         place.sub != null -> place.copy(sub = null)
-        place.detail != null -> place.copy(detail = null)
+        place.detail != null -> place.copy(detail = null, detailTab = "over")
         else -> Place()
     }
     private val target get() = if (current == Page.Bind) place.page() else parent.page()
@@ -124,6 +131,7 @@ class Nav(start: Place = Place()) {
         if (last.machine?.id != next.machine?.id) {
             scrolls.clear()
             dirty = false
+            sheetOpen = false
             discard = false
             stop()
         }
@@ -186,7 +194,8 @@ class Nav(start: Place = Place()) {
             }
         } else go(Place(tab))
     }
-    fun openDetail(instanceId: String, from: Rect? = null) = go(Place(if (place.sub == null) place.tab else Tab.DASH, instanceId), from)
+    fun openDetail(instanceId: String, from: Rect? = null, initialTab: String = "over") =
+        go(Place(if (place.sub == null) place.tab else Tab.DASH, instanceId, initialTab), from)
     fun openSub(sub: Sub, from: Rect? = null) = go(place.copy(sub = sub, machinesMenu = false), from)
     fun machinesMenu(open: Boolean) { place = place.copy(machinesMenu = open) }
 
@@ -239,7 +248,7 @@ private fun Turn.profile(blocks: Collection<Rect>, h: Float, d: Float): List<Rec
     val rows = blocks.map { it.dp(d) }.sortedBy { it.top }
     if (top == Page.Settings) return listOf(Rect.Zero) + rows.filter { it.top > 0 && it.top < h }
     val seen = rows.filter { it.bottom > 40 && it.top < h - 40 }.map { it.copy(top = maxOf(0f, it.top), bottom = minOf(h, it.bottom)) }
-    if (top == Page.Gpus) return seen
+    if (top == Page.Gpus || top == Page.Ops) return seen
     val middle = Rect(Offset(0f, h / 2), Size.Zero)
     if (top == Page.Dash) return listOf(when {
         rows.firstOrNull()?.bottom?.let { it > 40 } == true -> seen.firstOrNull() ?: middle
@@ -265,10 +274,11 @@ private fun Layer(at: Page, move: Turn?, state: AppState, shown: Boolean, page: 
     val clip = if (move?.top != at) Modifier else Modifier.drawWithCache {
         val kind = when (at) {
             Page.Dash -> WipeKind.DASH
+            Page.Ops -> WipeKind.OPS
             Page.Gpus -> WipeKind.GPU
             Page.Settings -> WipeKind.SETTINGS
             is Page.Detail -> WipeKind.DETAIL
-            is Page.MachinePage -> WipeKind.MACHINE
+            is Page.OpsSub, is Page.MachinePage -> WipeKind.MACHINE
             Page.NoticePage -> WipeKind.NOTICES
             Page.Bind -> WipeKind.BIND
         }
@@ -337,11 +347,11 @@ private fun Pages(state: AppState, nav: Nav, send: (Action) -> Unit, home: Turn?
         }
     }
     val move = home ?: nav.turn
-    // 从零搭一页要两三帧。停下来以后把三个标签页都搭好留着，换页的第一帧才赶得上。
+    // 从零搭一页要两三帧。停下来以后把四个标签页都搭好留着，换页的第一帧才赶得上。
     val kept = remember(state.machine?.id) { mutableStateListOf<Page>() }
     val idle = move == null && state.binding == null && state.machine?.loading == false
     LaunchedEffect(kept, idle) {
-        if (idle) for (tab in listOf(Page.Dash, Page.Gpus, Page.Settings)) if (tab !in kept) {
+        if (idle) for (tab in listOf(Page.Dash, Page.Ops, Page.Gpus, Page.Settings)) if (tab !in kept) {
             delay(300)
             kept.add(tab)
         }

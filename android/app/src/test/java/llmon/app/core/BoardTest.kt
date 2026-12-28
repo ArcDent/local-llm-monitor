@@ -87,4 +87,11 @@ class BoardTest {
         assertEquals("03:02", Words.clock(120000, ZoneOffset.ofHours(3)))
         assertEquals("3:02", Words.shortClock(120000, ZoneOffset.ofHours(3)))
     }
+
+    @Test fun compactCodesAndRunningOrder() {
+        assertEquals("Q4", Words.code2(" _q-4-Test"))
+        assertEquals("问答", Words.code2("【问答】模型"))
+        assertEquals(listOf("z", "a"), machine.copy(instances = listOf(idle, idle.copy(state = RunState.STARTING),
+            idle.copy(id = "a"))).running.map { it.id })
+    }
 }

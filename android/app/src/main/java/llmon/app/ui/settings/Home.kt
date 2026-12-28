@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
 import llmon.app.core.AlertKind
 import llmon.app.core.Look
+import llmon.app.core.MetricId
 import llmon.app.ui.*
 import llmon.app.ui.board.woes
 import llmon.app.ui.frame.LocalNav
@@ -70,7 +71,7 @@ fun SettingsPage(state: AppState, send: (Action) -> Unit) {
             LookButton(state.prefs.look) { send(Action.ChangeLook(it)) }
         }
 
-        Column(Modifier.fillMaxWidth().padding(top = 12.dp).anchor()) {
+        Column(Modifier.fillMaxWidth().padding(top = 20.dp).anchor()) {
             Row(
                 Modifier.fillMaxWidth(),
                 Arrangement.SpaceBetween,
@@ -102,7 +103,7 @@ fun SettingsPage(state: AppState, send: (Action) -> Unit) {
             }
         }
 
-        Column(Modifier.fillMaxWidth().padding(top = 24.dp).anchor()) {
+        Column(Modifier.fillMaxWidth().padding(top = 28.dp).anchor()) {
             BasicText("通用", Modifier.padding(bottom = 4.dp).k("cap.1"), style = type(13, 500, c.soft, leading = 1.54f))
             val off = state.prefs.muted.size
             val slow = state.machines.count { now - it.checkedAt > 45 * 60_000L }
@@ -121,9 +122,19 @@ fun SettingsPage(state: AppState, send: (Action) -> Unit) {
                 topDivider = false,
                 onClick = { rect -> nav.openSub(Sub.NoticePage, rect) },
             )
+            SettingsGoRow(
+                id = "row.dash-metrics",
+                name = "看板指标默认组合",
+                right = "已选 ${state.prefs.metrics.size} / ${MetricId.entries.size} 项",
+                topDivider = true,
+                onClick = {
+                    nav.openMetricPicker = true
+                    nav.show(Tab.DASH)
+                },
+            )
         }
 
-        Column(Modifier.fillMaxWidth().padding(top = 24.dp).anchor()) {
+        Column(Modifier.fillMaxWidth().padding(top = 28.dp).anchor()) {
             BasicText("关于", Modifier.padding(bottom = 4.dp).k("cap.2"), style = type(13, 500, c.soft, leading = 1.54f))
             AboutSection(state.appVersion, state.update, state.network, send)
         }
