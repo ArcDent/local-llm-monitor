@@ -1,6 +1,6 @@
 /*
- * 换页、内容交接、悬浮栏变形。依据 .local/手机软件/动效终稿.md。
- * 换页只裁画面不拉伸文字：上面那一页是不透明的，前沿走到哪里，哪里才换成新内容，所以不会叠字。
+ * 换页裁切、内容交接、四格悬浮栏变形与竖向滑块（v2）。
+ * 新增 ops 双圆弧脉冲揭开前沿、GliderY（推荐档位竖向选中线）与保存条/开启生产提交条的悬浮栏变形。
  */
 (function (root) {
   'use strict';
@@ -8,12 +8,7 @@
   const { TURN, PAGE, clamp, mix, ease, tween, value, still, animate, FLOW, EXIT, rate } = Motion;
   const NS = 'http://www.w3.org/2000/svg';
 
-  /* ---------- 前沿 ---------- */
   const n1 = v => v.toFixed(1);
-  /*
-   * 竖向前沿横着扫：x = W·q + 4q(1−q)·d(y)。d(y) 是走到一半时这一高度领先多少，
-   * 头尾都是零，所以每一处同时出发、同时到边，和选中线一起停。dir 小于 0 时左右镜像。
-   */
   function across(q, W, H, dir, lead, cuts, tip) {
     const X = v => n1(dir > 0 ? v : W - v), back = dir > 0 ? 0 : W, k = 4 * q * (1 - q), at = y => clamp(W * q + k * lead(y), 0, W);
     const ys = new Set([0, H, ...(cuts || []), ...(tip === undefined ? [] : [tip])]);
@@ -21,45 +16,44 @@
     const list = [...ys].filter(y => y >= 0 && y <= H).sort((m, n) => m - n);
     let line = `M${X(at(list[0]))} 0`;
     for (let i = 1; i < list.length; i++) {
-      if (cuts) line += `L${X(at(list[i - 1] + .5))} ${n1(list[i])}L${X(at(Math.min(H, list[i] + .5)))} ${n1(list[i])}`; // 直边：先走到台阶，再横过去
+      if (cuts) line += `L${X(at(list[i - 1] + .5))} ${n1(list[i])}L${X(at(Math.min(H, list[i] + .5)))} ${n1(list[i])}`;
       else line += `L${X(at(list[i]))} ${n1(list[i])}`;
     }
     return { clip: `${line}L${back} ${H}L${back} 0Z`, line };
   }
   const FRONTS = {
-    // 看板：一个宽弧，最前端对准流线图的中线
     dash: (q, W, H, o) => across(q, W, H, o.dir, y => { const u = (y - (o.at[0] ?? H / 3)) / 160; return 56 * Math.max(0, 1 - u * u) ** 2; }),
-    // 显卡：每块内容一个圆头，像显存条往前填。单卡是读数、显存、两张图，多卡每张一块
+    // 管理操作台：双圆弧脉冲前沿（顶部双入口 + 服务与资源清单），滚出视口时兜底 [0.28H, 0.62H]
+    ops: (q, W, H, o) => across(q, W, H, o.dir, y => {
+      let d = 0;
+      for (const cy of (o.at.length ? o.at : [H * .28, H * .62])) {
+        const u = (y - cy) / 92;
+        if (Math.abs(u) < 1) d = Math.max(d, 42 * (1 - u * u) ** 2);
+      }
+      return d;
+    }),
     gpu: (q, W, H, o) => across(q, W, H, o.dir, y => { let d = 0; for (const [top, end] of o.at) { const u = (y - (top + end) / 2) / Math.max(1, (end - top) / 2); if (Math.abs(u) < 1) d = Math.max(d, 36 * Math.sqrt(1 - u * u)); } return d; }),
-    // 设置：按分区一级一级落后
     set: (q, W, H, o) => across(q, W, H, o.dir, y => { let i = 0; o.at.forEach((top, k) => { if (y >= top) i = k; }); return -14 * i; }, o.at),
-    // 推理机器那一页：从右边推进来，所点那一行的箭头走在最前，上下各 96 之外是竖直边
-    box: (q, W, H, o) => across(q, W, H, -1, y => 52 * Math.max(0, 1 - Math.abs(y - o.at[0]) / 96), null, o.at[0]),
-    // 通知那一页：也从右边来，但整条边是斜的，上端比下端领先 64，在所点那一行正好是基准位置
-    notes: (q, W, H, o) => across(q, W, H, -1, y => 64 * (o.at[0] - y) / H),
-    // 绑定：像取景框，从点的地方四边一起张开
+    box: (q, W, H, o) => across(q, W, H, -1, y => 52 * Math.max(0, 1 - Math.abs(y - (o.at[0] ?? H / 2)) / 96), null, o.at[0] ?? H / 2),
+    notes: (q, W, H, o) => across(q, W, H, -1, y => 64 * ((o.at[0] ?? H / 2) - y) / H),
     bind: (q, W, H, o) => {
       const [v, u = W / 2] = o.at, l = (1 - q) * u, t = (1 - q) * v, r = u + q * (W - u), b = v + q * (H - v), c = Math.min(8 * (1 - q), (r - l) / 2, (b - t) / 2), a = `A${n1(c)} ${n1(c)} 0 0 1 `;
       return { clip: `M${n1(l + c)} ${n1(t)}H${n1(r - c)}${a}${n1(r)} ${n1(t + c)}V${n1(b - c)}${a}${n1(r - c)} ${n1(b)}H${n1(l + c)}${a}${n1(l)} ${n1(b - c)}V${n1(t + c)}${a}${n1(l + c)} ${n1(t)}Z`, line: 'M0 0' };
     },
-    // 详情：从所点那一行向上下张开。短的一侧不足 96 就不画边线
     detail: (q, W, H, o) => { const a = o.at[0], up = n1(a * (1 - q)), down = n1(a + (H - a) * q); return { clip: `M0 ${up}H${W}V${down}H0Z`, line: (a >= 96 ? `M0 ${up}H${W}` : '') + (H - a >= 96 ? `M0 ${down}H${W}` : '') || 'M0 0' }; },
   };
 
-  /**
-   * 一次换页。top 是盖在上面、被裁切的那一层，0 全看不见，1 全看见。
-   * 点击走 go，返回手势直接 set，松手再 go，用的是同一个进度。
-   */
   function createWipe(box, top, kind, options, onStep) {
     const W = box.clientWidth, H = box.clientHeight, svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
     svg.setAttribute('class', 'edge'); svg.append(path); box.append(svg);
     if (options.color) path.style.stroke = options.color;
     const opts = { dir: 1, at: [], ...options };
+    const fn = FRONTS[kind] || FRONTS.box;
     const v = value(options.from ?? 0, p => {
-      const { clip, line } = FRONTS[kind](p, W, H, opts);
+      const { clip, line } = fn(p, W, H, opts);
       top.style.clipPath = `path("${clip}")`;
       path.setAttribute('d', line);
-      path.style.opacity = clamp(Math.min(p, 1 - p) / .12, 0, 1) * (options.color ? 1 : 0); // 标签切换不画细线，免得和选中线抢
+      path.style.opacity = clamp(Math.min(p, 1 - p) / .12, 0, 1) * (options.color ? 1 : 0);
       onStep?.(p);
     });
     v.set(options.from ?? 0);
@@ -70,12 +64,11 @@
     };
   }
 
-  /** 画面的影子。画布内容要另外抄一份，滚动位置也要跟上。 */
   function shadow(el) {
     const copy = el.cloneNode(true), from = [el, ...el.querySelectorAll('*')], to = [copy, ...copy.querySelectorAll('*')];
     from.forEach((node, i) => {
       if (node.tagName === 'CANVAS' && node.width) to[i].getContext('2d').drawImage(node, 0, 0);
-      if (node.tagName === 'INPUT') to[i].value = node.value;
+      if (node.tagName === 'INPUT' || node.tagName === 'SELECT') to[i].value = node.value;
     });
     copy.setAttribute('aria-hidden', 'true'); copy.inert = true;
     copy.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
@@ -83,7 +76,6 @@
   }
   const keepScroll = (el, copy) => { copy.scrollTop = el.scrollTop; };
 
-  /** 元素离开时留一份影子淡出，真正的元素已经不在了，点不到。 */
   function leave(el, frames, ms = 120) {
     if (!el || still()) return;
     const copy = shadow(el);
@@ -97,7 +89,6 @@
     timer = setTimeout(drop, ms * rate());
   }
 
-  /* ---------- 内容交接：旧的前四成淡完，新的后六成显出，高度同时走到位 ---------- */
   const out = (from, t) => from * (1 - clamp(t / .4, 0, 1));
   const into = (from, t) => (from ? mix(from, 1, clamp(t, 0, 1)) : clamp((t - .4) / .6, 0, 1));
 
@@ -114,14 +105,12 @@
       const { box, inner } = this, to = box.getBoundingClientRect().height;
       snap.ghost.classList.add('swap-ghost');
       this.ghost = snap.ghost; this.gk = snap.k;
-      box.append(snap.ghost);
-      box.style.overflow = 'hidden';
+      box.append(snap.ghost); box.style.overflow = 'hidden';
       const step = t => {
         box.style.height = `${mix(snap.tall, to, ease.flow(t))}px`;
         snap.ghost.style.opacity = out(snap.o, t);
         inner.style.opacity = into(same, t);
       };
-      // 第一帧先落回旧高度和不透明度，避免在 rAF 前闪一帧终态
       step(0);
       this.run = tween(TURN, step, () => this.end(), ease.linear);
     }
@@ -135,14 +124,12 @@
     render({ children, cls = '' }) { return h('div', { class: `swap ${cls}`, ref: el => { this.box = el; } }, h('div', { ref: el => { this.inner = el; } }, children)); }
   }
 
-  /**
-   * 悬浮栏。标签、操作、确认是同一个外壳：下沿不动，宽、高、圆角和里面的内容用同一个进度。
-   * 换页时进度由换页带着走，返回手势拖到一半，栏也停在一半。
-   */
   class Dock extends Component {
     size() {
-      const el = this.inner.firstElementChild, wide = this.props.mode === 'sure';
-      return { w: el.offsetWidth + 2, h: el.offsetHeight + 2, r: wide ? 12 : (48 + 16 * this.props.fs) / 2 };
+      const el = this.inner.firstElementChild;
+      const mode = this.props.mode;
+      const r = mode === 'sure' ? 12 : mode === 'bar' ? 14 : (48 + 16 * this.props.fs) / 2;
+      return { w: el.offsetWidth + 2, h: el.offsetHeight + 2, r };
     }
     put({ w, h: tall, r }) { Object.assign(this.box.style, { width: `${w}px`, height: `${tall}px`, borderRadius: `${r}px` }); this.at = { w, h: tall, r }; }
     componentDidMount() { this.put(this.size()); }
@@ -169,19 +156,34 @@
         this.inner.style.opacity = into(same, t);
       };
       step(0);
-      this.run = tween(prev.k === 'tabs' || this.props.k === 'tabs' ? this.props.pace : TURN, step, () => this.end(), ease.linear);
+      this.run = tween(prev.k === 'tabs' || this.props.k === 'tabs' || prev.k === 'launch' || this.props.k === 'launch' ? this.props.pace : TURN, step, () => this.end(), ease.linear);
     }
-    /** 返回手势：把另一份内容先摆好，跟着手指换。p 是详情还剩多少，1 是没动。 */
     peek(p, vnode, k) {
-      if (!this.ghost || this.gk !== k) { this.end(); this.ghost = document.createElement('div'); this.ghost.className = 'dock-in ghost'; this.gk = k; render(vnode, this.ghost); this.box.append(this.ghost); }
-      const t = 1 - p;
+      if (!this.ghost || this.gk !== k) {
+        this.end();
+        this.peekFrom = { ...this.at };
+        this.ghost = document.createElement('div');
+        this.ghost.className = 'dock-in ghost';
+        this.gk = k;
+        render(vnode, this.ghost);
+        this.box.append(this.ghost);
+        const target = this.ghost.firstElementChild;
+        this.peekTo = target ? { w: target.offsetWidth + 2, h: target.offsetHeight + 2, r: (48 + 16 * this.props.fs) / 2 } : this.peekFrom;
+      }
+      const t = 1 - p, q = ease.flow(t);
+      if (this.peekFrom && this.peekTo) this.put({ w: mix(this.peekFrom.w, this.peekTo.w, q), h: mix(this.peekFrom.h, this.peekTo.h, q), r: mix(this.peekFrom.r, this.peekTo.r, q) });
       this.inner.style.opacity = out(1, t); this.ghost.style.opacity = into(0, t);
     }
-    /** 手势取消，回到原样。 */
     unpeek(left) {
       if (!this.ghost) return;
       const a = +this.inner.style.opacity, b = +this.ghost.style.opacity, ghost = this.ghost, inner = this.inner;
-      this.run = tween(Math.max(120, PAGE * left), t => { ghost.style.opacity = mix(b, 0, clamp(t * 1.6, 0, 1)); inner.style.opacity = mix(a, 1, t); }, () => this.end(), ease.linear);
+      const cur = { ...this.at }, backTo = this.peekFrom || this.size();
+      this.run = tween(Math.max(120, PAGE * left), t => {
+        const q = ease.flow(t);
+        this.put({ w: mix(cur.w, backTo.w, q), h: mix(cur.h, backTo.h, q), r: mix(cur.r, backTo.r, q) });
+        ghost.style.opacity = mix(b, 0, clamp(t * 1.6, 0, 1));
+        inner.style.opacity = mix(a, 1, t);
+      }, () => this.end(), ease.linear);
     }
     end() {
       this.run?.cancel(); this.run = null;
@@ -193,24 +195,55 @@
     render({ children, hidden, away, label }) { return h('div', { class: 'dock', hidden, inert: away, role: 'group', 'aria-label': label, ref: el => { this.box = el; } }, h('div', { class: 'dock-in', ref: el => { this.inner = el; } }, children)); }
   }
 
-  /** 选中的短线。途中两端各向外伸一点再收回，伸出的量不超过位移的一半，所以不会倒退。 */
-  function Glider({ index, count, inset = 0, wide = 32, ms = PAGE }) {
+  function Glider({ index, count, inset = 0, wide = 32, ms = PAGE, full = false }) {
     const bar = useRef(null), at = useRef(null), run = useRef(null), now = useRef(index);
     now.current = index;
-    const spot = i => { const w = (bar.current.parentElement.clientWidth - inset * 2) / count; return inset + w * i + w / 2 - wide / 2; };
-    const put = (a, b) => { at.current = [a, b]; bar.current.style.transform = `translateX(${a}px)`; bar.current.style.width = `${b - a}px`; };
+    const spot = i => {
+      const pw = bar.current.parentElement.clientWidth - inset * 2;
+      const w = pw / count;
+      if (full) return [inset + w * i, inset + w * (i + 1)];
+      const a = inset + w * i + w / 2 - wide / 2;
+      return [a, a + wide];
+    };
+    const put = (a, b) => { at.current = [a, b]; bar.current.style.transform = `translateX(${a}px)`; bar.current.style.width = `${Math.max(0, b - a)}px`; };
     useLayoutEffect(() => {
-      const from = at.current, a = spot(index), b = a + wide;
+      const from = at.current, [a, b] = spot(index);
       run.current?.cancel(); run.current = null;
       if (!from || still() || Math.abs(from[0] - a) < .5) { put(a, b); return; }
       const da = a - from[0], db = b - from[1], out = Math.min(8, Math.abs(da) / 2, Math.abs(db) / 2);
       run.current = tween(ms, t => { const q = ease.flow(t), e = 2 * out * q * (1 - q); put(from[0] + da * q - e, from[1] + db * q + e); }, () => { run.current = null; }, ease.linear);
-    }, [index]);
-    useEffect(() => { const watch = new ResizeObserver(() => { if (bar.current && !run.current) put(spot(now.current), spot(now.current) + wide); }); watch.observe(bar.current.parentElement); return () => { watch.disconnect(); run.current?.cancel(); }; }, []);
+    }, [index, count]);
+    useEffect(() => {
+      const watch = new ResizeObserver(() => { if (bar.current && !run.current) { const [a, b] = spot(now.current); put(a, b); } });
+      watch.observe(bar.current.parentElement);
+      return () => { watch.disconnect(); run.current?.cancel(); };
+    }, []);
     return h('i', { class: 'glider', ref: bar });
   }
 
-  /** 展开和收起。半途反向从当前高度接着走。收完才把内容拿掉。 */
+  /** 竖向选中线（用于开启生产三档推荐）。 */
+  function GliderY({ selector, watchKey }) {
+    const bar = useRef(null), at = useRef(null), run = useRef(null);
+    const measure = () => {
+      const host = bar.current?.parentElement, hit = host?.querySelector(selector);
+      if (!host || !hit) return null;
+      const hr = host.getBoundingClientRect(), r = hit.getBoundingClientRect();
+      return [r.top - hr.top + 8, r.bottom - hr.top - 8];
+    };
+    const put = (a, b) => { at.current = [a, b]; bar.current.style.transform = `translateY(${a}px)`; bar.current.style.height = `${Math.max(12, b - a)}px`; };
+    useLayoutEffect(() => {
+      const next = measure();
+      if (!next) { if (bar.current) bar.current.style.opacity = '0'; return; }
+      bar.current.style.opacity = '1';
+      const from = at.current;
+      run.current?.cancel(); run.current = null;
+      if (!from || still() || Math.abs(from[0] - next[0]) < .5) { put(next[0], next[1]); return; }
+      run.current = tween(TURN, p => put(mix(from[0], next[0], p), mix(from[1], next[1], p)), () => { run.current = null; });
+    }, [watchKey]);
+    useEffect(() => () => run.current?.cancel(), []);
+    return h('i', { class: 'glider-y', ref: bar });
+  }
+
   function Fold({ open, children, cls = '', rise, fresh, snapIn, tag = 'div' }) {
     const box = useRef(null), inner = useRef(null), run = useRef(null), last = useRef(children);
     const init = useRef(open && !fresh), openRef = useRef(open);
@@ -231,7 +264,6 @@
       if (!box.current) return;
       run.current ??= value((init.current || (open && snapIn)) && !rise ? 1 : 0, paint);
       if (open && snapIn) { run.current.set(1); return; }
-      // 刚挂载或半途转向时立刻同步当前高度，避免首帧闪到终态
       paint(run.current.now);
       if (run.current.goal !== (open ? 1 : 0)) run.current.go(open ? 1 : 0, TURN, () => { if (!openRef.current) setKept(false); });
     }, [open, show]);
@@ -240,7 +272,6 @@
     return h(tag, { ref: box, class: `fold-box ${cls}`, 'aria-hidden': open ? undefined : 'true', inert: !open || undefined }, h('div', { ref: inner, class: 'fold-in' }, open ? children : last.current));
   }
 
-  /** 列表行的进出和换序：新增 260 展开，删掉留影子 260 收起，开启 flip 时换序 260 滑到新位置。 */
   class Rows extends Component {
     constructor(props) { super(props); this.runs = new Map(); this.drops = new Map(); }
     getSnapshotBeforeUpdate(prev) {
@@ -304,7 +335,6 @@
     render({ tag = 'div', cls = '', children }) { return h(tag, { class: cls, ref: el => { this.box = el; } }, children); }
   }
 
-  /* ---------- 明暗：照网页 themeSweep.ts，从点击处展开，旧画面盖在上面一点点让开 ---------- */
   function sweepFrames(x, y, W, H, dark) {
     const radius = Math.hypot(Math.max(x, W - x), Math.max(y, H - y)), step = Math.min(9, Math.max(4, radius * .006)), angle = Math.atan2(H / 2 - y, W / 2 - x), count = 32;
     const rays = Array.from({ length: count }, (_, i) => { const a = 2 * Math.PI * i / count, phase = a - angle; return { x: Math.cos(a), y: Math.sin(a), phase, spread: 1 + .088 * Math.sin(phase * 3) + .045 * Math.sin(phase * 5 + .7) }; });
@@ -342,11 +372,8 @@
       cancel() { off(); anim.cancel(); old.remove(); if (sweeping === ctrl) sweeping = null; },
       freeze() {
         off();
-        // 没走完又点时，连同未揭开的部分一起定格当旧画面
         const clip = getComputedStyle(old).clipPath;
-        anim.cancel();
-        old.className = 'fade-prev';
-        old.style.clipPath = clip && clip !== 'none' ? clip : '';
+        anim.cancel(); old.className = 'fade-prev'; old.style.clipPath = clip && clip !== 'none' ? clip : '';
         if (sweeping === ctrl) sweeping = null;
         return old;
       },
@@ -355,5 +382,5 @@
     anim.finished.then(() => ctrl.cancel(), () => {});
   }
 
-  root.Moves = { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, Fold, Rows, sweepTheme };
+  root.Moves = { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, GliderY, Fold, Rows, sweepTheme };
 })(window);

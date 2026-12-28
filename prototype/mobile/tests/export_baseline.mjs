@@ -63,36 +63,90 @@ function nameAll(phone) {
   pick(layer, '.todo > li').forEach((li, i) => { const key = li.classList.contains('quiet') ? 'todo.more' : `todo.${i}`; one(li, 'button', key, 'box'); one(li, 'b', `${key}.title`); one(li, key === 'todo.more' ? 'span' : 'small', `${key}.text`); });
   const past = layer?.querySelector('.past');
   one(past, '.past-line', 'past', 'box'); one(past, '.past-line > span', 'past.text'); each(past, 'li', 'past.item');
+  pick(layer, '.task-strip').forEach((el, i) => {
+    const k = i ? `task.strip.${i}` : 'task.strip';
+    name(el, k, 'box'); one(el, '.task-strip-top b', `${k}.title`); one(el, '.task-strip-top span', `${k}.step`);
+    one(el, '.pour', `${k}.pour`, 'box'); one(el, '.task-strip-bar > span:last-child', `${k}.pct`);
+  });
   pick(layer, '.figs > div').forEach((el, i) => { const key = ['fig.gen', 'fig.proc', 'fig.queue'][i]; one(el, '.label', `${key}.label`); one(el, '.num', key); });
-  one(layer, '.sum', 'stream.sum'); one(layer, '.stream canvas', 'stream', 'box'); each(layer, '.stream figcaption span', 'stream.axis');
+  one(layer, '.sum', 'stream.sum'); one(layer, '.stream-canvas canvas', 'stream', 'box'); each(layer, '.stream-axis span', 'stream.axis');
+  pick(layer, '.model-rail .mblock').forEach((b, i) => { name(b, `model.${i}`, 'box'); one(b, 'b', `model.${i}.name`); one(b, 'span', `model.${i}.gen`); });
+  const pack = layer?.querySelector('.mblock-pack');
+  if (pack) { name(pack, 'model.pack', 'box'); each(pack, '.pack-tile', 'model.pack.tile'); one(pack, 'small', 'model.pack.count'); }
+  const mboard = layer?.querySelector('.mboard');
+  if (mboard) {
+    one(mboard, '.mhead-1 h2', 'metrics.title');
+    const pickBtn = mboard.querySelector('.mhead-1 .pill'); name(pickBtn, 'metrics.pick', 'box'); name(pickBtn?.firstElementChild, 'metrics.pick.text');
+    each(mboard, '.range-seg button', 'metrics.range', 'button'); one(mboard, '.range-seg .glider', 'metrics.range.line', 'box');
+    one(mboard, '.focus-pill', 'metrics.focus', 'button');
+    each(mboard, '.mpicker-presets .chip', 'metrics.preset', 'button');
+    pick(mboard, '.mpicker-group').forEach((g, i) => { one(g, '.cap', `metrics.group.${i}`); each(g, '.chips .chip', `metrics.opt.${i}`, 'button'); });
+    pick(mboard, '.mcell').forEach((el, i) => {
+      const k = `metric.${i}`; name(el, k, 'box'); one(el, '.mcell-k > span', `${k}.label`); one(el, '.mcell-k > em', `${k}.tag`);
+      one(el, '.mcell-v', `${k}.value`); one(el, '.spark', `${k}.spark`, 'box');
+    });
+    const mexp = mboard.querySelector('.mexp');
+    if (mexp) {
+      name(mexp, 'mexp', 'box'); one(mexp, '.mexp-head b', 'mexp.title'); one(mexp, '.mexp-head small', 'mexp.note'); one(mexp, '.mexp-head .icon', 'mexp.close', 'box');
+      one(mexp, '.mexp-plot svg', 'mexp.plot', 'box'); each(mexp, '.mexp-ticks span', 'mexp.tick'); each(mexp, '.mexp-plot .axis span', 'mexp.axis');
+      pick(mexp, '.mexp-row').forEach((el, i) => { name(el, `mexp.row.${i}`, el.tagName === 'BUTTON' ? 'box' : 'note'); one(el, ':scope > span', `mexp.row.${i}.name`); one(el, ':scope > b', `mexp.row.${i}.val`); });
+    }
+  }
   const glance = layer?.querySelector('.glance');
   if (glance?.tagName === 'P') name(glance, 'glance.text'); else { name(glance, 'glance', 'box'); one(glance, 'span:first-child', 'glance.hot'); one(glance, 'span:nth-child(2)', 'glance.free'); }
+  const instHead = layer?.querySelector('.inst-sec-head');
+  if (instHead) { one(instHead, 'h2', 'insts.title'); const lb = instHead.querySelector('.pill'); name(lb, 'insts.launch', 'box'); name(lb?.firstElementChild, 'insts.launch.text'); }
   one(layer, '.search label', 'find', 'box'); one(layer, '.search input', 'find.input', 'input'); one(layer, '.search .btn', 'find.only', 'button');
   pick(layer, 'li.inst').forEach(li => {
     const key = `inst.${li.dataset.inst}`; name(li, key, 'box'); one(li, '.inst-open', `${key}.open`, 'box'); one(li, '.inst-top b', `${key}.name`); one(li, '.state', `${key}.state`);
-    const read = li.querySelector('.inst-read'), parts = pick(read, ':scope > span'); if (parts.length) parts.forEach((el, i) => name(el, `${key}.${['gen', 'queue', 'vram'][i]}`)); else name(read, `${key}.read`);
+    const read = li.querySelector('.inst-read'), parts = pick(read, ':scope > span'); if (parts.length) parts.forEach((el, i) => name(el, `${key}.${['gen', 'queue', 'vram', 'pending'][i] || i}`)); else name(read, `${key}.read`);
     pick(li, '.inst-ops .icon').forEach(b => name(b, `${key}.${b.getAttribute('aria-label').startsWith('重启') ? 'restart' : 'stop'}`, 'box'));
   });
   each(layer, 'p.empty', 'empty');
+  const emptyBox = layer?.querySelector('.empty-box');
+  if (emptyBox) { one(emptyBox, 'p', 'empty.text'); each(emptyBox, '.stack .btn', 'empty.act', 'button'); }
+  // 管理首页快捷入口
+  each(layer, '.ops-quick .btn', 'ops.quick', 'button');
   // 显卡
   pick(layer, 'section.card').forEach((card, i) => {
     const key = `gpu.${i}`; one(card, '.card-main h2', `${key}.name`); one(card, '.temp > span', `${key}.temp`); one(card, '.temp > small', `${key}.over`);
     one(card, '.card-head', key, 'box'); one(card, '.card-head b', `${key}.name`); each(card, '.card-head small > span', `${key}.sum`);
     pick(card, '.pair > div').forEach((el, k) => { const n = `${key}.${['power', 'util'][k]}`; one(el, '.label', `${n}.label`); one(el, '.num', n); });
     each(card, '.vram-head > *', `${key}.vram`); one(card, '.track', `${key}.track`, 'box'); one(card, '.vram > p', `${key}.nosplit`);
-    pick(card, '.part').forEach((el, k, all) => { const n = `${key}.part.${el.dataset.inst || (k === all.length - 1 ? 'free' : 'other')}`; name(el, n, 'note'); one(el, 'span', `${n}.name`); });
+    pick(card, '.part').forEach((el, k, all) => {
+      const tag = el.dataset.inst || (el.classList.contains('part-other') ? 'other' : k === all.length - 1 ? 'free' : el.querySelector('span')?.textContent.trim() || String(k));
+      const n = `${key}.part.${tag}`; name(el, n, 'note'); one(el, 'span', `${n}.name`);
+    });
     pick(card, '.plot').forEach((el, k) => { const n = `${key}.plot.${k}`; each(el, '.plot-head span', `${n}.head`); one(el, 'svg.line', n, 'box'); each(el, '.axis span', `${n}.axis`); });
+    const ctrl = card.querySelector('.gpu-ctrl');
+    if (ctrl) {
+      const sw = ctrl.querySelector('.li[role=switch]'); name(sw, `${key}.monitor`, 'box'); one(sw, ':scope > span:first-child', `${key}.monitor.name`); one(sw, '.switch', `${key}.monitor.knob`, 'box');
+      const gn = ctrl.querySelector('.li.go'); name(gn, `${key}.note`, 'box'); one(gn, ':scope > span:first-child', `${key}.note.label`); one(gn, '.right', `${key}.note.value`);
+    }
   });
+  const hostSpec = layer?.querySelector('.host-spec');
+  if (hostSpec) { each(hostSpec, '.facts dt', 'host.key'); each(hostSpec, '.facts dd', 'host.value'); }
   // 实例详情
   if (layer && layer === App.layers.detail) {
-    one(layer, '.d-head .state', 'state'); one(layer, '.d-head .small', 'since'); one(layer, '.fail', 'fail'); one(layer, '.log', 'log'); one(layer, '.d-cap', 'ribbon.cap'); one(layer, '.ribbon', 'ribbon', 'box');
-    const more = layer.querySelector('.fail-fold .pill'); name(more, 'log.more', 'box'); name(more?.firstElementChild, 'log.more.text');
-    pick(layer, '.pair > div').forEach((el, k) => { const n = ['ttft', 'kv'][k]; one(el, '.label', `${n}.label`); one(el, '.num', n); one(el, '.why', `${n}.why`); });
+    one(layer, '.d-title-row .icon', 'rename', 'box');
+    one(layer, '.d-head .state', 'state'); one(layer, '.d-head .small', 'since'); one(layer, '.d-head .badge', 'pending');
+    one(layer, '.fail', 'fail'); one(layer, '.log', 'log'); one(layer, '.d-cap', 'ribbon.cap'); one(layer, '.ribbon', 'ribbon', 'box');
+    pick(layer, '.fail-fold .row-pills .pill').forEach((b, k) => { name(b, `fail.act.${k}`, 'box'); name(b.firstElementChild, `fail.act.${k}.text`); });
+    const more = [...layer.querySelectorAll('.fail-fold .pill')].find(b => !b.dataset.k); name(more, 'log.more', 'box'); name(more?.firstElementChild, 'log.more.text');
+    pick(layer, '.pair > div').forEach((el, k) => { const n = ['ttft', 'kv', 'speed', 'itl'][k] || `pair.${k}`; one(el, '.label', `${n}.label`); one(el, '.num', n); one(el, '.why', `${n}.why`); });
+    pick(layer, '.kv-block').forEach((el, i) => {
+      one(el, '.kv-head > span', `kv.${i}.label`); one(el, '.kv-head code', `kv.${i}.addr`);
+      const act = el.querySelector('.kv-head .pill'); name(act, `kv.${i}.act`, 'box'); name(act?.firstElementChild, `kv.${i}.act.text`);
+      each(el, '.id-chips > *', `kv.${i}.id`);
+      pick(el, '.row-pills .pill').forEach((b, k) => { name(b, `kv.${i}.btn.${k}`, 'box'); name(b.firstElementChild, `kv.${i}.btn.${k}.text`); });
+    });
     one(layer, '.facts h2', 'facts.title'); each(layer, '.facts dt', 'facts.key'); each(layer, '.facts dd', 'facts.value');
   }
-  // 设置和它的下一层
+  // 设置、管理子页和详情配置页
   one(layer, 'h1', 'title'); one(layer, '.look', 'look', 'box'); one(layer, '.look > span', 'look.text'); one(layer, ':scope > p.small', 'sub');
-  each(layer, 'h2.cap', 'cap'); one(layer, '.sec-head .pill', 'cap.act', 'box'); one(layer, '.sec-head .pill span', 'cap.act.text');
+  each(layer, 'h2.cap', 'cap');
+  pick(layer, '.sec-head .pill').forEach((b, i) => { const k = i ? `cap.act.${i}` : 'cap.act'; name(b, k, 'box'); name(b.firstElementChild, `${k}.text`); });
+  each(layer, '.seg-bar button', 'seg', 'button'); one(layer, '.seg-bar .glider', 'seg.line', 'box');
   pick(layer, '.li.go[data-row]').forEach(el => { const n = `row.${el.dataset.row}`; name(el, n, 'box'); one(el, 'b', `${n}.name`); one(el, 'small', `${n}.tag`); one(el, '.right', `${n}.right`); });
   one(layer, '.about', 'about', 'box'); one(layer, '.about b', 'about.name'); one(layer, '.about .right', 'about.version');
   const up = layer?.querySelector('.up');
@@ -100,8 +154,47 @@ function nameAll(phone) {
   pick(up, '.up-act .pill').forEach(b => { name(b, 'up.act', 'box'); name(b.firstElementChild, 'up.act.text'); }); one(up, '.pour', 'up.pour', 'box'); one(up, '.up-load > span:last-child', 'up.pct'); one(up, '.up-act .icon', 'up.drop', 'box');
   const pills = layer?.classList.contains('sub') ? pick(layer, '.section .add-fold .pill') : []; pills.forEach(b => { name(b, 'addr.add', 'box'); name(b.firstElementChild, 'addr.add.text'); });
   each(layer, '.swap:has(.sub-li)', () => 'temp', 'box'); one(layer, '.sub-li > span', 'temp.name'); one(layer, '.sub-li .right', 'temp.value');
-  pick(layer, '.li[role=switch]').forEach((el, i) => { const n = `switch.${['failed', 'crash', 'exited', 'queue', 'slow', 'hot', 'lost'][i]}`; name(el, n, 'box'); one(el, 'span', `${n}.name`); one(el, '.switch', `${n}.knob`, 'box'); });
-  pick(layer, '.li.go:not([data-row])').filter(el => !el.dataset.k).forEach((el, i) => { const n = ['rekey', 'unbind'][i]; name(el, n, 'box'); one(el, 'span', `${n}.name`); });
+  if (App.S.subShown?.kind === 'notes') {
+    pick(layer, '.li[role=switch]').forEach((el, i) => { const n = `switch.${['failed', 'crash', 'exited', 'queue', 'slow', 'hot', 'lost'][i]}`; name(el, n, 'box'); one(el, 'span', `${n}.name`); one(el, '.switch', `${n}.knob`, 'box'); });
+  } else {
+    pick(layer, '.li[role=switch]').filter(el => !el.dataset.k).forEach((el, i) => { const n = `switch.${i}`; name(el, n, 'box'); one(el, ':scope > span:first-child', `${n}.name`); one(el, '.switch', `${n}.knob`, 'box'); });
+  }
+  const entrySt = layer?.querySelector('.entry-status');
+  if (entrySt) {
+    one(entrySt, '.state', 'entry.state'); one(entrySt, '.entry-status-top .small', 'entry.meta'); one(entrySt, '.entry-addr-row code', 'entry.addr');
+    pick(entrySt, '.entry-addr-row .pill').forEach((b, k) => { name(b, `entry.act.${k}`, 'box'); name(b.firstElementChild, `entry.act.${k}.text`); });
+  }
+  const stepBox = layer?.querySelector('.step-box');
+  if (stepBox) { one(stepBox, 'b', 'step.title'); one(stepBox, 'p', 'step.text'); each(stepBox, '.stepper span', 'step.item'); }
+  pick(layer, '.chips .chip, .seg-inline .chip').filter(el => !el.dataset.k).forEach((el, i) => name(el, `chip.${i}`, 'button'));
+  pick(layer, '.radio-row').forEach((el, i) => { const k = `radio.${i}`; name(el, k, 'box'); one(el, 'b', `${k}.name`); one(el, '.badge', `${k}.badge`); each(el, 'small', `${k}.desc`); });
+  pick(layer, '.tier-row').forEach((el, i) => { const k = `tier.${i}`; name(el, k, 'box'); one(el, '.tier-top b', `${k}.name`); one(el, '.badge', `${k}.fit`); each(el, '.tier-meta span', `${k}.meta`); one(el, 'small', `${k}.basis`); });
+  const estBar = layer?.querySelector('.est-bar');
+  if (estBar) { one(estBar, ':scope > span:first-child', 'est.text'); one(estBar, '.badge', 'est.fit'); }
+  pick(layer, '.arg-row').forEach((el, i) => { one(el, 'code', `arg.${i}.flag`); one(el, 'input', `arg.${i}.val`, 'input'); one(el, '.icon', `arg.${i}.del`, 'box'); });
+  pick(layer, '.fw-item').forEach((el, i) => {
+    const k = `item.${i}`; name(el, k, 'box'); one(el, '.fw-top b', `${k}.name`); one(el, '.fw-top small', `${k}.meta`); one(el, '.badge', `${k}.badge`);
+    one(el, ':scope > p', `${k}.desc`); one(el, '.pour', `${k}.pour`, 'box');
+    pick(el, '.row-pills .pill, .task-strip-bar .pill').forEach((b, j) => { name(b, `${k}.act.${j}`, 'box'); name(b.firstElementChild, `${k}.act.${j}.text`); });
+  });
+  pick(layer, '.list > .li:not(.go):not(.about):not(.radio-row):not([role=switch])').filter(el => !el.dataset.k).forEach((el, i) => {
+    const k = `list.${i}`; name(el, k, 'box');
+    const lead = el.querySelector(':scope > span:first-child');
+    if (lead?.querySelector('b')) { one(lead, 'b', `${k}.name`); one(lead, 'small', `${k}.desc`); }
+    else name(lead, `${k}.name`);
+    pick(el, '.icon').forEach((b, j) => name(b, `${k}.btn.${j}`, 'box'));
+    pick(el, '.pill').forEach((b, j) => { name(b, `${k}.act.${j}`, 'box'); name(b.firstElementChild, `${k}.act.${j}.text`); });
+    const sw = el.querySelector('.switch-btn'); if (sw) { name(sw, `${k}.sw`, 'box'); one(sw, '.switch', `${k}.sw.knob`, 'box'); }
+  });
+  if (!layer?.classList.contains('bind')) {
+    pick(layer, '.field, .field-sm').forEach((el, i) => { one(el, ':scope > span', `field.${i}.label`); one(el, 'input, select', `field.${i}`, 'input'); });
+    pick(layer, '.section > p').filter(el => !el.dataset.k).forEach((el, i) => name(el, `sec.note.${i}`));
+    pick(layer, '.stack .btn, .section > .btn').filter(el => !el.dataset.k).forEach((el, i) => name(el, `act.${i}`, 'button'));
+  }
+  pick(layer, '.li.go:not([data-row])').filter(el => !el.dataset.k).forEach((el, i) => {
+    const n = App.S.subShown?.kind === 'box' ? (['rekey', 'unbind'][i] || `go.${i}`) : `go.${i}`;
+    name(el, n, 'box'); one(el, 'span', `${n}.name`);
+  });
   // 绑定
   if (layer?.classList.contains('bind')) {
     each(layer, 'p.soft', (el, i) => (i ? `lead.${i}` : 'lead')); each(layer, 'p.err', 'err'); one(layer, '.finder', 'finder', 'box');
@@ -111,8 +204,13 @@ function nameAll(phone) {
   }
   // 悬浮栏和菜单
   if (dock) {
-    name(dock, 'dock', 'box'); pick(dock, '.tabs button').forEach((b, i) => { name(b, `tab.${['dash', 'gpu', 'set'][i]}`, 'button'); one(b, '.spot', `tab.${['dash', 'gpu', 'set'][i]}.spot`, 'box'); });
+    name(dock, 'dock', 'box');
+    pick(dock, '.tabs button').forEach((b, i) => { const k = `tab.${['dash', 'ops', 'gpu', 'set'][i]}`; name(b, k, 'button'); one(b, '.spot', `${k}.spot`, 'box'); });
     one(dock, '.glider', 'dock.line', 'box'); each(dock, '.acts .btn', 'dock.act', 'button'); one(dock, '.acts p', 'dock.text');
+    const lb = dock.querySelector('.launch-bar');
+    if (lb) { one(lb, '.launch-fit b', 'dock.fit'); one(lb, '.launch-fit small', 'dock.addr'); one(lb, '.btn', 'dock.submit', 'button'); }
+    const sd = dock.querySelector('.save-dock');
+    if (sd) { one(sd, '.save-dock-top span', 'dock.hint'); const db = sd.querySelector('.save-dock-top .pill'); name(db, 'dock.drop', 'box'); name(db?.firstElementChild, 'dock.drop.text'); each(sd, '.save-dock-btns .btn', 'dock.save', 'button'); }
   }
   if (menu) { name(menu, 'menu', 'box'); pick(menu, '[role=menuitem]').forEach((el, i) => { name(el, `menu.${i}`, 'box'); one(el, 'b', `menu.${i}.name`); one(el, 'small', `menu.${i}.text`); one(el, ':scope > span:nth-of-type(2)', `menu.${i}.right`); }); }
 
@@ -140,7 +238,7 @@ function measure(phone, layer, tokens) {
     const inPage = layer?.contains(el), top = inPage ? layer.getBoundingClientRect().top - layer.scrollTop : box.top, n = nodes[el.dataset.k] = { kind: el.dataset.kind }, place = q => { n.x = r1(q.left - box.left); n.y = r1(q.top - top); n.w = r1(q.right - q.left); n.h = r1(q.bottom - q.top); };
     if (!inPage) n.over = true; // 位置按整屏算，不随页面滚动
     if (n.kind !== 'text') place(r);
-    if (n.kind === 'input') { n.text = el.type === 'password' ? el.placeholder : el.value || el.placeholder; }
+    if (n.kind === 'input') { n.text = el.tagName === 'SELECT' ? (el.selectedOptions?.[0]?.textContent || el.value) : el.type === 'password' ? el.placeholder : el.value || el.placeholder; }
     const parts = own(el);
     if (parts.length) {
       const lines = [];
@@ -218,9 +316,9 @@ async function motionOf() {
     return await p.evalJS(`(async () => {
       const wait = ms => new Promise(done => setTimeout(done, ms)), phone = document.getElementById('phone'), steps = Array.from({ length: 11 }, (_, i) => i / 10), out = { size: [phone.clientWidth, phone.clientHeight], wipes: [], dock: [], pour: [], ribbon: [] };
       // 换页轮廓
-      const at = { dash: [246], gpu: [[96, 170], [196, 268], [292, 520], [548, 660], [684, 812]], set: [0, 150, 276, 372], detail: [420], box: [208], notes: [318], bind: [186, 300] };
+      const at = { dash: [246], ops: [150, 340, 570], gpu: [[96, 170], [196, 268], [292, 520], [548, 660], [684, 812]], set: [0, 150, 276, 372], detail: [420], box: [208], notes: [318], bind: [186, 300] };
       const top = document.createElement('div'); phone.append(top);
-      for (const [kind, list] of Object.entries(at)) for (const dir of ['dash', 'gpu', 'set'].includes(kind) ? [1, -1] : [1]) {
+      for (const [kind, list] of Object.entries(at)) for (const dir of ['dash', 'ops', 'gpu', 'set'].includes(kind) ? [1, -1] : [1]) {
         const wipe = Moves.createWipe(phone, top, kind, { dir, at: list, color: 'red' });
         out.wipes.push({ kind, dir, at: list, steps: steps.map(q => { wipe.set(q); return { q, clip: top.style.clipPath.slice(6, -2), line: phone.querySelector('.edge path').getAttribute('d') }; }) }); wipe.clear();
       }
@@ -235,9 +333,9 @@ async function motionOf() {
       await film('重启的确认框展开', () => press('重启')); await film('取消，收回去', () => press('取消'));
       // 看板流线图：把画布上的每一笔记下来
       const P = window.Path2D, strokes = []; window.Path2D = class extends P { constructor() { super(); this.pts = []; } moveTo(x, y) { super.moveTo(x, y); this.pts.push('M' + x.toFixed(2) + ' ' + y.toFixed(2)); } lineTo(x, y) { super.lineTo(x, y); this.pts.push('L' + x.toFixed(2) + ' ' + y.toFixed(2)); } };
-      const ctx = CanvasRenderingContext2D.prototype, stroke = ctx.stroke, texts = [], fillText = ctx.fillText; ctx.stroke = function (path) { if (path?.pts) strokes.push({ ink: this.strokeStyle, alpha: +this.globalAlpha.toFixed(3), width: this.lineWidth, d: path.pts.join('') }); return stroke.apply(this, arguments); }; ctx.fillText = function (t, x, y) { texts.push([t, x, +y.toFixed(2)]); return fillText.apply(this, arguments); };
-      for (const id of ['daily', 'crowd', 'alerts']) { App.load(id); await wait(80); advance(20); strokes.length = texts.length = 0; Object.assign(App.S, { v0: App.S.v0 + 1 }); App.commit({}); const c = phone.querySelector('.stream canvas'); (out.stream ??= []).push({ scene: id, w: parseFloat(c.style.width), h: parseFloat(c.style.height), strokes: strokes.splice(0), unit: texts.at(-1) }); }
-      window.Path2D = P; ctx.stroke = stroke; ctx.fillText = fillText;
+      const ctx = CanvasRenderingContext2D.prototype, stroke = ctx.stroke; ctx.stroke = function (path) { if (path?.pts) strokes.push({ ink: this.strokeStyle, alpha: +this.globalAlpha.toFixed(3), width: this.lineWidth, d: path.pts.join('') }); return stroke.apply(this, arguments); };
+      for (const id of ['daily', 'crowd', 'alerts']) { App.load(id); await wait(80); advance(20); strokes.length = 0; Object.assign(App.S, { v0: App.S.v0 + 1 }); App.commit({}); const c = phone.querySelector('.stream-canvas canvas'); (out.stream ??= []).push({ scene: id, w: parseFloat(c.style.width), h: parseFloat(c.style.height), strokes: strokes.splice(0), unit: null }); }
+      window.Path2D = P; ctx.stroke = stroke;
       // 详情里的九根线：运行中，和停止后收成一根
       for (const id of ['detail', 'failed']) { App.load(id); await wait(80); advance(600); const box = App.layers.detail.querySelector('.ribbon'); out.ribbon.push({ scene: id, h: box.clientHeight, view: box.querySelector('svg').getAttribute('viewBox'), lines: [...box.querySelectorAll('path')].map(el => el.getAttribute('d')) }); }
       // 下载流线：每 100 毫秒来一段数据，再停 1 秒，最后收成一根
