@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"local-llm-monitor/internal/auth"
+	"local-llm-monitor/internal/framework"
 	"local-llm-monitor/internal/instance"
 )
 
@@ -41,7 +42,9 @@ func (s *Server) summary(ctx context.Context, i instance.Instance, detail bool) 
 		"address": net.JoinHostPort(c.ListenHost, strconv.Itoa(c.ListenPort)), "requires_key": c.APIKeyFile != "", "model_ids": ids,
 		"autostart": c.Autostart, "current_revision_id": i.CurrentRevisionID, "revision": number,
 		"revision_pending": st.State == "running" && i.LastHealthyRevisionID != i.CurrentRevisionID && st.StartedAt > 0 && st.StartedAt < createdAt,
-		"invocation_id":    st.InvocationID, "started_at": st.StartedAt, "restarts": st.NRestarts, "stop_reason": nil, "next_start_blocked_reason": auth.ScrubText(i.NextStartBlockedReason),
+		"invocation_id":    st.InvocationID, "started_at": st.StartedAt, "restarts": st.NRestarts, "stop_reason": nil,
+		"next_start_blocked_reason": auth.ScrubText(i.NextStartBlockedReason),
+		"next_start_action":         framework.NextStartAction(i.NextStartBlockedReason),
 	}
 	if st.State == "stopped" {
 		out["stop_reason"] = st.StopReason

@@ -214,7 +214,22 @@ func fullError(path string, err error) error {
 		if errors.Is(err, instance.ErrRevisionConflict) {
 			msg = revisionMessage
 		}
-	case "manual_edit", "framework_changed":
+	case "manual_edit":
+		report := c.Edit.Report
+		var parts []string
+		if c.Edit.Diff != "" {
+			parts = append(parts, c.Edit.Diff)
+		}
+		if len(report.DropInPaths) > 0 && (c.Edit.Diff != "" || report.Diff == "") {
+			parts = append(parts, "强制覆盖时将停用以下覆盖文件：", strings.Join(report.DropInPaths, "\n"))
+		}
+		if report.Diff != "" {
+			parts = append(parts, report.Diff)
+		}
+		if len(parts) > 0 {
+			details = object{"diff": auth.ScrubText(strings.Join(parts, "\n"))}
+		}
+	case "framework_changed":
 		c.Code = "conflict"
 	case "":
 		switch {
@@ -387,7 +402,7 @@ func (s *Server) config(r *http.Request, k *key) (any, error) {
 	}
 	switch r.Pattern {
 	case "GET /api/v1/instances/{id}/config":
-		return object{"base_revision_id": i.CurrentRevisionID, "config": visibleConfig(i.Config)}, nil
+		return object{"base_revision_id": i.CurrentRevisionID, "last_healthy_revision_id": i.LastHealthyRevisionID, "config": visibleConfig(i.Config)}, nil
 	case "GET /api/v1/instances/{id}/command":
 		cmd, _, err := s.Preview(ctx, i.Config, false)
 		return object{"command": cmd}, err
@@ -431,10 +446,11 @@ func (s *Server) config(r *http.Request, k *key) (any, error) {
 		i, err = s.CreateWithReservation(ctx, cfg, in.Summary, in.ModelIDs, in.Ignore)
 	case "PATCH /api/v1/instances/{id}/config":
 		var in struct {
-			Base    string          `json:"base_revision_id"`
-			Config  json.RawMessage `json:"config"`
-			Summary string          `json:"summary"`
-			Force   bool            `json:"overwrite_manual_edit"`
+			Base        string          `json:"base_revision_id"`
+			LastHealthy string          `json:"last_healthy_revision_id"`
+			Config      json.RawMessage `json:"config"`
+			Summary     string          `json:"summary"`
+			Force       bool            `json:"overwrite_manual_edit"`
 		}
 		if err := input(r, &in); err != nil {
 			return nil, err

@@ -38,6 +38,7 @@ KEY=llmon_换成你的密钥
 | 403 | `origin_not_allowed` | 请求是网页脚本发出来的，管理 API 不接受 |
 | 404 | `not_found` | 没有这个东西，或者路径写错了 |
 | 409 | `conflict` | 和现在的状态冲突，比如正在启动，或者启动前检查没过。`error` 写着原因 |
+| 409 | `manual_edit` | 有人手工改过生产实例的 systemd 服务文件。有差异时，`details.diff` 给出脱敏后的差异；没有差异文本时不返回 `details` |
 | 409 | `busy` | 这个生产实例或统一端口正在接过地址，等它做完再试 |
 | 409 | `port_in_use` | 端口被占用 |
 | 409 | `resource_changed` | 显存或内存不够，或者刚发生了变化。`error` 写着原因 |
@@ -87,7 +88,7 @@ KEY=llmon_换成你的密钥
 
 ### `GET /host`
 
-只读。处理器、内存和显卡的规格。启动后还没探测完时，读不到的字段是 `null`。
+只读。返回本机处理器、内存和显卡的规格。`gpus[].monitored` 是只读布尔值，`true` 表示这张显卡已开启监控。启动后还没探测完时，读不到的字段是 `null`。
 
 ## 看生产实例
 
@@ -112,6 +113,7 @@ KEY=llmon_换成你的密钥
 | `started_at`、`restarts` | 这次启动的时间、自动重启了几次 |
 | `autostart` | 是否开机自启 |
 | `port_in_use`、`start_warning`、`next_start_blocked_reason`、`needs_review` | 端口被占用、启动时的提醒（重启没成功、还在运行原来的进程时也写在这里）、为什么现在不能启动、是否要人工核对 |
+| `next_start_action` | 启动受阻时，`resave` 表示原样重新保存配置即可，`edit` 表示要先修改配置。没有限制时是空字符串 `""` |
 
 `failure` 在启动失败时有内容：`summary` 是一句话原因，`kind` 是原因的分类，`log_tail` 是最后几行日志。没失败时是 `null`。
 
@@ -169,11 +171,12 @@ KEY=llmon_换成你的密钥
 
 ### `GET /instances/{id}/config`
 
-返回 `base_revision_id` 和完整的 `config`。
+返回当前修订的 `base_revision_id`、最近一次成功启动的修订 `last_healthy_revision_id` 和完整的 `config`。两个修订编号相同，表示当前修订就是最近成功启动的修订。没有成功启动记录时，`last_healthy_revision_id` 为空字符串。旧版服务端可能不返回这个字段。
 
 ```json
 {
   "base_revision_id": "3WYFCWKUSUP2UZOPUPFMU7Z44U",
+  "last_healthy_revision_id": "3WYFCWKUSUP2UZOPUPFMU7Z44U",
   "config": {
     "name": "chatbot",
     "framework_version_id": "3L4VI22EEI322E366CVQM2LEP7",
@@ -210,7 +213,7 @@ curl -X PATCH -H "Authorization: Bearer $KEY" -H "Content-Type: application/json
 - `args`、`env` 这类列表是整个替换的，要连没改的一起写上。`restart_policy` 里没写的项保持原样。
 - 清空一个字段写空字符串或 `[]`，写 `null` 会返回 400。
 - `summary` 可以写一句这次改了什么，会记在修订里。
-- 如果有人直接改过 systemd 服务文件，会返回 409，确认要覆盖时加 `"overwrite_manual_edit": true`。
+- 如果有人手工改过 systemd 服务文件，会返回 409 `manual_edit`。`details.diff` 会一并列出主文件差异和强制覆盖时要停用的 `.conf` 覆盖文件及其差异。密钥、令牌和敏感环境变量值已隐藏。请先核对差异，确认要覆盖时再加 `"overwrite_manual_edit": true` 重新提交。
 
 ### `POST /instances`
 
@@ -260,14 +263,15 @@ curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json"
 | ---- | ---- |
 | `ts` | 采样时间 |
 | `instances[]` | 每个生产实例：`generation_tps` 生成吞吐和 `prompt_tps` 提示处理吞吐，单位 token 每秒；`requests_processing`、`requests_queued`；`ttft_ms` 首 token 延迟、`itl_ms` token 间隔；`kv_cache_ratio`；`vram_bytes`、`memory_bytes`；`cpu_cores` 用了几个核 |
-| `gpus[]` | 每张显卡：`id`、`index`、`name`、`used_vram_bytes`、`total_vram_bytes`、`utilization`、`power_watts`、`temperature_c`，以及 `instances`，写着哪个生产实例占了多少显存 |
+| `instances[].generation_speed` | 生成速度，单位为 token 每秒。按单个请求生成回答的时间计算，并发时不相加。优先用采样值，缺少采样值时用请求的生成 token 数除以生成耗时，算不出时为 `null` |
+| `gpus[]` | 每张显卡：`id`、`index`、`name`、`monitored` 是否监控、`used_vram_bytes`、`total_vram_bytes`、`utilization`、`power_watts`、`temperature_c`，以及 `instances`，写着哪个生产实例占了多少显存 |
 | `memory`、`cpu_utilization` | 整台机器的内存和处理器 |
 
 ### `GET /metrics/range`
 
 一段时间的曲线。`range` 可以是 `15m`、`1h`、`24h`、`7d`、`30d`，`max_points` 写每条曲线最多要多少个点，默认 300。
 
-返回 `{"series": […]}`，每条曲线有 `kind`（`instance`、`gpu` 或 `host`）、`id`、`metric` 和 `points`，每个点是 `[时间, 值]`。`metric` 的名字和单位跟 `/metrics/latest` 一样。
+返回 `{"series": […]}`，每条曲线有 `kind`（`instance`、`gpu` 或 `host`）、`id`、`metric` 和 `points`，每个点是 `[时间, 值]`。`metric` 的名字和单位跟 `/metrics/latest` 一样。生产实例的生成速度曲线用 `kind` 为 `instance`、`metric` 为 `generation_speed` 的采样数据。
 
 ### `GET /metrics/breakdown`
 
@@ -371,6 +375,10 @@ Strata 的模型要先准备。
 | `PUT /forward` | 完全 | 改设置，能写 `enabled`、`listen`、`tls_cert`、`tls_key`、`key_file`，没写的保持原样 |
 | `POST /forward/restart` | 完全 | 重启统一端口，正在处理的请求会等它做完 |
 | `POST /forward/adopt` | 完全 | 让统一端口接过一个生产实例的地址，请求体 `{"instance": "chatbot", "model_ids": ["chat"]}`，返回任务。会重启这个生产实例。可以带上 `base_revision_id`，配置刚被别处改过就返回 409，不接过 |
+
+`GET /forward` 对所有密钥权限都返回 `outdated`。`true` 表示统一端口正在运行的版本与本工具不同。升级本工具后，要重启统一端口才会用上新版本。
+
+只有完全权限的管理密钥和本机控制连接能在 `GET /forward` 中读到三个路径。`key_file` 是统一端口的密钥文件路径，`tls_cert` 和 `tls_key` 分别是 TLS 证书和私钥的路径。接口不返回文件内容。使用「只读」或「看和启停」权限的管理密钥时，响应里没有这三个字段。
 
 模型标识在每个生产实例上改，见 `PUT /instances/{id}/model-ids`。
 

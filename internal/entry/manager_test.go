@@ -281,6 +281,19 @@ func TestModelsAndTable(t *testing.T) {
 	}
 }
 
+func TestReadKeyErrorsHidePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "synthetic-key-file")
+	if _, err := readKey(path); err == nil || err.Error() != "找不到统一端口密钥文件，请检查路径配置" {
+		t.Fatalf("文件缺失时应只提示检查路径配置，得到 %v", err)
+	}
+	if os.Getuid() != 0 {
+		check(t, os.WriteFile(path, nil, 0000))
+		if _, err := readKey(path); err == nil || err.Error() != "无法读取统一端口密钥文件，请检查文件权限" {
+			t.Fatalf("文件不可读时应只提示检查文件权限，得到 %v", err)
+		}
+	}
+}
+
 func TestEntryService(t *testing.T) {
 	ctx := t.Context()
 	m, u, i := setup(t)

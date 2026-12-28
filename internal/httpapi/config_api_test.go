@@ -100,8 +100,11 @@ func TestManagementConfig(t *testing.T) {
 	if err = os.WriteFile(unit, append(data, []byte("# manual\n")...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if call("PATCH", path, patch, 409)["code"] != "conflict" {
-		t.Fatal("没有拒绝手改的服务文件")
+	manualErr := call("PATCH", path, patch, 409)
+	details, _ := manualErr["details"].(object)
+	diff, _ := details["diff"].(string)
+	if manualErr["code"] != "manual_edit" || !strings.Contains(diff, "# manual") {
+		t.Fatal("没有拒绝手改的服务文件或缺少差异内容", manualErr)
 	}
 	patch["overwrite_manual_edit"] = true
 	second := call("PATCH", path, patch, 200)["current_revision_id"]
