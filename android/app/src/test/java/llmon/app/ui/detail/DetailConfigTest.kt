@@ -4,6 +4,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsActions
+import kotlinx.coroutines.CompletableDeferred
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
 import kotlinx.serialization.json.buildJsonArray
@@ -84,6 +86,90 @@ class DetailConfigTest {
         block(nav, sent)
     }
 
+    private fun AndroidComposeUiTest<MainActivity>.clickInForm(tag: String) {
+        val target = onNodeWithTag(tag, true).performScrollTo()
+        val dockTop = onNodeWithTag("dock", true).fetchSemanticsNode().boundsInRoot.top
+        val overlap = target.fetchSemanticsNode().boundsInRoot.bottom - dockTop
+        if (overlap > 0) {
+            onNode(hasScrollAction() and hasAnyDescendant(hasTestTag(tag)), true)
+                .performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, overlap + 24f) }
+        }
+        target.performClick()
+    }
+
+    @Test fun portFocusIsConsumedOnceAndDoneDoesNotSave() {
+        val ops = FakeOpsGateway()
+        val ready = CompletableDeferred<Unit>()
+        val initial = ops.configReply
+        ops.configReply = { ready.await(); initial() }
+        render(makeState(), Place(detail = "chatbot"), ops) { nav, _ ->
+            onNodeWithTag("addr.edit_port", true).performScrollTo().performClick()
+            waitForIdle()
+            val pending = nav.portLocateIntent!!
+            assertEquals("chatbot", pending.instanceId)
+            ready.complete(Unit)
+            waitForIdle()
+            val port = onNodeWithTag("cfg.port.input", true)
+            port.assertIsDisplayed().assertIsFocused().performTextReplacement("18099")
+            assertNull(nav.portLocateIntent)
+            assertFalse(nav.consumePortLocate(pending))
+            port.performImeAction()
+            port.assertIsNotFocused()
+            assertTrue(nav.dirty)
+            assertFalse("patchInstanceConfig" in ops.calls)
+        }
+    }
+
+    @Test fun leavingConfigBeforeResponseCancelsPortFocus() {
+        val ops = FakeOpsGateway()
+        val ready = CompletableDeferred<Unit>()
+        val initial = ops.configReply
+        ops.configReply = { ready.await(); initial() }
+        render(makeState { it.copy(state = RunState.FAILED, portInUse = true) }, Place(detail = "chatbot"), ops) { nav, _ ->
+            onAllNodesWithText("修改端口").onFirst().performScrollTo().performClick()
+            waitForIdle()
+            assertNotNull(nav.portLocateIntent)
+            onNodeWithTag("seg.0", true).performScrollTo().performClick()
+            ready.complete(Unit)
+            waitForIdle()
+            assertNull(nav.portLocateIntent)
+            onNodeWithTag("cfg.port.input", true).assertDoesNotExist()
+        }
+    }
+
+    @Test fun delayedReloadDoesNotReplaceEditsOrRestorePortFocus() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        val latest = CompletableDeferred<Reply<InstanceConfigDoc>>()
+        val initial = ops.configReply
+        var reads = 0
+        ops.configReply = { if (++reads == 1) initial() else latest.await() }
+        var live by mutableStateOf(makeState())
+        val nav = Nav(Place(detail = "chatbot", detailTab = "cfg"))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops) { App(live, nav) {} }
+                }
+            }
+        }
+        waitForIdle()
+        ops.frameworksData = listOf(FrameworkVersion("fw-new", "llama.cpp", "b5000", "ready", "download"))
+        ops.modelsData = ModelScan(models = listOf(ops.modelsData.models.first().copy(name = "other.gguf")))
+        ops.revisionsReply = { Reply.Ok(listOf(InstanceRevision("rev-3", 3, "更换框架版本", 0, true, InstanceConfig()))) }
+        runOnIdle { live = makeState { it.copy(revisionId = "rev-3") } }
+        waitForIdle()
+        assertEquals(2, reads)
+        val port = onNodeWithTag("cfg.port.input", true)
+        port.performTextReplacement("18123")
+        latest.complete(Reply.Ok(InstanceConfigDoc("rev-3", InstanceConfig(listenPort = 18020))))
+        waitForIdle()
+        port.assertTextContains("18123")
+        onNodeWithTag("cfg.rev.3", true).assertExists()
+        onNodeWithText("llama.cpp b5000").assertExists()
+        onNodeWithText("other.gguf").assertExists()
+        assertTrue(nav.dirty)
+    }
+
     @Test fun renameModelIdsConflictTransferAndChangePortWork() {
         val ops = FakeOpsGateway()
         var renamedTo: String? = null
@@ -152,6 +238,8 @@ class DetailConfigTest {
             // 换回环空闲端口
             onNodeWithTag("addr.change_port", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
+            onNodeWithTag("change_port.start", true).assertIsOn()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Checkbox))
             onNodeWithTag("change_port.confirm", useUnmergedTree = true).performClick()
             waitForIdle()
             assertEquals(true, changePortStart)
@@ -224,15 +312,15 @@ class DetailConfigTest {
             onNodeWithTag("cfg.savebar", useUnmergedTree = true).assertExists()
 
             // 估算与预览命令
-            onNodeWithTag("cfg.estimate", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.estimate")
             waitForIdle()
             onNodeWithTag("cfg.est.box", useUnmergedTree = true).assertExists()
-            onNodeWithTag("cfg.preview", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.preview")
             waitForIdle()
             onNodeWithTag("cfg.cmd", useUnmergedTree = true).assertExists()
 
             // 点击「仅保存」触发 409 manual_edit 差异弹窗并确认覆盖
-            onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             onNodeWithTag("manual.edit.dialog", useUnmergedTree = true).assertExists()
             onNodeWithText("+ExecStart=new", substring = true, useUnmergedTree = true).assertExists()
@@ -345,8 +433,11 @@ class DetailConfigTest {
             onNodeWithTag("change_port.confirm", useUnmergedTree = true).performClick()
             waitForIdle()
             assertEquals("修订号已变动时不得提交 changePort", 0, changePortCalls)
+            onNodeWithText("生产实例配置已更新，请核对后再换端口", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithTag("change_port.confirm", true).assertIsNotEnabled()
+            onNodeWithText("取消").performClick()
+            waitForIdle()
             assertFalse("弹窗关闭后应重置 nav.sheetOpen", nav.sheetOpen)
-            onNodeWithText("生产实例配置已更新，请核对后再换端口", useUnmergedTree = true).assertExists()
             onAllNodesWithTag("dock", useUnmergedTree = true).assertCountEquals(1)
 
             // 模型标识编辑快照 baseIds：编辑期间后台变化不影响首次和 409 重试的 baseModelIds
@@ -460,7 +551,7 @@ class DetailConfigTest {
                     .performTextReplacement(badPort)
                 waitForIdle()
                 assertTrue("非法端口 '$badPort' 应标记 dirty", nav.dirty)
-                onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+                onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
                 waitForIdle()
                 assertNull("非法端口 '$badPort' 不得提交 patchInstanceConfig", lastPatchedCfg)
                 onNodeWithText("监听端口需在 1 到 65535 之间。", useUnmergedTree = true).assertExists()
@@ -473,22 +564,22 @@ class DetailConfigTest {
             waitForIdle()
             onNodeWithTag("seg.0", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
-            onNodeWithText("配置有未保存的改动，切回概览将放弃这些改动？", useUnmergedTree = true).assertExists()
-            onNodeWithText("取消", useUnmergedTree = true).performClick()
+            onNodeWithText("放弃没保存的改动？", useUnmergedTree = true).assertExists()
+            onNodeWithText("继续编辑", useUnmergedTree = true).performClick()
             waitForIdle()
             onNodeWithTag("cfg.root", useUnmergedTree = true).assertExists()
 
             // 估算报错时 ErrorBar 不提供覆盖草稿的「重试」按钮
-            onNodeWithTag("cfg.estimate", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.estimate")
             waitForIdle()
             onNodeWithText("估算接口临时报错", useUnmergedTree = true).assertExists()
             onAllNodes(hasText("重试") and hasAnyAncestor(hasTestTag("ops.err")), useUnmergedTree = true).assertCountEquals(0)
 
             // 删除第 0 行参数后，下一行 [已隐藏] 不错位解锁；改写后输入框启用 Password 遮蔽
-            onNodeWithTag("cfg.arg.0.del", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.arg.0.del")
             waitForIdle()
             onNodeWithTag("cfg.arg.0.rewrite", useUnmergedTree = true).assertExists()
-            onNodeWithTag("cfg.arg.0.rewrite", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.arg.0.rewrite")
             waitForIdle()
             val secretField = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("cfg.arg.0.input")), useUnmergedTree = true)
             secretField.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
@@ -497,7 +588,7 @@ class DetailConfigTest {
             // 多值参数逐项编辑与追加，保存时按独立元素提交
             val multiField0 = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("cfg.arg.1.val.0")), useUnmergedTree = true)
             multiField0.performScrollTo().assertTextContains("a")
-            onNodeWithTag("cfg.arg.1.add_val", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.arg.1.add_val")
             waitForIdle()
             val multiField1 = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("cfg.arg.1.val.1")), useUnmergedTree = true)
             multiField1.performScrollTo().performTextInput("b")
@@ -505,7 +596,7 @@ class DetailConfigTest {
 
             // 保存成功后重读脱敏配置，恢复 [已隐藏] 并清除明文
             val beforeSaveFetches = configFetchCount
-            onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("保存后应重新拉取脱敏配置", beforeSaveFetches + 1, configFetchCount)
             assertEquals(18088, lastPatchedCfg?.listenPort)
@@ -589,7 +680,7 @@ class DetailConfigTest {
             addedRowInput.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
             // 保存成功但重读 instanceConfig 失败时，回退脱敏为 [已隐藏] 且无明文残留
-            onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("fresh-secret-999", savedArgs?.find { it.flag == "--api-key" }?.value)
             onNodeWithTag("cfg.arg.1.rewrite", useUnmergedTree = true).assertExists()
@@ -799,7 +890,7 @@ class DetailConfigTest {
                 .performScrollTo()
                 .performTextReplacement("18081")
             waitForIdle()
-            onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals(
                 listOf(jsonItem, "k=v"),
@@ -807,21 +898,161 @@ class DetailConfigTest {
             )
 
             // 逐项编辑：删除第 1 项 ("k=v")，再追加含逗号的新 JSON 项，绝不做逗号拆分
-            onNodeWithTag("cfg.arg.0.val.1.del", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.arg.0.val.1.del")
             waitForIdle()
-            onNodeWithTag("cfg.arg.0.add_val", useUnmergedTree = true).performScrollTo().performClick()
+            clickInForm("cfg.arg.0.add_val")
             waitForIdle()
             val addedItem = """{"x":3,"y":4}"""
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("cfg.arg.0.val.1")), useUnmergedTree = true)
                 .performScrollTo()
                 .performTextInput(addedItem)
             waitForIdle()
-            onNodeWithTag("cfg.save_only", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("cfg.save_only", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals(
                 listOf(jsonItem, addedItem),
                 patchedConfigs.last().args.first { it.flag == "--override-kv" }.values,
             )
         }
+    }
+
+    @Test fun cancellingRenameDoesNotDropUnsavedConfig() {
+        render(makeState(), Place(detail = "chatbot", detailTab = "cfg"), FakeOpsGateway()) { nav, _ ->
+            onNodeWithTag("cfg.port.input", true).performTextReplacement("18092")
+            onNodeWithTag("rename", true).performScrollTo().performClick()
+            waitForIdle()
+            assertTrue(nav.dirty)
+            onNodeWithText("取消").performScrollTo().performClick()
+            waitForIdle()
+            assertTrue(nav.dirty)
+            assertFalse(nav.editing)
+            onNodeWithTag("rename", true).performClick()
+            onNodeWithContentDescription("显示名称").performTextReplacement("新名称")
+            runOnIdle { nav.back() }
+            onNodeWithText("放弃改动").performClick()
+            waitForIdle()
+            assertFalse(nav.editing)
+            assertTrue(nav.dirty)
+            runOnIdle { nav.back() }
+            onNodeWithText("继续编辑").performClick()
+            onNodeWithTag("cfg.port.input", true).assertTextContains("18092")
+            clickInForm("cfg.delete")
+            onNodeWithText("确认删除").performClick()
+            waitForIdle()
+            assertNull(nav.place.detail)
+            assertFalse(nav.dirty)
+        }
+    }
+
+    @Test fun inlineRenameLocksControlsAndIgnoresReplyForEarlierEdit() {
+        val ops = FakeOpsGateway()
+        val gate = CompletableDeferred<Reply<Wire.Item>>()
+        ops.setDisplayNameHandler = { _, _ -> gate.await() }
+        render(makeState(), Place(detail = "chatbot"), ops) { nav, _ ->
+            onNodeWithTag("rename", true).performClick()
+            val input = onNodeWithContentDescription("显示名称", useUnmergedTree = true)
+            input.performTextReplacement("新名称")
+            onNodeWithText("保存").performClick()
+            input.assertIsNotEnabled()
+            onNodeWithText("保存").assertIsNotEnabled()
+            onNodeWithText("取消").assertIsNotEnabled()
+            runOnIdle { nav.back() }
+            onNodeWithText("放弃改动").performClick()
+            onNodeWithTag("rename", true).performClick()
+            gate.complete(Reply.Ok(sampleWireItem()))
+            input.assertIsEnabled().assertTextContains("chatbot")
+            assertTrue(nav.editing)
+        }
+    }
+
+    @Test fun editingDuringCommandReadStillLoadsChoicesAndRevisions() {
+        val ops = FakeOpsGateway()
+        val command = CompletableDeferred<Reply<String>>()
+        ops.commandReply = { command.await() }
+        render(makeState(), Place(detail = "chatbot", detailTab = "cfg"), ops) { nav, _ ->
+            val port = onNodeWithTag("cfg.port.input", true)
+            port.performTextReplacement("18123")
+            command.complete(Reply.Ok("old command"))
+            onNodeWithTag("cfg.rev.1", true).assertExists()
+            onNodeWithText("Strata 0.2.41").assertExists()
+            onNodeWithText("qwen3-8b.gguf").assertExists()
+            port.assertTextContains("18123")
+            assertTrue(nav.dirty)
+        }
+    }
+
+    @Test fun configSaveLocksDraftAndUsesLatestRunState() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        val gate = CompletableDeferred<Reply<Wire.Item>>()
+        ops.patchHandler = { _, _, _, _ -> gate.await() }
+        var state by mutableStateOf(makeState())
+        val nav = Nav(Place(detail = "chatbot", detailTab = "cfg"))
+        val sent = mutableListOf<Action>()
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) { CompositionLocalProvider(LocalOps provides ops) { App(state, nav) { sent += it } } }
+            }
+        }
+        onNodeWithTag("cfg.arg.add", true).performScrollTo().performClick()
+        onNodeWithTag("cfg.port.input", true).performTextReplacement("18234")
+        onNodeWithTag("cfg.save_restart", true).performClick()
+        for (tag in listOf("host", "model_path", "arg.0.input", "arg.new_flag", "arg.new_val")) {
+            onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText) and hasAnyAncestor(hasTestTag("cfg.$tag")), true).assertIsNotEnabled()
+        }
+        for (tag in listOf("port.input", "autostart", "arg.add", "arg.0.del", "arg.1.rewrite", "discard", "save_only", "save_restart")) {
+            onNodeWithTag("cfg.$tag", true).assertIsNotEnabled()
+        }
+        onNodeWithText("Strata 0.2.41").assertIsNotEnabled()
+        onNodeWithText("qwen3-8b.gguf").assertIsNotEnabled()
+        runOnIdle { state = makeState { it.copy(state = RunState.STOPPED) } }
+        waitForIdle()
+        gate.complete(Reply.Ok(sampleWireItem()))
+        waitForIdle()
+        assertEquals(listOf(Action.Request("chatbot", Op.START)), sent.filterIsInstance<Action.Request>())
+        assertFalse(nav.dirty)
+        onNodeWithTag("cfg.port.input", true).assertIsEnabled()
+    }
+
+    @Test fun predictiveReturnFromTasksActivatesDetailConfig() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+    ) {
+        val state = makeState()
+        val ops = FakeOpsGateway()
+        val nav = Nav(Place(detail = "chatbot", detailTab = "cfg"))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) { CompositionLocalProvider(LocalOps provides ops) { App(state, nav) {} } }
+            }
+        }
+        mainClock.autoAdvance = false
+        mainClock.advanceTimeBy(512)
+        onNodeWithTag("cfg.port.input", true).assertExists()
+        runOnUiThread { nav.openSub(Sub.Tasks) }
+        mainClock.advanceTimeBy(512)
+        runOnUiThread { nav.drag(.5f) }
+        mainClock.advanceTimeBy(80)
+        waitForIdle()
+        assertTrue(nav.dragging)
+        onNodeWithTag("rename", true).assertExists()
+        assertEquals(1, ops.calls.count { it == "instanceConfig" })
+        runOnUiThread { nav.back() }
+        mainClock.advanceTimeBy(512)
+        waitForIdle()
+        assertEquals(2, ops.calls.count { it == "instanceConfig" })
+        onNodeWithTag("cfg.port.input", true).performTextReplacement("18092")
+        mainClock.advanceTimeBy(400)
+        onNodeWithTag("cfg.save_only", true).performClick()
+        mainClock.advanceTimeBy(400)
+        waitForIdle()
+        assertEquals(1, ops.calls.count { it == "patchInstanceConfig" })
+        assertFalse(nav.dirty)
+        onNodeWithTag("rename", true).performScrollTo().performClick()
+        mainClock.advanceTimeBy(400)
+        onNodeWithContentDescription("显示名称").performTextReplacement("新名称")
+        mainClock.advanceTimeByFrame()
+        onNodeWithText("保存").performClick()
+        mainClock.advanceTimeBy(400)
+        waitForIdle()
+        assertEquals(1, ops.calls.count { it == "setDisplayName" })
     }
 }

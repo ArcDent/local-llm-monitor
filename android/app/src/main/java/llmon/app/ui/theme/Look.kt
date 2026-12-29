@@ -1,7 +1,6 @@
 package llmon.app.ui.theme
 
 import llmon.app.ui.AppState
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -19,7 +18,7 @@ import kotlin.math.*
 import kotlinx.coroutines.*
 import llmon.app.core.Look
 import llmon.app.ui.frame.*
-import llmon.app.ui.parts.flow
+import llmon.app.ui.parts.FLOW
 
 fun lookIsDark(look: Look, system: Boolean) = when (look) {
     Look.SYSTEM -> system
@@ -111,7 +110,6 @@ internal class SweepEraser(private val center: Offset, size: Size, dark: Boolean
     private companion object { const val PARTS = 8 }
 }
 
-private val sweepEase = CubicBezierEasing(.32f, .13f, .23f, 1f)
 private class Photo(val image: ImageBitmap, val center: Offset?, val home: Turn?, val colors: Colors) {
     val progress = home?.q ?: Progress()
 }
@@ -160,7 +158,7 @@ internal fun PictureFrame(state: AppState, content: @Composable (AppState, Turn?
             delay(555)
             if (photo === old) photo = null
         } else if (old != null) {
-            val ease = when { machineChange -> LinearEasing; old.home != null -> flow; else -> sweepEase }
+            val ease = if (machineChange) LinearEasing else FLOW
             old.progress.go(this, 1f, if (old.center == null) PAGE else 555, ease) { if (photo === old) photo = null }
         }
     }

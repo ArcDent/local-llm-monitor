@@ -10,6 +10,8 @@ import llmon.app.core.*
 import llmon.app.loadScene
 import llmon.app.resource
 import llmon.app.ui.*
+import llmon.app.ui.frame.into
+import llmon.app.ui.frame.out
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,7 +63,7 @@ class BoardMotionTest {
         val before = top(tag)!!
         row.performTouchInput { down(center); moveBy(Offset(0f, -180f)) }
         val scrolled = top(tag)!!
-        val y = frames({ state = board(machine.copy(instances = machine.instances.reversed())) }, 4) { top(tag)!! }
+        val y = frames({ state = board(machine.copy(instances = machine.instances.reversed())) }, 22) { top(tag)!! }
         row.performTouchInput { cancel() }
         assertTrue(scrolled < before - 20)
         assertTrue(y.last() > scrolled + 50)
@@ -244,10 +246,11 @@ class BoardMotionTest {
     }
 
     @Test fun streamAppearsAndClearsSmoothly() {
-        val noSeries = machine.copy(instances = machine.instances.map { it.copy(series = List(90) { null }) })
+        val noSeries = machine.copy(instances = machine.instances.map { it.copy(state = RunState.STOPPED, series = List(90) { null }) })
         film(board(noSeries)) {
             val base = top("glance")!!
-            val open = frames({ state = board(machine) }) { top("glance")!! }
+            val history = machine.copy(instances = machine.instances.map { it.copy(state = RunState.STOPPED) })
+            val open = frames({ state = board(history) }) { top("glance")!! }
             assertTrue("流线图应展开：$open", open.last() > base + 150f)
             assertSmooth("流线图首次出现", open)
 
@@ -274,6 +277,119 @@ class BoardMotionTest {
             assertTrue("流线图收起途中应继续画最后一份数据，不能先变空：$midCloseInk", midCloseInk > 30)
             assertEquals(base, close.last(), 0.5f)
             assertSmooth("流线图清空收起", close)
+        }
+    }
+
+    @Test fun visibleDismissAndStrictDistanceOnlyDispatchOnce() {
+        val past = PastAlert("r", "chatbot", "排过队", 1, 2)
+        for (sign in listOf(1, -1)) {
+            assertFalse(dismissDistance(109f * sign))
+            assertFalse(dismissDistance(110f * sign))
+            assertTrue(dismissDistance(111f * sign))
+            assertEquals(.2f, dragOpacity(270f * sign), .0001f)
+            assertEquals(.5f, dragOpacity(130f * sign), .0001f)
+        }
+        film(board(machine.copy(past = listOf(past)))) {
+            val row = test.onNodeWithTag("past", true)
+            for (dp in listOf(109, 110, 111)) {
+                row.performTouchInput { down(Offset(90f, 45f)); moveBy(Offset(dp * 3f, 0f)); up() }
+                test.waitForIdle()
+                if (dp <= 110) assertTrue("$dp 不应划掉", sent.isEmpty())
+            }
+            assertEquals(listOf(Action.DismissPast("r")), sent)
+        }
+        film(board(machine.copy(past = listOf(past)))) {
+            val action = node("past")!!.parent!!.config[SemanticsActions.CustomActions].single()
+            test.onNodeWithText("划掉", useUnmergedTree = true).performClick()
+            test.runOnIdle { action.action() }
+            assertEquals(listOf(Action.DismissPast("r")), sent)
+        }
+    }
+
+    @Test fun rangeMaskAddsNoReadoutAndOfflineStopsIt() = film(board(machine.copy(cachedRange = MetricRange.M15))) {
+        val reading = machine.copy(cachedRange = MetricRange.M15, pendingRange = MetricRange.H24)
+        val counts = frames({ state = board(reading) }, 12) {
+            MetricRange.entries.map { range -> test.onAllNodesWithText(range.apiValue, useUnmergedTree = true).fetchSemanticsNodes().size }
+        }
+        assertTrue(counts.all { it == listOf(1, 1, 1) })
+        test.onNodeWithTag("metrics.range.2").assertIsSelected()
+        val offline = reading.copy(trouble = Trouble.AWAY)
+        frames({ state = board(offline) }, 1) { node("metrics.range.0") }
+        test.onNodeWithTag("metrics.range.0").assertIsSelected()
+        test.onNodeWithTag("metrics.range.2").assertIsNotEnabled()
+        val failed = reading.copy(pendingRange = null, historyError = "读取失败，已恢复上次时间范围")
+        assertNotNull(frames({ state = board(failed) }, 1) { node("metrics.tip") }.last())
+        test.onNodeWithTag("metrics.tip", true).assertTextEquals(failed.historyError)
+    }
+
+    @Test fun connectorCentersAndTimedHandoffKeepCardMounted() {
+        for (d in listOf(1f, 1.5f, 2f, 2.625f, 3f)) {
+            val w = 350 * d
+            assertEquals(85.5f * d, connectorCenter(w, d, 0, false), .01f)
+            assertEquals(264.5f * d, connectorCenter(w, d, 1, false), .01f)
+            assertEquals(175f * d, connectorCenter(w, d, 1, true), .01f)
+        }
+        for (ms in 0..260) {
+            val t = ms / 260f
+            assertEquals(ms < 104, out(t) > 0)
+            assertEquals(ms > 104, into(t) > 0)
+        }
+        film(board(machine).copy(prefs = Prefs(metrics = MetricId.entries))) {
+            fun checkCenter(cell: Int, column: Int) {
+                val tile = node("metric.$cell")!!
+                val line = node("mexp.connector.$column")!!
+                assertEquals(6, line.size.width)
+                assertEquals(24, line.size.height)
+                assertEquals(tile.positionInRoot.x + tile.size.width / 2f, line.positionInRoot.x + line.size.width / 2f, 1f)
+                assertEquals(tile.positionInRoot.y + tile.size.height, line.positionInRoot.y, 1f)
+                assertEquals(84f, height("mexp.plot")!!, .1f)
+            }
+            test.onNodeWithTag("metric.0", true).performClick()
+            test.waitForIdle()
+            checkCenter(0, 0)
+            val h = frames({ test.onNodeWithTag("metric.1", true).performClick() }, 22) {
+                node("mexp.connector.1")?.parent?.size?.height ?: node("mexp.connector.0")?.parent?.size?.height ?: 0
+            }
+            assertTrue("详图不应收空 $h", h.all { it > 84 * 3 })
+            checkCenter(1, 1)
+            test.onNodeWithTag("metric.12", true).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+            test.waitForIdle()
+            checkCenter(12, 0)
+        }
+    }
+
+    @Test fun droppingToThreeClosesMenuAsBothColumnsGrow() {
+        val items = (1..4).map { n -> machine.instances.first().copy(id = "m$n", name = "model-$n", color = n, state = RunState.RUNNING) }
+        film(board(machine.copy(instances = items))) {
+            test.onNodeWithTag("model.pack", true).performClick()
+            test.waitForIdle()
+            assertNotNull(node("menu"))
+            val trace = frames({ state = board(machine.copy(instances = items.take(3))) }, 24) {
+                Triple(height("stream")!!, node("menu") != null, top("model.title")!! - top("stream")!!)
+            }
+            assertTrue(trace.drop(2).none { it.second })
+            assertTrue(trace.all { abs(it.third) < .5f })
+            assertEquals(108f, trace.first().first, .5f)
+            assertEquals(178f, trace.last().first, .5f)
+            assertSmooth("拼块换三项", trace.map { it.first })
+            assertNull(node("model.pack"))
+            assertNotNull(node("model.2"))
+        }
+    }
+
+    @Test fun longFocusAddsOneFoldWithoutMovingRange() {
+        val inst = machine.instances.first().copy(state = RunState.RUNNING, name = "同名前缀-abcdefghijklmnopqrstuvwxyz-16B")
+        val m = machine.copy(instances = listOf(inst))
+        film(board(m).copy(prefs = Prefs(metrics = emptyList()))) {
+            val y = top("metrics.range.0")!!
+            val positions = frames({ test.onNodeWithTag("model.0", true).performClick() }, 22) {
+                assertEquals(y, top("metrics.range.0")!!, .5f)
+                top("glance")!!
+            }
+            assertSmooth("长名称聚焦条折行", positions)
+            assertEquals(48f, positions.last() - positions.first(), .5f)
+            assertEquals(y + 48, top("metrics.focus")!!, .5f)
+            assertNull(node("metric.0"))
         }
     }
 }

@@ -16,6 +16,18 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class LookTest {
+    @Test fun interpolationUsesEncodedSrgbAndOneOpaqueLayer() {
+        val gray = srgbLerp(Color.Black, Color.White, .5f)
+        assertEquals(.5f, gray.red, .003f)
+        assertEquals(gray.red, gray.green, 0f)
+        for (c in listOf(Colors.light, Colors.dark)) {
+            assertEquals(12, c.lanes.size)
+            val wash = srgbMixOver(c.surface, c.wash, c.wash.alpha)
+            assertEquals(1f, wash.alpha, 0f)
+            assertEquals(c.surface.red * (1f - c.wash.alpha) + c.wash.red * c.wash.alpha, wash.red, .003f)
+        }
+    }
+
     @Test fun bothDirections() {
         for (dark in listOf(true, false)) {
             assertEquals(dark, lookIsDark(Look.SYSTEM, dark))

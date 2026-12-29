@@ -2,12 +2,17 @@ package llmon.app.ui.board
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import llmon.app.Paint
 import llmon.app.core.*
 import llmon.app.loadScene
 import llmon.app.resource
 import llmon.app.ui.*
+import llmon.app.ui.theme.Colors
+import llmon.app.ui.theme.srgbLerp
+import llmon.app.ui.theme.srgbMixOver
+import llmon.app.ui.theme.wrappable
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,206 +33,241 @@ class RowMotionTest {
         return daily.copy(machines = listOf(m.copy(instances = insts)))
     }
 
-    @Test fun confirmAtBottomScrollsIntoViewSmoothlyAndCancelKeepsScroll() {
-        film(daily) {
-            val dockTop = top("dock")!!
-            val beforeTop = top("inst.coder")!!
-            val pairs = frames(
-                act = { state = daily.copy(ask = Ask("coder", Op.RESTART, 0, 0)) },
-                count = 26,
-            ) { top("inst.coder") to height("inst.coder") }
-            val tops = pairs.map { it.first }
-            val heights = pairs.map { it.second }
-
-            assertSmooth("确认展开上滚", tops)
-            assertSmooth("确认展开高度", heights)
-            val afterTop = tops.last()!!
-            assertTrue("第二个实例展开确认应把页面往上滚：前=$beforeTop 后=$afterTop", afterTop < beforeTop - 20f)
-
-            val rowBottom = afterTop + height("inst.coder")!!
-            val btnBottom = test.onNodeWithText("确认重启", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.bottom / 3f
-            assertTrue("确认按钮底边 $btnBottom 应在悬浮栏 $dockTop 上方至少 8dp", btnBottom <= dockTop - 8f + 0.5f)
-            assertTrue("展开后行底边 $rowBottom 应在悬浮栏 $dockTop 上方至少 8dp", rowBottom <= dockTop - 8f + 0.5f)
-
-            // 取消确认时不用滚回去。
-            val afterCancel = frames(act = { state = daily }, count = 20) { top("inst.coder") }
-            assertEquals("取消确认不应滚回去", afterTop, afterCancel.last()!!, 1f)
+    @Test fun checkingPreservesWrappedReadingsAndQuickActionPositions() {
+        val machine = daily.machine!!
+        val rows = machine.instances.map { if (it.id == "chatbot") it.copy(generation = null, queued = null, vramBytes = null) else it }
+        val normal = daily.copy(machines = listOf(machine.copy(instances = rows)))
+        film(normal, width = 360) {
+            test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+            assertTrue(top("inst.chatbot.vram")!! > top("inst.chatbot.gen")!!)
+            fun geometry() = Triple(height("inst.chatbot"), top("inst.chatbot.restart"), top("inst.chatbot.stop"))
+            val before = geometry()
+            val checking = normal.copy(checking = setOf("chatbot"))
+            val asking = normal.copy(ask = Ask("chatbot", Op.RESTART, null, null))
+            for (next in listOf(checking, asking, normal)) {
+                val positions = frames({ state = next }) { geometry() }
+                assertTrue("核对前后位置改变：$positions", positions.all { it == before })
+                if (next == checking) test.onNodeWithTag("inst.chatbot.read", true).assertTextEquals("正在核对状态")
+                if (next == asking) test.onNodeWithText("确认重启").assertIsDisplayed()
+            }
         }
     }
 
-    @Test fun lastRowConfirmAlsoHasEnoughBottomPadding() {
+    @Test fun dockConfirmsWithoutMovingTheRowOrItsButtons() {
+        val machine = daily.machine!!
+        for (op in listOf(Op.RESTART, Op.STOP, Op.ABORT)) {
+            val start = if (op != Op.ABORT) daily else daily.copy(machines = listOf(machine.copy(
+                instances = machine.instances.map { if (it.id == "coder") it.copy(state = RunState.STARTING) else it })))
+            film(start, width = 360) {
+                test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+                val button = if (op == Op.RESTART) "inst.coder.restart" else "inst.coder.stop"
+                fun geometry() = Triple(top("inst.coder")!!, height("inst.coder")!!, top(button)!!)
+                val initial = geometry()
+                val bottom = top("dock")!! + height("dock")!!
+                val ask = Ask("coder", op, 2, 0)
+                val action = node(button)!!.config[SemanticsActions.OnClick].action!!
+                val frames = frames({ action(); state = start.copy(ask = ask) }) {
+                    assertEquals(bottom, top("dock")!! + height("dock")!!, .01f)
+                    geometry()
+                }
+                assertEquals(listOf(Action.Request("coder", op)), sent)
+                assertTrue("$op 行或按钮移动了 $frames", frames.all { it == initial })
+                test.onNodeWithTag("dock.title", true).assertTextEquals("${op.label} coder")
+                test.onNodeWithTag("dock.text", true).assertTextEquals(ask.impact())
+                test.onNodeWithText("确认${op.label}").assertIsDisplayed()
+                assertEquals(320f, node("dock")!!.size.width / 3f, 0f)
+                assertTrue(frames({ state = start }) { geometry() }.all { it == initial })
+            }
+        }
+    }
+
+    @Test fun lastRowStillScrollsAboveTheExpandedDock() {
         val start = bottomRunningState()
         film(start) {
-            val dockTop = top("dock")!!
-            val tops = frames(
-                act = { state = start.copy(ask = Ask("q4-test", Op.RESTART, 0, 0)) },
-                count = 26,
-            ) { top("inst.q4-test") }
-            assertSmooth("最后一行展开上滚", tops)
-            val rowBottom = tops.last()!! + height("inst.q4-test")!!
-            assertTrue("最后一行展开后底边 $rowBottom 应在悬浮栏 $dockTop 上方至少 8dp", rowBottom <= dockTop - 8f + 0.5f)
+            val initial = top("inst.q4-test")!!
+            val positions = frames({ state = start.copy(ask = Ask("q4-test", Op.RESTART, 0, 0)) }) { top("inst.q4-test") }
+            assertTrue(positions.all { it == initial })
+            test.onNode(hasScrollAction() and hasAnyDescendant(hasTestTag("inst.q4-test")), true)
+                .performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 5000f) }
+            test.waitForIdle()
+            val bottom = top("inst.q4-test")!! + height("inst.q4-test")!!
+            assertTrue("最后一行底边 $bottom，悬浮栏顶边 ${top("dock")}，原位置 $initial", bottom <= top("dock")!! - 8f)
         }
     }
 
-    @Test fun userScrollInterruptsConfirmAutoScroll() {
-        val start = bottomRunningState()
-        film(start) {
-            val initialTop = top("inst.q4-test")!!
-            test.mainClock.autoAdvance = false
-            test.runOnUiThread { state = start.copy(ask = Ask("q4-test", Op.RESTART, 0, 0)) }
-            repeat(7) {
-                test.mainClock.advanceTimeByFrame()
-                top("inst.q4-test")
-            }
-            val midTop = top("inst.q4-test")!!
-            assertTrue("前几帧应已开始自动上滚：初=$initialTop 中=$midTop", midTop < initialTop - 10f)
-
-            // 用户反向往下拖，自动滚动必须立刻让给用户，不能再把页面拉回去。
-            test.onNodeWithTag("stream", useUnmergedTree = true).performTouchInput {
-                down(center)
-                moveBy(Offset(0f, 180f))
-                up()
-            }
-            test.mainClock.advanceTimeByFrame()
-            val afterDragTop = top("inst.q4-test")!!
-            assertTrue("用户拖动后页面应跟手回落：中=$midTop 拖后=$afterDragTop", afterDragTop > midTop + 1f)
-
-            repeat(20) {
-                test.mainClock.advanceTimeByFrame()
-                top("inst.q4-test")
-            }
-            test.mainClock.autoAdvance = true
-            val finalTop = top("inst.q4-test")!!
-            // 拖过页面顶端的那一点是下拉刷新，松手会弹回原位。
-            assertTrue("用户接管后自动滚动不应再把页面拉回去：拖后=$afterDragTop 终=$finalTop", finalTop >= minOf(afterDragTop, initialTop) - 1f)
+    @Test fun userScrollDuringConfirmationIsNotReversed() = film(daily) {
+        test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+        test.mainClock.autoAdvance = false
+        test.runOnUiThread { state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }
+        repeat(5) { test.mainClock.advanceTimeByFrame(); test.waitForIdle() }
+        val y = top("inst.chatbot")!!
+        test.onNodeWithTag("inst.chatbot.open", true).performTouchInput {
+            down(center); moveBy(Offset(0f, 180f)); up()
         }
+        test.mainClock.advanceTimeByFrame()
+        val moved = top("inst.chatbot")!!
+        assertTrue(moved > y)
+        test.mainClock.autoAdvance = true
+        test.waitForIdle()
+        assertTrue(top("inst.chatbot")!! >= moved - 1f)
+        test.onNodeWithText("确认重启").assertIsDisplayed()
     }
 
-    @Test fun restartIconFadesFromFullAlphaWithoutDimmingAndIgnoresClicks() {
-        val wasInspect = isDebugInspectorInfoEnabled
+    @Test fun highlightedRowKeepsQuickActionsAndUsesTheActionColor() {
+        val inspect = isDebugInspectorInfoEnabled
         isDebugInspectorInfoEnabled = true
         try {
             film(daily) {
-                test.mainClock.autoAdvance = false
-                assertEquals(1f, Paint(node("inst.chatbot.restart")!!).fade, 0.01f)
-                test.runOnUiThread { state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }
-                var sawFading = false
-                repeat(6) {
-                    test.mainClock.advanceTimeByFrame()
-                    val ic = node("inst.chatbot.restart")
-                    if (ic != null) {
-                        sawFading = true
-                        assertEquals("淡出期间图标本体不应先掉到 0.4 透明度", 1f, Paint(ic).fade, 0.01f)
+                val c = Colors.light
+                for (op in listOf(Op.RESTART, Op.STOP)) {
+                    frames({ state = daily.copy(ask = Ask("chatbot", op, 2, 0)) }) {
+                        assertEquals(1f, Paint(node("inst.chatbot.restart")!!).fade, 0f)
                     }
+                    val row = Paint(node("inst.chatbot")!!)
+                    assertEquals(8f, row.radius)
+                    assertEquals(srgbMixOver(c.page, c.accent, .075f), row.fill)
+                    assertNull(Paint(node("inst.coder")!!).fill)
+                    assertEquals(18f, Paint(node("dock")!!).radius)
+                    val cancel = node("dock.act.0")!!
+                    val yes = node("dock.act.1")!!
+                    assertEquals(1.35f, yes.size.width.toFloat() / cancel.size.width, .01f)
+                    assertEquals(c.badgeNeutralBg, Paint(cancel).fill)
+                    assertEquals(8f, Paint(cancel).radius)
+                    val warn = op == Op.RESTART
+                    val paint = Paint(yes)
+                    assertEquals(8f, paint.radius)
+                    assertEquals(srgbLerp(c.surfaceElevated, if (warn) c.warn else c.bad, if (warn) .11f else .10f), paint.fill)
+                    assertEquals(srgbLerp(c.surfaceElevated, if (warn) c.warnFg else c.badFg, .42f), paint.line)
+                    test.onNodeWithTag("inst.chatbot.stop", true).performSemanticsAction(SemanticsActions.OnClick)
+                    assertEquals(Action.Request("chatbot", Op.STOP), sent.last())
                 }
-                assertTrue("确认打开初期应能观察到图标淡出", sawFading)
-
-                // 确认打开期间点淡出中的图标不应触发操作。
-                test.runOnUiThread { state = daily }
-                repeat(10) { test.mainClock.advanceTimeByFrame(); node("inst.chatbot.restart") }
-                test.runOnUiThread { state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }
-                repeat(2) { test.mainClock.advanceTimeByFrame(); node("inst.chatbot.restart") }
-                test.onNodeWithTag("inst.chatbot.restart", useUnmergedTree = true).performClick()
-                assertTrue("确认打开期间点淡出中的图标不应触发操作：$sent", sent.isEmpty())
-                test.mainClock.autoAdvance = true
             }
-        } finally {
-            isDebugInspectorInfoEnabled = wasInspect
-        }
+        } finally { isDebugInspectorInfoEnabled = inspect }
     }
 
-    @Test fun rowSwapKeepsPreviousContentWhileFadingOut() {
+    @Test fun checkingStaysInTheRowAndReleasesTheOldConfirmation() {
         val checking = daily.copy(checking = setOf("chatbot"))
         film(checking) {
+            test.onNodeWithTag("inst.chatbot.read", true).assertTextEquals("正在核对状态")
+            test.onNodeWithTag("inst.chatbot.restart", true).assertIsNotEnabled()
+            frames({ state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }) { height("inst.chatbot") }
+            test.onNodeWithTag("inst.chatbot.gen", true).assertExists()
+            test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+            val renamed = daily.machine!!.let { m -> m.copy(instances = m.instances.map { it.copy(name = "other-name") }) }
+            frames({ state = checking.copy(machines = listOf(renamed)) }) {
+                test.onNodeWithText("重启 other-name", useUnmergedTree = true).assertDoesNotExist()
+                node("dock.act.1")?.config?.get(SemanticsActions.OnClick)?.action?.let { action ->
+                    if (node("inst.chatbot.read") != null) test.runOnUiThread { action() }
+                }
+            }
+            assertTrue(sent.isEmpty())
             test.onNodeWithText("正在核对状态", useUnmergedTree = true).assertExists()
-
-            // 核对结束展开确认：淡出的旧内容仍应是「正在核对状态」，不能先变回读数。
-            test.mainClock.autoAdvance = false
-            test.runOnUiThread { state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }
-            repeat(4) {
-                test.mainClock.advanceTimeByFrame()
-                test.onNodeWithText("正在核对状态", useUnmergedTree = true).assertExists()
-                test.onAllNodesWithTag("inst.chatbot.gen", useUnmergedTree = true).assertCountEquals(0)
-            }
-
-            repeat(20) { test.mainClock.advanceTimeByFrame() }
-            test.onNodeWithText("重启 chatbot", substring = true, useUnmergedTree = true).assertExists()
-
-            // 提交确认换成「正在核对状态」：淡出的确认文字也不应受最新实例数据改动影响。
-            val renamed = daily.machine!!.let { m ->
-                m.copy(instances = m.instances.map { if (it.id == "chatbot") it.copy(name = "other-name") else it })
-            }
-            test.runOnUiThread { state = daily.copy(machines = listOf(renamed), checking = setOf("chatbot"), ask = null) }
-            repeat(4) {
-                test.mainClock.advanceTimeByFrame()
-                test.onNodeWithText("重启 chatbot", substring = true, useUnmergedTree = true).assertExists()
-                test.onAllNodesWithText("重启 other-name", substring = true, useUnmergedTree = true).assertCountEquals(0)
-            }
-
-            repeat(20) { test.mainClock.advanceTimeByFrame() }
-            test.mainClock.autoAdvance = true
-            test.onNodeWithText("正在核对状态", useUnmergedTree = true).assertExists()
+            test.onNodeWithText("确认重启", useUnmergedTree = true).assertDoesNotExist()
         }
     }
 
-    @Test fun cancelConfirmKeepsWidthDelaysIconsAndKeepsRowHeightStable() {
-        val wasInspect = isDebugInspectorInfoEnabled
-        isDebugInspectorInfoEnabled = true
-        try {
-            val m = daily.machine!!
-            val longInst = m.instances[0].copy(id = "long", name = "model-long-name-for-wrap-check")
-            val withLong = daily.copy(machines = listOf(m.copy(instances = m.instances + longInst)))
-            film(withLong) {
-                // 打开确认再取消：淡出中的确认按钮右边界不左跳，整行高度平滑，图标等 104ms 再淡入。
-                val base = withLong
-                frames({ state = base.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }, 24) { height("inst.chatbot") }
-                val btnRight = test.onNodeWithText("确认重启", useUnmergedTree = true)
-                    .fetchSemanticsNode().boundsInRoot.right / 3f
-
-                val cancel = frames({ state = base }, 24) {
-                    val h = height("inst.chatbot")!!
-                    val right = test.onAllNodesWithText("确认重启", useUnmergedTree = true)
-                        .fetchSemanticsNodes().firstOrNull { it.boundsInRoot.width > 0f }?.boundsInRoot?.right?.div(3f)
-                    val fade = node("inst.chatbot.restart")?.layoutInfo?.parentInfo?.let { info ->
-                        info.getModifierInfo().fold(1f) { acc, m ->
-                            val iv = m.modifier as? androidx.compose.ui.platform.InspectableValue
-                            if (iv?.nameFallback in listOf("alpha", "graphicsLayer")) {
-                                acc * (iv?.inspectableElements?.firstOrNull { it.name == "alpha" }?.value as? Float
-                                    ?: iv?.valueOverride as? Float ?: 1f)
-                            } else acc
-                        }
-                    } ?: 0f
-                    Triple(h, right, fade)
-                }
-                assertSmooth("取消确认高度", cancel.map { it.first })
-                val rights = cancel.mapNotNull { it.second }
-                assertTrue("淡出期间确认按钮不应左移：原=$btnRight 过程=$rights", rights.all { kotlin.math.abs(it - btnRight) < 1f })
-                // 前 104ms（第 1~6 帧，0~80ms）图标还没开始淡入，之后平滑到 1。
-                assertTrue("取消前 104ms 图标应保持透明：${cancel.take(7).map { it.third }}",
-                    cancel.subList(1, 7).all { it.third <= 0.01f })
-                assertEquals("取消完成后图标应恢复完全可见", 1f, cancel.last().third, 0.02f)
-
-                // 空闲和生成切换、非只读长名字实例停止时，行高保持不变。
-                val idleH = height("inst.coder")!!
-                val busyCoder = withLong.machine!!.let { cur ->
-                    cur.copy(instances = cur.instances.map {
-                        if (it.id == "coder") it.copy(generation = 46.0, processing = 2) else it
-                    })
-                }
-                test.runOnUiThread { state = withLong.copy(machines = listOf(busyCoder)) }
-                test.waitForIdle()
-                assertEquals("空闲切生成行高不应跳动", idleH, height("inst.coder")!!, 0.5f)
-
-                val longH = height("inst.long")!!
-                val stoppedLong = busyCoder.copy(instances = busyCoder.instances.map {
-                    if (it.id == "long") it.copy(state = RunState.STOPPED, generation = null) else it
-                })
-                test.runOnUiThread { state = withLong.copy(machines = listOf(stoppedLong)) }
-                test.waitForIdle()
-                assertEquals("非只读长名字停止时行高不应跳动", longH, height("inst.long")!!, 0.5f)
-            }
-        } finally {
-            isDebugInspectorInfoEnabled = wasInspect
+    @Test fun secondHandoffKeepsTheOldCardLockedUntilTheLatestReply() = film(bottomRunningState()) {
+        val normal = state
+        val a = Ask("chatbot", Op.RESTART, 1, 0)
+        val b = Ask("coder", Op.STOP, 2, 0)
+        val c = Ask("q4-test", Op.STOP, 3, 0)
+        test.runOnIdle { state = normal.copy(ask = a) }
+        for (ask in listOf(b, c)) {
+            test.onNodeWithTag("inst.${ask.instanceId}.stop", true).performSemanticsAction(SemanticsActions.OnClick)
+            test.runOnIdle { state = normal.copy(checking = setOf(ask.instanceId)) }
+            test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
         }
+        test.runOnIdle { state = state.copy(ask = b) }
+        test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+        test.onNodeWithText("确认重启").assertDoesNotExist()
+        test.runOnIdle { state = normal.copy(ask = c) }
+        test.onNodeWithTag("dock.title", true).assertTextEquals("停止 ${normal.machine!!.instances.first { it.id == c.instanceId }.name}".wrappable())
+        test.onNodeWithText("确认停止").performClick()
+        assertEquals(listOf(Action.Request(b.instanceId, Op.STOP), Action.Request(c.instanceId, Op.STOP), Action.Confirm(c)), sent)
+    }
+
+    @Test fun handoffLocksBothTargetsThenResizesForTheNewImpact() = film(daily) {
+        val first = Ask("chatbot", Op.RESTART, 2, 0)
+        val next = Ask("coder", Op.STOP, null, null)
+        test.runOnIdle { state = daily.copy(ask = first) }
+        val height = height("dock")!!
+        test.onNodeWithTag("inst.coder.stop", true).performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(listOf(Action.Request("coder", Op.STOP)), sent)
+        test.runOnIdle { state = daily.copy(checking = setOf("coder")) }
+        test.onNodeWithTag("tab.dash", true).assertDoesNotExist()
+        test.onNodeWithText("确认重启").assertDoesNotExist()
+        assertEquals(height, height("dock")!!, 0f)
+        test.mainClock.autoAdvance = false
+        test.runOnUiThread { state = daily.copy(ask = next) }
+        repeat(6) {
+            test.mainClock.advanceTimeByFrame()
+            test.waitForIdle()
+        }
+        test.onAllNodesWithTag("dock.act.1", true).assertCountEquals(2)
+        test.onAllNodesWithTag("dock.act.1", true).fetchSemanticsNodes().forEach { button ->
+            test.runOnUiThread { button.config[SemanticsActions.OnClick].action!!.invoke() }
+        }
+        test.onNodeWithText("确认停止").assertDoesNotExist()
+        assertEquals(1, sent.size)
+        repeat(5) { test.mainClock.advanceTimeByFrame(); test.waitForIdle() }
+        test.onNodeWithText("确认停止").performClick()
+        assertEquals(Action.Confirm(next), sent.last())
+        test.mainClock.autoAdvance = true
+        test.waitForIdle()
+        assertTrue(height("dock")!! > height + 10f)
+        test.onNodeWithTag("dock.title", true).assertTextEquals("停止 coder")
+        test.onNodeWithText("确认重启", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun quickActionIsSeparateAndStaysFixedUntilRelease() = film(daily) {
+        test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+        val restart = test.onNodeWithTag("inst.chatbot.restart", true)
+        val info = node("inst.chatbot.open")!!
+        val before = restart.fetchSemanticsNode().positionInRoot
+        assertEquals(13 * 3f, before.x - info.positionInRoot.x - info.size.width, 1f)
+        assertEquals(44 * 3, restart.fetchSemanticsNode().size.width)
+        assertEquals(50 * 3f, node("inst.chatbot.stop")!!.positionInRoot.x - before.x, 1f)
+        val m = daily.machine!!
+        val changed = m.copy(alerts = listOf(Alert("a", AlertKind.FAILED, "chatbot", title = "异常", text = "检查")),
+            instances = m.instances.map { it.copy(generation = 98.0, revisionPending = true) })
+        restart.performTouchInput { down(center) }
+        val positions = frames({ state = daily.copy(machines = listOf(changed)) }, 22) {
+            node("inst.chatbot.restart")!!.positionInRoot
+        }
+        assertTrue("按住期间快捷操作不应移动 $positions", positions.all { it == before })
+        restart.performTouchInput { up() }
+        assertEquals(listOf(Action.Request("chatbot", Op.RESTART)), sent)
+    }
+
+    @Test fun permissionStateRevisionOrRemovalCancelsEvenIfTheOldRowReturns() = film(daily) {
+        val m = daily.machine!!
+        val row = test.onNodeWithTag("inst.chatbot.restart", true)
+        for (next in listOf(m.copy(scope = Scope.READ),
+            m.copy(instances = m.instances.map { it.copy(state = RunState.STOPPED) }),
+            m.copy(instances = m.instances.map { it.copy(revisionId = "new") }),
+            m.copy(instances = m.instances.filterNot { it.id == "chatbot" }))) {
+            test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+            val before = row.fetchSemanticsNode().positionInRoot
+            row.performTouchInput { down(center) }
+            test.runOnIdle { state = daily.copy(machines = listOf(next)) }
+            test.waitForIdle()
+            assertEquals(before, row.fetchSemanticsNode().positionInRoot)
+            test.runOnIdle { state = daily }
+            test.waitForIdle()
+            row.performTouchInput { up() }
+            test.waitForIdle()
+            assertTrue("失效的按压不应发送请求：$sent", sent.isEmpty())
+        }
+    }
+
+    @Test fun duplicateConfirmCannotDispatchTwice() = film(daily) {
+        val ask = Ask("chatbot", Op.RESTART, 2, 0)
+        test.runOnIdle { state = daily.copy(ask = ask) }
+        test.waitForIdle()
+        val action = node("dock.act.1")!!.config[SemanticsActions.OnClick].action!!
+        test.runOnUiThread { action(); action() }
+        test.waitForIdle()
+        assertEquals(listOf(Action.Confirm(ask)), sent)
+        test.onNodeWithTag("dock.act.1", true).assertIsNotEnabled()
     }
 }

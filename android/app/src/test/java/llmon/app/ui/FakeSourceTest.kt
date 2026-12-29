@@ -23,10 +23,30 @@ internal fun readBaseline(path: String): String =
 @OptIn(ExperimentalCoroutinesApi::class)
 class FakeSourceTest {
 
+    @Test fun cancelOnlyDropsUnconfirmedChecks() = runTest {
+        val fake = FakeSource(::readBaseline, MemoryPrefsStore(), this)
+        fake.load("daily")
+        fake.send(Action.Request("chatbot", Op.STOP))
+        fake.send(Action.CancelAsk)
+        advanceTimeBy(500); runCurrent()
+        assertNull(fake.state.value.ask)
+        assertTrue(fake.state.value.checking.isEmpty())
+        fake.send(Action.Request("chatbot", Op.STOP))
+        advanceTimeBy(500); runCurrent()
+        fake.send(Action.Confirm(fake.state.value.ask!!))
+        fake.send(Action.CancelAsk)
+        advanceTimeBy(500); runCurrent()
+        assertEquals(Op.STOP, fake.state.value.doing["chatbot"])
+        fake.send(Action.CancelAsk)
+        advanceTimeBy(700); runCurrent()
+        assertEquals(RunState.STOPPED, fake.state.value.machine!!.instances.first { it.id == "chatbot" }.state)
+    }
+
     @Test fun sampleFinishesLoadingAndStartsGenerating() = runTest {
         val fake = FakeSource(::readBaseline, MemoryPrefsStore(), this)
         fake.load("daily")
         fake.send(Action.Request("q4-test", Op.START))
+        fake.send(Action.CancelAsk)
         advanceTimeBy(1100); runCurrent()
         advanceTimeBy(6500); runCurrent()
         val running = fake.state.value.machine!!.instances.first { it.id == "q4-test" }
@@ -219,5 +239,100 @@ class FakeSourceTest {
         assertTrue("instanceLogs 应返回模拟日志行", logs.isNotEmpty())
         val updatedCfg = (ops.instanceConfig(mid, "chatbot") as Reply.Ok).value
         assertTrue("instanceConfig 应返回合理的 lastHealthyRevisionId", updatedCfg.lastHealthyRevisionId.isNotEmpty())
+    }
+
+    @Test fun interruptedUndoKeepsOnlyItsOwnTimeAndField() = runTest {
+        var current: Snack? = null
+        val queue = SnackQueue<Int>(this, { testScheduler.currentTime }) { current = it }
+        val first = queue.show("温度", "a", "temp", matches = { it == 8 }, restore = { 5 })
+        queue.pause(false, first.id)
+        testScheduler.advanceTimeBy(900)
+        val other = queue.show("地址", "a", "address")
+        assertTrue(queue.busy)
+        queue.dismiss(first.id)
+        assertEquals(other.id, current!!.id)
+        queue.dismiss(other.id)
+        assertTrue(current!!.paused)
+        assertNull(queue.claim(first.id))
+        assertEquals(5600L, current!!.remainingMs)
+        queue.pause(false, first.id)
+        val point = queue.claim(first.id)!!
+        assertNull(current)
+        assertTrue(queue.busy)
+        assertNull(queue.claim(first.id))
+        assertEquals(7, queue.undo(point, 7))
+        assertEquals(5, queue.undo(point, 8))
+        queue.finish(point)
+        assertFalse(queue.busy)
+        val replaced = queue.show("温度", "a", "temp")
+        queue.show("地址", "a", "address")
+        val last = queue.show("新温度", "a", "temp")
+        assertNull(queue.claim(replaced.id))
+        queue.pause(false, last.id)
+        testScheduler.advanceTimeBy(6499)
+        testScheduler.runCurrent()
+        assertEquals(last.id, current!!.id)
+        testScheduler.advanceTimeBy(1)
+        testScheduler.runCurrent()
+        assertEquals("address", current!!.targetKey)
+        queue.invalidate("a")
+        assertNull(current)
+        assertFalse(queue.busy)
+    }
+
+    @Test fun claimedUndoSurvivesExpiryAndUnrelatedSnacks() = runTest {
+        var shown: Snack? = null
+        val queue = SnackQueue<Int>(this, { testScheduler.currentTime }) { shown = it }
+        val waiting = queue.show("地址", "a", "address")
+        val first = queue.show("温度", "a", "temp", matches = { it == 8 }, restore = { 5 })
+        queue.pause(false, first.id)
+        advanceTimeBy(6499)
+        val point = queue.claim(first.id)!!
+        assertNull(shown)
+        val other = queue.show("已保存", "b")
+        advanceTimeBy(7000)
+        assertTrue(queue.busy)
+        assertEquals(5, queue.undo(point, 8))
+        queue.finish(point)
+        assertEquals(other.id, shown!!.id)
+        queue.dismiss(other.id)
+        assertEquals(waiting.id, shown!!.id)
+        queue.dismiss(waiting.id)
+        assertFalse(queue.busy)
+        val w2 = queue.show("地址二", "a", "address")
+        val f2 = queue.show("温度二", "a", "temp", matches = { it == 8 }, restore = { 5 })
+        queue.pause(false, f2.id)
+        val p2 = queue.claim(f2.id)!!
+        assertNull(shown)
+        queue.finish(p2)
+        assertEquals(w2.id, shown!!.id)
+        assertTrue(shown!!.paused)
+        queue.dismiss(w2.id)
+        assertFalse(queue.busy)
+    }
+
+    @Test fun claimedUndoStillChecksVersionBindingAndOwner() = runTest {
+        val queue = SnackQueue<Int>(this, { testScheduler.currentTime }) {}
+        fun claim(): UndoPoint<Int> {
+            val n = queue.show("温度", "a", "temp", restore = { 5 })
+            queue.pause(false, n.id)
+            return queue.claim(n.id)!!
+        }
+        val first = claim()
+        queue.show("新温度", "a", "temp")
+        assertEquals(8, queue.undo(first, 8))
+        queue.invalidate("a")
+        assertFalse(queue.busy)
+        val second = claim()
+        queue.finish(first)
+        assertTrue(queue.busy)
+        assertEquals(5, queue.undo(second, 8))
+        queue.clear()
+        assertFalse(queue.busy)
+        assertEquals(8, queue.undo(second, 8))
+        val third = claim()
+        queue.invalidate("a")
+        assertEquals(8, queue.undo(third, 8))
+        assertFalse(queue.busy)
     }
 }

@@ -1,7 +1,5 @@
 package llmon.app
 
-import java.time.Instant
-import java.time.ZoneId
 import kotlin.math.roundToLong
 import kotlinx.serialization.json.*
 import llmon.app.core.*
@@ -23,7 +21,15 @@ private fun JsonObject.optionalPoints(key: String) = (get(key) as? JsonArray)?.m
 private fun JsonObject.strings(key: String) = getValue(key).jsonArray.map { it.jsonPrimitive.content }
 private fun JsonObject.optionalStrings(key: String) = (get(key) as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
 
-fun loadScene(json: String): Pair<AppState, Place> {
+// 聚焦、指标选择器和详图是看板内部状态，不属于导航位置或用户偏好。
+internal data class Scene(
+    val state: AppState, val place: Place,
+    val focus: String?, val picker: Boolean, val expanded: MetricId?,
+)
+
+fun loadScene(json: String): Pair<AppState, Place> = readScene(json).let { it.state to it.place }
+
+internal fun readScene(json: String): Scene {
     val root = Json.parseToJsonElement(json).jsonObject
     val ui = root.getValue("ui").jsonObject
     val tab = when (ui.optional("tab")?.lowercase()) {
@@ -66,17 +72,19 @@ fun loadScene(json: String): Pair<AppState, Place> {
         machines = machines,
         appVersion = "v0.3.0",
         network = if (ui.optional("net") == "cell") Network.CELLULAR else Network.WIFI,
-        binding = ui["bind"]?.jsonObject?.binding(),
+        binding = ui["bind"]?.jsonObject?.binding(machines.firstOrNull()),
         update = ui["up"]?.jsonObject?.update() ?: Update(),
         ops = firstOps,
     )
-    return state to Place(
+    val place = Place(
         tab = tab,
         detail = ui.optional("detail"),
         detailTab = ui.optional("detailTab") ?: "over",
         sub = sub,
         machinesMenu = ui.optional("menu") == "machines",
     )
+    return Scene(state, place, ui.optional("focusModel"), ui.flag("pickMetrics"),
+        ui.optional("expMetric")?.let { key -> MetricId.entries.single { it.key == key } })
 }
 
 fun loadSceneOps(json: String): Map<String, OpsSnapshot> {
@@ -89,9 +97,12 @@ fun loadSceneOps(json: String): Map<String, OpsSnapshot> {
 
 private fun JsonObject.machineWithOps(): Pair<Machine, OpsSnapshot> {
     val checked = (optionalNum("checked") ?: 0.0).roundToLong()
-    val day = Instant.ofEpochMilli(checked).atZone(ZoneId.of("Asia/Shanghai")).toLocalDate()
-    fun time(hm: String): Long = day.atTime(hm.substringBefore(':').toInt(), hm.substringAfter(':').toInt())
-        .atZone(ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli()
+    val sample = (optionalNum("sampleTsMs") ?: optionalNum("ts"))?.roundToLong()
+    val ticks = (get("historyTicks") as? JsonArray)?.map { it.jsonPrimitive.long }
+    val end = sample ?: ticks?.lastOrNull() ?: optionalNum("grid")?.roundToLong()
+    // App.load 固定打开 15 分钟快照，后台检查时间不是曲线的截止时间。
+    val cached = optional("cachedRange")?.let { key -> MetricRange.entries.single { it.apiValue == key } }
+        ?: MetricRange.M15.takeIf { end != null }
 
     val instObjs = optionalItems("insts")
     val instances = instObjs.map { it.instance() }
@@ -142,8 +153,13 @@ private fun JsonObject.machineWithOps(): Pair<Machine, OpsSnapshot> {
             val kind = if (it.str("kind") == "gpu") AlertKind.HOT else AlertKind.valueOf(it.str("kind").uppercase())
             Alert(it.str("id"), kind, it.optional("inst"), it.optional("gpu")?.toInt(), it.str("title"), it.str("text"))
         },
-        past = optionalItems("recent").map {
-            PastAlert(it.str("id"), it.str("inst"), it.str("what"), time(it.str("from")), time(it.str("to")))
+        // 新稿只给整句，未提供事件起止时间。
+        past = optionalItems("recent").map { PastAlert(it.str("id"), "", it.str("text"), 0L, 0L) },
+        sampleTsMs = end,
+        exactSampleTs = flagOr("exactSampleTs", sample != null),
+        cachedRange = cached,
+        historyTicks = ticks ?: if (end == null || cached == null) emptyList() else List(cached.maxPoints) { i ->
+            end - (cached.maxPoints - 1 - i) * (cached.durationMs / cached.maxPoints)
         },
         memoryTotalBytes = memoryTotalBytes,
         memoryUsedBytes = memoryUsedBytes,
@@ -412,8 +428,11 @@ private fun JsonObject.bgTask(fallbackAt: Long): BgTask {
     )
 }
 
-private fun JsonObject.binding(): Binding {
+private fun JsonObject.binding(machine: Machine?): Binding {
     val step = BindStep.valueOf(str("step").uppercase())
+    if (step == BindStep.NOTICE && machine != null) {
+        return Binding(step, name = machine.name, scope = machine.scope, addresses = machine.addresses)
+    }
     val done = flag("done") || step == BindStep.UPDATE
     val fail = optional("fail").orEmpty()
     return Binding(
@@ -436,22 +455,13 @@ private fun JsonObject.binding(): Binding {
     )
 }
 
-private fun JsonObject.update(): Update {
-    val step = when (optional("why") ?: str("st")) {
-        "new" -> UpdateStep.AVAILABLE
-        "allow" -> UpdateStep.NOT_ALLOWED
-        "load" -> UpdateStep.LOADING
-        "paused" -> UpdateStep.PAUSED
-        "ready" -> UpdateStep.READY
-        "source" -> UpdateStep.SOURCE_DOWN
-        "cut" -> UpdateStep.CUT
-        "space" -> UpdateStep.NO_SPACE
-        "badsum" -> UpdateStep.BAD_SUM
-        "badsign" -> UpdateStep.BAD_SIGNATURE
-        else -> error(str("st"))
-    }
-    return Update(step, "v0.4.0", 9 * MiB, (optional("got")?.toLong() ?: 0) * MiB)
-}
+private fun JsonObject.update() = Update(
+    step = UpdateStep.valueOf(str("st")),
+    version = optional("version") ?: "v0.4.0",
+    totalBytes = 9 * MiB,
+    gotBytes = ((optionalNum("got") ?: 0.0) * MiB).roundToLong(),
+    seen = flag("seen"),
+)
 
 internal fun buildPreviewCommand(config: InstanceConfig, fw: FrameworkVersion?): String {
     val bin = fw?.binaryPath?.ifEmpty { "/var/lib/llmon/frameworks/${fw.framework}/${fw.version}" }

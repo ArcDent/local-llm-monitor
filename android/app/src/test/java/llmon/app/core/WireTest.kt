@@ -202,4 +202,17 @@ class WireTest {
         assertEquals(listOf(44.0), m.gpus.single().powerSeries)
         assertEquals(listOf(500.0), m.gpus.single().vramUsedSeries)
     }
+
+    @Test fun historyTimeComesFromSamplesOrTicksOnly() {
+        val live = machineView(info, items, alerts, latest, range)
+        assertEquals(301L, live.sampleTsMs)
+        assertTrue(live.exactSampleTs)
+        assertEquals(MetricRange.M15, live.cachedRange)
+        val bins = machineView(info, items, alerts, latest.copy(ts = null), range)
+        assertEquals(20010L, bins.sampleTsMs)
+        assertFalse(bins.exactSampleTs)
+        val empty = machineView(info, items, alerts, latest.copy(ts = null), emptyList())
+        assertNull(empty.cachedRange)
+        assertNull(empty.sampleTsMs)
+    }
 }

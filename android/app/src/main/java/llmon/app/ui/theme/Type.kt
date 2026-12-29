@@ -14,7 +14,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import llmon.app.R
 
-private val hanken = FontFamily(listOf(240, 340, 360, 400, 450, 480, 500, 550, 600).map {
+private val registeredWeights = listOf(240, 340, 360, 400, 450, 480, 500, 550, 600)
+
+private val hanken = FontFamily(registeredWeights.map {
     Font(R.font.hanken, FontWeight(it), variationSettings = FontVariation.Settings(FontVariation.weight(it)))
 })
 
@@ -23,8 +25,9 @@ fun type(size: Number = 14, weight: Int = 450, color: Color = LocalColors.curren
          leading: Float = 1.571f): TextStyle = with(LocalDensity.current) {
     // 先线性放大，再反算 sp，避免系统把大字和小字放大不同的倍数。
     val height = size.toFloat() * fontScale
+    val snapped = registeredWeights.minBy { kotlin.math.abs(it - weight) }
     TextStyle(
-        color = color, fontFamily = hanken, fontWeight = FontWeight(weight),
+        color = color, fontFamily = hanken, fontWeight = FontWeight(snapped),
         fontSize = height.dp.toSp(), lineHeight = leading.em,
         fontFeatureSettings = "tnum", platformStyle = PlatformTextStyle(includeFontPadding = false),
         // 系统中文字体的默认行框比标题高，首尾按同一个行高排，避免把下一行挤下去。

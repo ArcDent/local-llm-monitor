@@ -1,13 +1,11 @@
 package llmon.app.ui.settings
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
@@ -19,6 +17,8 @@ import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.k
+import llmon.app.ui.ops.editFocus
+import llmon.app.ui.ops.rowPress
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -46,13 +46,11 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
     var tempError by remember { mutableStateOf("") }
 
     val isDirty = editingTemp && tempText != prefs.hotAt.toString()
-    DisposableEffect(isDirty) {
+    DisposableEffect(editingTemp, isDirty) {
         nav.dirty = isDirty
-        onDispose { nav.dirty = false }
+        if (editingTemp) nav.setEditor { editingTemp = false; tempError = "" }
+        onDispose { nav.dirty = false; nav.setEditor(null) }
     }
-
-    // 没改动时系统返回先收起输入框；有未保存改动时交给 Frame 弹「放弃改动」。
-    BackHandler(enabled = editingTemp && !isDirty) { editingTemp = false; tempError = "" }
 
     fun saveTemp() {
         val trimmed = tempText.trim()
@@ -74,7 +72,7 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
             if (!noticesAllowed) {
                 Note(Tone.WARN, "系统没有允许这个软件发通知，下面的开关暂时不起作用。", Modifier.k("note.0")) {
                     Pill(
-                        "去设置",
+                        "去系统设置",
                         onClick = { send(Action.OpenSystemSettings(SystemPage.NOTICES)) },
                         modifier = Modifier.k("note.0.act.0"),
                         textModifier = Modifier.k("note.0.act.0.text"),
@@ -86,7 +84,7 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
             Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
                 noticeKinds.forEachIndexed { idx, (kind, key, label) ->
                     val on = kind !in prefs.muted
-                    val source = remember { MutableInteractionSource() }
+                    val press = rememberPressProgress(targetKey = kind)
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 52.dp)
                             .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
@@ -95,9 +93,9 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
                                 toggleableState = ToggleableState(on)
                                 contentDescription = "$label，${if (on) "已开启" else "已关闭"}"
                             }
-                            .clickable(source, null) {
-                                if (kind == AlertKind.HOT && on) editingTemp = false
-                                send(Action.Mute(kind, on))
+                            .rowPress(press, Role.Switch) {
+                                if (kind == AlertKind.HOT && on) nav.protect { editingTemp = false; send(Action.Mute(kind, on)) }
+                                else send(Action.Mute(kind, on))
                             }
                             .k("switch.$key"),
                         Arrangement.spacedBy(12.dp),
@@ -109,9 +107,12 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
 
                     if (kind == AlertKind.HOT) {
                         val slot: TempSlot = if (editingTemp) TempSlot.Edit(tempText, tempError) else TempSlot.View(prefs.hotAt, on)
-                        Swap(slot, Modifier.fillMaxWidth(), key = { it is TempSlot.Edit }) { s ->
+                        Swap(slot, Modifier.fillMaxWidth(), key = { it is TempSlot.Edit }, immediate = tempError.isNotEmpty()) { s ->
+                            val requester = remember { FocusRequester() }
                             when (s) {
                                 is TempSlot.Edit -> InlineEdit(
+                                    focusRequester = requester,
+                                    inputModifier = Modifier.editFocus(requester, editingTemp),
                                     value = s.text,
                                     label = "提醒温度，°C",
                                     error = s.error,
@@ -122,13 +123,13 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
                                     topDivider = true,
                                 )
                                 is TempSlot.View -> {
-                                    val tempSource = remember { MutableInteractionSource() }
+                                    val tempPress = rememberPressProgress(s.on && !editingTemp, survivesClick = false)
                                     val fg = if (s.on) c.ink else c.soft
                                     Row(
                                         Modifier.fillMaxWidth().heightIn(min = 52.dp)
                                             .edgeLine(c.line, top = true)
                                             .semantics { contentDescription = "提醒温度 ${s.hotAt}°C" }
-                                            .clickable(tempSource, null, enabled = s.on && !editingTemp, role = Role.Button) {
+                                            .rowPress(tempPress) {
                                                 tempText = prefs.hotAt.toString()
                                                 tempError = ""
                                                 editingTemp = true
@@ -145,6 +146,7 @@ fun NoticePage(prefs: Prefs, noticesAllowed: Boolean, send: (Action) -> Unit) {
                                             }
                                         }
                                         BasicText("${s.hotAt}°C", Modifier.k("temp.value"), style = type(14, 450, fg))
+                                        if (s.on) Icon(Glyph.EDIT)
                                     }
                                 }
                             }

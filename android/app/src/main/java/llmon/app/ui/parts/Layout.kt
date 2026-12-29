@@ -1,12 +1,7 @@
 package llmon.app.ui.parts
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -14,25 +9,23 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
-import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
@@ -43,15 +36,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import llmon.app.core.AddressState
 import llmon.app.core.AddressView
 import llmon.app.core.RunState
 import llmon.app.core.label
-import llmon.app.ui.frame.Progress
-import llmon.app.ui.frame.locked
-import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.theme.*
 
@@ -115,7 +104,7 @@ fun StateLabel(state: RunState, modifier: Modifier = Modifier) {
 @Composable
 fun BackBar(label: String, onBack: () -> Unit) {
     Box(Modifier.height(48.dp), contentAlignment = Alignment.CenterStart) {
-        IconBtn(Glyph.LEFT, label, onBack, size = 20.dp, modifier = Modifier.offset(x = (-12).dp).k("back"))
+        IconBtn(Glyph.LEFT, label, onBack, modifier = Modifier.k("back"))
     }
 }
 
@@ -145,15 +134,18 @@ fun AddrRow(
         .let { if (topDivider) it.edgeLine(c.line, top = true) else it }
         .k("addr.$index")
         // 网页里分隔线占 1px 高。
-        .padding(top = if (topDivider) 1.dp else 0.dp).padding(vertical = if (editable) 6.dp else 10.dp)
-    Row(rowMod, Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        .padding(top = if (topDivider) 1.dp else 0.dp).padding(vertical = 10.dp)
+    Row(rowMod, Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
         val body: @Composable ColumnScope.() -> Unit = {
             BasicText(addr.url.wrappable(), Modifier.k("addr.$index.url"), style = type(14, 450, c.ink))
             Spacer(Modifier.height(2.dp))
             Row(Modifier.k("addr.$index.state"), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
                 when (addr.state) {
                     AddressState.OK -> Icon(Glyph.CHECK, 12.dp, statusColor)
-                    AddressState.TRYING -> Icon(Glyph.DOTS, 12.dp, statusColor)
+                    AddressState.TRYING -> {
+                        var visible by remember { mutableStateOf(false) }
+                        Box(Modifier.trackBounds { visible = !it.isEmpty }) { TryingRing(visible) }
+                    }
                     AddressState.NEVER -> StateMark(RunState.STOPPED)
                     AddressState.FAILED -> StateMark(RunState.FAILED)
                     AddressState.OTHER -> StateMark(RunState.UNAVAILABLE)
@@ -162,20 +154,20 @@ fun AddrRow(
             }
         }
         if (editable) {
-            val source = remember { MutableInteractionSource() }
-            Column(
-                Modifier.weight(1f).heightIn(min = 48.dp)
-                    .semantics { contentDescription = "编辑 ${addr.url}" }
-                    .clickable(source, null, role = Role.Button, onClick = onEdit)
-                    .k("addr.$index.open"),
-                verticalArrangement = Arrangement.Center,
-                content = body,
-            )
+            val press = rememberPressProgress(survivesClick = false, targetKey = addr.url)
+            Row(Modifier.weight(1f).heightIn(min = 48.dp)
+                .semantics { contentDescription = "编辑 ${addr.url}" }
+                .pressFeedback(press, onClick = onEdit).background(c.wash.copy(alpha = c.wash.alpha * press.value))
+                .k("addr.$index.open"), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), content = body)
+                Icon(Glyph.EDIT)
+            }
         } else {
             Column(Modifier.weight(1f), content = body)
         }
         if (showMore) {
-            var moreBounds = remember { Rect.Zero }
+            Spacer(Modifier.width(1.dp).height(32.dp).background(c.frame))
+            var moreBounds by remember { mutableStateOf(Rect.Zero) }
             IconBtn(
                 Glyph.MORE,
                 "${addr.url} 的更多操作",
@@ -196,22 +188,30 @@ fun InlineEdit(
     onSave: () -> Unit,
     numeric: Boolean = false,
     topDivider: Boolean = true,
+    modifier: Modifier = Modifier,
+    inputModifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    busy: Boolean = false,
 ) {
     val c = LocalColors.current
     val shape = RoundedCornerShape(6.dp)
-    val textStyle = type(16, 450, c.ink)
+    val textStyle = type(15, 450, c.ink, 22f / 15)
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     Column(
-        Modifier.fillMaxWidth()
+        modifier.fillMaxWidth()
             .let { if (topDivider) it.edgeLine(c.line, top = true) else it }
             .padding(vertical = 12.dp),
     ) {
         BasicTextField(
             value = value,
             onValueChange = onChange,
-            modifier = (if (numeric) Modifier.widthIn(max = 120.dp) else Modifier)
+            enabled = !busy,
+            modifier = inputModifier.then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .then(if (numeric) Modifier.widthIn(max = 120.dp) else Modifier)
                 .fillMaxWidth().heightIn(min = 48.dp)
                 .semantics { contentDescription = label; if (error.isNotEmpty()) error(error) }
-                .background(c.surface, shape).border(1.dp, c.controlLine, shape)
+                .background(c.surface, shape).border(1.dp, if (error.isEmpty()) c.controlLine else c.bad, shape)
                 .padding(horizontal = 13.dp),
             singleLine = true,
             textStyle = textStyle,
@@ -221,7 +221,7 @@ fun InlineEdit(
                 keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Uri,
                 imeAction = ImeAction.Done,
             ),
-            keyboardActions = KeyboardActions(onDone = { onSave() }),
+            keyboardActions = KeyboardActions(onDone = { focus.clearFocus(); keyboard?.hide() }),
             decorationBox = { inner -> Box(contentAlignment = Alignment.CenterStart) { inner() } },
         )
         if (error.isNotEmpty()) {
@@ -235,92 +235,25 @@ fun InlineEdit(
             Arrangement.spacedBy(8.dp, Alignment.End),
             Alignment.CenterVertically,
         ) {
-            Pill("取消", onClick = onCancel)
-            Pill("保存", main = true, onClick = onSave)
+            Btn("取消", onClick = onCancel, enabled = !busy)
+            Btn("保存", BtnKind.MAIN, onSave, enabled = !busy)
         }
     }
 }
 
-private val sheetExit = CubicBezierEasing(0.4f, 0f, 1f, 1f)
-
 @Composable
 fun SureSheet(
-    open: Boolean,
-    label: String,
-    title: String,
-    text: String = "",
-    confirmLabel: String,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
+    open: Boolean, label: String, title: String, text: String = "", confirmLabel: String,
+    onDismiss: () -> Unit, onConfirm: () -> Unit, immediate: Boolean = false,
+    cancelLabel: String = "取消", danger: Boolean = true,
 ) {
     val c = LocalColors.current
-    val insets = LocalInsets.current
-    val scope = rememberCoroutineScope()
-    val fade = remember { Progress(if (open) 1f else 0f) }
-    val rise = remember { Progress(if (open) 1f else 0f) }
-    val was = remember { booleanArrayOf(open) }
-    if (open != was[0]) {
-        was[0] = open
-        Snapshot.withoutReadObservation {
-            if (open) {
-                if (fade.now == 0f) rise.set(0f)
-                if (scope.speedScale == 0f) {
-                    fade.set(1f)
-                    rise.set(1f)
-                }
-            } else {
-                // 关闭时停在眼前的位置淡出，不再往下退。
-                rise.set(rise.now)
-                if (scope.speedScale == 0f) fade.set(0f)
-            }
-        }
-    }
-    LaunchedEffect(open) {
-        if (open) {
-            fade.go(scope, 1f, 170, flow)
-            rise.go(scope, 1f, 170, flow)
-        } else {
-            fade.go(scope, 0f, 120, sheetExit)
-        }
-    }
-    val there by remember { derivedStateOf { fade.now > 0f } }
-    if (!open && !there) return
-
-    val shape = RoundedCornerShape(12.dp)
-    val shadow = if (c === Colors.dark) Shadow(40.dp, Color(0x85070510), offset = DpOffset(0.dp, 16.dp))
-    else Shadow(32.dp, Color(0x1F151B2B), offset = DpOffset(0.dp, 12.dp))
-    BackHandler(enabled = open, onBack = onDismiss)
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        Box(
-            Modifier.matchParentSize()
-                .graphicsLayer { alpha = fade.now }
-                .background(c.backdrop)
-                .then(if (open) Modifier.pointerInput(onDismiss) { detectTapGestures { onDismiss() } } else Modifier),
-        )
-        Column(
-            Modifier.fillMaxWidth()
-                .padding(start = 20.dp, end = 20.dp, bottom = insets.bottom + 36.dp)
-                .graphicsLayer {
-                    alpha = fade.now
-                    translationY = (1f - rise.now) * 14.dp.toPx()
-                }
-                .then(if (open) Modifier.pointerInput(Unit) { detectTapGestures { } } else Modifier.locked())
-                .dropShadow(shape, shadow).clip(shape)
-                .background(c.surfaceElevated, shape).border(1.dp, c.frame, shape)
-                .semantics { dialog(); contentDescription = label }
-                .padding(16.dp),
-        ) {
-            BasicText(title.wrappable(), style = type(14, 600, c.ink))
-            if (text.isNotEmpty()) BasicText(text.wrappable(), Modifier.padding(top = 6.dp), style = type(14, 450, c.ink, 1.45f))
-            Row(
-                Modifier.fillMaxWidth().padding(top = 14.dp),
-                Arrangement.spacedBy(8.dp, Alignment.End),
-                Alignment.CenterVertically,
-            ) {
-                Btn("取消", BtnKind.NORMAL, { if (open) onDismiss() })
-                Btn(confirmLabel, BtnKind.DANGER, { if (open) onConfirm() })
-            }
-        }
+    ModalSheetFrame(open, label, onDismiss, immediate = immediate, actions = {
+        Btn(cancelLabel, onClick = onDismiss, immediate = true, small = true)
+        Btn(confirmLabel, if (danger) BtnKind.CONFIRM_DANGER else BtnKind.MAIN, onConfirm, immediate = true, small = true)
+    }) {
+        BasicText(title.wrappable(), style = type(14, 600, c.ink))
+        if (text.isNotEmpty()) BasicText(text.wrappable(), Modifier.padding(top = 6.dp), style = type(14, 450, c.ink, 1.45f))
     }
 }
 

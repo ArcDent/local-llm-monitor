@@ -137,9 +137,13 @@ class MonitoringTest {
         route: Int = 0,
         checkedAt: Long = nowMs - 60_000L,
         addresses: List<AddressView> = listOf(addr()),
+        sampleTsMs: Long? = if (checkedAt > 0L) nowMs else null,
+        exactSampleTs: Boolean = sampleTsMs != null,
+        cachedRange: MetricRange? = if (sampleTsMs != null) MetricRange.M15 else null,
     ) = Machine(
         id = id, name = name, addresses = addresses, route = route, trouble = trouble,
         loading = loading, staleSince = staleSince, checkedAt = checkedAt,
+        cachedRange = cachedRange, sampleTsMs = sampleTsMs, exactSampleTs = exactSampleTs,
         instances = instances, gpus = gpus, alerts = alerts, past = past,
     )
 
@@ -173,13 +177,13 @@ class MonitoringTest {
         mount { App(state, remember { Nav() }) {} }
 
         val yHead = onNodeWithTag("head.name", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val yRoute = onNodeWithTag("head.route", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
+        onNodeWithTag("head.route", true).assertDoesNotExist()
         val yGen = onNodeWithTag("fig.gen", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         val yStream = onNodeWithTag("stream", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         val yGlance = onNodeWithTag("glance", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         val yFirst = onNodeWithTag("inst.chatbot", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         val ySecond = onNodeWithTag("inst.coder", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        assertTrue(yHead < yRoute && yRoute < yGen && yGen < yStream && yStream < yGlance && yGlance < yFirst && yFirst < ySecond)
+        assertTrue(yHead < yGen && yGen < yStream && yStream < yGlance && yGlance < yFirst && yFirst < ySecond)
         assertTrue(textOf("fig.gen").contains("46"))
         assertTrue(textOf("glance.hot").contains("62°C"))
         assertEquals("运行中", textOf("inst.chatbot.state"))
@@ -265,7 +269,7 @@ class MonitoringTest {
         // 多条合成一行，点开后依次划掉第一条和第二条，不串位。
         runOnUiThread { state = AppState(machines = listOf(machine(past = listOf(p1, p2)))) }
         waitForIdle()
-        onNodeWithTag("past.text", useUnmergedTree = true).assertTextEquals("24 小时内有 2 次异常，都已恢复")
+        onNodeWithTag("past.text", useUnmergedTree = true).assertTextEquals("已恢复异常 2 条")
         onNodeWithTag("past", useUnmergedTree = true).performClick()
         waitForIdle()
         onNodeWithTag("past.item.0", useUnmergedTree = true).performTouchInput { swipeRight(startX = 20f, endX = 600f) }
@@ -297,7 +301,7 @@ class MonitoringTest {
         onNodeWithTag("inst.noproc.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
         onNodeWithTag("inst.busypr.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
         onNodeWithTag("inst.noqueue.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNode(hasAnyAncestor(hasTestTag("inst.noqueue.queue")) and hasText("排队 不可用"), useUnmergedTree = true).assertExists()
+        onNodeWithTag("inst.noqueue.queue", useUnmergedTree = true).assertTextEquals("排队 不可用")
 
         // 已停止和失败不显示 0 读数。
         for (id in listOf("stopped", "failed")) {
@@ -555,7 +559,7 @@ class MonitoringTest {
             ))
         }
         waitForIdle()
-        assertEquals("连不上", textOf("head.fresh"))
+        assertEquals("离线 · 没有缓存", textOf("head.fresh"))
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux。"))
         onAllNodesWithText("0", substring = true, useUnmergedTree = true).assertCountEquals(0)
         onAllNodesWithText("还没有生产实例", substring = true, useUnmergedTree = true).assertCountEquals(0)
@@ -568,7 +572,7 @@ class MonitoringTest {
         // 显卡页在冷启动连不上时也不误写「没有读到显卡」。
         runOnIdle { nav.show(Tab.GPU) }
         waitForIdle()
-        assertEquals("连不上", textOf("head.fresh"))
+        assertEquals("离线 · 没有缓存", textOf("head.fresh"))
         onAllNodesWithText("没有读到显卡", useUnmergedTree = true).assertCountEquals(0)
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux。"))
 
@@ -597,7 +601,7 @@ class MonitoringTest {
         mount { App(state, nav) {} }
 
         // 看板：显示停在几点、原因，数字保留且变淡。
-        assertEquals("数据停在 14:32", textOf("head.fresh"))
+        assertEquals("离线 · 数据截至 14:32", textOf("head.fresh"))
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux"))
         assertTrue(textOf("fig.gen").contains("46"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("fig.gen", useUnmergedTree = true).fetchSemanticsNode()))
@@ -606,7 +610,7 @@ class MonitoringTest {
         // 显卡页：同样显示停在几点、原因、数字保留且变淡。
         runOnIdle { nav.show(Tab.GPU) }
         waitForIdle()
-        assertEquals("数据停在 14:32", textOf("head.fresh"))
+        assertEquals("离线 · 数据截至 14:32", textOf("head.fresh"))
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux"))
         assertTrue(textOf("gpu.0.temp").contains("62"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("gpu.0.temp", useUnmergedTree = true).fetchSemanticsNode()))
@@ -616,7 +620,7 @@ class MonitoringTest {
         // 详情页：同样显示停在几点、原因、数字保留且变淡。
         runOnIdle { nav.openDetail("chatbot") }
         waitForIdle()
-        assertEquals("数据停在 14:32", textOf("head.fresh"))
+        assertEquals("离线 · 数据截至 14:32", textOf("head.fresh"))
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux"))
         assertEquals("1.5 s", textOf("ttft"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("ttft", useUnmergedTree = true).fetchSemanticsNode()))
@@ -659,7 +663,7 @@ class MonitoringTest {
             state = AppState(machines = listOf(machine(staleSince = nowMs, trouble = Trouble.KEY, route = -1)))
         }
         waitForIdle()
-        assertEquals("数据停在 14:32", textOf("head.fresh"))
+        assertEquals("离线 · 数据截至 14:32", textOf("head.fresh"))
         assertTrue(textOf("note.0").contains("管理密钥不对或已吊销。请在网页新建一把。"))
         assertEquals("更换管理密钥", textOf("note.0.act.0.text"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("ttft", useUnmergedTree = true).fetchSemanticsNode()))
@@ -671,8 +675,8 @@ class MonitoringTest {
         // 显卡页同样显示停在几点、密钥失效原因并淡化读数。
         runOnIdle { nav.show(Tab.GPU) }
         waitForIdle()
-        assertEquals("数据停在 14:32", textOf("head.fresh"))
-        assertEquals("管理密钥无效", textOf("head.route"))
+        assertEquals("离线 · 数据截至 14:32", textOf("head.fresh"))
+        onNodeWithTag("head.route", true).assertDoesNotExist()
         assertTrue(textOf("note.0").contains("管理密钥不对或已吊销。请在网页新建一把。"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("gpu.0.temp", useUnmergedTree = true).fetchSemanticsNode()))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("gpu.0.power", useUnmergedTree = true).fetchSemanticsNode()))
@@ -724,9 +728,11 @@ class MonitoringTest {
 
         // 有别的地址能用时，停用的地址只在地址列表里标明，不占主画面报错条。
         onNodeWithTag("note.0", useUnmergedTree = true).assertDoesNotExist()
-        assertEquals("经 Tailscale", textOf("head.route"))
-        onNodeWithTag("head.route", useUnmergedTree = true).performClick()
-        waitForIdle()
+        onNodeWithTag("head.route", true).assertDoesNotExist()
+        onNodeWithTag("tab.set", true).performClick()
+        assertEquals("经 Tailscale", textOf("row.home-linux.right"))
+        onNodeWithTag("row.home-linux", true).performClick()
+        assertEquals("连接方式 · 经 Tailscale", textOf("cap.0"))
         assertEquals("不是同一台，已停止使用", textOf("addr.0.state"))
         assertEquals("当前使用", textOf("addr.1.state"))
     }

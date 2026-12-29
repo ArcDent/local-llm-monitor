@@ -19,6 +19,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import llmon.app.core.*
@@ -62,8 +64,6 @@ class SharedPrefsStore(context: Context) : PrefsStore {
 
 data class SceneMeta(val id: String, val name: String, val group: String)
 
-private data class UndoPoint(val machines: List<Machine>, val current: Int, val prefs: Prefs)
-
 class FakeSource(
     private val readAsset: (String) -> String,
     private val prefsStore: PrefsStore,
@@ -97,7 +97,10 @@ class FakeSource(
     private var pendingKeyId: String = ""
     private val startJobs = mutableMapOf<String, Job>()
     private val epochs = mutableMapOf<String, Int>()
-    private val undos = ArrayDeque<UndoPoint>()
+    private val snacks = SnackQueue<AppState>(scope, { System.nanoTime() / 1_000_000 }) { n ->
+        updateState { it.copy(snack = n) }
+    }
+    private var historyId = 0L
 
     val baseTime: Long = runCatching {
         Json.parseToJsonElement(readAsset("index.json")).jsonObject.getValue("now").jsonPrimitive.long
@@ -116,7 +119,7 @@ class FakeSource(
 
     fun load(sceneId: String): Place {
         cancelTasks()
-        undos.clear()
+        snacks.clear()
         val raw = readAsset("scenes/$sceneId.json")
         val (loaded, place) = loadScene(raw)
         val sceneOps = loadSceneOps(raw)
@@ -127,7 +130,15 @@ class FakeSource(
         val mergedPrefs = if (loaded.prefs.metrics != DEFAULT_METRICS) {
             keptPrefs.copy(metrics = loaded.prefs.metrics, metricRange = loaded.prefs.metricRange)
         } else keptPrefs
-        _state.value = loaded.copy(prefs = mergedPrefs)
+        val rawMachines = Json.parseToJsonElement(raw).jsonObject["machines"] as? JsonArray
+        val machines = loaded.machines.mapIndexed { i, m ->
+            val ts = rawMachines?.getOrNull(i)?.jsonObject?.get("ts")?.jsonPrimitive?.longOrNull
+            val cached = m.instances.any { inst -> inst.series.any { it != null } } ||
+                m.gpus.any { gpu -> gpu.utilizations.any { it != null } } || m.memoryUsedSeries.any { it != null }
+            m.copy(cachedRange = mergedPrefs.metricRange.takeIf { cached }, requestId = ++historyId,
+                sampleTsMs = ts ?: m.sampleTsMs, exactSampleTs = ts != null || m.exactSampleTs)
+        }
+        _state.value = loaded.copy(machines = machines, prefs = mergedPrefs)
         return place
     }
 
@@ -153,8 +164,7 @@ class FakeSource(
         return next
     }
 
-    private fun nextSnack(text: String, undo: Boolean = false, action: String = "", send: Action? = null) =
-        Snack(++snackSeq, text, undo, action, send)
+    private fun nextSnack(text: String) = snacks.show(text, _state.value.machine?.id)
 
     private fun updateState(transform: (AppState) -> AppState) {
         _state.value = transform(_state.value)
@@ -175,6 +185,8 @@ class FakeSource(
         when (action) {
             is Action.ShowMachine -> {
                 if (action.index !in _state.value.machines.indices) return
+                if (action.index == _state.value.current) return
+                snacks.clear()
                 cancelTasks()
                 val nextMachine = _state.value.machines[action.index]
                 updateState {
@@ -204,9 +216,18 @@ class FakeSource(
             is Action.HotAt -> handleHotAt(action.celsius)
             is Action.ChangeLook -> savePrefs(_state.value.prefs.copy(look = action.look))
             is Action.SetMetrics -> savePrefs(_state.value.prefs.copy(metrics = action.metrics.distinct()))
-            is Action.SetMetricRange -> savePrefs(_state.value.prefs.copy(metricRange = action.range))
+            is Action.SetMetricRange -> {
+                val m = _state.value.machine ?: return
+                if (m.isOffline() || m.cachedRange == action.range) return
+                val prefs = _state.value.prefs.copy(metricRange = action.range)
+                prefsStore.save(prefs)
+                updateState { cur -> cur.copy(prefs = prefs, machines = cur.machines.map {
+                    if (it.id != m.id) it else it.copy(cachedRange = action.range, requestId = ++historyId)
+                }) }
+            }
             is Action.ShowSnack -> updateState { it.copy(snack = nextSnack(action.text)) }
-            Action.Undo -> handleUndo()
+            is Action.Undo -> handleUndo(action.key)
+            is Action.PauseSnack -> snacks.pause(action.paused, action.key)
             Action.CheckUpdate -> handleCheckUpdate()
             Action.Download -> handleDownload()
             Action.CancelDownload -> {
@@ -226,10 +247,10 @@ class FakeSource(
                 }
                 updateState { it.copy(snack = nextSnack(label)) }
             }
-            Action.DismissSnack -> updateState { it.copy(snack = null) }
+            is Action.DismissSnack -> snacks.dismiss(action.key)
             is Action.StartBinding -> {
                 bindJob?.cancel(); bindJob = null
-                updateState { it.copy(binding = Binding(action.step, action.rekey), ask = null, snack = null) }
+                updateState { it.copy(binding = Binding(action.step, action.rekey), ask = null) }
             }
             is Action.BindTo -> {
                 bindJob?.cancel(); bindJob = null
@@ -299,6 +320,8 @@ class FakeSource(
     }
 
     private fun handleCancelAsk() {
+        val active = ctrl
+        if (active !is Control.State.Waiting && !(active is Control.State.Checking && active.request.op != Op.START)) return
         ctrlJob?.cancel()
         ctrlJob = null
         val step = Control.next(ctrl, Control.Event.Cancel)
@@ -464,14 +487,8 @@ class FakeSource(
         }
     }
 
-    private fun pushUndo() {
-        val cur = _state.value
-        undos.addLast(UndoPoint(cur.machines, cur.current, cur.prefs))
-    }
-
     private fun handleSaveAddresses(action: Action.SaveAddresses) {
         val target = _state.value.machines.find { it.id == action.machineId } ?: return
-        pushUndo()
         val existing = target.addresses.associateBy { it.url }
         val nextAddrs = action.urls.map { url ->
             existing[url] ?: run {
@@ -487,10 +504,17 @@ class FakeSource(
         val activeUrl = target.addresses.getOrNull(target.route)?.url
         val nextRoute = nextAddrs.indexOfFirst { it.url == activeUrl }.takeIf { it >= 0 } ?: 0
         updateMachine(action.machineId) { it.copy(addresses = nextAddrs, route = nextRoute) }
-        updateState { it.copy(snack = nextSnack(action.said, undo = true)) }
+        val id = target.id
+        val old = target.addresses
+        snacks.show(action.said, id, "addresses:$id", matches = { s ->
+            s.machines.find { it.id == id }?.addresses?.map { it.url } == action.urls
+        }, restore = { s -> s.copy(machines = s.machines.map { m ->
+            if (m.id != id) m else m.copy(addresses = old, route = old.indexOfFirst { it.url == activeUrl }.coerceAtLeast(0))
+        }) })
     }
 
     private fun handleUnbind(machineId: String) {
+        if (_state.value.machine?.id == machineId) snacks.clear() else snacks.invalidate(machineId)
         updateState { cur ->
             val left = cur.machines.filterNot { it.id == machineId }
             val nextCur = cur.current.coerceAtMost(maxOf(0, left.lastIndex))
@@ -498,7 +522,7 @@ class FakeSource(
                 machines = left,
                 current = nextCur,
                 binding = if (left.isEmpty()) Binding(BindStep.HOME) else cur.binding,
-                snack = nextSnack("已解除绑定"),
+                snack = snacks.show("已解除绑定", left.getOrNull(nextCur)?.id),
             )
         }
     }
@@ -589,6 +613,7 @@ class FakeSource(
         val b = _state.value.binding ?: return
         if (b.busy) return
         if (b.step == BindStep.UPDATE) {
+            snacks.invalidate(b.rekey ?: _state.value.machine?.id)
             bindJob?.cancel(); bindJob = null
             updateState { cur ->
                 val target = b.rekey?.let { id -> cur.machines.find { it.id == id } } ?: cur.machine
@@ -606,6 +631,7 @@ class FakeSource(
         }
         if (b.step != BindStep.VERIFY || b.addresses.none { it.state == AddressState.OK }) return
         bindJob?.cancel(); bindJob = null
+        snacks.clear()
         val raw = readAsset("scenes/daily.json")
         val (sampleState, _) = loadScene(raw)
         val sample = sampleState.machines.first()
@@ -628,25 +654,27 @@ class FakeSource(
     }
 
     private fun handleMute(kind: AlertKind, muted: Boolean) {
-        pushUndo()
-        val cur = _state.value.prefs
-        val nextMuted = if (muted) cur.muted + kind else cur.muted - kind
-        val nextPrefs = cur.copy(muted = nextMuted)
-        prefsStore.save(nextPrefs)
-        updateState { it.copy(prefs = nextPrefs, snack = nextSnack(if (muted) "已关闭提醒" else "已开启提醒", undo = true)) }
+        val prefs = _state.value.prefs
+        val was = kind in prefs.muted
+        fun Prefs.mute(on: Boolean) = copy(muted = if (on) this.muted + kind else this.muted - kind)
+        savePrefs(prefs.mute(muted))
+        snacks.show(if (muted) "已关闭提醒" else "已开启提醒", _state.value.machine?.id, "mute:$kind",
+            matches = { (kind in it.prefs.muted) == muted }, restore = { it.copy(prefs = it.prefs.mute(was)) })
     }
 
     private fun handleHotAt(celsius: Int) {
-        pushUndo()
-        val nextPrefs = _state.value.prefs.copy(hotAt = celsius)
-        prefsStore.save(nextPrefs)
-        updateState { it.copy(prefs = nextPrefs, snack = nextSnack("提醒温度已改为 ${celsius}°C", undo = true)) }
+        val was = _state.value.prefs.hotAt
+        savePrefs(_state.value.prefs.copy(hotAt = celsius))
+        snacks.show("提醒温度已改为 ${celsius}°C", _state.value.machine?.id, "hotAt",
+            matches = { it.prefs.hotAt == celsius }, restore = { it.copy(prefs = it.prefs.copy(hotAt = was)) })
     }
 
-    private fun handleUndo() {
-        val prev = undos.removeLastOrNull() ?: return
-        prefsStore.save(prev.prefs)
-        updateState { it.copy(machines = prev.machines, current = prev.current, prefs = prev.prefs, snack = null) }
+    private fun handleUndo(key: Long) {
+        val point = snacks.claim(key) ?: return
+        val next = snacks.undo(point, _state.value)
+        prefsStore.save(next.prefs)
+        _state.value = next
+        snacks.finish(point)
     }
 
     private fun handleCheckUpdate() {

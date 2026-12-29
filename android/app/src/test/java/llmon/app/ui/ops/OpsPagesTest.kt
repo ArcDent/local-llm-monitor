@@ -1,11 +1,21 @@
 package llmon.app.ui.ops
 
+import android.graphics.Insets as KeyboardInsets
+import android.view.WindowInsets
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +26,10 @@ import llmon.app.core.*
 import llmon.app.net.Reply
 import llmon.app.ui.*
 import llmon.app.ui.frame.Nav
+import llmon.app.ui.theme.Colors
+import llmon.app.ui.theme.Insets
 import llmon.app.ui.theme.LlmonTheme
+import llmon.app.ui.theme.LocalInsets
 import llmon.app.ui.theme.wrappable
 import org.junit.Assert.*
 import org.junit.Test
@@ -58,7 +71,7 @@ internal class FakeOpsGateway : OpsGateway {
     val calls = mutableListOf<String>()
     val fullCalls = mutableListOf<String>()
 
-    var configReply: () -> Reply<InstanceConfigDoc> = {
+    var configReply: suspend () -> Reply<InstanceConfigDoc> = {
         Reply.Ok(
             InstanceConfigDoc(
                 baseRevisionId = "rev-2",
@@ -77,7 +90,7 @@ internal class FakeOpsGateway : OpsGateway {
             ),
         )
     }
-    var commandReply: () -> Reply<String> = { Reply.Ok("llama-server --model /srv/models/qwen3-8b.gguf --port 8080") }
+    var commandReply: suspend () -> Reply<String> = { Reply.Ok("llama-server --model /srv/models/qwen3-8b.gguf --port 8080") }
     var revisionsReply: () -> Reply<List<InstanceRevision>> = {
         Reply.Ok(
             listOf(
@@ -86,10 +99,10 @@ internal class FakeOpsGateway : OpsGateway {
             ),
         )
     }
-    var patchHandler: (String, InstanceConfigDoc, String, Boolean) -> Reply<Wire.Item> = { id, _, _, _ ->
+    var patchHandler: suspend (String, InstanceConfigDoc, String, Boolean) -> Reply<Wire.Item> = { id, _, _, _ ->
         Reply.Ok(sampleWireItem(id))
     }
-    var setDisplayNameHandler: (String, String) -> Reply<Wire.Item> = { id, name ->
+    var setDisplayNameHandler: suspend (String, String) -> Reply<Wire.Item> = { id, name ->
         Reply.Ok(sampleWireItem(id, name))
     }
     var setModelIdsHandler: (String, List<String>, List<String>, Map<String, String>) -> Reply<List<String>> = { _, ids, _, _ ->
@@ -182,6 +195,7 @@ internal class FakeOpsGateway : OpsGateway {
         ),
         prepared = emptyList(),
     )
+    var forwardReply: suspend () -> Reply<ForwardInfo> = { Reply.Ok(forwardData) }
     var forwardData = ForwardInfo(
         enabled = true,
         listen = "100.64.0.10:8200",
@@ -214,6 +228,8 @@ internal class FakeOpsGateway : OpsGateway {
     var recommendHandler: (suspend (InstanceConfig) -> Reply<RecommendResult>)? = null
     var frameworkReleasesHandler: (suspend (String, Boolean) -> Reply<FrameworkReleases>)? = null
     var strataModelsHandler: (suspend (String) -> Reply<StrataCatalog>)? = null
+    var cancelGate: CompletableDeferred<Unit>? = null
+    var inlineGate: CompletableDeferred<Unit>? = null
     var tasksReply: (() -> Reply<List<BgTask>>)? = null
     var takeoverServicesData = listOf(
         TakeoverService("legacy-llama.service", true, "", "100.64.0.10:8090", listOf("qwen3-8b.gguf")),
@@ -320,7 +336,7 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun forward(machineId: String): Reply<ForwardInfo> {
         calls += "forward"
-        return Reply.Ok(forwardData)
+        return forwardReply()
     }
 
     override suspend fun updateForward(machineId: String, patch: ForwardPatch): Reply<ForwardInfo> {
@@ -399,6 +415,7 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun setFrameworkDir(machineId: String, dir: String): Reply<FrameworkDirDoc> {
         recordFull("setFrameworkDir")
+        inlineGate?.await()
         return Reply.Ok(FrameworkDirDoc(dir, "/var/lib/llmon/frameworks"))
     }
 
@@ -493,6 +510,7 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun cancelTask(machineId: String, id: String): Reply<BgTask> {
         recordFull("cancelTask")
+        cancelGate?.await()
         lastCancelledTaskId = id
         return Reply.Ok(tasksData.first { it.id == id }.copy(state = "cancelled", step = "已取消"))
     }
@@ -516,6 +534,7 @@ internal class FakeOpsGateway : OpsGateway {
         processFilter: String?,
     ): Reply<List<GpuPref>> {
         recordFull("updateGpuSetting")
+        inlineGate?.await()
         lastGpuUpdate = Triple(id, monitored, note)
         gpuPrefsData = gpuPrefsData.map {
             if (it.id == id) it.copy(monitored = monitored ?: it.monitored, note = note ?: it.note) else it
@@ -689,7 +708,7 @@ class OpsPagesTest {
 
             // 选择「长上下文」档位并点击开启生产
             onNodeWithTag("tier.long", useUnmergedTree = true).performScrollTo().performClick()
-            onNodeWithTag("launch.submit", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             // 首次触发 409 resource_changed 确认弹窗，展示最新空闲显存
@@ -724,16 +743,140 @@ class OpsPagesTest {
         }
     }
 
+    @Test fun saveBarsSlideInAndOutAndMoveOneTargetAcrossThreeHeights() {
+        for (sub in listOf(Sub.Forward, Sub.Autostart)) runAndroidComposeUiTest<MainActivity>(
+            effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+        ) {
+            val ops = FakeOpsGateway()
+            ops.forwardData = ops.forwardData.copy(outdated = false, active = 0)
+            val data = AppState(listOf(testMachine().copy(forward = ops.forwardData)))
+            val nav = Nav(Place(Tab.OPS, sub = sub))
+            var height by mutableIntStateOf(720)
+            val forward = sub == Sub.Forward
+            val prefix = if (forward) "forward" else "auto"
+            val hint = (if (forward) "统一端口" else "开机自启顺序") + "有未保存的改动"
+            val edit = if (forward) "switch.0" else "auto.coder.toggle"
+            runOnUiThread {
+                activity!!.setContent {
+                    LlmonTheme(false) {
+                        CompositionLocalProvider(LocalDensity provides Density(3f), LocalInsets provides Insets(0.dp, 0.dp), LocalOps provides ops) {
+                            Box(Modifier.requiredSize(360.dp, height.dp)) { App(data, nav) {} }
+                        }
+                    }
+                }
+            }
+            fun submissions() = ops.fullCalls.filter { it == "setAutostartOrder" || it == "updateForward" }
+            fun tick(frames: Int) = repeat(frames) { mainClock.advanceTimeByFrame(); waitForIdle() }
+            fun resize(visible: Int) = runOnUiThread {
+                if (forward) {
+                    activity!!.window.decorView.dispatchApplyWindowInsets(WindowInsets.Builder()
+                        .setInsets(WindowInsets.Type.ime(), KeyboardInsets.of(0, 0, 0, (720 - visible) * 3)).build())
+                } else height = visible
+            }
+            fun move(tag: String): List<Float> {
+                val click = onNodeWithTag(tag, true).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+                mainClock.autoAdvance = false
+                runOnUiThread { click() }
+                val tops = mutableListOf<Float>()
+                repeat(25) { frame ->
+                    tick(1)
+                    val dock = onAllNodesWithTag("dock", true).fetchSemanticsNodes().singleOrNull()
+                    if (dock != null) tops += dock.positionInRoot.y / 3f
+                    if (frame in 4..10) onNodeWithTag("$prefix.save").assertDoesNotExist()
+                }
+                mainClock.autoAdvance = true
+                assertTrue("$prefix $tag $tops", tops.size >= 14)
+                assertSmooth("$prefix $tag", tops)
+                return tops
+            }
+            val save = onNodeWithTag("$prefix.save", true)
+            fun oneTarget(floating: Boolean) {
+                onAllNodesWithTag("$prefix.save", true).assertCountEquals(1)
+                onAllNodesWithTag("dock", true).assertCountEquals(if (floating) 1 else 0)
+                if (floating) save.assert(hasAnyAncestor(hasTestTag("dock")))
+                else save.assert(hasAnyAncestor(hasScrollAction()))
+            }
+            onNodeWithTag("dock", true).assertDoesNotExist()
+            val enter = move(edit)
+            assertTrue("$sub 升起 $enter", enter.first() - enter.last() > 110f)
+            oneTarget(true)
+            onNodeWithText(hint).assertIsDisplayed()
+            onNodeWithTag("$prefix.discard", true).assertIsDisplayed()
+            mainClock.autoAdvance = false
+            resize(210)
+            tick(20)
+            oneTarget(true)
+            onNodeWithText(hint, useUnmergedTree = true).assertDoesNotExist()
+            onNodeWithTag("$prefix.discard", true).assertDoesNotExist()
+            onNodeWithTag("dock", true).assertHeightIsEqualTo(60.dp)
+            save.performTouchInput { down(center) }
+            resize(155)
+            tick(20)
+            oneTarget(false)
+            onRoot().performTouchInput { up() }
+            tick(2)
+            assertTrue("$sub 换位 ${submissions()}", submissions().isEmpty())
+            assertTrue(nav.dirty)
+            resize(710)
+            tick(4)
+            oneTarget(false)
+            resize(720)
+            tick(4)
+            oneTarget(false)
+            tick(5)
+            oneTarget(true)
+            tick(20)
+            mainClock.autoAdvance = true
+            onNodeWithText(hint).assertIsDisplayed()
+            val drop = move("$prefix.discard")
+            assertTrue("$sub 放弃 $drop", drop.last() - drop.first() > 110f)
+            assertFalse(nav.dirty)
+            assertTrue(submissions().isEmpty())
+            onNodeWithTag("dock", true).assertDoesNotExist()
+            onNodeWithTag(edit, true).performSemanticsAction(SemanticsActions.OnClick)
+            val exit = move("$prefix.save")
+            assertTrue("$sub 保存 $exit", exit.last() - exit.first() > 110f)
+            assertEquals(listOf(if (forward) "updateForward" else "setAutostartOrder"), submissions())
+            assertFalse(nav.dirty)
+            onNodeWithTag("dock", true).assertDoesNotExist()
+        }
+    }
+
+    @Test fun forwardRejectsAnOccupiedAddressAndDiscardRestoresBothFields() {
+        val ops = FakeOpsGateway()
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Forward), ops) { nav, _ ->
+            onNodeWithTag("entry.act.0", true).assertIsEnabled()
+            onNodeWithTag("switch.0", true).performScrollTo().performClick()
+            val address = onNodeWithTag("field.0", true)
+            address.performTextReplacement(" 100.64.0.10:8080 ")
+            onNodeWithText("地址由 chatbot 使用，请在下方接过地址。").assertExists()
+            onNodeWithTag("forward.save", true).assertIsNotEnabled().performClick()
+            assertNull(ops.lastForwardPatch)
+            assertTrue(nav.dirty)
+            address.performTextReplacement("100.64.0.10:9200")
+            onNodeWithTag("forward.save", true).assertIsEnabled()
+            onNodeWithTag("forward.discard", true).performClick()
+            onNodeWithTag("switch.0", true).assertIsOn()
+            address.assertTextContains(ops.forwardData.listen)
+            onNodeWithTag("dock", true).assertDoesNotExist()
+            assertFalse(nav.dirty)
+        }
+    }
+
     @Test fun autostartReorderSubmitsBaseRevisionIds() {
         val ops = FakeOpsGateway()
         val state = AppState(machines = listOf(testMachine(Scope.FULL)))
         render(state, Place(Tab.OPS, sub = Sub.Autostart), ops) { nav, _ ->
+            onNodeWithText("手动启动 · 开启后排第 2", useUnmergedTree = true).assertExists()
             onNodeWithTag("auto.coder.up", useUnmergedTree = true).performClick()
+            onNodeWithTag("auto.coder.up", useUnmergedTree = true).assertIsNotEnabled()
+            onNodeWithTag("auto.chatbot.down", useUnmergedTree = true).assertIsNotEnabled()
+            onNodeWithText("手动启动 · 开启后排第 1", useUnmergedTree = true).assertExists()
             onNodeWithTag("auto.coder.toggle", useUnmergedTree = true).performClick()
             waitForIdle()
             assertTrue("调整顺序后应设置 nav.dirty", nav.dirty)
 
-            onNodeWithTag("auto.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             val items = ops.lastAutostartItems
@@ -790,6 +933,59 @@ class OpsPagesTest {
             assertTrue("应调用 reprobeHost", "reprobeHost" in ops.fullCalls)
             assertTrue(sent.any { it is Action.ShowSnack && it.text.contains("重新探测") })
         }
+    }
+
+    @Test fun prepareNewModelOpensStrataAndUnknownTaskHasNoPour() {
+        val ops = FakeOpsGateway()
+        val machine = testMachine(Scope.FULL).copy(tasks = listOf(BgTask("a", "prepare", "准备模型", "running")))
+        render(AppState(machines = listOf(machine)), Place(Tab.OPS), ops) { nav, _ ->
+            onNodeWithTag("task.strip").assertHasClickAction()
+            onNodeWithTag("task.strip.pour", true).assertDoesNotExist()
+            onNodeWithTag("row.launch", true).assertDoesNotExist()
+            onNodeWithText("准备新模型").performClick()
+            waitForIdle()
+            assertEquals(Sub.Models("strata"), nav.place.sub)
+            onNodeWithTag("seg.1", true).assertIsSelected()
+        }
+    }
+
+    @Test fun changingTierWaitsBeforeOverwritingManualParameters() {
+        render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Launch), FakeOpsGateway()) { _, _ ->
+            onNodeWithTag("launch.adv", true).performScrollTo().performClick()
+            val field = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.0.input")), true)
+            field.performTextReplacement("12345")
+            onNodeWithTag("tier.speed", true).performScrollTo().performClick()
+            field.assertTextContains("12345")
+            onNodeWithTag("tier.long", true).performScrollTo().performClick()
+            onNodeWithTag("tier.speed", true).assertIsSelected()
+            onNodeWithText("覆盖参数").performClick()
+            onNodeWithTag("tier.long", true).assertIsSelected()
+            field.assertTextContains("32768")
+        }
+    }
+
+    @Test fun reconnectKeepsManualLaunchParameters() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        val machine = testMachine(Scope.FULL)
+        var live by mutableStateOf(AppState(machines = listOf(machine)))
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Launch))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops) { App(live, nav) {} }
+                }
+            }
+        }
+        onNodeWithTag("launch.adv", true).performScrollTo().performClick()
+        val field = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.0.input")), true)
+        field.performTextReplacement("12345")
+        runOnIdle { live = live.copy(machines = listOf(machine.copy(staleSince = 100L))) }
+        onNodeWithTag("launch.submit", true).assertIsNotEnabled()
+        field.assertTextContains("12345")
+        runOnIdle { live = live.copy(machines = listOf(machine)) }
+        waitForIdle()
+        field.assertTextContains("12345")
+        onNodeWithTag("launch.submit", true).assertIsEnabled()
     }
 
     @Test fun opsHomeForwardFrameworksAndTakeoverWork() {
@@ -892,7 +1088,7 @@ class OpsPagesTest {
             onNodeWithTag("auto.coder.up", useUnmergedTree = true).performClick()
             waitForIdle()
             assertTrue(nav.dirty)
-            onNodeWithTag("auto.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertFalse("保存后应清除 dirty", nav.dirty)
             onNodeWithTag("auto.save", useUnmergedTree = true).assertDoesNotExist()
@@ -901,7 +1097,7 @@ class OpsPagesTest {
             // 轮询未回写前二次编辑保存：应使用第一次保存返回的新修订号，避免 409
             onNodeWithTag("auto.coder.toggle", useUnmergedTree = true).performClick()
             waitForIdle()
-            onNodeWithTag("auto.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("rev-coder-5-next", ops.lastAutostartItems!!.first { it.instance == "coder" }.baseRevisionId)
             assertEquals("rev-chat-9-next", ops.lastAutostartItems!!.first { it.instance == "chatbot" }.baseRevisionId)
@@ -1031,7 +1227,7 @@ class OpsPagesTest {
             val argVal1 = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.0.val.1")), useUnmergedTree = true)
             argVal1.performScrollTo().performTextInput("v2")
             waitForIdle()
-            onNodeWithTag("launch.submit", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals(listOf("v1", "v2"), launchOps.lastCreatedConfig?.first?.args?.single()?.values)
         }
@@ -1167,7 +1363,7 @@ class OpsPagesTest {
                 .performTextReplacement("100.64.0.10:9200")
             waitForIdle()
             assertTrue("改监听地址应标记 nav.dirty", nav.dirty)
-            onNodeWithTag("forward.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertNull("未修改 enabled 时 patch.enabled 应为 null", fwdOps.lastForwardPatch?.enabled)
             assertEquals("100.64.0.10:9200", fwdOps.lastForwardPatch?.listen)
@@ -1175,7 +1371,7 @@ class OpsPagesTest {
 
             // 非运行中候选 coder 应禁用并显示「需先启动实例」
             onNodeWithText("需先启动实例", useUnmergedTree = true).assertExists()
-            onNodeWithTag("forward.adopt.cand.1", useUnmergedTree = true).assertIsNotEnabled()
+            onNodeWithTag("chip.1", useUnmergedTree = true).assertIsNotEnabled()
 
             // 接过地址弹窗应包含鉴权变更提示
             onNodeWithTag("forward.adopt.btn", useUnmergedTree = true).performScrollTo().performClick()
@@ -1257,12 +1453,17 @@ class OpsPagesTest {
             waitForIdle()
 
             // 点击保存：必须传冻结的 rev-chat-2 让服务端以 409 拦住，不得借用 rev-chat-99 静默覆盖
-            onNodeWithTag("auto.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("rev-chat-2", ops.lastAutostartItems!!.first { it.instance == "chatbot" }.baseRevisionId)
             assertEquals("rev-coder-5", ops.lastAutostartItems!!.first { it.instance == "coder" }.baseRevisionId)
             onNodeWithText("生产实例配置已被别端修改，请刷新后重试。", useUnmergedTree = true).assertExists()
             assertTrue("409 拦截后仍保留未保存草稿", nav.dirty)
+            onNodeWithTag("auto.save", true).assertIsNotEnabled()
+            onNodeWithText("重新加载").performClick()
+            onNodeWithTag("dock", true).assertDoesNotExist()
+            onNodeWithTag("auto.chatbot.up", true).assertIsNotEnabled()
+            assertFalse(nav.dirty)
         }
     }
 
@@ -1345,7 +1546,7 @@ class OpsPagesTest {
             onNodeWithText("目标生产实例状态或配置已变化，请重新选择后再确认。", useUnmergedTree = true).assertExists()
 
             // 3. 重新选择 coder 打开弹窗，验证确认使用冻结快照中的模型标识（不受外部输入框改动影响）
-            onNodeWithTag("forward.adopt.cand.0", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("chip.0", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("forward.adopt.ids")), useUnmergedTree = true)
                 .performScrollTo()
@@ -1378,7 +1579,7 @@ class OpsPagesTest {
             waitForIdle()
 
             // 保存时只提交修改过的 listen，不把旧 enabled=true 写回覆盖别端
-            onNodeWithTag("forward.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertNull("未修改开关时不得写回旧 enabled", ops1.lastForwardPatch?.enabled)
             assertEquals("100.64.0.10:9300", ops1.lastForwardPatch?.listen)
@@ -1389,7 +1590,7 @@ class OpsPagesTest {
         val ops2 = FakeOpsGateway()
         ops2.forwardData = ops2.forwardData.copy(enabled = true, listen = "100.64.0.10:8200", outdated = true)
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Forward), ops2) { nav, _ ->
-            onNodeWithTag("forward.enable", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("switch.0", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             assertTrue(nav.dirty)
 
@@ -1400,7 +1601,10 @@ class OpsPagesTest {
                 .performScrollTo()
                 .assertTextContains("100.64.0.10:9400")
 
-            onNodeWithTag("forward.save", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            waitForIdle()
+            assertNull("有活跃请求时须先确认关闭", ops2.lastForwardPatch)
+            onNodeWithText("确认关闭").performClick()
             waitForIdle()
             assertEquals(false, ops2.lastForwardPatch?.enabled)
             assertNull("未修改监听地址时不得写回旧 listen", ops2.lastForwardPatch?.listen)
@@ -1461,7 +1665,7 @@ class OpsPagesTest {
                 .performTextInput(addedJsonItem)
             waitForIdle()
 
-            onNodeWithTag("launch.submit", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             val submitted = ops1.lastCreatedConfig?.first
             assertNotNull(submitted)
@@ -1486,7 +1690,7 @@ class OpsPagesTest {
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.model_ids")), useUnmergedTree = true)
                 .performScrollTo()
                 .performTextReplacement("id-v1")
-            onNodeWithTag("launch.submit", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             // 提交挂起期间禁用关键选择控件
@@ -1537,7 +1741,7 @@ class OpsPagesTest {
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.model_ids")), useUnmergedTree = true)
                 .performScrollTo()
                 .performTextReplacement("snap-a, snap-b")
-            onNodeWithTag("launch.submit", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             onNodeWithText("仍要开启", useUnmergedTree = true).performClick()
             waitForIdle()
@@ -1545,6 +1749,235 @@ class OpsPagesTest {
             assertEquals("二次确认必须使用冻结的同一份配置快照", reqs3[0].first, reqs3[1].first)
             assertEquals(listOf("snap-a", "snap-b"), reqs3[1].second)
             assertTrue(reqs3[1].third)
+        }
+    }
+
+    @Test fun launchWarningResetsWhenArgumentsOrRecommendationChange() {
+        val ops = FakeOpsGateway()
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Launch), ops) { _, _ ->
+            onNodeWithTag("tier.multi", true).performScrollTo().performClick()
+            onNodeWithTag("launch.adv", true).performScrollTo().performClick()
+            val warning = onNodeWithTag("launch.ignore_warning", true)
+            val submit = onNodeWithTag("launch.submit", true)
+            fun confirm() {
+                warning.assertIsOff().performClick()
+                submit.assertIsEnabled()
+            }
+            for ((tag, value) in listOf("0.input" to "9", "new_flag" to "--ctx-size", "new_val" to "512")) {
+                confirm()
+                onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.$tag")), true)
+                    .performTextReplacement(value)
+                submit.assertIsNotEnabled()
+            }
+            confirm()
+            ops.recommendData = ops.recommendData.copy(snapshotStale = true)
+            onNodeWithText("刷新推荐").performScrollTo().performClick()
+            submit.assertIsNotEnabled()
+            confirm()
+            ops.recommendData = ops.recommendData.copy(tiers = ops.recommendData.tiers.map { it.copy(fit = true) })
+            onNodeWithText("刷新推荐").performScrollTo().performClick()
+            warning.assertDoesNotExist()
+            submit.performClick()
+            waitForIdle()
+            assertEquals(false, ops.lastCreatedConfig?.second)
+        }
+    }
+
+    @Test fun forceAfterResourceChangeOnlyAppliesToFrozenAttempt() {
+        val ops = FakeOpsGateway()
+        val flags = mutableListOf<Boolean>()
+        ops.createHandler = { _, _, ignored ->
+            flags += ignored
+            if (flags.size == 1) Reply.Err(Failure.Http(409, "resource_changed"), "显存余量变化",
+                details = buildJsonObject { put("current_free_vram_bytes", "1024") })
+            else Reply.Err(Failure.Offline)
+        }
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Launch), ops) { _, _ ->
+            val submit = onNodeWithTag("launch.submit", true)
+            submit.performClick()
+            onNodeWithText("仍要开启").performClick()
+            submit.performClick()
+            waitForIdle()
+            assertEquals(listOf(false, true, false), flags)
+        }
+    }
+
+    @Test fun forwardWaitingUsesTheWarningColorAndChineseLabel() {
+        val ops = FakeOpsGateway()
+        ops.forwardData = ops.forwardData.copy(state = "waiting", outdated = false)
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Forward), ops) { _, _ ->
+            val status = onNodeWithTag("entry.state", true).assertTextEquals("等待监听")
+            onNodeWithText("waiting", substring = true, useUnmergedTree = true).assertDoesNotExist()
+            val layout = mutableListOf<TextLayoutResult>()
+            status.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+            assertEquals(Colors.light.warnFg, layout.single().layoutInput.style.color)
+        }
+    }
+
+    @Test fun forwardRechecksConnectionsOnceAndKeepsDraftAcrossPolling() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        ops.forwardData = ops.forwardData.copy(active = 0, outdated = false)
+        var machine by mutableStateOf(testMachine().copy(forward = ops.forwardData))
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Forward))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops) { App(AppState(listOf(machine)), nav) {} }
+                }
+            }
+        }
+        val switch = onNodeWithTag("switch.0", true)
+        switch.performScrollTo().performClick()
+        runOnIdle { machine = machine.copy(forward = ops.forwardData.copy(listen = "100.64.0.10:9200", active = 3)) }
+        switch.assertIsOff()
+        onNodeWithText("1 个标识 · 3 个活跃请求").assertExists()
+        onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("forward.listen.input")), true).assertTextContains("100.64.0.10:9200")
+        val fresh = CompletableDeferred<Reply<ForwardInfo>>()
+        ops.forwardReply = { fresh.await() }
+        val save = onNodeWithTag("forward.save", true)
+        val click = save.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        runOnUiThread { click(); click() }
+        save.assertIsNotEnabled()
+        assertEquals(2, ops.calls.count { it == "forward" })
+        assertNull(ops.lastForwardPatch)
+        fresh.complete(Reply.Ok(ops.forwardData.copy(active = 7)))
+        onNodeWithText("还有 7 个活跃请求。关闭会中断正在处理的请求。").assertExists()
+        assertNull(ops.lastForwardPatch)
+        onNodeWithText("确认关闭").performClick()
+        waitForIdle()
+        assertEquals(ForwardPatch(enabled = false), ops.lastForwardPatch)
+    }
+
+    @Test fun forwardUnknownNeedsConfirmationAndZeroCanClose() {
+        val ops = FakeOpsGateway()
+        ops.forwardData = ops.forwardData.copy(active = 0)
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Forward), ops) { _, _ ->
+            onNodeWithTag("switch.0", true).performScrollTo().performClick()
+            val save = onNodeWithTag("forward.save", true)
+            for (reply in listOf(Reply.Err(Failure.Offline), Reply.Ok(ops.forwardData.copy(active = null)))) {
+                ops.forwardReply = { reply }
+                save.assertIsDisplayed().performClick()
+                onNodeWithText("当前活跃请求数未知，关闭可能中断正在处理的请求。").assertExists()
+                assertNull(ops.lastForwardPatch)
+                onNodeWithText("取消").performClick()
+            }
+            save.assertIsDisplayed().performClick()
+            val switch = onNodeWithTag("switch.0", true)
+            switch.performSemanticsAction(SemanticsActions.OnClick)
+            onNodeWithText("确认关闭").performClick()
+            switch.assertIsOn()
+            assertNull(ops.lastForwardPatch)
+            switch.performScrollTo().performClick()
+            ops.forwardReply = { Reply.Ok(ops.forwardData) }
+            save.assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(ForwardPatch(enabled = false), ops.lastForwardPatch)
+        }
+    }
+
+    @Test fun taskReplacementDuringPressCannotCancelOrRetryAnotherTask() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        var tasks by mutableStateOf(ops.tasksData)
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Tasks))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops) {
+                        App(AppState(listOf(testMachine().copy(tasks = tasks))), nav) {}
+                    }
+                }
+            }
+        }
+        for ((index, action) in listOf("cancel", "retry").withIndex()) {
+            val id = tasks[index].id
+            val target = onNodeWithTag("task.$id.$action", true)
+            target.performTouchInput { down(center) }
+            runOnIdle {
+                tasks = tasks.map { if (it.id == id) it.copy(id = "next-$id") else it }
+                ops.tasksData = tasks
+            }
+            target.assertDoesNotExist()
+            onNodeWithTag("task.next-$id.$action", true).performTouchInput { up() }
+            waitForIdle()
+            assertFalse("cancelTask" in ops.calls || "retryTask" in ops.calls)
+        }
+    }
+
+    @Test fun cancelledTaskRequestReleasesBusyFlag() {
+        val ops = FakeOpsGateway()
+        val gate = CompletableDeferred<Unit>()
+        ops.cancelGate = gate
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Tasks), ops) { _, _ ->
+            val cancel = onNodeWithTag("task.dl-1.cancel", true)
+            cancel.performClick()
+            cancel.assertIsNotEnabled()
+            gate.cancel()
+            cancel.assertIsEnabled()
+            ops.cancelGate = null
+            cancel.performClick()
+            waitForIdle()
+            assertEquals("dl-1", ops.lastCancelledTaskId)
+        }
+    }
+
+    @Test fun predictiveReturnActivatesLaunchAndInvalidatesOldSubmission() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+    ) {
+        val ops = FakeOpsGateway()
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Launch))
+        val state = AppState(listOf(testMachine()))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) { CompositionLocalProvider(LocalOps provides ops) { App(state, nav) {} } }
+            }
+        }
+        runOnIdle { nav.openStrata() }
+        runOnIdle { nav.drag(.6f) }
+        waitForIdle()
+        assertTrue(nav.dragging)
+        val before = nav.pageGeneration
+        runOnIdle { nav.cancelDrag() }
+        waitForIdle()
+        assertEquals(before, nav.pageGeneration)
+        runOnIdle { nav.drag(.6f) }
+        onNodeWithTag("launch.fw.0", true).assertExists()
+        runOnIdle { nav.back() }
+        waitForIdle()
+        assertEquals(before + 1, nav.pageGeneration)
+        val delayed = CompletableDeferred<Reply<Wire.Item>>()
+        ops.createSuspendHandler = { _, _, _ -> delayed.await() }
+        onNodeWithTag("launch.submit", true).performClick()
+        waitForIdle()
+        assertNotNull(ops.lastCreatedConfig)
+        runOnUiThread { nav.openStrata(); delayed.complete(Reply.Ok(sampleWireItem())) }
+        waitForIdle()
+        assertEquals(Sub.Models("strata"), nav.place.sub)
+    }
+
+    @Test fun gpuAndFrameworkSavesCannotDismissReopenedEditors() {
+        for ((place, tag) in listOf(Place(Tab.GPU) to "gpu.0.note", Place(Tab.OPS, sub = Sub.Frameworks()) to "fw.dir.edit")) {
+            val ops = FakeOpsGateway()
+            val gate = CompletableDeferred<Unit>()
+            ops.inlineGate = gate
+            render(AppState(listOf(testMachine())), place, ops) { nav, _ ->
+                fun open() {
+                    if (place.tab == Tab.GPU) onRoot().performTouchInput { swipeUp(); swipeUp() }
+                    onNodeWithTag(tag, true).performScrollTo().performClick()
+                }
+                open()
+                onNodeWithText("保存").performScrollTo().performClick()
+                onNodeWithText("取消").assertIsNotEnabled()
+                onNodeWithText("保存").assertIsNotEnabled()
+                runOnIdle { nav.back() }
+                waitForIdle()
+                assertFalse(nav.editing)
+                open()
+                waitForIdle()
+                assertTrue(nav.editing)
+                gate.complete(Unit)
+                onNodeWithText("保存").assertIsEnabled()
+                assertTrue(nav.editing)
+            }
         }
     }
 }

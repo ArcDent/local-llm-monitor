@@ -32,7 +32,7 @@ class PagesMotionTest {
         }
     }
 
-    @Test fun addressMenuKeepsItemsWhileFadingOutAfterDelete() {
+    @Test fun addressMenuLocksItemsWhileFadingOutAfterDelete() {
         val m = daily.machine!!
         film(daily, Place(Tab.SET, sub = Sub.MachinePage(m.id))) {
             test.onNodeWithTag("addr.2.more", useUnmergedTree = true).performClick()
@@ -50,13 +50,11 @@ class PagesMotionTest {
                 val kept = m.addresses.filter { it.url in saved.urls }
                 state = state.copy(machines = listOf(m.copy(addresses = kept)))
             }
-            // 退场 120ms 内（第 2~4 帧），打开时的几项文字仍应留在菜单里跟着淡出。
-            repeat(4) {
-                test.mainClock.advanceTimeByFrame()
-                test.onNodeWithText("移到最前", useUnmergedTree = true).assertExists()
-                test.onNodeWithText("上移", useUnmergedTree = true).assertExists()
-                test.onNodeWithText("删除", useUnmergedTree = true).assertExists()
-            }
+            // 只保留退场画面，菜单动作和读屏内容立即撤下。
+            repeat(4) { test.mainClock.advanceTimeByFrame() }
+            test.onNodeWithText("移到最前", useUnmergedTree = true).assertDoesNotExist()
+            test.onNodeWithText("上移", useUnmergedTree = true).assertDoesNotExist()
+            test.onNodeWithText("删除", useUnmergedTree = true).assertDoesNotExist()
 
             repeat(12) { test.mainClock.advanceTimeByFrame() }
             test.mainClock.autoAdvance = true
@@ -116,7 +114,7 @@ class PagesMotionTest {
         val start = daily.copy(prefs = daily.prefs.copy(look = Look.SYSTEM))
         film(start, Place(Tab.SET)) {
             val view = test.activity!!.window.decorView
-            // 图标固定 20dp（密度 3 下 60px），贴在 look 按钮最右侧垂直居中；转成前景掩码以便跨深浅色比较形状。
+            // 图标固定 16dp（密度 3 下 48px），按图标自身的实测位置采样；转成前景掩码以便跨深浅色比较形状。
             fun toMask(raw: IntArray): BooleanArray {
                 val bg = raw[0]
                 val br = (bg ushr 16) and 0xFF
@@ -130,7 +128,7 @@ class PagesMotionTest {
                 }
             }
             fun iconMask(): BooleanArray {
-                val box = node("look")!!.boundsInRoot
+                val box = node("look.icon")!!.boundsInRoot
                 val bmp = Bitmap.createBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 test.runOnUiThread { view.draw(Canvas(bmp)) }
                 val size = 60
@@ -461,34 +459,27 @@ class PagesMotionTest {
         }
     }
 
-    @Test fun machinePageLostNoteSnapsInAndFoldsOut() {
+    @Test fun connectionSummaryReplacesTheReasonInPlace() {
         val m = daily.machine!!
         val lost = daily.copy(machines = listOf(m.copy(route = -1, staleSince = m.checkedAt)))
-
-        film(daily, Place(Tab.SET, sub = Sub.MachinePage(m.id))) {
-            val baseCapTop = top("cap.0")!!
-
-            // 1. 断线提示出现应 0ms 到位
-            val appearFrames = frames({ state = lost }, 8) { top("cap.0") }
-            assertEquals("断线提示出现应 0ms 到位：$appearFrames", 2, appearFrames.filterNotNull().distinct().size)
-            assertTrue("断线提示应把下方推开：$appearFrames", appearFrames.last()!! > baseCapTop + 50f)
-
-            // 2. 恢复时带着原文字 260ms 连间距一起收起
-            var keptTextFrames = 0
-            var step = 0
-            val recoverFrames = frames({ state = daily }) {
-                step++
-                if (step in 4..8 &&
-                    test.onAllNodesWithText("所有地址都连不上", substring = true, useUnmergedTree = true)
-                        .fetchSemanticsNodes().isNotEmpty()
-                ) {
-                    keptTextFrames++
+        film(daily, Place(Tab.SET, sub = Sub.MachinePage(m.id)), width = 320) {
+            val y = top("cap.0")!!
+            val address = top("addr.0")!!
+            for (next in listOf(lost, daily)) {
+                val transition = frames({ state = next }) {
+                    test.onNodeWithTag("note.0").assertDoesNotExist()
+                    assertEquals(y, top("cap.0")!!, 0f)
+                    top("addr.0")
                 }
-                top("cap.0")
+                assertEquals(2, transition.distinct().size)
+                if (next == lost) {
+                    assertTrue(transition.last()!! > address)
+                    test.onNodeWithText("连接方式 · 所有地址都连不上。", substring = true).assertExists()
+                } else {
+                    assertEquals(address, transition.last()!!, 0f)
+                    test.onNodeWithText("连接方式 · 经局域网").assertExists()
+                }
             }
-            assertSmooth("断线提示恢复收起", recoverFrames)
-            assertEquals("恢复收起途中原提示文字应保留", 5, keptTextFrames)
-            assertEquals("恢复后连间距一起收回到原位", baseCapTop, recoverFrames.last()!!, 0.5f)
         }
     }
 
@@ -502,7 +493,7 @@ class PagesMotionTest {
             test.onAllNodesWithText(text, substring = true, useUnmergedTree = true)
                 .fetchSemanticsNodes().firstOrNull()?.let { it.positionInRoot.y / 3f }
 
-        // 1. 解除绑定确认框：170ms 遮罩淡入 + 框上移 14dp 淡入；120ms 一起淡出，淡出途中点不到、不拦截返回键
+        // 1. 解除绑定确认框：170ms 遮罩淡入 + 框上移 14dp 淡入；120ms 一起淡出，淡出途中点不到、拦截返回键
         film(daily, Place(Tab.SET, sub = Sub.MachinePage(m.id))) {
             val baseLum = bgLum(snap())
             val openUnbind = node("unbind")!!.config[SemanticsActions.OnClick].action!!
@@ -536,7 +527,7 @@ class PagesMotionTest {
             val fadingTop = exitTop.filterNotNull()
             assertTrue("关闭淡出时框应停在原位不往下退：$fadingTop", fadingTop.all { abs(it - shownTop.last()) < 1f })
 
-            // 再打开后取消，在 120ms 淡出途中按系统返回，确认框不再拦截返回键，直接退出机器页。
+            // 再打开后取消，在 120ms 淡出途中按系统返回，确认框继续拦截返回键。
             test.onNodeWithTag("unbind", useUnmergedTree = true).performClick()
             test.waitForIdle()
             val cancelAgain = test.onNodeWithText("取消").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
@@ -551,8 +542,11 @@ class PagesMotionTest {
             test.mainClock.autoAdvance = true
             test.mainClock.advanceTimeBy(600)
             test.waitForIdle()
-            assertTrue("淡出途中按返回键应直接回到设置页", test.onAllNodesWithTag("look").fetchSemanticsNodes().isNotEmpty())
-            assertTrue("淡出途中按返回键后机器页应已离开", test.onAllNodesWithTag("rekey").fetchSemanticsNodes().isEmpty())
+            test.onNodeWithTag("rekey", true).assertExists()
+            test.runOnUiThread { test.activity!!.onBackPressedDispatcher.onBackPressed() }
+            test.mainClock.advanceTimeBy(600)
+            test.onNodeWithTag("rekey", true).assertDoesNotExist()
+            test.onNodeWithTag("look", true).assertExists()
         }
 
         // 2. 确认解除绑定后页面照常退出
@@ -583,8 +577,8 @@ class PagesMotionTest {
             assertSmooth("放弃改动框上移", shownTop)
             assertSmooth("放弃改动遮罩淡入", enterLum)
 
-            val discardCenter = test.onNodeWithText("放弃").fetchSemanticsNode().boundsInRoot.center
-            val cancelDiscard = test.onNodeWithText("取消").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            val discardCenter = test.onNodeWithText("放弃改动").fetchSemanticsNode().boundsInRoot.center
+            val cancelDiscard = test.onNodeWithText("继续编辑").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
             var step = 0
             val exitLum = frames({ cancelDiscard() }, 14) {
                 step++
@@ -725,7 +719,7 @@ class PagesMotionTest {
             val baseSayTop = top("up.say")!!
             var stillShowingSay = 0
             val checkTops = frames({ state = checking }, 20) {
-                if (test.onAllNodesWithText("手机没有联网").fetchSemanticsNodes().isNotEmpty()) stillShowingSay++
+                if (test.onAllNodesWithText("没有网络，请联网后重试").fetchSemanticsNodes().isNotEmpty()) stillShowingSay++
                 top("up.say")
             }
             assertEquals("出错后重试检查期间第二排文字应一直保留", checkTops.size, stillShowingSay)
@@ -751,7 +745,7 @@ class PagesMotionTest {
             var step = 0
             frames({ state = latest }, 26) {
                 step++
-                if (step == 8 && test.onAllNodesWithText("手机没有联网", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()) {
+                if (step == 8 && test.onAllNodesWithText("没有网络，请联网后重试", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()) {
                     midKept = true
                 }
             }

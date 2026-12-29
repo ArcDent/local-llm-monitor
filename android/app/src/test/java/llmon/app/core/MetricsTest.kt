@@ -62,4 +62,12 @@ class MetricsTest {
         assertEquals("—", metricSummary(VRAM, old).valueText)
         for (metric in MetricId.entries) assertEquals("—", metricSummary(metric, Machine("m", "")).valueText)
     }
+
+    @Test fun scopeLabelsDistinguishCardsFromInstances() {
+        assertEquals(8, MetricId.entries.count { it.instanceScoped })
+        assertEquals("整卡 · 最高", metricSummary(TEMP, machine, "a").unitNote)
+        assertEquals("整机", metricSummary(MEMORY, machine).unitNote)
+        assertEquals("整卡", metricSummary(VRAM, machine).unitNote)
+        assertEquals("", metricSummary(TTFT, machine, "a").unitNote)
+    }
 }

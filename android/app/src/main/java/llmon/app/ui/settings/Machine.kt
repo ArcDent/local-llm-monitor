@@ -1,10 +1,5 @@
 package llmon.app.ui.settings
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
@@ -12,13 +7,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -33,15 +27,21 @@ import llmon.app.core.AddressView
 import llmon.app.core.Machine
 import llmon.app.core.Parsed
 import llmon.app.core.Scope
+import llmon.app.core.Trouble
 import llmon.app.core.Words
 import llmon.app.ui.Action
+import llmon.app.ui.Tab
 import llmon.app.ui.bind.scanStep
 import llmon.app.ui.board.isOffline
+import llmon.app.ui.board.routeLabel
 import llmon.app.ui.board.troubleDetail
+import llmon.app.ui.board.woes
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.k
+import llmon.app.ui.ops.editFocus
+import llmon.app.ui.ops.rowPress
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -54,7 +54,6 @@ private sealed interface AddrEdit {
     data class New(override val text: String = "https://", override val original: String = "https://", override val error: String = "") : AddrEdit
 }
 
-private data class AddrMenuItems(val top: Boolean, val up: Boolean, val delete: Boolean)
 
 private sealed interface AddrSlot {
     data class View(
@@ -90,24 +89,21 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
 
     var edit by remember(machine.id) { mutableStateOf<AddrEdit?>(null) }
     var menuFor by remember(machine.id) { mutableStateOf<String?>(null) }
-    var menuItems by remember(machine.id) { mutableStateOf<AddrMenuItems?>(null) }
     var menuAnchor by remember { mutableStateOf(Rect.Zero) }
     var askUnbind by remember(machine.id) { mutableStateOf(false) }
     val rowKeys = remember(machine.id) { mutableMapOf<String, Int>() }
     val keySeq = remember(machine.id) { intArrayOf(0) }
 
     val isDirty = edit != null && edit!!.text != edit!!.original
-    DisposableEffect(isDirty) {
+    DisposableEffect(edit != null, isDirty) {
         nav.dirty = isDirty
-        onDispose { nav.dirty = false }
+        if (edit != null) nav.setEditor { edit = null }
+        onDispose { nav.dirty = false; nav.setEditor(null) }
     }
 
     // 撤销掉的正好是在编辑的那个，编辑框也跟着收起。
     val gone = (edit as? AddrEdit.Existing)?.let { e -> machine.addresses.none { it.url == e.original } } == true
     LaunchedEffect(gone) { if (gone) edit = null }
-
-    // 没改动时系统返回先收起编辑框；有未保存改动时交给 Frame 弹「放弃改动」。
-    BackHandler(enabled = edit != null && !isDirty && menuFor == null && !askUnbind) { edit = null }
 
     fun saveEdit() {
         val current = edit ?: return
@@ -148,7 +144,7 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
 
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.MachinePage(machine.id)) {
-            BackBar("返回设置") { nav.back() }
+            BackBar(if (nav.place.tab == Tab.SET) "返回设置" else "返回") { nav.back() }
             BasicText(machine.name.wrappable(), Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
             BasicText(
                 buildAnnotatedString {
@@ -161,22 +157,21 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 style = type(13, 450, c.soft, leading = 1.54f),
             )
 
-            val lostNote = troubleDetail(machine) ?: if (offline) {
-                Tone.BAD to "所有地址都连不上 ${machine.name}。上次连接成功是 ${Words.clock(machine.staleSince ?: machine.checkedAt, clock.zone)}。"
-            } else {
-                null
+            val woes = machine.woes()
+            val reason = troubleDetail(machine)?.second ?: when {
+                offline && machine.trouble != Trouble.AWAY ->
+                    "所有地址都连不上。上次连接成功是 ${Words.clock(machine.staleSince ?: machine.checkedAt, clock.zone)}。"
+                offline || woes.isNotEmpty() -> woes.firstOrNull() ?: "当前网络到不了"
+                else -> null
             }
-            key(machine.id) {
-                Held(lostNote, Modifier.fillMaxWidth(), arrive = Arrive.NOW) { (tone, text) ->
-                    Column(Modifier.fillMaxWidth()) {
-                        Note(tone, text, Modifier.k("note.0"))
-                        Spacer(Modifier.height(14.dp))
-                    }
-                }
-            }
-
             Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
-                BasicText("地址", Modifier.padding(bottom = 4.dp).k("cap.0"), style = type(13, 500, c.soft, leading = 1.54f))
+                BasicText(buildAnnotatedString {
+                    append("连接方式 · ")
+                    if (reason != null) withStyle(SpanStyle(color = c.badFg)) { append(reason) }
+                    else append(machine.routeLabel() ?: "${machine.addresses.size} 个地址")
+                }, Modifier.padding(bottom = 4.dp).k("cap.0"), style = type(13, 500, c.soft, leading = 1.54f))
+                if (edit != null) BasicText("先保存或取消当前编辑，再改其他地址。", style = type(13, 450, c.soft))
+                if (machine.addresses.size == 5) BasicText("最多保存 5 个地址。", style = type(13, 450, c.soft))
                 Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp)) {
                     val used = HashSet<Int>(machine.addresses.size)
                     val rows = machine.addresses.map { addr ->
@@ -200,7 +195,8 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                             val slot: AddrSlot = if (cur != null && cur.original == addr.url) {
                                 AddrSlot.Edit(cur.text, cur.original, cur.error, topDivider = i > 0)
                             } else {
-                                AddrSlot.View(addr, using = !offline && i == machine.route, index = i, topDivider = i > 0, showMore = machine.addresses.size > 1)
+                                AddrSlot.View(addr, using = !offline && !machine.loading && woes.isEmpty() && i == machine.route,
+                                    index = i, topDivider = i > 0, showMore = machine.addresses.size > 1)
                             }
                             val topLine = if (i == 0) {
                                 Modifier.drawBehind {
@@ -210,9 +206,13 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                             } else {
                                 Modifier
                             }
-                            Swap(slot, Modifier.fillMaxWidth().then(topLine), key = { it is AddrSlot.Edit }) { s ->
+                            Swap(slot, Modifier.fillMaxWidth().then(topLine), key = { it is AddrSlot.Edit },
+                                immediate = slot is AddrSlot.Edit && slot.error.isNotEmpty()) { s ->
+                                val requester = remember { FocusRequester() }
                                 when (s) {
                                     is AddrSlot.Edit -> InlineEdit(
+                                        focusRequester = requester,
+                                        inputModifier = Modifier.editFocus(requester, cur?.original == s.original),
                                         value = s.text,
                                         label = "地址",
                                         error = s.error,
@@ -229,17 +229,20 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                                         using = s.using,
                                         index = s.index,
                                         topDivider = s.topDivider,
-                                        editable = true,
-                                        showMore = s.showMore,
+                                        editable = !isDirty,
+                                        showMore = s.showMore && !isDirty,
                                         onEdit = { if (!isDirty) edit = AddrEdit.Existing(s.addr.url, s.addr.url) },
                                         onMore = { rect -> menuAnchor = rect; menuFor = s.addr.url },
                                     )
                                 }
                             }
                         }
-                        Held(edit as? AddrEdit.New, Modifier.fillMaxWidth()) { adding ->
+                        Held(edit as? AddrEdit.New, Modifier.fillMaxWidth(), immediate = !edit?.error.isNullOrEmpty()) { adding ->
+                            val requester = remember { FocusRequester() }
                             InlineEdit(
                                 value = adding.text,
+                                focusRequester = requester,
+                                inputModifier = Modifier.editFocus(requester, edit is AddrEdit.New),
                                 label = "新地址",
                                 error = adding.error,
                                 onChange = {
@@ -257,7 +260,8 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                     Fold(edit !is AddrEdit.New && machine.addresses.size < 5) {
                         Pill(
                             "添加地址",
-                            onClick = { if (!isDirty) edit = AddrEdit.New() },
+                            enabled = !isDirty,
+                            onClick = { edit = AddrEdit.New() },
                             modifier = Modifier.k("addr.add"),
                             textModifier = Modifier.k("addr.add.text"),
                         )
@@ -266,13 +270,12 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
             }
 
             Column(Modifier.fillMaxWidth().padding(top = 28.dp)) {
-                val rekeySource = remember { MutableInteractionSource() }
-                val rekeyPressed by rekeySource.collectIsPressedAsState()
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .background(if (rekeyPressed) c.wash else Color.Transparent)
                         .semantics { contentDescription = "更换管理密钥" }
-                        .clickable(rekeySource, null, role = Role.Button) { send(Action.StartBinding(scanStep(context), rekey = machine.id)) }
+                        .rowPress(rememberPressProgress(survivesClick = false)) {
+                            nav.protect { send(Action.StartBinding(scanStep(context), rekey = machine.id)) }
+                        }
                         .k("rekey"),
                     Arrangement.SpaceBetween,
                     Alignment.CenterVertically,
@@ -281,30 +284,14 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                     Box(Modifier.padding(end = 2.dp)) { Icon(Glyph.RIGHT, 16.dp, c.soft) }
                 }
 
-                val unbindSource = remember { MutableInteractionSource() }
-                val unbindPressed by unbindSource.collectIsPressedAsState()
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .edgeLine(c.line, top = true)
-                        .background(if (unbindPressed) c.wash else Color.Transparent)
-                        .semantics { contentDescription = "解除绑定" }
-                        .clickable(unbindSource, null, role = Role.Button) { askUnbind = true }
-                        .k("unbind"),
-                    Arrangement.Start,
-                    Alignment.CenterVertically,
-                ) {
-                    BasicText("解除绑定", Modifier.k("unbind.name"), style = type(14, 450, c.badFg))
-                }
+                Spacer(Modifier.height(24.dp))
+                Btn("解除绑定", BtnKind.DANGER, { askUnbind = true }, wide = true, modifier = Modifier.k("unbind"))
             }
         }
 
-        // 也认地址，不认第几个。菜单退场的 120ms 里继续画关闭前的那几项。
         val idx = menuFor?.let { url -> machine.addresses.indexOfFirst { it.url == url } } ?: -1
-        val menuOpen = menuFor != null && idx >= 0
-        if (menuOpen) {
-            val next = AddrMenuItems(top = idx > 0, up = idx > 1, delete = machine.addresses.size > 1)
-            if (menuItems != next) menuItems = next
-        }
+        val menuOpen = idx >= 0 && machine.addresses.size > 1 && !isDirty
+        LaunchedEffect(menuOpen) { if (!menuOpen) menuFor = null }
         val density = LocalDensity.current
         val topPx = (menuAnchor.bottom + with(density) { 6.dp.toPx() }).roundToInt()
         AnimatedPopMenu(
@@ -314,7 +301,6 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 .padding(end = 12.dp)
                 .offset { IntOffset(0, topPx) },
         ) {
-            val shown = menuItems ?: return@AnimatedPopMenu
             fun move(to: Int, said: String) {
                 if (!menuOpen) return
                 val next = machine.addresses.map { it.url }.toMutableList()
@@ -323,9 +309,9 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 menuFor = null
                 send(Action.SaveAddresses(machine.id, next, said))
             }
-            if (shown.top) MenuItem({ move(0, "已移到最前") }) { BasicText("移到最前", style = type(14, 450, c.ink)) }
-            if (shown.up) MenuItem({ move(idx - 1, "已上移") }) { BasicText("上移", style = type(14, 450, c.ink)) }
-            if (shown.delete) {
+            if (idx > 0) MenuItem({ move(0, "已移到最前") }) { BasicText("移到最前", style = type(14, 450, c.ink)) }
+            if (idx > 1) MenuItem({ move(idx - 1, "已上移") }) { BasicText("上移", style = type(14, 450, c.ink)) }
+            if (machine.addresses.size > 1) {
                 MenuItem({
                     if (!menuOpen) return@MenuItem
                     val urls = machine.addresses.map { it.url }
@@ -347,6 +333,7 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 // 没保存的地址跟着一起不要了，不用再问。
                 edit = null
                 nav.dirty = false
+                nav.setEditor(null)
                 send(Action.Unbind(machine.id))
                 nav.back()
             },

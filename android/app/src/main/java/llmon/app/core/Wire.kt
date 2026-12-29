@@ -250,5 +250,7 @@ fun machineView(info: Wire.Info, instances: List<Wire.Item>, alerts: Wire.Alerts
         instances = instances.map { it.view() }, gpus = cards, alerts = active + hot, past = past,
         memoryTotalBytes = memory?.long("total_bytes"), memoryUsedBytes = memory?.long("used_bytes"),
         memoryUsedSeries = host["used_bytes"]?.points.orEmpty().map { it.value }, cpuUtilization = latest.cpuUtilization,
-        cpuSeries = host["cpu_utilization"]?.points.orEmpty().map { it.value }, forward = forward, tasks = tasks)
+        cpuSeries = host["cpu_utilization"]?.points.orEmpty().map { it.value }, forward = forward, tasks = tasks,
+        cachedRange = prefs.metricRange.takeIf { range.any { s -> s.points.any { it.value != null } } },
+        sampleTsMs = latest.ts ?: ticks.lastOrNull(), exactSampleTs = latest.ts != null, historyTicks = ticks.toList())
 }

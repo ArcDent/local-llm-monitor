@@ -12,6 +12,7 @@ import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.Density
 import llmon.app.ui.parts.Field
 import androidx.compose.ui.test.*
@@ -23,6 +24,7 @@ import llmon.app.*
 import llmon.app.core.*
 import llmon.app.ui.*
 import llmon.app.ui.parts.flow
+import llmon.app.ui.ops.FakeOpsGateway
 import llmon.app.ui.theme.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -149,6 +151,183 @@ class FrameTest {
         }
     }
 
+    @Test fun confirmationOnlyCancelsOnCompletedBackOrLeavingItsContext() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        val nav = Nav()
+        val ask = Ask("chatbot", Op.STOP, 1, 0)
+        var data by mutableStateOf(state.copy(ask = ask))
+        var cancels = 0
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    App(data, nav) {
+                        if (it == Action.CancelAsk) {
+                            cancels++
+                            data = data.copy(ask = null)
+                        }
+                    }
+                }
+            }
+        }
+        val dispatcher = activity!!.onBackPressedDispatcher
+        fun drag() {
+            runOnIdle {
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 100f, 0f, BackEventCompat.EDGE_LEFT))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(100f, 100f, .55f, BackEventCompat.EDGE_LEFT))
+            }
+            waitForIdle()
+        }
+        drag()
+        runOnIdle { dispatcher.dispatchOnBackCancelled() }
+        onNodeWithText("确认停止").assertIsDisplayed()
+        assertEquals(0, cancels)
+        drag()
+        runOnIdle { dispatcher.onBackPressed() }
+        onNodeWithTag("tab.dash", true).assertIsSelected()
+        assertEquals(1, cancels)
+        fun checkCancel(change: () -> Unit) {
+            runOnIdle { data = state.copy(ask = ask) }
+            onNodeWithText("确认停止").assertIsDisplayed()
+            val before = cancels
+            runOnIdle(change)
+            onNodeWithText("确认停止", useUnmergedTree = true).assertDoesNotExist()
+            assertEquals(before + 1, cancels)
+            assertNull(data.ask)
+        }
+        val m = state.machine!!
+        checkCancel { data = data.copy(machines = listOf(m.copy(staleSince = m.checkedAt))) }
+        checkCancel { data = data.copy(machines = listOf(m.copy(scope = Scope.READ))) }
+        checkCancel { data = data.copy(machines = listOf(m.copy(id = "other"))) }
+        runOnIdle { data = state }
+        checkCancel { nav.show(Tab.GPU) }
+        runOnIdle { nav.show(Tab.DASH) }
+        checkCancel { nav.openDetail("coder") }
+        assertEquals("coder", nav.place.detail)
+        runOnIdle { nav.back() }
+        checkCancel { nav.openDetail("chatbot") }
+        runOnIdle { data = state.copy(ask = ask) }
+        onNodeWithTag("seg.1", true).performClick()
+        onNodeWithText("确认停止", useUnmergedTree = true).assertDoesNotExist()
+        assertNull(data.ask)
+    }
+
+    @Test fun backDuringHandoffTargetsTheCardBeforeMetrics() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        val nav = Nav()
+        lateinit var dock: DockController
+        val from = Ask("chatbot", Op.RESTART, 2, 0)
+        var data by mutableStateOf(state)
+        val sent = mutableListOf<Action>()
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    Frame(data, nav, { sent += it; if (it == Action.CancelAsk) data = state }) {
+                        dock = LocalDockController.current
+                    }
+                }
+            }
+        }
+        val dispatcher = activity!!.onBackPressedDispatcher
+        fun drag() {
+            runOnIdle {
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 100f, 0f, BackEventCompat.EDGE_LEFT))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(100f, 100f, .6f, BackEventCompat.EDGE_LEFT))
+            }
+            waitForIdle()
+        }
+        for (panel in listOf(false, true)) {
+            runOnIdle {
+                nav.setPanel(BackPanel.metricsDetail, panel) { fail("不能关闭指标面板") }
+                dock.handoff = from to "coder"
+                data = state.copy(checking = setOf("coder"))
+            }
+            onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+            val panels = nav.panelStack
+            assertNotNull(nav.backTarget())
+            drag()
+            runOnIdle { dispatcher.dispatchOnBackCancelled() }
+            onNodeWithTag("dock.title", true).assertIsDisplayed()
+            assertEquals(from to "coder", dock.handoff)
+            assertTrue(sent.isEmpty())
+            drag()
+            runOnIdle { dispatcher.onBackPressed() }
+            onNodeWithTag("tab.dash", true).assertIsSelected()
+            assertNull(dock.handoff)
+            assertEquals(listOf(Action.CancelAsk), sent)
+            assertEquals(panels, nav.panelStack)
+            assertEquals(Place(), nav.place)
+            sent.clear()
+        }
+    }
+
+    @Test fun searchFiltersAndEditorsClearPendingActions() = clearOnContextChange(false)
+    @Test fun searchFiltersAndEditorsCancelChecksBeforeAReply() = clearOnContextChange(true)
+
+    private fun clearOnContextChange(checking: Boolean) = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 0f },
+    ) {
+        val nav = Nav()
+        val ops = FakeOpsGateway()
+        var data by mutableStateOf(loadScene(resource("scenes/crowd")).first)
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops) {
+                        App(data, nav) { if (it == Action.CancelAsk) data = data.copy(ask = null, checking = emptySet()) }
+                    }
+                }
+            }
+        }
+        fun clears(id: String = "chatbot", action: () -> Unit) {
+            runOnIdle {
+                data = if (checking) data.copy(checking = setOf(id)) else data.copy(ask = Ask(id, Op.RESTART, 2, 0))
+            }
+            waitForIdle()
+            if (checking) assertEquals(setOf(id), data.checking) else onNodeWithText("确认重启").assertExists()
+            action()
+            onNodeWithText("确认重启", useUnmergedTree = true).assertDoesNotExist()
+            assertNull(data.ask)
+            assertTrue(data.checking.isEmpty())
+        }
+        val input = onNodeWithTag("find.input", true)
+        clears { input.performSemanticsAction(SemanticsActions.RequestFocus) }
+        clears { input.performTextReplacement("coder") }
+        clears("coder") { onNodeWithTag("find.only", true).performSemanticsAction(SemanticsActions.OnClick) }
+        runOnIdle { data = state; nav.openDetail("chatbot") }
+        clears { onNodeWithTag("rename", true).performClick() }
+        runOnIdle { nav.back() }
+        clears { onNodeWithTag("seg.1", true).performClick() }
+        clears { onNodeWithTag("cfg.port.input", true).performTextReplacement("18092") }
+        onNodeWithTag("cfg.savebar", true).assertExists()
+    }
+
+    @Test fun tinyConfirmationScrollsOnlyTheCopyAndKeepsBothButtonsClickable() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        val m = state.machine!!
+        val item = m.instances.first().copy(name = "测".repeat(40))
+        val ask = Ask(item.id, Op.STOP, null, null)
+        val data = state.copy(machines = listOf(m.copy(instances = listOf(item))), ask = ask)
+        val sent = mutableListOf<Action>()
+        val nav = Nav()
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalDensity provides Density(3f, 1.3f), LocalInsets provides Insets(0.dp, 0.dp)) {
+                        Box(Modifier.requiredSize(320.dp, 200.dp).k("window")) { Frame(data, nav, { sent += it }) {} }
+                    }
+                }
+            }
+        }
+        val window = onNodeWithTag("window", true).fetchSemanticsNode().boundsInRoot
+        val buttons = (0..1).map { onNodeWithTag("dock.act.$it", true).assertIsDisplayed().assertHasClickAction() }
+        val bounds = buttons.map { it.fetchSemanticsNode().boundsInRoot }
+        assertTrue(bounds.all { it.top >= window.top && it.bottom <= window.bottom && it.height >= 48 * 3 })
+        val copy = onNodeWithTag("dock.text", true)
+        val y = copy.fetchSemanticsNode().positionInRoot.y
+        copy.performScrollTo()
+        assertTrue(copy.fetchSemanticsNode().positionInRoot.y < y)
+        assertEquals(bounds, buttons.map { it.fetchSemanticsNode().boundsInRoot })
+        buttons.forEach { it.performClick() }
+        assertEquals(listOf(Action.CancelAsk, Action.Confirm(ask)), sent)
+    }
+
     @Test fun measuredConfirmation() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
         val nav = Nav(Place(detail = "chatbot"))
         var data by mutableStateOf(state)
@@ -167,10 +346,11 @@ class FrameTest {
         fun dock() = onNodeWithTag("dock", useUnmergedTree = true).fetchSemanticsNode()
         val bottom = dock().boundsInRoot.bottom
         runOnIdle { data = state.copy(ask = ask) }
-        onNodeWithText(ask.text(state.machine!!.instances.first().name)).assertExists()
+        onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+        onNodeWithTag("dock.text", true).assertTextEquals(ask.impact())
         val box = dock()
         assertEquals(350f, box.size.width / 3f, 1f)
-        assertEquals(135f, box.size.height / 3f, 1f)
+        assertEquals(131f, box.size.height / 3f, 1f)
         assertEquals(bottom, box.boundsInRoot.bottom, 0f)
         onNodeWithText("取消").performClick()
         assertEquals(64f, dock().size.height / 3f, 1f)
@@ -375,10 +555,11 @@ class FrameTest {
         onNodeWithText("看板").assertDoesNotExist()
         step { nav.machinesMenu(true); data = state.copy(ask = Ask("chatbot", Op.STOP, 1, 0)) }
         step { nav.back(); data = state }
-        assertEquals(listOf(Action.CancelAsk), sent)
-        assertTrue(nav.place.machinesMenu)
-        step { nav.back() }
         assertFalse(nav.place.machinesMenu)
+        assertTrue(sent.isEmpty())
+        step { data = state.copy(ask = Ask("chatbot", Op.STOP, 1, 0)) }
+        step { nav.back(); data = state }
+        assertEquals(listOf(Action.CancelAsk), sent)
         step { nav.dirty = true; nav.back() }
         onNodeWithText("放弃没保存的改动？").assertIsDisplayed()
         step { nav.back() }
@@ -415,5 +596,120 @@ class FrameTest {
         onNodeWithText("页 ${Page.Settings}").assertExists()
         onNodeWithText("页 ${Page.Dash}").assertDoesNotExist()
         assertEquals(expected, built.toMap())
+    }
+
+    @Test fun returnToRealSourceAndClosePanelsInReverseOrder() {
+        val nav = Nav(Place(Tab.OPS))
+        nav.openSub(Sub.Forward)
+        nav.openDetail("chatbot")
+        val intent = nav.locatePort("demo", "chatbot")!!
+        assertTrue(nav.consumePortLocate(intent))
+        assertFalse(nav.consumePortLocate(intent))
+        nav.locatePort("demo", "chatbot")
+        nav.back()
+        assertNull(nav.portLocateIntent)
+        assertEquals(Sub.Forward, nav.place.sub)
+        nav.back()
+        nav.openStrata()
+        assertEquals(Sub.Models("strata"), nav.place.sub)
+        nav.back()
+        nav.show(Tab.DASH)
+        val closed = mutableListOf<String>()
+        nav.setPanel(BackPanel.metricsDetail, true) { closed += "detail" }
+        nav.setPanel(BackPanel.metricsPicker, true) { closed += "picker" }
+        nav.back()
+        assertEquals(listOf("picker"), closed)
+        nav.back()
+        assertEquals(listOf("picker", "detail"), closed)
+        nav.dirty = true
+        nav.show(Tab.SET)
+        assertEquals(Tab.DASH, nav.place.tab)
+        nav.resolveDiscard(true)
+        assertEquals(Tab.SET, nav.place.tab)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun dockDegradesImmediatelyAndRestoresAfterEightyStableMilliseconds() = kotlinx.coroutines.test.runTest {
+        val dock = DockController()
+        for (threshold in listOf(112, 124)) {
+            fun resize(extra: Int) = dock.predict(this, threshold + extra, 114, 60, 0, threshold)
+            resize(114)
+            assertEquals(DockLevel.Full, dock.level)
+            resize(113)
+            assertEquals(DockLevel.Compact, dock.level)
+            resize(59)
+            assertEquals(DockLevel.Inline, dock.level)
+            resize(60)
+            testScheduler.advanceTimeBy(79)
+            testScheduler.runCurrent()
+            assertEquals(DockLevel.Inline, dock.level)
+            resize(114)
+            testScheduler.advanceTimeBy(79)
+            testScheduler.runCurrent()
+            assertEquals(DockLevel.Inline, dock.level)
+            testScheduler.advanceTimeBy(1)
+            testScheduler.runCurrent()
+            assertEquals(DockLevel.Full, dock.level)
+        }
+    }
+
+    @Test fun launchSlotHasOneSubmissionTargetAcrossViewportChanges() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Launch))
+        var tall by mutableIntStateOf(520)
+        val lock = SubmitLock()
+        var submitted = 0
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalDensity provides Density(3f), LocalInsets provides Insets(0.dp, 0.dp)) {
+                        Box(Modifier.requiredSize(360.dp, tall.dp)) {
+                            Frame(state, nav, {}) { page ->
+                                PageColumn(page) {
+                                    if (page == Page.OpsSub(Sub.Launch)) DockFormSlot(DockForm.LaunchSubmit) { compact ->
+                                        llmon.app.ui.parts.Btn(if (compact) "提交" else "开启生产", onClick = {
+                                            if (lock.tryAcquire()) submitted++
+                                        }, modifier = Modifier.k("submit"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        onAllNodesWithTag("submit", true).assertCountEquals(1)
+        onNodeWithText("开启生产").performClick()
+        runOnIdle { tall = 150 }
+        waitForIdle()
+        onAllNodesWithTag("dock", true).assertCountEquals(0)
+        onAllNodesWithTag("submit", true).assertCountEquals(1)
+        onNodeWithText("提交").performClick()
+        runOnIdle { tall = 520 }
+        mainClock.advanceTimeBy(410)
+        onAllNodesWithTag("dock", true).assertCountEquals(1)
+        onAllNodesWithTag("submit", true).assertCountEquals(1)
+        runOnIdle { assertEquals(1, submitted) }
+    }
+
+    @Test fun submitLockReleasesOnCancellationAndFailure() = kotlinx.coroutines.test.runTest {
+        val lock = SubmitLock()
+        val owner = Job()
+        val scope = CoroutineScope(coroutineContext + owner)
+        lock.launch(scope) { awaitCancellation() }
+        assertTrue(lock.busy)
+        lock.launch(scope) { fail("请求尚未结束时不应重复提交") }
+        owner.cancelAndJoin()
+        assertFalse(lock.busy)
+        val failure = CompletableDeferred<Throwable>()
+        val failed = CoroutineScope(coroutineContext + SupervisorJob() + CoroutineExceptionHandler { _, e -> failure.complete(e) })
+        lock.launch(failed) { error("保存失败") }
+        assertEquals("保存失败", failure.await().message)
+        assertFalse(lock.busy)
+        failed.cancel()
+        var submitted = false
+        lock.launch(this) { submitted = true }
+        assertTrue(submitted)
+        assertFalse(lock.busy)
     }
 }

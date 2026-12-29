@@ -54,7 +54,7 @@ class FrameMotionTest {
         test.mainClock.autoAdvance = false
         test.mainClock.advanceTimeBy(100, ignoreFrameDuration = true)
         val opening = frames({ state = ask }) { size() }
-        assertEquals(136f, opening.last(), 1f)
+        assertEquals(131f, opening.last(), 1f)
         frames({ state = state.copy(ask = null) }) { size() }
         frames({ state = ask }, 9) { size() }
         val cancel = frames({ state = state.copy(ask = null) }) { size() }
@@ -151,7 +151,7 @@ class FrameMotionTest {
         val set = node("tab.set")!!.config[SemanticsActions.OnClick].action!!
         fun x() = node("dock.line")!!.positionInRoot.x / 3
         frames({ gpu() }, 8) { x() }
-        val next = frames({ set() }) { x() to node("stream")?.boundsInRoot?.height }
+        val next = frames({ set() }) { x() to node("stream")?.takeIf { it.layoutInfo.isPlaced }?.boundsInRoot?.height }
         assertEquals(next.first().first, next[1].first, 1f)
         assertSmooth("选中线", next.map { it.first })
         assertTrue("前 23 帧底页应在：$next", next.take(23).all { (it.second ?: 0f) > 0 })

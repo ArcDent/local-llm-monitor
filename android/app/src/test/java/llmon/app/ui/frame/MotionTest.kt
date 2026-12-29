@@ -78,12 +78,13 @@ class MotionTest {
 
     @Test fun dock() {
         val error = ErrorDp("悬浮栏")
+        for (ms in 0..TURN) assertEquals("确认按钮锁定 $ms ms", ms < 104, flow.transform(ms.toFloat() / TURN) < dockUnlock)
         for ((i, film) in motion.list("dock").withIndex()) {
-            val a = Size(312f, 64f); val b = Size(350f, 135f)
+            val a = Size(312f, 64f); val b = Size(350f, 131f)
             for (frame in film.list("frames")) {
                 val t = frame.num("t")
                 val q = flow.transform(t / TURN)
-                val rect = dockBox(Size(390f, 808f), a, b, 32f, 12f, if (i == 0) q else 1 - q)
+                val rect = dockBox(Size(390f, 808f), a, b, 32f, 18f, if (i == 0) q else 1 - q)
                 val dims = mapOf("x" to rect.left, "y" to rect.top, "w" to rect.width, "h" to rect.height, "r" to rect.topLeftCornerRadius.x)
                 for ((key, v) in dims) error.check(frame.num(key), v, "${film.str("name")} $t $key")
                 assertEquals(808f, rect.bottom, 0f)
@@ -127,14 +128,14 @@ class MotionTest {
 
     @Test fun fourTabDockMorph() {
         val a = Size(312f, 64f)
-        val b = Size(350f, 135f)
+        val b = Size(350f, 131f)
         for (step in 0..10) {
             val q = flow.transform(step / 10f)
-            val rect = dockBox(Size(390f, 808f), a, b, 32f, 12f, q)
+            val rect = dockBox(Size(390f, 808f), a, b, 32f, 18f, q)
             assertEquals(808f, rect.bottom, 0f)
             assertEquals(390f / 2f, (rect.left + rect.right) / 2f, 0.01f)
             assertTrue(rect.width in 312f..350f)
-            assertTrue(rect.height in 64f..135f)
+            assertTrue(rect.height in 64f..131f)
         }
     }
 }

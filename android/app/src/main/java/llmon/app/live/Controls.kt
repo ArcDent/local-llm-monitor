@@ -13,6 +13,7 @@ import llmon.app.ui.*
 internal class Controls(private val reader: Readings) {
     private val states = mutableMapOf<String, State>()
     private val checks = mutableMapOf<String, Job>()
+    private var askSeq = 0L
     private val notes = mutableMapOf<String, String>()
     private val reading = mutableSetOf<String>()
     private val app get() = reader.app
@@ -25,32 +26,31 @@ internal class Controls(private val reader: Readings) {
         checking = reading + states.filterValues { it is State.Checking || it is State.Rechecking || it is State.Querying }.keys,
         doing = states.mapNotNull { (id, s) -> (s as? State.Submitting)?.let { id to it.op } }.toMap())
 
-    fun cancelAsk() { waiting?.let { advance(it.shown.id, Event.Cancel) } }
     fun confirm(ask: Ask) { waiting?.takeIf { it.ask == ask }?.let { advance(it.shown.id, Event.Confirm) } }
 
-    /** 换了页就看不到确认框了，还没确认的不算数。启动不用确认，已经提交的接着等结果。 */
-    fun leave() {
-        cancelAsk()
+    fun leave() = cancelAsk()
+
+    /** 只撤销未确认的操作。启动和已经确认的操作继续等结果。 */
+    fun cancelAsk() {
+        askSeq++
+        waiting?.let { advance(it.shown.id, Event.Cancel) }
         for ((id, s) in states.toMap()) if (s is State.Checking && s.request.op != Op.START) {
             advance(id, Event.Cancel)
+            // 释放读取锁，不让新请求等旧核对超时。
             checks.remove(id)?.cancel()
         }
     }
 
     fun request(id: String, op: Op) {
         if (id in reading) return
-        when (states[id]) {
-            is State.Checking, is State.Waiting -> {
-                advance(id, Event.Cancel)
-                // 旧核对还占着读取锁时，新请求不必等它超时。
-                checks.remove(id)?.cancel()
-            }
-            null -> Unit
+        when (val active = states[id]) {
+            is State.Checking -> if (active.request.op == Op.START) return
+            is State.Waiting, null -> Unit
             else -> return
         }
         val machine = reader.machine
         val shown = machine.instances.find { it.id == id } ?: return
-        cancelAsk()
+        if (op != Op.START || states[id] != null || waiting != null) cancelAsk()
         advance(id, Event.Request(shown, op, machine.scope, reader.api != null))
     }
 
@@ -76,13 +76,11 @@ internal class Controls(private val reader: Readings) {
     private fun List<Instance>.found(id: String) =
         find { it.id == id }?.let { Event.Read(it) } ?: Event.Rejected(409, "state_changed", "")
 
-    private fun advance(id: String, event: Event) {
+    private fun advance(id: String, event: Event, seq: Long = askSeq) {
         val step = Control.next(states[id] ?: State.Idle, event)
         val next = step.state
-        if (next is State.Waiting) {
-            if (app.saved.current != reader.id) return advance(id, Event.Cancel)
-            cancelAsk()
-        }
+        // 确认后的复核也可能因请求数增加而再次要求确认，不能覆盖后来选中的实例。
+        if (next is State.Waiting && (seq != askSeq || app.saved.current != reader.id)) return advance(id, Event.Cancel)
         if (next == State.Idle) states.remove(id) else states[id] = next
         notes.remove(id)
         val row = when (event) {
@@ -114,7 +112,7 @@ internal class Controls(private val reader: Readings) {
                     is Reply.Err -> reply.event()
                     null -> Event.NoReply
                 }
-                advance(id, answer)
+                advance(id, answer, seq)
             }
             is Effect.Submit -> if (client == null) advance(id, Event.Unsent) else app.scope.launch {
                 val key = reader.credential

@@ -1,12 +1,10 @@
 package llmon.app.ui.parts
 
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,7 +21,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.KeyboardType
@@ -32,66 +29,96 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.theme.*
 
-internal val flow = CubicBezierEasing(.32f, .16f, .24f, 1f)
-private val LocalPillColor = compositionLocalOf { Color.Unspecified }
-
-enum class BtnKind { MAIN, NORMAL, DANGER }
+enum class BtnKind { MAIN, NORMAL, DANGER, CONFIRM_DANGER, CONFIRM_WARN, QUIET }
 enum class Tone { WARN, BAD }
 
 internal fun Modifier.tap(source: MutableInteractionSource, enabled: Boolean, onClick: () -> Unit) =
     clickable(source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
 
 @Composable
-fun Pill(text: String, main: Boolean = false, onClick: () -> Unit, modifier: Modifier = Modifier,
-         textModifier: Modifier = Modifier, enabled: Boolean = true) {
+private fun Modifier.buttonBox(kind: BtnKind, enabled: Boolean, p: Float, radius: Dp): Modifier {
     val c = LocalColors.current
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    val fill = main && enabled
-    val color = if (!enabled) c.soft else if (main) c.onPrimary else LocalPillColor.current.takeUnless { it == Color.Unspecified } ?: c.ink
-    Box(modifier.sizeIn(44.dp, 44.dp).tap(source, enabled, onClick), contentAlignment = Alignment.Center) {
-        val shape = RoundedCornerShape(99.dp)
-        Box(textModifier.heightIn(min = 34.dp).alpha(if (fill && pressed) .88f else 1f)
-            .background(if (fill) c.ink else if (pressed && enabled) c.wash else Color.Transparent, shape)
-            .border(1.dp, if (!enabled) c.frame else if (main) c.ink else c.controlLine, shape).padding(14.dp, 6.dp),
-            contentAlignment = Alignment.Center) {
-            BasicText(text, style = type(13, 600, color, 1.35f))
+    val shape = RoundedCornerShape(radius)
+    if (!enabled) return background(c.well, shape).border(1.dp, c.frame, shape)
+    if (kind == BtnKind.CONFIRM_DANGER || kind == BtnKind.CONFIRM_WARN) {
+        val warn = kind == BtnKind.CONFIRM_WARN
+        val tint = if (warn) c.warn else c.bad
+        val fg = if (warn) c.warnFg else c.badFg
+        val amount = if (warn) .11f else .10f
+        val edge = srgbLerp(c.surfaceElevated, fg, .42f)
+        return background(srgbLerp(c.surfaceElevated, tint, amount * (1 + p)), shape)
+            .border(1.dp, srgbLerp(edge, fg, p), shape)
+    }
+    if (kind == BtnKind.QUIET) {
+        return background(srgbMixOver(c.badgeNeutralBg, c.wash, c.wash.alpha * p), shape)
+            .border(1.dp, srgbLerp(c.line, c.controlHover, p), shape)
+    }
+    if (kind == BtnKind.MAIN) {
+        return background(c.ink, shape).drawBehind {
+            if (p > 0f) {
+                val inset = 3.dp.toPx()
+                val corner = minOf(radius.toPx(), size.minDimension / 2) - inset
+                drawRoundRect(c.onPrimary, Offset(inset, inset), Size(size.width - 2 * inset, size.height - 2 * inset),
+                    CornerRadius(corner), alpha = p, style = Stroke(2.dp.toPx()))
+            }
+        }
+    }
+    val wash = srgbMixOver(c.surface, c.wash, c.wash.alpha)
+    val line = if (kind == BtnKind.DANGER) c.badFg else srgbLerp(c.controlLine, c.controlHover, p)
+    return background(srgbLerp(c.surface, wash, p), shape).border(1.dp, line, shape)
+}
+
+@Composable
+fun Pill(text: String, main: Boolean = false, onClick: () -> Unit, modifier: Modifier = Modifier,
+         textModifier: Modifier = Modifier, enabled: Boolean = true, survivesClick: Boolean = false,
+         immediate: Boolean = false, glyph: Glyph? = null, targetKey: Any? = Unit) {
+    val c = LocalColors.current
+    val press = rememberPressProgress(enabled, survivesClick, immediate, targetKey = targetKey)
+    val color = if (!enabled) c.soft else if (main) c.onPrimary else c.ink
+    Box(modifier.sizeIn(44.dp, 44.dp).pressFeedback(press, onClick = onClick), contentAlignment = Alignment.Center) {
+        Row(textModifier.heightIn(min = 34.dp)
+            .buttonBox(if (main) BtnKind.MAIN else BtnKind.NORMAL, enabled, press.value, 99.dp).padding(13.dp, 4.dp),
+            Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
+            if (glyph != null) Icon(glyph, 16.dp, color)
+            BasicText(text, style = type(13, 600, color, 18f / 13))
         }
     }
 }
 
 @Composable
 fun Btn(text: String, kind: BtnKind = BtnKind.NORMAL, onClick: () -> Unit, enabled: Boolean = true,
-        small: Boolean = false, wide: Boolean = false, modifier: Modifier = Modifier) {
+        small: Boolean = false, wide: Boolean = false, modifier: Modifier = Modifier,
+        survivesClick: Boolean = false, immediate: Boolean = false, capsule: Boolean = false, targetKey: Any? = Unit) {
     val c = LocalColors.current
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    val main = enabled && kind == BtnKind.MAIN
-    val danger = enabled && kind == BtnKind.DANGER
-    val color = when { !enabled -> c.soft; main -> c.onPrimary; danger -> c.badFg; else -> c.ink }
-    val line = when { !enabled -> c.frame; main -> c.ink; danger -> c.badFg; else -> c.controlLine }
-    val shape = RoundedCornerShape(if (wide) 6.dp else 99.dp)
-    Box((if (wide) modifier.fillMaxWidth() else modifier).sizeIn(44.dp, if (small) 44.dp else 48.dp)
-        .tap(source, enabled, onClick).alpha(if (main && pressed) .88f else 1f)
-        .background(if (main) c.ink else if (pressed && enabled) c.wash else Color.Transparent, shape)
-        .border(1.dp, line, shape).padding(if (small) 17.dp else 21.dp, 7.dp),
-        contentAlignment = Alignment.Center) {
+    val press = rememberPressProgress(enabled, survivesClick, immediate, targetKey = targetKey)
+    val color = if (!enabled) c.soft else when (kind) {
+        BtnKind.MAIN -> c.onPrimary
+        BtnKind.DANGER, BtnKind.CONFIRM_DANGER -> c.badFg
+        BtnKind.CONFIRM_WARN -> c.warnFg
+        BtnKind.NORMAL, BtnKind.QUIET -> c.ink
+    }
+    Box((if (wide) modifier.fillMaxWidth() else modifier).sizeIn(48.dp, 48.dp)
+        .pressFeedback(press, onClick = onClick)
+        .buttonBox(kind, enabled, press.value, if (capsule) 99.dp else 8.dp)
+        .padding(if (small) 10.dp else 18.dp, 7.dp), contentAlignment = Alignment.Center) {
         BasicText(text, style = type(14, 600, color).copy(textAlign = TextAlign.Center))
     }
 }
 
 @Composable
 fun IconBtn(glyph: Glyph, label: String, onClick: () -> Unit, enabled: Boolean = true,
-            size: Dp = 16.dp, modifier: Modifier = Modifier) {
+            size: Dp = 16.dp, modifier: Modifier = Modifier, survivesClick: Boolean = false,
+            immediate: Boolean = false, danger: Boolean = glyph == Glyph.STOP) {
     val c = LocalColors.current
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    Box(modifier.size(44.dp).semantics { contentDescription = label }.tap(source, enabled, onClick)
-        .alpha(if (enabled) 1f else .4f).background(if (pressed) c.wash else Color.Transparent, CircleShape),
+    val press = rememberPressProgress(enabled, survivesClick, immediate)
+    Box(modifier.size(44.dp).semantics { contentDescription = label }.pressFeedback(press, onClick = onClick),
         contentAlignment = Alignment.Center) {
-        Icon(glyph, size, if (pressed || glyph == Glyph.LEFT) c.ink else c.soft)
+        Box(Modifier.size(36.dp).buttonBox(BtnKind.NORMAL, enabled, press.value, 8.dp), Alignment.Center) {
+            Icon(glyph, size, if (!enabled) c.soft else if (danger) c.badFg else c.ink)
+        }
     }
 }
 
@@ -103,7 +130,7 @@ fun Field(label: String, value: String, onChange: (String) -> Unit, error: Strin
     val source = remember { MutableInteractionSource() }
     val focused by source.collectIsFocusedAsState()
     val shape = RoundedCornerShape(6.dp)
-    val style = type(15)
+    val style = type(15, leading = 22f / 15)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         BasicText(label, labelModifier, style = type(13.5f, 500))
         BasicTextField(value, onChange, modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -112,7 +139,7 @@ fun Field(label: String, value: String, onChange: (String) -> Unit, error: Strin
                 if (focused) drawRoundRect(c.focus, Offset(-3.dp.toPx(), -3.dp.toPx()),
                     Size(size.width + 6.dp.toPx(), size.height + 6.dp.toPx()),
                     CornerRadius(9.dp.toPx()), style = Stroke(2.dp.toPx()))
-            }.background(c.surface, shape).border(1.dp, c.controlLine, shape).padding(horizontal = 13.dp),
+            }.background(c.surface, shape).border(1.dp, if (error.isEmpty()) c.controlLine else c.bad, shape).padding(horizontal = 13.dp),
             singleLine = true, textStyle = style, interactionSource = source, cursorBrush = SolidColor(c.ink),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false,
                 keyboardType = if (password) KeyboardType.Password else KeyboardType.Uri),
@@ -131,15 +158,65 @@ fun Field(label: String, value: String, onChange: (String) -> Unit, error: Strin
 }
 
 @Composable
-fun Toggle(on: Boolean, modifier: Modifier = Modifier) {
+private fun markProgress(selected: Boolean, enabled: Boolean): Float {
+    val goal = if (selected) 1f else 0f
+    if (!enabled || rememberCoroutineScope().speedScale == 0f) return goal
+    return animateFloatAsState(goal, tween(120, easing = TOUCH)).value
+}
+
+@Composable
+fun RadioMark(selected: Boolean, enabled: Boolean = true) {
     val c = LocalColors.current
-    val t by animateFloatAsState(if (on) 1f else 0f, tween(260, easing = flow))
-    val shape = RoundedCornerShape(99.dp)
+    val t = markProgress(selected, enabled)
+    Box(Modifier.size(18.dp).background(if (enabled) Color.Transparent else c.well, CircleShape)
+        .border(if (enabled) (1.5f + .5f * t).dp else 1.dp,
+            if (enabled) srgbLerp(c.controlLine, c.accent, t) else c.frame, CircleShape), Alignment.Center) {
+        Box(Modifier.size(8.dp).alpha(t).background(if (enabled) c.accent else c.soft, CircleShape))
+    }
+}
+
+@Composable
+fun CheckboxMark(checked: Boolean, enabled: Boolean = true) {
+    val c = LocalColors.current
+    val t = markProgress(checked, enabled)
+    val shape = RoundedCornerShape(4.dp)
+    Box(Modifier.size(18.dp).background(if (enabled) c.accent.copy(alpha = t) else c.well, shape)
+        .border(if (enabled) 1.5.dp else 1.dp, if (enabled) srgbLerp(c.controlLine, c.accent, t) else c.frame, shape),
+        Alignment.Center) {
+        Box(Modifier.alpha(t)) { Icon(Glyph.CHECK, color = if (enabled) c.onAccent else c.soft) }
+    }
+}
+
+@Composable
+fun SwitchTrack(on: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier, immediate: Boolean = false) {
+    val c = LocalColors.current
+    val goal = if (on) 1f else 0f
+    val t = if (!enabled || immediate || rememberCoroutineScope().speedScale == 0f) goal else animateFloatAsState(goal, tween(260, easing = FLOW)).value
     Box(modifier.size(38.dp, 22.dp)
-        .background(lerp(c.well, c.accent, t), shape)
-        .border(1.dp, lerp(c.controlLine, c.accent, t), shape)) {
+        .background(if (enabled) srgbLerp(c.well, c.accent, t) else c.well, CircleShape)
+        .border(1.dp, if (enabled) srgbLerp(c.controlLine, c.accent, t) else c.frame, CircleShape)) {
         Box(Modifier.offset((3 + 16 * t).dp, 3.dp).size(16.dp)
-            .background(lerp(c.ink, c.onAccent, t), CircleShape))
+            .background(if (enabled) srgbLerp(c.ink, c.onAccent, t) else c.soft, CircleShape))
+    }
+}
+
+@Composable
+fun Toggle(on: Boolean, modifier: Modifier = Modifier) = SwitchTrack(on, modifier = modifier)
+
+enum class StaticTone { NEUTRAL, ACCENT, GOOD, WARN, BAD }
+
+@Composable
+fun StaticBadge(text: String, tone: StaticTone = StaticTone.NEUTRAL) {
+    val c = LocalColors.current
+    val (bg, fg) = when (tone) {
+        StaticTone.NEUTRAL -> c.badgeNeutralBg to c.ink
+        StaticTone.ACCENT -> c.badgeAccentBg to c.accent
+        StaticTone.GOOD -> c.badgeGoodBg to c.goodFg
+        StaticTone.WARN -> c.badgeWarnBg to c.warnFg
+        StaticTone.BAD -> c.badgeBadBg to c.badFg
+    }
+    Box(Modifier.heightIn(min = 22.dp).background(bg, RoundedCornerShape(4.dp)).padding(7.dp, 2.dp), Alignment.Center) {
+        BasicText(text, style = type(12, 600, fg, 1.5f))
     }
 }
 
@@ -154,7 +231,7 @@ fun Note(tone: Tone = Tone.WARN, text: String, modifier: Modifier = Modifier,
     }.padding(start = 15.dp, top = 12.dp, bottom = 14.dp)) {
         BasicText(text.wrappable(), style = type(color = color))
         if (actions != null) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CompositionLocalProvider(LocalPillColor provides color, content = actions)
+            actions()
         }
     }
 }

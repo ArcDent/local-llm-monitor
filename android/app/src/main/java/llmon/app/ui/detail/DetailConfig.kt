@@ -9,6 +9,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.async
@@ -18,7 +20,10 @@ import llmon.app.net.Reply
 import llmon.app.net.conflict
 import llmon.app.ui.Action
 import llmon.app.ui.LocalOps
+import llmon.app.ui.frame.DockForm
+import llmon.app.ui.frame.DockFormSlot
 import llmon.app.ui.frame.LocalNav
+import llmon.app.ui.frame.SubmitLock
 import llmon.app.ui.k
 import llmon.app.ui.ops.*
 import llmon.app.ui.parts.*
@@ -62,6 +67,12 @@ internal fun DetailConfigSection(
     machine: Machine,
     inst: Instance,
     reloadTick: Int = 0,
+    active: Boolean,
+    pageGeneration: Long?,
+    onDirty: (Boolean) -> Unit,
+    overviewMounted: Boolean,
+    errorState: MutableState<String>,
+    onSavedRestart: () -> Unit,
     send: (Action) -> Unit,
     onAskChangePort: (Boolean) -> Unit,
     onAskAdopt: (String) -> Unit,
@@ -71,7 +82,6 @@ internal fun DetailConfigSection(
     val nav = LocalNav.current
     val ops = LocalOps.current
     val c = LocalColors.current
-    val scope = rememberCoroutineScope()
 
     // 非 FULL 权限绝不调用任何 full 权限接口。
     if (machine.scope != Scope.FULL) {
@@ -83,6 +93,7 @@ internal fun DetailConfigSection(
         )
         return
     }
+    val scope = rememberCoroutineScope()
 
     var doc by remember(machine.id, inst.id) { mutableStateOf<InstanceConfigDoc?>(null) }
     var draft by remember(machine.id, inst.id) { mutableStateOf<InstanceConfig?>(null) }
@@ -95,8 +106,13 @@ internal fun DetailConfigSection(
     var models by remember(machine.id, inst.id) { mutableStateOf<List<ModelWeight>>(emptyList()) }
 
     var loading by remember(machine.id, inst.id) { mutableStateOf(true) }
-    var error by remember(machine.id, inst.id) { mutableStateOf("") }
-    var saving by remember(machine.id, inst.id) { mutableStateOf(false) }
+    var error by errorState
+    val lock = remember(machine.id, inst.id) { SubmitLock() }
+    val saving = lock.busy
+    var requestId by remember { mutableLongStateOf(0L) }
+    var editGeneration by remember { mutableLongStateOf(0L) }
+    val current by rememberUpdatedState(active && nav.place.detail == inst.id && machine.isConnected())
+    fun live() = current && nav.pageGeneration == pageGeneration
 
     var estimate by remember(machine.id, inst.id) { mutableStateOf<EstimateResult?>(null) }
     var estimating by remember(machine.id, inst.id) { mutableStateOf(false) }
@@ -122,11 +138,17 @@ internal fun DetailConfigSection(
     }
 
     fun updateDraft(next: InstanceConfig) {
+        if (lock.busy) return
+        nav.cancelPortLocate()
+        editGeneration++
         draft = next
         invalidateDerived()
     }
 
     fun updateArgRows(next: List<DraftArgRow>) {
+        if (lock.busy) return
+        nav.cancelPortLocate()
+        editGeneration++
         argRows = next
         invalidateDerived()
     }
@@ -140,6 +162,11 @@ internal fun DetailConfigSection(
     }
 
     fun loadAll(clearError: Boolean = true) {
+        if (!live()) return
+        val request = ++requestId
+        val edit = editGeneration
+        val intent = nav.portLocateIntent
+        fun fresh() = request == requestId && live()
         scope.launch {
             loading = true
             if (clearError) error = ""
@@ -149,7 +176,11 @@ internal fun DetailConfigSection(
             val fwDef = async { ops.frameworks(machine.id) }
             val modDef = async { ops.models(machine.id) }
 
-            when (val r = cfgDef.await()) {
+            val config = try { cfgDef.await() } finally {
+                if (fresh()) loading = false
+            }
+            if (!fresh()) return@launch
+            if (edit == editGeneration) when (val r = config) {
                 is Reply.Ok -> {
                     doc = r.value
                     draft = r.value.config
@@ -157,9 +188,14 @@ internal fun DetailConfigSection(
                     portText = if (r.value.config.listenPort > 0) r.value.config.listenPort.toString() else ""
                     invalidateDerived()
                 }
-                is Reply.Err -> error = replyErrorMessage(r)
+                is Reply.Err -> {
+                    if (intent != null) nav.cancelPortLocate(intent)
+                    error = replyErrorMessage(r)
+                }
             }
-            when (val r = cmdDef.await()) {
+            val cmd = cmdDef.await()
+            if (!fresh()) return@launch
+            if (edit == editGeneration) when (val r = cmd) {
                 is Reply.Ok -> {
                     command = r.value
                     if (previewCmd.isEmpty()) previewCmd = r.value
@@ -167,27 +203,17 @@ internal fun DetailConfigSection(
                 is Reply.Err -> Unit
             }
             when (val r = revDef.await()) {
-                is Reply.Ok -> revisions = r.value
+                is Reply.Ok -> if (fresh()) revisions = r.value
                 is Reply.Err -> Unit
             }
             when (val r = fwDef.await()) {
-                is Reply.Ok -> frameworks = r.value
+                is Reply.Ok -> if (fresh()) frameworks = r.value
                 is Reply.Err -> Unit
             }
             when (val r = modDef.await()) {
-                is Reply.Ok -> models = r.value.models.filterNot(::isCompanionWeight)
+                is Reply.Ok -> if (fresh()) models = r.value.models.filterNot(::isCompanionWeight)
                 is Reply.Err -> Unit
             }
-            loading = false
-        }
-    }
-
-    LaunchedEffect(machine.id, inst.id, connected, reloadTick) {
-        if (connected) {
-            loadAll()
-        } else if (!machine.loading && draft == null) {
-            loading = false
-            error = "暂时连不上推理机器。"
         }
     }
 
@@ -201,13 +227,21 @@ internal fun DetailConfigSection(
             portText.trim() != origPortText ||
             multiEditedDirty
     )
-    DisposableEffect(isDirty) {
-        nav.dirty = isDirty
-        onDispose { nav.dirty = false }
+    LaunchedEffect(machine.id, inst.id, connected, active, reloadTick) {
+        if (connected && active && !isDirty && !saving) loadAll()
+        else if (!connected) {
+            requestId++
+            loading = false
+            if (!machine.loading && draft == null) error = "暂时连不上推理机器。"
+        }
+    }
+    if (active) DisposableEffect(isDirty) {
+        onDirty(isDirty)
+        onDispose { onDirty(false) }
     }
 
     LaunchedEffect(machine.id, inst.id, inst.revisionId, isDirty, connected, nav.sheetOpen) {
-        if (connected && !isDirty && !nav.sheetOpen && doc != null &&
+        if (active && connected && !saving && !isDirty && !nav.sheetOpen && doc != null &&
             inst.revisionId.isNotEmpty() &&
             doc!!.baseRevisionId != inst.revisionId &&
             lastAutoReloadRev != inst.revisionId
@@ -229,23 +263,31 @@ internal fun DetailConfigSection(
             listenPort = parsedPort,
             args = argRows.map { it.toArgEntry() },
         )
-        scope.launch {
-            saving = true
+        if (!live()) return
+        lock.launch(scope) {
+            val request = ++requestId
+            val edit = editGeneration
             error = ""
-            when (val r = ops.patchInstanceConfig(
+            val r = ops.patchInstanceConfig(
                 machineId = machine.id,
                 id = inst.id,
                 doc = InstanceConfigDoc(currentDoc.baseRevisionId, cfgToSave),
                 summary = "修改配置",
                 overwriteManualEdit = overwriteManualEdit,
-            )) {
+            )
+            if (!live()) return@launch
+            when (r) {
                 is Reply.Ok -> {
                     val nextRev = r.value.currentRevisionId.ifEmpty { currentDoc.baseRevisionId }
                     val cfgDef = async { ops.instanceConfig(machine.id, inst.id) }
                     val cmdDef = async { ops.instanceCommand(machine.id, inst.id) }
                     val revDef = async { ops.instanceRevisions(machine.id, inst.id) }
 
-                    when (val cfgRes = cfgDef.await()) {
+                    val updated = cfgDef.await()
+                    if (!live() || requestId != request || editGeneration != edit) {
+                        return@launch
+                    }
+                    when (val cfgRes = updated) {
                         is Reply.Ok -> {
                             doc = cfgRes.value
                             draft = cfgRes.value.config
@@ -275,11 +317,15 @@ internal fun DetailConfigSection(
                         is Reply.Ok -> revisions = revRes.value
                         is Reply.Err -> Unit
                     }
+                    if (!live() || requestId != request || editGeneration != edit) {
+                        return@launch
+                    }
                     invalidateDerived()
-                    nav.dirty = false
                     if (andRestart) {
+                        val running = latestInst.state == RunState.RUNNING
+                        if (running) onSavedRestart()
                         send(Action.ShowSnack("配置已保存"))
-                        send(Action.Request(inst.id, if (inst.state == RunState.RUNNING) Op.RESTART else Op.START))
+                        send(Action.Request(inst.id, if (running) Op.RESTART else Op.START))
                     } else {
                         send(Action.ShowSnack("配置已保存，重启后生效"))
                     }
@@ -298,7 +344,6 @@ internal fun DetailConfigSection(
                     }
                 }
             }
-            saving = false
         }
     }
 
@@ -308,19 +353,20 @@ internal fun DetailConfigSection(
         lastHealthy: Boolean = false,
         overwriteManualEdit: Boolean = false,
     ) {
-        scope.launch {
-            saving = true
+        if (!live()) return
+        lock.launch(scope) {
             error = ""
-            when (val r = ops.rollbackInstance(
+            val r = ops.rollbackInstance(
                 machineId = machine.id,
                 id = inst.id,
                 baseRevisionId = baseRev,
                 revisionId = revisionId,
                 lastHealthy = lastHealthy,
                 overwriteManualEdit = overwriteManualEdit,
-            )) {
+            )
+            if (!live()) return@launch
+            when (r) {
                 is Reply.Ok -> {
-                    nav.dirty = false
                     send(Action.ShowSnack("已回滚到所选修订"))
                     loadAll()
                 }
@@ -345,7 +391,6 @@ internal fun DetailConfigSection(
                     }
                 }
             }
-            saving = false
         }
     }
 
@@ -377,6 +422,11 @@ internal fun DetailConfigSection(
     val cur = draft
     if (cur == null) return
 
+    val intent = nav.portLocateIntent?.takeIf {
+        it.machineId == machine.id && it.instanceId == inst.id && it.pageGeneration == pageGeneration && it.segment == "cfg"
+    }
+    val portFocus = remember { FocusRequester() }
+    val editable = active && connected && !saving
     Column(Modifier.fillMaxWidth().k("cfg.root")) {
         SectionCap("监听地址与端口")
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -385,18 +435,29 @@ internal fun DetailConfigSection(
                 value = cur.listenHost,
                 onChange = { updateDraft(cur.copy(listenHost = it)) },
                 placeholder = "127.0.0.1",
+                enabled = !saving,
                 modifier = Modifier.k("cfg.host"),
             )
             MonoField(
                 label = "监听端口",
                 value = portText,
                 onChange = { text ->
+                    if (lock.busy) return@MonoField
+                    nav.cancelPortLocate()
+                    editGeneration++
                     portText = text
                     invalidateDerived()
                 },
                 placeholder = "18020",
                 numeric = true,
                 modifier = Modifier.k("cfg.port"),
+                enabled = !saving,
+                focusRequester = portFocus,
+                inputModifier = Modifier.k("cfg.port.input").onFocusChanged {
+                    if (it.isFocused && intent != null) nav.consumePortLocate(intent)
+                }.editFocus(portFocus, editable && intent != null && !loading && !overviewMounted, intent) {
+                    live() && nav.portLocateIntent == intent && !lock.busy
+                },
             )
         }
         FlowRow(
@@ -406,11 +467,13 @@ internal fun DetailConfigSection(
             Pill(
                 "换回环空闲端口",
                 main = inst.portInUse,
+                enabled = editable,
                 onClick = { onAskChangePort(inst.state == RunState.RUNNING || inst.state == RunState.FAILED) },
                 modifier = Modifier.k("cfg.change_port"),
             )
             Pill(
                 "让统一端口接过",
+                enabled = editable,
                 onClick = { onAskAdopt(doc?.baseRevisionId?.ifEmpty { inst.revisionId } ?: inst.revisionId) },
                 modifier = Modifier.k("cfg.adopt"),
             )
@@ -423,6 +486,7 @@ internal fun DetailConfigSection(
                 frameworks.forEach { fw ->
                     Chip(
                         label = "${fw.framework} ${fw.version}".trim(),
+                        enabled = !saving,
                         selected = cur.frameworkVersionId == fw.id,
                         onClick = { updateDraft(cur.copy(frameworkVersionId = fw.id)) },
                     )
@@ -435,6 +499,7 @@ internal fun DetailConfigSection(
                 models.forEach { w ->
                     Chip(
                         label = w.name,
+                        enabled = !saving,
                         selected = cur.modelPath == w.path,
                         onClick = { updateDraft(cur.copy(modelPath = w.path)) },
                     )
@@ -446,6 +511,7 @@ internal fun DetailConfigSection(
             value = cur.modelPath,
             onChange = { updateDraft(cur.copy(modelPath = it)) },
             placeholder = "/srv/models/model.gguf",
+            enabled = !saving,
             modifier = Modifier.k("cfg.model_path"),
         )
         Spacer(Modifier.height(6.dp))
@@ -453,22 +519,16 @@ internal fun DetailConfigSection(
             label = "开机自启",
             checked = cur.autostart,
             onToggle = { updateDraft(cur.copy(autostart = !cur.autostart)) },
+            enabled = !saving,
             modifier = Modifier.k("cfg.autostart"),
         )
 
-        SectionCap(
-            "启动参数（${argRows.size}）",
-            action = {
-                Pill(
-                    if (addingArg) "取消" else "添加参数",
-                    onClick = { addingArg = !addingArg; newFlag = ""; newFlagVal = "" },
-                    modifier = Modifier.k("cfg.arg.add"),
-                )
-            },
-        )
+        SectionCap("启动参数（${argRows.size}）")
+        ExpandRow("添加参数", addingArg, { addingArg = !addingArg; newFlag = ""; newFlagVal = "" },
+            enabled = !saving, modifier = Modifier.k("cfg.arg.add"))
         Fold(open = addingArg) {
             Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MonoField("参数名", newFlag, { newFlag = it }, placeholder = "--ctx-size", modifier = Modifier.k("cfg.arg.new_flag"))
+                MonoField("参数名", newFlag, { newFlag = it }, placeholder = "--ctx-size", enabled = !saving, modifier = Modifier.k("cfg.arg.new_flag"))
                 val newValSecret = isSensitiveArgName(newFlag)
                 // Compose BasicTextField 动态切 visualTransformation 不更新 isPassword 语义，切敏感状态时重建节点。
                 key(newValSecret) {
@@ -478,6 +538,7 @@ internal fun DetailConfigSection(
                         { newFlagVal = it },
                         placeholder = "32768",
                         secret = newValSecret,
+                        enabled = !saving,
                         modifier = Modifier.k("cfg.arg.new_val"),
                     )
                 }
@@ -485,7 +546,7 @@ internal fun DetailConfigSection(
                     Pill(
                         "加入参数",
                         main = true,
-                        enabled = newFlag.isNotBlank(),
+                        enabled = !saving && newFlag.isNotBlank(),
                         onClick = {
                             updateArgRows(argRows + DraftArgRow(key = nextArgKey++, entry = ArgEntry(newFlag.trim(), newFlagVal.trim())))
                             addingArg = false
@@ -502,8 +563,8 @@ internal fun DetailConfigSection(
             BasicText("当前没有额外启动参数。", style = type(13, 450, c.soft))
         } else {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                argRows.forEachIndexed { idx, row ->
-                    key(row.key) {
+                Rows(argRows, key = { it.key }) { idx, row ->
+                    Column(Modifier.fillMaxWidth().padding(top = if (idx > 0) 8.dp else 0.dp)) {
                         val isSecret = row.unlocked || isSensitiveArgName(row.entry.flag)
                         if (!row.isHidden && row.valuesDraft != null) {
                             Column(
@@ -526,6 +587,7 @@ internal fun DetailConfigSection(
                                         onClick = {
                                             updateArgRows(argRows.filterNot { it.key == row.key })
                                         },
+                                        enabled = !saving,
                                         modifier = Modifier.k("cfg.arg.$idx.del"),
                                     )
                                 }
@@ -556,6 +618,7 @@ internal fun DetailConfigSection(
                                             },
                                             placeholder = "值 ${valIdx + 1}",
                                             secret = isSecret,
+                                            enabled = !saving,
                                             modifier = Modifier.weight(1f).k("cfg.arg.$idx.val.$valIdx"),
                                         )
                                         IconBtn(
@@ -575,6 +638,7 @@ internal fun DetailConfigSection(
                                                     },
                                                 )
                                             },
+                                            enabled = !saving,
                                             modifier = Modifier.k("cfg.arg.$idx.val.$valIdx.del"),
                                         )
                                     }
@@ -599,6 +663,7 @@ internal fun DetailConfigSection(
                                                 },
                                             )
                                         },
+                                        enabled = !saving,
                                         modifier = Modifier.k("cfg.arg.$idx.add_val"),
                                     )
                                 }
@@ -620,7 +685,7 @@ internal fun DetailConfigSection(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Badge("已隐藏", BadgeTone.NEUTRAL)
+                                        StaticBadge("已隐藏", StaticTone.NEUTRAL)
                                         Pill(
                                             "改写",
                                             onClick = {
@@ -637,6 +702,7 @@ internal fun DetailConfigSection(
                                                     },
                                                 )
                                             },
+                                            enabled = !saving,
                                             modifier = Modifier.k("cfg.arg.$idx.rewrite"),
                                         )
                                     }
@@ -654,6 +720,7 @@ internal fun DetailConfigSection(
                                         },
                                         placeholder = "开关",
                                         secret = isSecret,
+                                        enabled = !saving,
                                         modifier = Modifier.weight(1f).k("cfg.arg.$idx.input"),
                                     )
                                 }
@@ -663,6 +730,7 @@ internal fun DetailConfigSection(
                                     onClick = {
                                         updateArgRows(argRows.filterNot { it.key == row.key })
                                     },
+                                    enabled = !saving,
                                     modifier = Modifier.k("cfg.arg.$idx.del"),
                                 )
                             }
@@ -676,40 +744,45 @@ internal fun DetailConfigSection(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill(
                 if (estimating) "估算中…" else "估算占用",
-                enabled = !estimating,
+                enabled = connected && !estimating,
                 onClick = {
                     val reqCfg = buildWorkingConfig(cur)
+                    val edit = editGeneration
+                    estimating = true
                     scope.launch {
-                        estimating = true
                         error = ""
-                        when (val r = ops.estimateModel(machine.id, reqCfg)) {
+                        val result = try { ops.estimateModel(machine.id, reqCfg) } finally { estimating = false }
+                        if (edit != editGeneration || !live()) return@launch
+                        when (val r = result) {
                             is Reply.Ok -> estimate = r.value
                             is Reply.Err -> error = replyErrorMessage(r)
                         }
-                        estimating = false
                     }
                 },
                 modifier = Modifier.k("cfg.estimate"),
             )
-            Pill(
+            ExpandRow(
                 if (previewing) "生成中…" else if (previewOpen) "收起启动命令" else "预览启动命令",
-                enabled = !previewing,
+                open = previewOpen,
+                enabled = connected && !previewing,
                 onClick = {
                     if (previewOpen) {
                         previewOpen = false
                     } else {
                         val reqCfg = buildWorkingConfig(cur)
+                        val edit = editGeneration
+                        previewing = true
                         scope.launch {
-                            previewing = true
                             error = ""
-                            when (val r = ops.previewInstance(machine.id, reqCfg)) {
+                            val result = try { ops.previewInstance(machine.id, reqCfg) } finally { previewing = false }
+                            if (edit != editGeneration || !live()) return@launch
+                            when (val r = result) {
                                 is Reply.Ok -> {
                                     previewCmd = r.value
                                     previewOpen = true
                                 }
                                 is Reply.Err -> error = replyErrorMessage(r)
                             }
-                            previewing = false
                         }
                     }
                 },
@@ -734,9 +807,9 @@ internal fun DetailConfigSection(
                         Modifier.weight(1f),
                         style = type(13, 500, c.ink),
                     )
-                    Badge(
+                    StaticBadge(
                         if (est.fit) "放得下" else "显存不足",
-                        if (est.fit) BadgeTone.GOOD else BadgeTone.BAD,
+                        if (est.fit) StaticTone.GOOD else StaticTone.BAD,
                     )
                 }
                 est.eviction?.let { ev ->
@@ -754,57 +827,6 @@ internal fun DetailConfigSection(
             }
         }
 
-        if (isDirty) {
-            Column(
-                Modifier.fillMaxWidth().padding(top = 18.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(c.surfaceElevated)
-                    .border(1.dp, c.frame, RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-                    .k("cfg.savebar"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    Arrangement.SpaceBetween,
-                    Alignment.CenterVertically,
-                ) {
-                    BasicText("配置有未保存的改动", style = type(13, 500, c.soft))
-                    Pill(
-                        "放弃",
-                        enabled = !saving,
-                        onClick = {
-                            val orig = doc?.config ?: return@Pill
-                            draft = orig
-                            argRows = toRows(orig.args)
-                            portText = if (orig.listenPort > 0) orig.listenPort.toString() else ""
-                            invalidateDerived()
-                            error = ""
-                        },
-                        modifier = Modifier.k("cfg.discard"),
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Btn(
-                        text = if (saving) "保存中…" else "仅保存",
-                        kind = BtnKind.NORMAL,
-                        small = true,
-                        enabled = !saving,
-                        onClick = { saveConfig(andRestart = false) },
-                        modifier = Modifier.weight(1f).k("cfg.save_only"),
-                    )
-                    Btn(
-                        text = if (inst.state == RunState.RUNNING) "保存并重启" else "保存并启动",
-                        kind = BtnKind.MAIN,
-                        small = true,
-                        enabled = !saving,
-                        onClick = { saveConfig(andRestart = true) },
-                        modifier = Modifier.weight(1f).k("cfg.save_restart"),
-                    )
-                }
-            }
-        }
-
         val currentRevId = doc?.baseRevisionId?.ifEmpty { inst.revisionId } ?: inst.revisionId
         val lastHealthyRevId = doc?.lastHealthyRevisionId?.ifEmpty {
             revisions.firstOrNull { it.startedOk }?.id.orEmpty()
@@ -816,7 +838,7 @@ internal fun DetailConfigSection(
                 {
                     Pill(
                         "回滚到最近成功",
-                        enabled = !saving,
+                        enabled = editable,
                         onClick = {
                             val frozenBaseRev = currentRevId
                             val frozenInstRev = latestInst.revisionId
@@ -861,8 +883,8 @@ internal fun DetailConfigSection(
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             BasicText("#${rev.number}", style = type(14, 600, c.ink))
-                            if (isCurrent) Badge("当前", BadgeTone.ACCENT)
-                            if (rev.startedOk) Badge("曾成功启动", BadgeTone.GOOD)
+                            if (isCurrent) StaticBadge("当前", StaticTone.ACCENT)
+                            if (rev.startedOk) StaticBadge("曾成功启动", StaticTone.GOOD)
                         }
                         if (rev.summary.isNotEmpty()) {
                             BasicText(rev.summary.wrappable(), style = type(13, 450, c.soft))
@@ -871,7 +893,7 @@ internal fun DetailConfigSection(
                     if (!isCurrent) {
                         Pill(
                             "回滚到此修订",
-                            enabled = !saving,
+                            enabled = editable,
                             onClick = {
                                 val frozenBaseRev = currentRevId
                                 val frozenInstRev = latestInst.revisionId
@@ -903,7 +925,7 @@ internal fun DetailConfigSection(
             text = "删除生产实例",
             kind = BtnKind.DANGER,
             wide = true,
-            enabled = !saving,
+            enabled = editable,
             onClick = {
                 val svcName = inst.serviceName.ifEmpty { inst.name }
                 onShowConfirm(
@@ -913,18 +935,17 @@ internal fun DetailConfigSection(
                         text = "此操作不可恢复，将移除服务配置与历史修订，模型权重文件会保留。",
                         confirmLabel = "确认删除",
                         onConfirm = {
-                            scope.launch {
-                                saving = true
+                            if (live()) lock.launch(scope) {
                                 error = ""
-                                when (val r = ops.deleteInstance(machine.id, inst.id, currentRevId)) {
+                                val r = ops.deleteInstance(machine.id, inst.id, currentRevId)
+                                if (!live()) return@launch
+                                when (r) {
                                     is Reply.Ok -> {
-                                        nav.dirty = false
                                         send(Action.ShowSnack("已删除生产实例 $svcName"))
-                                        nav.back()
+                                        nav.leaveDeletedDetail()
                                     }
                                     is Reply.Err -> error = replyErrorMessage(r)
                                 }
-                                saving = false
                             }
                         },
                     ),
@@ -932,6 +953,52 @@ internal fun DetailConfigSection(
             },
             modifier = Modifier.k("cfg.delete"),
         )
-        Spacer(Modifier.height(32.dp))
+        DockFormSlot(DockForm.ConfigSave, active = active && isDirty) { compact ->
+            Column(Modifier.fillMaxWidth().k("cfg.savebar"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!compact) Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    Arrangement.spacedBy(8.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    BasicText("配置有未保存的改动", Modifier.weight(1f), style = type(13, 500, c.soft))
+                    Pill(
+                        "放弃",
+                        immediate = true,
+                        enabled = !saving,
+                        onClick = {
+                            if (lock.busy) return@Pill
+                            val orig = doc?.config ?: return@Pill
+                            editGeneration++
+                            draft = orig
+                            argRows = toRows(orig.args)
+                            portText = if (orig.listenPort > 0) orig.listenPort.toString() else ""
+                            invalidateDerived()
+                            error = ""
+                        },
+                        modifier = Modifier.k("cfg.discard"),
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Btn(
+                        text = if (saving) "保存中…" else "仅保存",
+                        kind = BtnKind.NORMAL,
+                        small = true,
+                        enabled = editable,
+                        immediate = true,
+                        onClick = { saveConfig(andRestart = false) },
+                        modifier = Modifier.weight(1f).k("cfg.save_only"),
+                    )
+                    Btn(
+                        text = if (inst.state == RunState.RUNNING) "保存并重启" else "保存并启动",
+                        kind = BtnKind.MAIN,
+                        small = true,
+                        enabled = editable,
+                        immediate = true,
+                        onClick = { saveConfig(andRestart = true) },
+                        modifier = Modifier.weight(1f).k("cfg.save_restart"),
+                    )
+                }
+            }
+        }
     }
 }

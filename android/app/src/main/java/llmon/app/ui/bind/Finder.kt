@@ -14,28 +14,13 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.TURN
 import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
-import llmon.app.ui.parts.flow
-
-private val FinderBg = Color(0xFF20242E)
-private val FinderShade = Color(0x99080612)
-private val CornerOut = Color(0xCC0F0B20)
-private val CornerIn = Color.White
-
-private class RevealShape(private val fraction: Float) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-        val dx = size.width * (1f - fraction) * 0.5f
-        val dy = size.height * (1f - fraction) * 0.5f
-        val r = with(density) { 8.dp.toPx() }
-        return Outline.Rounded(RoundRect(Rect(dx, dy, size.width - dx, size.height - dy), CornerRadius(r)))
-    }
-}
+import llmon.app.ui.parts.FLOW
+import llmon.app.ui.theme.LocalColors
 
 private fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
 
@@ -56,35 +41,36 @@ internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Bool
     val shape = RoundedCornerShape(10.dp)
     // 从别的画面直接打开扫码时，整页正在张开，取景孔不再单独张开一次。
     val nav = LocalNav.current
-    val animate = nav.turn == null && rememberCoroutineScope().speedScale > 0f
+    val c = LocalColors.current
+    val animate = entering && nav.turn == null && rememberCoroutineScope().speedScale > 0f
     val reveal = remember { Animatable(if (animate) 0f else 1f) }
     val lock = remember { Animatable(0f) }
     var goal by remember { mutableStateOf<Rect?>(null) }
 
-    LaunchedEffect(Unit) { reveal.animateTo(1f, tween(TURN, delayMillis = if (entering) 104 else 0, easing = flow)) }
+    LaunchedEffect(Unit) { reveal.animateTo(1f, tween(TURN, easing = FLOW)) }
     LaunchedEffect(target) {
         if (target == null) { goal = null; lock.snapTo(0f) } else {
             goal = target
             lock.snapTo(0f)
-            lock.animateTo(1f, tween(180, easing = flow))
+            lock.animateTo(1f, tween(180, easing = FLOW))
         }
     }
 
     Box(
         modifier.fillMaxWidth().height(350.dp).k("finder")
-            .clip(if (reveal.value < 1f) RevealShape(reveal.value) else shape)
-            .background(FinderBg, shape).semantics { contentDescription = "相机取景" },
+            .clip(shape)
+            .background(c.well, shape).semantics { contentDescription = "相机取景" },
     ) {
         Box(Modifier.fillMaxSize()) {
             preview()
             Canvas(Modifier.fillMaxSize()) {
-                val side = minOf(280.dp.toPx(), size.width, size.height)
+                val side = minOf(280.dp.toPx(), size.width, size.height) * mix(.75f, 1f, reveal.value)
                 val base = Rect((size.width - side) / 2f, (size.height - side) / 2f, (size.width + side) / 2f, (size.height + side) / 2f)
 
-                drawRect(FinderShade, Offset.Zero, Size(size.width, base.top))
-                drawRect(FinderShade, Offset(0f, base.bottom), Size(size.width, size.height - base.bottom))
-                drawRect(FinderShade, Offset(0f, base.top), Size(base.left, base.height))
-                drawRect(FinderShade, Offset(base.right, base.top), Size(size.width - base.right, base.height))
+                drawRect(c.backdrop, Offset.Zero, Size(size.width, base.top))
+                drawRect(c.backdrop, Offset(0f, base.bottom), Size(size.width, size.height - base.bottom))
+                drawRect(c.backdrop, Offset(0f, base.top), Size(base.left, base.height))
+                drawRect(c.backdrop, Offset(base.right, base.top), Size(size.width - base.right, base.height))
 
                 val box = goal?.let { norm ->
                     val pad = 8.dp.toPx()
@@ -104,8 +90,8 @@ internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Bool
                 } ?: base
 
                 val path = cornersPath(box, 24.dp.toPx(), 8.dp.toPx())
-                drawPath(path, CornerOut, style = Stroke(6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                drawPath(path, CornerIn, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, if (goal == null) c.ink else c.good, style = Stroke(6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, c.onPrimary, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
     }

@@ -3,7 +3,6 @@ package llmon.app
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import llmon.app.ui.k
@@ -19,9 +18,7 @@ class BaselineTest {
     @Composable
     private fun manual(shift: Int = 0) {
         Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top)) {
-            Box(Modifier.height(48.dp), contentAlignment = Alignment.CenterStart) {
-                IconBtn(Glyph.LEFT, "返回", {}, size = 20.dp, modifier = Modifier.offset(x = (-12).dp).k("back"))
-            }
+            BackBar("返回") {}
             Spacer(Modifier.height(4.dp))
             BasicText("手动填写", Modifier.k("title"), style = type(26, 550, leading = 1.31f))
             Spacer(Modifier.height(14.dp))
@@ -39,7 +36,9 @@ class BaselineTest {
         var maxError = 0f
         for (width in listOf(360, 390, 430)) for (scale in listOf(1f, 1.3f)) for (dark in listOf(false, true)) {
             val field = Baseline.check("manual", width, scale, dark) { manual() }
-            val noteTop = if (scale == 1f) 202.dp else 214.5.dp
+            // 返回行、标题、20dp 间隔和两行核对信息。首行分隔线占 1dp。
+            val row = 14 * 1.571f * scale + 20
+            val noteTop = (48 + 4 + 26 * 1.31f * scale + 20 + maxOf(48f, row + 1) + maxOf(48f, row)).dp
             val note = Baseline.check("verify", width, scale, dark, only = listOf("note.")) {
                 Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + noteTop)) {
                     Note(Tone.WARN, "这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", Modifier.k("note.0"))

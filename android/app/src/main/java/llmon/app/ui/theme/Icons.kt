@@ -2,7 +2,10 @@ package llmon.app.ui.theme
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.graphics.graphicsLayer
+import llmon.app.ui.frame.speedScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -18,6 +21,10 @@ import llmon.app.core.RunState
 private fun path(d: String) = PathParser().parsePathString(d).toPath()
 
 enum class Glyph(d: String) {
+    MENU_DOWN("M4 6L12 6L8 11Z"),
+    TRYING("M10.5 6A4.5 4.5 0 1 1 6 1.5"),
+    ARROW_UP("M8 12.8V3.5M4.2 7.2L8 3.4L11.8 7.2"),
+    ARROW_DOWN("M8 3.2V12.5M4.2 8.8L8 12.6L11.8 8.8"),
     DOWN("M4 6l4 4 4-4"),
     RIGHT("M6 4l4 4-4 4"),
     LEFT("M10 3.5L5.5 8l4.5 4.5"),
@@ -27,6 +34,7 @@ enum class Glyph(d: String) {
     ALERT("M8 2.8v6.4M8 12.8v.1"),
     SETTINGS("M2 4.8h6.2M12 4.8h2M2 11.2h2M7.8 11.2H14M10.1 2.9a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8M5.9 9.3a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8"),
     RESTART("M12.5 8a4.5 4.5 0 1 1-1.4-3.3M12.6 2.6v2.6H10"),
+    PLAY("M5.4 3.7l6.8 4.3-6.8 4.3z"),
     STOP("M4.5 4.5h7v7h-7z"),
     GPU("M1.6 2.8v10.4M1.6 4.6h11.6a1 1 0 0 1 1 1v4.6a1 1 0 0 1-1 1H1.6M4.6 11.2v1.8M8.2 11.2v1.8M9.8 6a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8"),
     FIND("M7 2.6a4.4 4.4 0 1 1 0 8.8 4.4 4.4 0 0 1 0-8.8M10.3 10.3l3.2 3.2"),
@@ -44,13 +52,38 @@ enum class Glyph(d: String) {
 }
 
 @Composable
-fun Icon(glyph: Glyph, size: Dp = 16.dp, color: Color = LocalColors.current.ink) {
+fun Icon(glyph: Glyph, size: Dp = if (glyph == Glyph.TRYING) 12.dp else 16.dp,
+         color: Color = if (glyph == Glyph.TRYING) LocalColors.current.soft else LocalColors.current.ink) {
     Canvas(Modifier.size(size)) {
-        val width = if (glyph == Glyph.DOTS || glyph == Glyph.MORE) 2f else 1.5f
-        scale(this.size.width / 16, pivot = Offset.Zero) {
-            drawPath(glyph.outline, color, style = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        val unit = if (glyph == Glyph.TRYING) 12 else 16
+        scale(this.size.width / unit, pivot = Offset.Zero) {
+            when (glyph) {
+                Glyph.MENU_DOWN -> drawPath(glyph.outline, color)
+                Glyph.MORE, Glyph.DOTS -> {
+                    drawCircle(color, 1f, Offset(3.4f, 8f))
+                    drawCircle(color, 1f, Offset(8f, 8f))
+                    drawCircle(color, 1f, Offset(12.6f, 8f))
+                }
+                else -> drawPath(glyph.outline, color, style = Stroke(1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
         }
     }
+}
+
+@Composable
+fun TryingRing(visible: Boolean) {
+    val spinning = visible && rememberCoroutineScope().speedScale > 0f
+    var degrees by remember(spinning) { mutableFloatStateOf(0f) }
+    if (spinning) LaunchedEffect(Unit) {
+        var last = withFrameNanos { it }
+        while (speedScale > 0f) {
+            val now = withFrameNanos { it }
+            if (speedScale > 0f) degrees = (degrees + (now - last) / 1_040_000_000f * 360f / speedScale) % 360f
+            last = now
+        }
+        degrees = 0f
+    }
+    Box(Modifier.graphicsLayer { rotationZ = degrees }) { Icon(Glyph.TRYING) }
 }
 
 private val wave = path("M3.02 10.54C4.71 9.51 6.64 8.91 8.78 8.91S13.93 10.97 16.5 10.97S19.51 10.63 20.9 10.11A9.1 9.1 0 1 1 3.02 10.54Z")

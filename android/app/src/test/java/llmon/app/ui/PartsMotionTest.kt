@@ -107,9 +107,26 @@ class PartsMotionTest {
     @Test fun swapUpdatesSameKeyAtOnce() {
         var state by mutableStateOf("a" to 60)
         stage({ Swap(state, key = { it.first }) { Bar("bar", it.second) } }) {
-            assertEquals(90f, frames({ state = "a" to 90 }, 4).first { it != 60f }!!, .5f)
+            val heights = frames({ state = "a" to 90 })
+            assertSmooth("同项连续测高", heights)
+            assertEquals(90f, heights.last()!!, .5f)
             assertSmooth("交接", frames({ state = "b" to 40 }))
             assertEquals(40f, top("end")!!, .5f)
+        }
+    }
+
+    @Test fun immediateOverridesAnUnchangedOpenAndKey() {
+        var open by mutableStateOf(false)
+        var error by mutableStateOf(false)
+        stage({
+            Fold(open, immediate = error) {
+                Swap(if (error) 112 else 70, key = { Unit }, immediate = error) { Bar("body", it) }
+            }
+        }) {
+            val opening = frames({ open = true }, 5)
+            assertTrue(opening.last()!! in 1f..69f)
+            val heights = frames({ error = true }, 3)
+            assertEquals(112f, heights.drop(1).first()!!, .5f)
         }
     }
 }

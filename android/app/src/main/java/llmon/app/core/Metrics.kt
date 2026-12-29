@@ -95,10 +95,13 @@ fun metricSummary(metric: MetricId, machine: Machine, focusInstanceId: String? =
     val spark = List(lines.maxOfOrNull { it.points.size } ?: 0) { n -> aggregate(lines.mapNotNull { it.points.getOrNull(n) }) }
     val text = metric.format(aggregate(values))
     val low = if (metric == GENERATION_SPEED && values.size > 1) metric.format(values.min()) else text
-    val note = when {
-        focusInstanceId != null && !filtered -> if (metric == MEMORY) "整机" else "整卡"
-        highest && lines.size > 1 -> "最高"
-        else -> ""
-    }
+    val note = listOfNotNull(
+        when {
+            metric.instanceScoped -> null
+            metric == MEMORY -> "整机"
+            else -> "整卡"
+        },
+        "最高".takeIf { highest && lines.size > 1 },
+    ).joinToString(" · ")
     return MetricSummary(metric, if (low == text) text else "$low–$text", spark, lines, filtered, note)
 }
