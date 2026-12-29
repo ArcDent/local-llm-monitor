@@ -3,7 +3,7 @@
   "ui": {"bind":{"step":"verify","done":true,"key":"read"}},
   "machines": [],
   "style": {
-    "back": {"radius":50},
+    "back": {},
     "title": {"ink":"ink","size":26,"weight":550},
     "kv.0.key": {"ink":"soft","size":14,"weight":450},
     "kv.0.value": {"ink":"ink","size":14,"weight":600},
@@ -19,10 +19,10 @@
     "addr.2": {"line":"line"},
     "addr.2.url": {"ink":"ink","size":14,"weight":450},
     "addr.2.state": {"ink":"soft","size":13,"weight":450},
-    "act.0": {"ink":"page","size":14,"weight":600,"fill":"ink","line":"ink","radius":6}
+    "act.0": {"ink":"page","size":14,"weight":600,"fill":"ink","radius":8}
   },
   "360x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":52,"h":34,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":157,"w":56,"h":18,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":270,"y":157,"w":70,"h":18,"lines":["home-linux"]},
@@ -38,10 +38,10 @@
     "addr.2": {"kind":"box","x":20,"y":458.8,"w":320,"h":65.4},
     "addr.2.url": {"kind":"text","x":20,"y":470.8,"w":151.8,"h":18,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":494.8,"w":65,"h":17,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":544.2,"w":320,"h":48,"tx":[159,558.2,42,18],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":544.2,"w":320,"h":48,"tx":[131,559.2,98,18],"lines":["以只读权限绑定"]}
   },
   "360x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":67.6,"h":44,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":168.3,"w":72.8,"h":24,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":249,"y":168.3,"w":91,"h":24,"lines":["home-linux"]},
@@ -57,10 +57,10 @@
     "addr.2": {"kind":"box","x":20,"y":509.9,"w":320,"h":78.1},
     "addr.2.url": {"kind":"text","x":20,"y":522.9,"w":197.4,"h":24,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":553.5,"w":84.5,"h":22,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":608.1,"w":320,"h":48,"tx":[152.7,619.8,54.6,24],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":608.1,"w":320,"h":48,"tx":[116.3,619.6,127.4,24],"lines":["以只读权限绑定"]}
   },
   "390x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":52,"h":34,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":157,"w":56,"h":18,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":300,"y":157,"w":70,"h":18,"lines":["home-linux"]},
@@ -76,10 +76,10 @@
     "addr.2": {"kind":"box","x":20,"y":458.8,"w":350,"h":65.4},
     "addr.2.url": {"kind":"text","x":20,"y":470.8,"w":151.8,"h":18,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":494.8,"w":65,"h":17,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":544.2,"w":350,"h":48,"tx":[174,558.2,42,18],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":544.2,"w":350,"h":48,"tx":[146,559.2,98,18],"lines":["以只读权限绑定"]}
   },
   "390x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":67.6,"h":44,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":168.3,"w":72.8,"h":24,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":279,"y":168.3,"w":91,"h":24,"lines":["home-linux"]},
@@ -95,10 +95,10 @@
     "addr.2": {"kind":"box","x":20,"y":509.9,"w":350,"h":78.1},
     "addr.2.url": {"kind":"text","x":20,"y":522.9,"w":197.4,"h":24,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":553.5,"w":84.5,"h":22,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":608.1,"w":350,"h":48,"tx":[167.7,619.8,54.6,24],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":608.1,"w":350,"h":48,"tx":[131.3,619.6,127.4,24],"lines":["以只读权限绑定"]}
   },
   "430x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":52,"h":34,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":157,"w":56,"h":18,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":340,"y":157,"w":70,"h":18,"lines":["home-linux"]},
@@ -114,10 +114,10 @@
     "addr.2": {"kind":"box","x":20,"y":436.8,"w":390,"h":65.4},
     "addr.2.url": {"kind":"text","x":20,"y":448.8,"w":151.8,"h":18,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":472.8,"w":65,"h":17,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":522.3,"w":390,"h":48,"tx":[194,536.3,42,18],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":522.3,"w":390,"h":48,"tx":[166,537.3,98,18],"lines":["以只读权限绑定"]}
   },
   "430x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":67.6,"h":44,"lines":["核对"]},
     "kv.0.key": {"kind":"text","x":20,"y":168.3,"w":72.8,"h":24,"lines":["推理机器"]},
     "kv.0.value": {"kind":"text","x":319,"y":168.3,"w":91,"h":24,"lines":["home-linux"]},
@@ -133,6 +133,6 @@
     "addr.2": {"kind":"box","x":20,"y":509.9,"w":390,"h":78.1},
     "addr.2.url": {"kind":"text","x":20,"y":522.9,"w":197.4,"h":24,"lines":["https://llm.example.com"]},
     "addr.2.state": {"kind":"text","x":38,"y":553.5,"w":84.5,"h":22,"lines":["还没连上过"]},
-    "act.0": {"kind":"button","x":20,"y":608.1,"w":390,"h":48,"tx":[187.7,619.8,54.6,24],"lines":["仅查看"]}
+    "act.0": {"kind":"button","x":20,"y":608.1,"w":390,"h":48,"tx":[151.3,619.6,127.4,24],"lines":["以只读权限绑定"]}
   }
 }

@@ -1,6 +1,6 @@
 {
   "now": 1798353128000, "top": 40, "bottom": 24,
-  "scenes": ["daily","focus","allmetrics","picker","crowd","alerts","empty","ops","launch","entry","models","frameworks","takeover","autostart","tasks","detail","detail_cfg","detail_portbad","failed","gpu","settings","operate_key","viewer","stale","bind_full","box","notes","upnew","upload","manual","verify","readonly","update"],
+  "scenes": ["daily","history","waiting","one","two","four","six","seven","eight","nine","recovered","recent","connecting","read_error","overnight","no_cache","trying","many_weights","unknown","weights","install","bind_home","bind_permission","bind_scan","bind_notice","up_idle","up_checking","up_latest","upnew","up_not_allowed","upload","up_paused","up_verifying","up_installing","up_ready","up_offline","up_source_down","up_cut","up_no_space","up_bad_sum","up_bad_signature","focus","allmetrics","picker","crowd","alerts","empty","ops","launch","entry","models","frameworks","takeover","autostart","tasks","detail","detail_cfg","detail_portbad","failed","gpu","settings","operate_key","viewer","stale","bind_full","box","notes","manual","verify","readonly","update"],
   "theme": {
     "page": ["rgb(242, 244, 248)","rgb(27, 22, 50)"],
     "surface": ["rgb(250, 251, 254)","rgb(35, 30, 62)"],
@@ -47,7 +47,6 @@
     "c10": ["rgb(45, 70, 150)","rgb(115, 145, 225)"],
     "c11": ["rgb(0, 130, 5)","rgb(105, 210, 130)"],
     "c12": ["rgb(90, 70, 40)","rgb(180, 145, 110)"],
-    "backdrop": ["rgba(17, 23, 39, 0.38)","rgba(8, 6, 18, 0.66)"],
-    "turn": ["rgb(21, 27, 43)","rgb(237, 240, 248)"]
+    "backdrop": ["rgba(17, 23, 39, 0.38)","rgba(8, 6, 18, 0.66)"]
   }
 }

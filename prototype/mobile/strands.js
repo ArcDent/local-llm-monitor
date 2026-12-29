@@ -5,7 +5,7 @@
  */
 (function (root) {
   'use strict';
-  const { h } = preact, { useRef, useLayoutEffect, useEffect } = preactHooks;
+  const { h } = preact, { useRef, useLayoutEffect } = preactHooks;
   const { clamp, mix, value, still, rate, onChange, TURN } = Motion;
   const ok = Number.isFinite;
 
@@ -14,16 +14,48 @@
     check: 'M3 8.6l3.2 3.2L13 4.6', cross: 'M4 4l8 8M12 4l-8 8', alert: 'M8 2.8v6.4M8 12.8v.1',
     settings: 'M2 4.8h6.2M12 4.8h2M2 11.2h2M7.8 11.2H14M10.1 2.9a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8M5.9 9.3a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8',
     ops: 'M2.5 3.4a.9.9 0 0 1 .9-.9h3.2a.9.9 0 0 1 .9.9v3.2a.9.9 0 0 1-.9.9H3.4a.9.9 0 0 1-.9-.9zM8.5 3.4a.9.9 0 0 1 .9-.9h3.2a.9.9 0 0 1 .9.9v3.2a.9.9 0 0 1-.9.9H9.4a.9.9 0 0 1-.9-.9zM2.5 9.4a.9.9 0 0 1 .9-.9h3.2a.9.9 0 0 1 .9.9v3.2a.9.9 0 0 1-.9.9H3.4a.9.9 0 0 1-.9-.9zM11 8.6v4.8M8.6 11h4.8',
-    restart: 'M12.5 8a4.5 4.5 0 1 1-1.4-3.3M12.6 2.6v2.6H10', stop: 'M4.5 4.5h7v7h-7z',
+    restart: 'M12.5 8a4.5 4.5 0 1 1-1.4-3.3M12.6 2.6v2.6H10', stop: 'M4.5 4.5h7v7h-7z', play: 'M5.4 3.7l6.8 4.3-6.8 4.3z',
     gpu: 'M1.6 2.8v10.4M1.6 4.6h11.6a1 1 0 0 1 1 1v4.6a1 1 0 0 1-1 1H1.6M4.6 11.2v1.8M8.2 11.2v1.8M9.8 6a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8',
     find: 'M7 2.6a4.4 4.4 0 1 1 0 8.8 4.4 4.4 0 0 1 0-8.8M10.3 10.3l3.2 3.2', broken: 'M1.5 8h3.6M7 8h2M10.9 8h3.6',
-    dots: 'M3.4 8h.01M8 8h.01M12.6 8h.01', plus: 'M8 3v10M3 8h10',
+    menu: 'M4 6 L12 6 L8 11 Z', plus: 'M8 3v10M3 8h10',
     edit: 'M10.9 3l2.1 2.1-7.4 7.4-2.7.6.6-2.7zM9.4 4.5l2.1 2.1',
     copy: 'M6 5.5V3.5a1 1 0 0 1 1-1h5.5a1 1 0 0 1 1 1V9a1 1 0 0 1-1 1h-2M3.5 6H9a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1',
     up: 'M8 12.8V3.5M4.2 7.2L8 3.4l3.8 3.8', downArrow: 'M8 3.2v9.3M4.2 8.8L8 12.6l3.8-3.8',
     sliders: 'M2.5 5h11M2.5 11h11M6 3.2v3.6M10.5 9.2v3.6',
   };
-  const Icon = ({ name, size = 16, cls }) => h('svg', { class: cls, width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': name === 'dots' || name === 'more' ? 2 : 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, h('path', { d: PATHS[name] || PATHS.right }));
+  function Icon({ name, size = 16, cls }) {
+    const ring = name === 'trying', solid = ['more', 'menu'].includes(name);
+    const ref = useRef(null);
+    useLayoutEffect(() => {
+      if (!ring) return;
+      const start = performance.now();
+      return visibleLoop(ref.current, now => { ref.current.style.transform = `rotate(${still() ? 0 : ((now - start) / rate() % 1040) * 360 / 1040}deg)`; });
+    }, [ring]);
+    if (['left', 'right', 'down', 'edit', 'menu', 'more'].includes(name)) size = 16;
+    return h('svg', { ref, 'data-icon': name, class: cls, width: size, height: size, viewBox: ring ? '0 0 12 12' : '0 0 16 16', fill: solid ? 'currentColor' : 'none', stroke: solid ? 'none' : 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      name === 'more' ? [3.4, 8, 12.6].map(cx => h('circle', { cx, cy: 8, r: 1 })) : h('path', { d: ring ? 'M10.5 6A4.5 4.5 0 1 1 6 1.5' : PATHS[name] }));
+  }
+  function visibleLoop(el, paint) {
+    let frame;
+    const layer = el.closest('.layer');
+    const tick = now => {
+      cancelAnimationFrame(frame);
+      const r = el.getBoundingClientRect(), b = layer?.getBoundingClientRect();
+      if (!el.isConnected || document.hidden || el.closest('.rest,[inert]') || b && (r.top >= b.bottom || r.bottom <= b.top)) return;
+      paint(now); if (!still()) frame = requestAnimationFrame(tick);
+    };
+    const start = () => tick(performance.now());
+    const watch = new MutationObserver(start);
+    if (layer) watch.observe(layer, { attributes: true, attributeFilter: ['class', 'inert'] });
+    const off = onChange(start); layer?.addEventListener('scroll', start); document.addEventListener('visibilitychange', start); start();
+    return () => { cancelAnimationFrame(frame); off(); watch.disconnect(); layer?.removeEventListener('scroll', start); document.removeEventListener('visibilitychange', start); };
+  }
+  function Axis({ end, rangeMs, offline, cls = 'axis' }) {
+    if (!end) return null;
+    const first = end - rangeMs, cross = new Date(first).toDateString() !== new Date(end).toDateString();
+    const label = t => { const d = new Date(t); return offline && cross ? `${d.getMonth() + 1}月${d.getDate()}日\n${Data.clock(t)}` : Data.clock(t); };
+    return h('div', { class: cls }, h('span', null, label(first)), !cross && cls === 'stream-axis' && h('span', null, Data.clock(end - rangeMs / 2)), h('span', null, offline ? label(end) : '现在'));
+  }
 
   const Brand = ({ size = 20, mono }) => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
     h('path', { fill: mono ? 'currentColor' : '#A79CFF', d: 'M3.02 10.54C4.71 9.51 6.64 8.91 8.78 8.91S13.93 10.97 16.5 10.97S19.51 10.63 20.9 10.11A9.1 9.1 0 1 1 3.02 10.54Z', opacity: mono ? .42 : 1 }),
@@ -37,17 +69,39 @@
   };
 
   /** 推荐档位前的并发流线小图，根数对应并发槽位数。 */
+  function Capacity({ g, name }) {
+    const parts = g.legacy ? [['used', g.usedOnly]] : [...g.parts.map(p => [p.id, p.gib]), ['other', g.other]];
+    parts.push(['free', Math.max(0, g.total - parts.reduce((sum, p) => sum + p[1], 0))]);
+    const host = useRef(null), current = useRef(new Map());
+    useLayoutEffect(() => {
+      const to = new Map(parts), from = current.current;
+      const ids = [...new Set([...to.keys(), ...from.keys()])];
+      const bars = ids.map(id => {
+        const el = document.createElement('span'); el.dataset.id = id;
+        if (['other', 'used', 'free'].includes(id)) el.className = id;
+        else el.style.background = partColor(id);
+        return el;
+      });
+      function partColor(id) { return name(id)?.color || [...host.current.children].find(el => el.dataset.id === id)?.style.background || 'var(--soft)'; }
+      host.current.replaceChildren(...bars);
+      const draw = t => {
+        const next = new Map(); ids.forEach((id, i) => {
+          const v = mix(from.get(id) || 0, to.get(id) || 0, t); next.set(id, v);
+          bars[i].style.flexGrow = v;
+          const gap = i === 0 ? 0 : !from.has(id) ? t : !to.has(id) ? 1 - t : 1;
+          bars[i].style.marginLeft = gap * 3 + 'px';
+          if (t === 1 && !to.has(id)) { bars[i].remove(); next.delete(id); }
+        }); current.current = next;
+      };
+      draw(from.size ? 0 : 1); const run = Motion.tween(from.size ? TURN : 0, draw); return () => run.cancel();
+    }, [JSON.stringify(parts)]);
+    return h('div', { class: 'track', ref: host });
+  }
   function TierGlyph({ n }) {
-    const k = clamp(Math.round(n) || 1, 1, 12);
-    const slot = i => (k <= 1 ? 0 : Math.min(i, k - 1) / (k - 1) - .5);
-    return h('svg', { class: 'tier-glyph', viewBox: '0 0 28 22', width: 28, height: 22, fill: 'none', 'aria-hidden': 'true' },
-      Array.from({ length: k }, (_, i) => {
-        const y = (11 + slot(i) * Math.min(18, k * 2.8)).toFixed(2);
-        return h('path', { key: i, d: `M1 11C11 11 12 ${y} 27 ${y}` });
-      }));
+    const k = clamp(n, 1, 4);
+    return h('svg', { class: 'tier-glyph', width: 22, height: 26, 'aria-hidden': 'true' }, Array.from({ length: k }, (_, i) => h('path', { d: `M1 ${13 + (i - (k - 1) / 2) * 6}h20` })));
   }
 
-  /* ---------- 流线画布（去除了右侧 [ 32.5 支架，支持聚焦压淡） ---------- */
   function fit(canvas, W, H) {
     const dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 1));
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
@@ -98,17 +152,19 @@
   const soft = list => mean(mean(list, 3), 3);
   const nice = v => { const step = 10 ** Math.floor(Math.log10(Math.max(10, v))); return Math.ceil(v / step * 2) / 2 * step; };
 
-  function Stream({ lanes, focusLane, height, version, shift, theme, label, focusId, rangeMs = 900_000 }) {
+  function Stream({ lanes, focusLane, height, version, shift, theme, label, focusId, end, offline, rangeMs = 900_000 }) {
     const box = useRef(null), canvas = useRef(null), high = useRef(0), slide = useRef(null), at = useRef(0);
-    const dimRun = useRef(null), dimVal = useRef(focusId ? 1 : 0);
+    const initial = useRef(true);
+    const strengths = useRef(new Map()).current, overlay = useRef(new Map()).current;
+    if (focusLane) overlay.set(focusLane.id, focusLane);
     const draw = useRef(null);
     draw.current = () => {
-      const W = box.current?.clientWidth, H = height;
+      const W = box.current?.clientWidth, H = parseFloat(box.current?.closest('.stream-wrap')?.style.getPropertyValue('--H')) || height;
       if (!W) return;
       const g = fit(canvas.current, W, H), right = W - 2;
       const list = lanes.map(lane => {
         const raw = [...(lane.past || []), ...lane.series];
-        return { id: lane.id, ink: inkOf(box.current, lane.color, theme), avg: soft(raw), here: soft(raw.map(v => (ok(v) ? 1 : 0))) };
+        return { id: lane.id, ink: inkOf(box.current, lane.color, theme), raw, avg: soft(raw), here: soft(raw.map(v => (ok(v) ? 1 : 0))) };
       });
       if (!list.length) return;
       const n = list[0].avg.length, extra = n - Data.POINTS, dx = right / (Data.POINTS - 1);
@@ -121,37 +177,39 @@
         let y = H / 2 - (list.reduce((sum, l) => sum + l.avg[i] * scale + gap * l.here[i], 0) - gap) / 2;
         list.forEach((l, k) => {
           const thick = Math.max(l.here[i] > .15 ? 2.2 : 0, l.avg[i] * scale);
-          edges[k].push(l.here[i] > 0 ? [x, y, y + thick, Math.min(1, l.here[i] * 3)] : null);
+          edges[k].push(ok(l.raw[i]) && l.here[i] > 0 ? [x, y, y + thick, Math.min(1, l.here[i] * 3)] : null);
           y += thick + gap * l.here[i];
         });
       }
       g.save(); g.beginPath(); g.rect(0, 0, right + 1.5, H); g.clip();
       list.forEach((l, k) => {
-        const isDim = focusId && l.id !== focusId;
-        const mul = isDim ? mix(1, .24, dimVal.current) : 1;
-        const w = focusId && l.id === focusId ? 1.3 : 1.1;
-        threads(g, edges[k], l.ink, w, mul);
+        const v = strengths.get(l.id);
+        threads(g, edges[k], l.ink, 1.1 + .2 * (v?.line.now || 0), mix(.24, 1, v?.alpha.now ?? 1));
       });
-      // >8 实例呈合计态时，若聚焦某模型则在淡化合计流线之上叠加该模型的彩色流线束
-      if (focusLane && focusId) {
-        const raw = [...(focusLane.past || []), ...focusLane.series];
-        const avg = soft(raw), here = soft(raw.map(v => (ok(v) ? 1 : 0)));
-        const fPeak = Math.max(10, ...avg), fScale = Math.max(8, (H - 18) * .68) / fPeak;
-        const fEdges = [];
-        for (let i = 0; i < avg.length; i++) {
-          const x = (i - (avg.length - Data.POINTS)) * dx + at.current * 3 * dx;
-          const thick = Math.max(here[i] > .15 ? 2.5 : 0, avg[i] * fScale);
-          fEdges.push(here[i] > 0 ? [x, H / 2 - thick / 2, H / 2 + thick / 2, Math.min(1, here[i] * 3)] : null);
-        }
-        threads(g, fEdges, inkOf(box.current, focusLane.color, theme), 1.3, dimVal.current || 1);
+      for (const [id, lane] of overlay) {
+        const raw = [...(lane.past || []), ...lane.series];
+        const over = soft(raw).map((v, i) => {
+          const thickness = Math.max(2.2, v * scale);
+          return ok(raw[i]) ? [(i - (raw.length - Data.POINTS) + at.current * 3) * dx, H / 2 - thickness / 2, H / 2 + thickness / 2, 1] : null;
+        });
+        threads(g, over, inkOf(box.current, lane.color, theme), 1.3, strengths.get(id)?.alpha.now || 0);
       }
       g.restore();
     };
-    useLayoutEffect(() => { draw.current(); }, [version, height, theme, lanes.length, focusId, rangeMs]);
     useLayoutEffect(() => {
-      dimRun.current ??= value(focusId ? 1 : 0, v => { dimVal.current = v; draw.current?.(); });
-      dimRun.current.go(focusId ? 1 : 0, 180);
-    }, [focusId]);
+      for (const lane of [...lanes, ...overlay.values()]) {
+        const id = lane.id, chosen = id === focusId;
+        const alpha = overlay.has(id) ? Number(chosen) : Number(!focusId || chosen);
+        if (!strengths.has(id)) {
+          const drawNext = () => draw.current();
+          strengths.set(id, { alpha: value(overlay.has(id) && strengths.size && !initial.current ? 0 : alpha, drawNext), line: value(+chosen, drawNext) });
+        }
+        const v = strengths.get(id);
+        if (v.alpha.goal !== alpha) v.alpha.go(alpha, 180, () => { if (!alpha && overlay.has(id)) overlay.delete(id); });
+        if (v.line.goal !== +chosen) v.line.go(+chosen, 180);
+      }
+      initial.current = false; draw.current();
+    }, [version, height, theme, lanes.map(l => l.id).join(), focusId, rangeMs]);
     const seen = useRef(shift);
     useLayoutEffect(() => {
       if (seen.current === shift) return;
@@ -159,16 +217,15 @@
       slide.current ??= value(0, v => { at.current = v; draw.current?.(); });
       slide.current.set(1); slide.current.go(0, TURN);
     }, [shift]);
-    useEffect(() => {
+    useLayoutEffect(() => {
       document.fonts?.ready.then(() => box.current && draw.current());
       const watch = new ResizeObserver(() => draw.current());
       watch.observe(box.current);
-      return () => { watch.disconnect(); slide.current?.stop(); dimRun.current?.stop(); };
+      return () => { watch.disconnect(); slide.current?.stop(); strengths.forEach(v => { v.line.stop(); v.alpha.stop(); }); };
     }, []);
-    const end = Data.now();
     return h('div', { class: 'stream-canvas', ref: box, role: 'img', 'aria-label': label },
       h('canvas', { ref: canvas, style: { height: `${height}px` } }),
-      h('div', { class: 'stream-axis' }, h('span', null, Data.clock(end - rangeMs)), h('span', null, Data.clock(end - rangeMs / 2)), h('span', null, '现在')));
+      h(Axis, { cls: 'stream-axis', end, offline, rangeMs }));
   }
 
   /* ---------- 迷你折线（对照网页第二张图） ---------- */
@@ -185,20 +242,39 @@
     });
     return d.replace(/M([^MLZ]+)(?=M|$)/g, 'M$1h.01');
   }
-  function Spark({ series, focusSeries, focusColor, active }) {
-    const all = [...(series || []), ...(focusSeries || [])].filter(ok);
-    const lo = all.length ? Math.min(0, ...all) : 0;
-    const hi = all.length ? Math.max(lo + 1, ...all) * 1.08 : 1;
-    const mainD = sparkPath(series, lo, hi, 180, 30);
-    const focusD = focusSeries ? sparkPath(focusSeries, lo, hi, 180, 30) : '';
-    return h('svg', { class: `spark ${focusD ? 'has-focus' : ''} ${active ? 'is-active' : ''}`, viewBox: '0 0 180 32', preserveAspectRatio: 'none', 'aria-hidden': 'true' },
-      h('path', { class: 'spark-base', d: 'M0 31H180' }),
-      mainD && h('path', { class: 'spark-main', d: mainD }),
-      focusD && h('path', { class: 'spark-focus', style: { stroke: focusColor }, d: focusD }));
+  function Spark({ series, focusSeries, focusColor, focusId }) {
+    const hi = Math.max(1, ...series.filter(ok), ...(focusSeries || []).filter(ok)) * 1.08;
+    const mainD = sparkPath(series, 0, hi, 180, 30);
+    const svg = useRef(null), state = useRef({ id: focusId, q: +!!focusId, a: +!!focusId }).current;
+    const focusD = focusSeries ? sparkPath(focusSeries, 0, hi, 180, 30) : '';
+    useLayoutEffect(() => {
+      const el = svg.current, group = el.querySelector('g');
+      const paint = (q, a) => {
+        state.q = q; state.a = a; el.style.setProperty('--q', q);
+        group.style.opacity = a;
+        el.querySelector('.spark-gap')?.setAttribute('opacity', 1 - q);
+      };
+      const put = () => { group.lastElementChild.style.stroke = focusColor || ''; for (const line of group.children) line.setAttribute('d', focusD); };
+      if (state.id === focusId) { if (focusId && !state.switching) put(); paint(state.q, state.a); return; }
+      state.run?.cancel();
+      const swap = !!state.id && !!focusId, from = state.q, old = state.a;
+      state.id = focusId; state.switching = swap;
+      if (focusId && !swap) put();
+      state.run = Motion.tween(180, t => {
+        if (state.switching && t >= .4) { put(); state.switching = false; }
+        paint(mix(from, +!!focusId, Motion.ease.flow(t)), swap ? (t < .4 ? old * (1 - Motion.ease.flow(t / .4)) : Motion.ease.flow((t - .4) / .6)) : mix(old, +!!focusId, Motion.ease.flow(t)));
+      }, () => { if (!focusId) put(); }, Motion.ease.linear);
+    }, [focusId, focusD]);
+    useLayoutEffect(() => () => state.run?.cancel(), []);
+    return h('svg', { ref: svg, class: 'spark', viewBox: '0 0 180 30', preserveAspectRatio: 'none', 'aria-hidden': 'true' },
+      h('path', { class: 'spark-base', d: 'M0 29.5H180' }),
+      mainD && h('path', { class: 'spark-main', d: mainD, 'stroke-dasharray': '4 3', 'stroke-dashoffset': 0 }),
+      mainD && h('path', { class: 'spark-main spark-gap', d: mainD, 'stroke-dasharray': '3 4', 'stroke-dashoffset': 3 }),
+      h('g', null, h('path', { class: 'isolate' }), h('path', { class: 'spark-focus' })));
   }
 
   /* ---------- 指标展开详图 ---------- */
-  function MetricPlot({ breakdown, unit, rangeMs = 900_000 }) {
+  function MetricPlot({ breakdown, unit, end, offline, rangeMs = 900_000 }) {
     const W = 320, H = 84;
     const all = breakdown.flatMap(b => b.series || []).filter(ok);
     const lo = all.length ? Math.min(0, ...all) : 0;
@@ -210,7 +286,6 @@
       if (unit === 'ms' && v >= 1000) return `${(v / 1000).toFixed(1)}s`;
       return String(Math.round(v));
     };
-    const end = Data.now();
     return h('div', { class: 'mexp-plot' },
       h('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', height: H, fill: 'none', 'aria-hidden': 'true' },
         [4, H / 2, H - 3].map((yy, i) => h('path', { key: i, class: 'grid', d: `M0 ${yy}H${W}` })),
@@ -219,7 +294,7 @@
           return d && h('path', { key: b.id, class: 'mexp-curve', style: { stroke: b.color }, d });
         })),
       h('div', { class: 'mexp-ticks' }, h('span', null, fmtTick(hi)), h('span', null, fmtTick(mid)), h('span', null, fmtTick(lo))),
-      h('div', { class: 'axis' }, h('span', null, Data.clock(end - rangeMs)), h('span', null, '现在')));
+      h(Axis, { end, offline, rangeMs }));
   }
 
   /* ---------- 详情九股流线、下载流线、单卡曲线 ---------- */
@@ -235,7 +310,8 @@
         for (let k = 0; k < n; k++) {
           const u = k / (n - 1), tail = clamp((u - .84) / .16, 0, 1), keep = 1 - tail * tail * (3 - 2 * tail) * (1 - open.current);
           const x = u * RW, y = MID + Math.sin(u * 7.3 + 1) * 3.2 * keep + at * (1.5 + list[k] / peak * (H - 13)) * keep;
-          if (!k) d = `M${x.toFixed(1)} ${y.toFixed(2)}`;
+          if (!ok(series[k])) { px = undefined; continue; }
+          if (px === undefined) d += `M${x.toFixed(1)} ${y.toFixed(2)}`;
           else { const m = ((px + x) / 2).toFixed(1); d += `C${m} ${py.toFixed(2)} ${m} ${y.toFixed(2)} ${x.toFixed(1)} ${y.toFixed(2)}`; }
           px = x; py = y;
         }
@@ -250,7 +326,7 @@
       run.current ??= value(open.current, v => { open.current = v; draw.current?.(); });
       if (run.current.goal !== (live ? 1 : 0)) run.current.go(live ? 1 : 0, TURN);
     }, [live]);
-    useEffect(() => () => run.current?.stop(), []);
+    useLayoutEffect(() => () => run.current?.stop(), []);
     return h('div', { class: 'ribbon', style: { '--c': color, height: `${height}px` } },
       h('svg', { viewBox: `0 0 ${RW} ${H}`, preserveAspectRatio: 'none', fill: 'none', 'aria-hidden': 'true' }, Array.from({ length: LINES }, (_, i) =>
         h('path', { key: i, ref: el => { paths.current[i] = el; }, 'vector-effect': 'non-scaling-stroke', 'stroke-opacity': i === 0 || i === LINES - 1 ? 1 : .48 }))),
@@ -264,7 +340,7 @@
     const paint = useRef(null);
     s.goal = p; s.calm = calm;
     paint.current = () => {
-      const W = box.current?.clientWidth;
+      const W = box.current?.getBoundingClientRect().width || box.current?.clientWidth;
       if (!W) return;
       const head = 4 + (W - 8) * s.at, mid = tall / 2, open = s.amp * (1 - s.fold), end = Math.max(2, Math.ceil(head / 5)), kAmp = tall / 32;
       for (let i = 0; i < POUR; i++) {
@@ -279,7 +355,7 @@
       rest.current.setAttribute('d', head < W - 5 ? `M${(head + 5).toFixed(1)} ${mid}H${W}` : 'M0 0');
       dot.current.setAttribute('cx', head.toFixed(1)); dot.current.style.opacity = 1 - s.fold;
       const run = (s.t * 1.1 % 1.35) * W, tail = clamp(run - 44, 0, W);
-      glint.current.setAttribute('d', still() ? `M0 ${mid}H${W}` : `M${tail.toFixed(1)} ${mid}H${clamp(run, 0, W).toFixed(1)}`); glint.current.style.opacity = s.fold;
+      glint.current.setAttribute('d', still() ? `M0 ${mid}H${W}` : `M${tail.toFixed(1)} ${mid}H${clamp(run, 0, W).toFixed(1)}`); glint.current.style.opacity = still() ? 0 : s.fold;
     };
     useLayoutEffect(() => {
       const now = performance.now(), gone = now - s.when;
@@ -288,24 +364,20 @@
       if (still()) { Object.assign(s, { at: p, amp: .8, t: 0, fold: calm ? 1 : 0 }); paint.current(); }
     }, [p, calm]);
     useLayoutEffect(() => {
-      fold.current ??= value(s.fold, v => { s.fold = v; });
+      fold.current ??= value(s.fold, v => { s.fold = v; paint.current(); });
       if (fold.current.goal !== (calm ? 1 : 0)) fold.current.go(calm ? 1 : 0, TURN);
     }, [calm]);
-    useEffect(() => {
-      let frame = 0, last = performance.now();
-      const step = now => {
-        frame = requestAnimationFrame(step);
-        const dt = Math.min(.05, (now - last) / 1000) / rate();
-        last = now;
-        if (box.current?.closest('.rest')) return;
+    useLayoutEffect(() => {
+      let last = performance.now();
+      const off = visibleLoop(box.current, now => {
+        const dt = Math.min(.05, (now - last) / 1000) / rate(); last = now;
         const lively = now - s.when > 700 * rate() ? .18 : s.fast ? clamp(.28 + .72 * s.rate / s.fast, .28, 1) : .6;
-        s.t += dt; s.at += (s.goal - s.at) * (1 - Math.exp(-dt / .14)); s.amp += (lively - s.amp) * (1 - Math.exp(-dt / .22));
+        if (still()) Object.assign(s, { at: s.goal, amp: .8, t: 0, fold: s.calm ? 1 : 0 });
+        else { s.t += dt; s.at += (s.goal - s.at) * (1 - Math.exp(-dt / .14)); s.amp += (lively - s.amp) * (1 - Math.exp(-dt / .22)); }
         paint.current();
-      };
-      const start = () => { cancelAnimationFrame(frame); last = performance.now(); if (still()) { Object.assign(s, { at: s.goal, amp: .8, t: 0, fold: s.calm ? 1 : 0 }); paint.current(); } else frame = requestAnimationFrame(step); };
-      const off = onChange(start), watch = new ResizeObserver(() => paint.current());
-      watch.observe(box.current); start();
-      return () => { cancelAnimationFrame(frame); off(); watch.disconnect(); fold.current?.stop(); };
+      });
+      const watch = new ResizeObserver(() => paint.current()); watch.observe(box.current);
+      return () => { off(); watch.disconnect(); fold.current?.stop(); };
     }, []);
     return h('span', { class: 'pour', style: { height: `${tall}px` }, ref: box, role: 'progressbar', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': calm ? undefined : Math.floor(p * 100) },
       h('svg', { height: tall, fill: 'none', 'aria-hidden': 'true' },
@@ -329,5 +401,5 @@
       h('path', { class: 'curve', d }));
   }
 
-  root.Strands = { Icon, Brand, Shape, TierGlyph, Stream, Spark, MetricPlot, Ribbon, Line, Pour, mix };
+  root.Strands = { Capacity, Axis, Icon, Brand, Shape, TierGlyph, Stream, Spark, MetricPlot, Ribbon, Line, Pour, mix };
 })(window);

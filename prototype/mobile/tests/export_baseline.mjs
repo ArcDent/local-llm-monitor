@@ -10,8 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startTest, openPage, sleep } from '../../tests/browser.mjs';
 
-const root = fileURLToPath(new URL('../..', import.meta.url)), out = path.join(root, '../android/app/src/test/resources/baseline');
-const SKIP = ['lan', 'notify', 'icons']; // lan 要目标 API 37 才会出现，另外两个是系统的画面
+const root = path.resolve(fileURLToPath(new URL('../../', import.meta.url))), out = path.join(root, '../android/app/src/test/resources/baseline');
 const LAYOUTS = [360, 390, 430].flatMap(w => [1, 1.3].map(fs => ({ w, fs })));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
 
@@ -40,7 +39,16 @@ const FREEZE = step => `(() => {
   if (${step}) {
     window.requestAnimationFrame = fn => { queue.set(++id, fn); return id; };
     window.cancelAnimationFrame = n => queue.delete(n);
-    window.advance = (ms, frame = 1000 / 120) => { const end = at + ms; while (at < end - 1e-6) { at = Math.min(end, at + frame); const now = [...queue.values()]; queue.clear(); now.forEach(fn => fn(at)); } };
+    window.advance = (ms, frame = 1000 / 120) => {
+      const end = at + ms;
+      while (at < end - 1e-6) {
+        at = Math.min(end, at + frame);
+        for (const k of [...queue.keys()]) {
+          if (!queue.has(k)) continue;
+          const fn = queue.get(k); queue.delete(k); fn(at);
+        }
+      }
+    };
   }
 })()`;
 
@@ -50,7 +58,9 @@ function nameAll(phone) {
   const name = (el, key, kind = 'text') => { if (!el) return; if (el.dataset.k) return; if (used.has(key)) errors.push(`名字重复：${key}`); used.set(key, el); el.dataset.k = key; el.dataset.kind = kind; };
   const each = (box, q, key, kind) => pick(box, q).forEach((el, i) => name(el, typeof key === 'function' ? key(el, i) : `${key}.${i}`, kind));
   const one = (box, q, key, kind) => name(box?.querySelector(q), key, kind);
-  phone.querySelectorAll('[data-k]').forEach(el => { delete el.dataset.k; });
+  const pill = (b, key) => { name(b, key, 'box'); name(b?.firstElementChild, `${key}.text`); };
+  const axis = (box, q, key) => pick(box, q).forEach((el, i, all) => name(el, `${key}.${i === all.length - 1 ? 2 : i}`));
+  phone.querySelectorAll('[data-k]').forEach(el => { delete el.dataset.k; delete el.dataset.kind; });
   const layer = [...phone.querySelectorAll('.layer:not(.rest)')].at(-1), dock = phone.querySelector('.dock:not([hidden]):not([inert])'), menu = phone.querySelector('.menu');
 
   one(layer, '.bar-top .icon', 'back', 'box'); one(layer, '.bar-top .fresh', 'head.fresh');
@@ -62,33 +72,47 @@ function nameAll(phone) {
   // 看板
   pick(layer, '.todo > li').forEach((li, i) => { const key = li.classList.contains('quiet') ? 'todo.more' : `todo.${i}`; one(li, 'button', key, 'box'); one(li, 'b', `${key}.title`); one(li, key === 'todo.more' ? 'span' : 'small', `${key}.text`); });
   const past = layer?.querySelector('.past');
-  one(past, '.past-line', 'past', 'box'); one(past, '.past-line > span', 'past.text'); each(past, 'li', 'past.item');
+  one(past, '.past-line', 'past', 'box'); one(past, '.past-line > span', 'past.text'); one(past, 'small', 'past.hint');
+  pick(past, 'li > div').forEach((row, i) => {
+    const k = past.querySelector('.past-line') ? `past.item.${i}` : 'past';
+    name(row, k, 'box'); one(row, ':scope > span', `${k}.text`); one(row, '.pill', `${k}.dismiss`, 'button');
+  });
   pick(layer, '.task-strip').forEach((el, i) => {
     const k = i ? `task.strip.${i}` : 'task.strip';
-    name(el, k, 'box'); one(el, '.task-strip-top b', `${k}.title`); one(el, '.task-strip-top span', `${k}.step`);
+    name(el, k, 'box'); one(el, '.task-strip-top b', `${k}.head`);
+    one(el, '.task-strip-top + div', `${k}.title`); one(el, ':scope > div.small', `${k}.step`);
     one(el, '.pour', `${k}.pour`, 'box'); one(el, '.task-strip-bar > span:last-child', `${k}.pct`);
   });
   pick(layer, '.figs > div').forEach((el, i) => { const key = ['fig.gen', 'fig.proc', 'fig.queue'][i]; one(el, '.label', `${key}.label`); one(el, '.num', key); });
-  one(layer, '.sum', 'stream.sum'); one(layer, '.stream-canvas canvas', 'stream', 'box'); each(layer, '.stream-axis span', 'stream.axis');
+  one(layer, '.sum', 'stream.sum'); one(layer, '.stream-canvas canvas', 'stream', 'box'); axis(layer, '.stream-axis span', 'stream.axis');
+  one(layer, '.stream-main .waiting', 'stream.wait'); one(layer, '.model-rail .rail-title', 'model.title');
   pick(layer, '.model-rail .mblock').forEach((b, i) => { name(b, `model.${i}`, 'box'); one(b, 'b', `model.${i}.name`); one(b, 'span', `model.${i}.gen`); });
   const pack = layer?.querySelector('.mblock-pack');
-  if (pack) { name(pack, 'model.pack', 'box'); each(pack, '.pack-tile', 'model.pack.tile'); one(pack, 'small', 'model.pack.count'); }
+  if (pack) {
+    name(pack, 'model.pack', 'box'); one(pack, 'small', 'model.pack.count');
+    pick(pack, '.pack-tile').forEach((tile, i) => {
+      name(tile, `model.pack.tile.${i}`, tile.classList.contains('more') ? 'note' : 'box');
+      one(tile, '[data-icon=check]', `model.pack.check.${i}`, 'box');
+    });
+  }
   const mboard = layer?.querySelector('.mboard');
   if (mboard) {
     one(mboard, '.mhead-1 h2', 'metrics.title');
-    const pickBtn = mboard.querySelector('.mhead-1 .pill'); name(pickBtn, 'metrics.pick', 'box'); name(pickBtn?.firstElementChild, 'metrics.pick.text');
+    pill(mboard.querySelector('.mhead-1 .pill'), 'metrics.pick');
     each(mboard, '.range-seg button', 'metrics.range', 'button'); one(mboard, '.range-seg .glider', 'metrics.range.line', 'box');
     one(mboard, '.focus-pill', 'metrics.focus', 'button');
-    each(mboard, '.mpicker-presets .chip', 'metrics.preset', 'button');
+    one(mboard, '.mhead-2 > p', 'metrics.tip'); one(mboard, '.mpicker > p', 'metrics.current');
+    each(mboard, '.mpicker-presets .pill', 'metrics.preset', 'button');
     pick(mboard, '.mpicker-group').forEach((g, i) => { one(g, '.cap', `metrics.group.${i}`); each(g, '.chips .chip', `metrics.opt.${i}`, 'button'); });
     pick(mboard, '.mcell').forEach((el, i) => {
-      const k = `metric.${i}`; name(el, k, 'box'); one(el, '.mcell-k > span', `${k}.label`); one(el, '.mcell-k > em', `${k}.tag`);
+      const k = `metric.${i}`; name(el, k, 'box'); one(el, '.mcell-k > span', `${k}.label`); one(el, '.scope', `${k}.tag`);
+      one(el, '.mcell-k svg', `${k}.arrow`, 'box');
       one(el, '.mcell-v', `${k}.value`); one(el, '.spark', `${k}.spark`, 'box');
     });
     const mexp = mboard.querySelector('.mexp');
     if (mexp) {
       name(mexp, 'mexp', 'box'); one(mexp, '.mexp-head b', 'mexp.title'); one(mexp, '.mexp-head small', 'mexp.note'); one(mexp, '.mexp-head .icon', 'mexp.close', 'box');
-      one(mexp, '.mexp-plot svg', 'mexp.plot', 'box'); each(mexp, '.mexp-ticks span', 'mexp.tick'); each(mexp, '.mexp-plot .axis span', 'mexp.axis');
+      one(mexp, '.mexp-plot svg', 'mexp.plot', 'box'); each(mexp, '.mexp-ticks span', 'mexp.tick'); axis(mexp, '.mexp-plot .axis span', 'mexp.axis');
       pick(mexp, '.mexp-row').forEach((el, i) => { name(el, `mexp.row.${i}`, el.tagName === 'BUTTON' ? 'box' : 'note'); one(el, ':scope > span', `mexp.row.${i}.name`); one(el, ':scope > b', `mexp.row.${i}.val`); });
     }
   }
@@ -96,11 +120,11 @@ function nameAll(phone) {
   if (glance?.tagName === 'P') name(glance, 'glance.text'); else { name(glance, 'glance', 'box'); one(glance, 'span:first-child', 'glance.hot'); one(glance, 'span:nth-child(2)', 'glance.free'); }
   const instHead = layer?.querySelector('.inst-sec-head');
   if (instHead) { one(instHead, 'h2', 'insts.title'); const lb = instHead.querySelector('.pill'); name(lb, 'insts.launch', 'box'); name(lb?.firstElementChild, 'insts.launch.text'); }
-  one(layer, '.search label', 'find', 'box'); one(layer, '.search input', 'find.input', 'input'); one(layer, '.search .btn', 'find.only', 'button');
+  one(layer, '.search label', 'find', 'box'); one(layer, '.search input', 'find.input', 'input'); one(layer, '.search .chip', 'find.only', 'button');
   pick(layer, 'li.inst').forEach(li => {
     const key = `inst.${li.dataset.inst}`; name(li, key, 'box'); one(li, '.inst-open', `${key}.open`, 'box'); one(li, '.inst-top b', `${key}.name`); one(li, '.state', `${key}.state`);
     const read = li.querySelector('.inst-read'), parts = pick(read, ':scope > span'); if (parts.length) parts.forEach((el, i) => name(el, `${key}.${['gen', 'queue', 'vram', 'pending'][i] || i}`)); else name(read, `${key}.read`);
-    pick(li, '.inst-ops .icon').forEach(b => name(b, `${key}.${b.getAttribute('aria-label').startsWith('重启') ? 'restart' : 'stop'}`, 'box'));
+    pick(li, '.inst-ops button').forEach(b => name(b, `${key}.${b.dataset.op === 'restart' ? 'restart' : 'stop'}`, b.classList.contains('btn') ? 'button' : 'box'));
   });
   each(layer, 'p.empty', 'empty');
   const emptyBox = layer?.querySelector('.empty-box');
@@ -117,7 +141,7 @@ function nameAll(phone) {
       const tag = el.dataset.inst || (el.classList.contains('part-other') ? 'other' : k === all.length - 1 ? 'free' : el.querySelector('span')?.textContent.trim() || String(k));
       const n = `${key}.part.${tag}`; name(el, n, 'note'); one(el, 'span', `${n}.name`);
     });
-    pick(card, '.plot').forEach((el, k) => { const n = `${key}.plot.${k}`; each(el, '.plot-head span', `${n}.head`); one(el, 'svg.line', n, 'box'); each(el, '.axis span', `${n}.axis`); });
+    pick(card, '.plot').forEach((el, k) => { const n = `${key}.plot.${k}`; each(el, '.plot-head span', `${n}.head`); one(el, 'svg.line', n, 'box'); axis(el, '.axis span', `${n}.axis`); });
     const ctrl = card.querySelector('.gpu-ctrl');
     if (ctrl) {
       const sw = ctrl.querySelector('.li[role=switch]'); name(sw, `${key}.monitor`, 'box'); one(sw, ':scope > span:first-child', `${key}.monitor.name`); one(sw, '.switch', `${key}.monitor.knob`, 'box');
@@ -128,6 +152,7 @@ function nameAll(phone) {
   if (hostSpec) { each(hostSpec, '.facts dt', 'host.key'); each(hostSpec, '.facts dd', 'host.value'); }
   // 实例详情
   if (layer && layer === App.layers.detail) {
+    one(layer, '.section > .pill', 'cfg.estimate', 'button');
     one(layer, '.d-title-row .icon', 'rename', 'box');
     one(layer, '.d-head .state', 'state'); one(layer, '.d-head .small', 'since'); one(layer, '.d-head .badge', 'pending');
     one(layer, '.fail', 'fail'); one(layer, '.log', 'log'); one(layer, '.d-cap', 'ribbon.cap'); one(layer, '.ribbon', 'ribbon', 'box');
@@ -148,10 +173,14 @@ function nameAll(phone) {
   pick(layer, '.sec-head .pill').forEach((b, i) => { const k = i ? `cap.act.${i}` : 'cap.act'; name(b, k, 'box'); name(b.firstElementChild, `${k}.text`); });
   each(layer, '.seg-bar button', 'seg', 'button'); one(layer, '.seg-bar .glider', 'seg.line', 'box');
   pick(layer, '.li.go[data-row]').forEach(el => { const n = `row.${el.dataset.row}`; name(el, n, 'box'); one(el, 'b', `${n}.name`); one(el, 'small', `${n}.tag`); one(el, '.right', `${n}.right`); });
-  one(layer, '.about', 'about', 'box'); one(layer, '.about b', 'about.name'); one(layer, '.about .right', 'about.version');
+  one(layer, '.look .theme-ico', 'look.icon', 'box');
+  one(layer, '.about', 'about', 'box'); one(layer, '.about b', 'about.name'); one(layer, '.about .small', 'about.version');
   const up = layer?.querySelector('.up');
-  one(up, '.li.go', 'up', 'box'); one(up, '.li.go b', 'up.name'); one(up, '.li.go .right', 'up.right'); one(up, '.up-ver', 'up.version'); one(up, '.up-say', 'up.say');
-  pick(up, '.up-act .pill').forEach(b => { name(b, 'up.act', 'box'); name(b.firstElementChild, 'up.act.text'); }); one(up, '.pour', 'up.pour', 'box'); one(up, '.up-load > span:last-child', 'up.pct'); one(up, '.up-act .icon', 'up.drop', 'box');
+  pill(up?.querySelector('.about .pill'), 'up'); one(up, '.about .pill svg', 'up.icon', 'box');
+  one(up, ':scope > p.good', 'up.right'); one(up, '.up-ver', 'up.version'); one(up, '.up-more [role=alert]', 'up.say');
+  pill(up?.querySelector('.up-act .pill'), 'up.act'); one(up, '.pour', 'up.pour', 'box'); one(up, '.up-state', 'up.pct');
+  one(up, '.cancel-slot', 'up.cancel.slot', 'box'); one(up, '.cancel-slot .icon', 'up.drop', 'box');
+  one(layer, '.unbind', 'unbind', 'button');
   const pills = layer?.classList.contains('sub') ? pick(layer, '.section .add-fold .pill') : []; pills.forEach(b => { name(b, 'addr.add', 'box'); name(b.firstElementChild, 'addr.add.text'); });
   each(layer, '.swap:has(.sub-li)', () => 'temp', 'box'); one(layer, '.sub-li > span', 'temp.name'); one(layer, '.sub-li .right', 'temp.value');
   if (App.S.subShown?.kind === 'notes') {
@@ -163,7 +192,11 @@ function nameAll(phone) {
   if (entrySt) {
     one(entrySt, '.state', 'entry.state'); one(entrySt, '.entry-status-top .small', 'entry.meta'); one(entrySt, '.entry-addr-row code', 'entry.addr');
     pick(entrySt, '.entry-addr-row .pill').forEach((b, k) => { name(b, `entry.act.${k}`, 'box'); name(b.firstElementChild, `entry.act.${k}.text`); });
+    each(layer, '.facts dt', 'facts.key'); each(layer, '.facts dd', 'facts.value');
+    one(layer, '.section > .section > .pill', 'forward.adopt.btn', 'button');
   }
+  if (App.S.subShown?.kind === 'frameworks') one(layer, '.section > .pill', 'fw.scan', 'button');
+  if (App.S.subShown?.kind === 'launch') one(layer, '.section .fold-in > input.text', 'launch.search', 'input');
   const stepBox = layer?.querySelector('.step-box');
   if (stepBox) { one(stepBox, 'b', 'step.title'); one(stepBox, 'p', 'step.text'); each(stepBox, '.stepper span', 'step.item'); }
   pick(layer, '.chips .chip, .seg-inline .chip').filter(el => !el.dataset.k).forEach((el, i) => name(el, `chip.${i}`, 'button'));
@@ -192,15 +225,17 @@ function nameAll(phone) {
     pick(layer, '.stack .btn, .section > .btn').filter(el => !el.dataset.k).forEach((el, i) => name(el, `act.${i}`, 'button'));
   }
   pick(layer, '.li.go:not([data-row])').filter(el => !el.dataset.k).forEach((el, i) => {
-    const n = App.S.subShown?.kind === 'box' ? (['rekey', 'unbind'][i] || `go.${i}`) : `go.${i}`;
-    name(el, n, 'box'); one(el, 'span', `${n}.name`);
+    const n = App.S.subShown?.kind === 'box' ? 'rekey' : `go.${i}`;
+    name(el, n, 'box'); one(el, 'span', `${n}.name`); one(el, '.right', `${n}.right`);
   });
   // 绑定
   if (layer?.classList.contains('bind')) {
     each(layer, 'p.soft', (el, i) => (i ? `lead.${i}` : 'lead')); each(layer, 'p.err', 'err'); one(layer, '.finder', 'finder', 'box');
     pick(layer, '.pill').filter(b => !b.dataset.k).forEach(b => { name(b, 'rescan', 'box'); name(b.firstElementChild, 'rescan.text'); });
     pick(layer, '.field').forEach((el, i) => { one(el, 'span', `field.${i}.label`); one(el, 'input', `field.${i}`, 'input'); }); pick(layer, '.kv').forEach((el, i) => { name(el.children[0], `kv.${i}.key`); name(el.children[1], `kv.${i}.value`); });
-    pick(layer, '.diff').forEach((el, i) => { one(el, 'b', `diff.${i}.name`); each(el, 'p', `diff.${i}`); }); each(layer, '.stack .btn', 'act', 'button');
+    pick(layer, '.diff').forEach((el, i) => { one(el, 'b', `diff.${i}.name`); each(el, 'p', `diff.${i}`); });
+    const actions = { permission: ['act.0', 'camera.settings', 'act.1'], scan: ['rescan', 'act.0'] }[App.S.bind.step];
+    each(layer, '.stack .btn', (_, i) => actions?.[i] ?? `act.${i}`, 'button');
   }
   // 悬浮栏和菜单
   if (dock) {
@@ -225,19 +260,50 @@ function nameAll(phone) {
   return { layer, errors };
 }
 
-function measure(phone, layer, tokens) {
+function measure(phone, layer, tokens, full, scale) {
   const box = phone.getBoundingClientRect(), r1 = v => Math.round(v * 10) / 10, nodes = {};
   const own = el => { // 这个控件自己的字：不含图标，也不含里面另外起了名字的控件
     const list = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     while (walk.nextNode()) { const p = walk.currentNode.parentElement; if (!p.closest('svg') && p.closest('[data-k]') === el && walk.currentNode.nodeValue) list.push(walk.currentNode); }
     return list;
   };
-  const token = (el, prop) => { const theme = phone.closest('[data-theme]'), was = theme.dataset.theme, read = t => { theme.dataset.theme = t; return getComputedStyle(el)[prop]; }, pair = `${read('light')}|${read('dark')}`; theme.dataset.theme = was; return pair.startsWith('rgba(0, 0, 0, 0)|') ? undefined : tokens[pair] || pair; };
+  // color-mix(in srgb, ...) 的计算值是 0..1 的通道，转成与安卓 Color 相同的 8 位值。
+  const rgb = value => {
+    if (!value.startsWith('color(srgb ')) return value;
+    const [r, g, b, a = 1] = value.slice(11, -1).split(/\s+(?:\/\s+)?/).map(Number);
+    const channels = [r, g, b].map(c => Math.round(c * 255)).join(', ');
+    return !a ? 'rgba(0, 0, 0, 0)' : a === 1 ? `rgb(${channels})` : `rgba(${channels}, ${a})`;
+  };
+  const token = (el, prop, pseudo) => {
+    const theme = phone.closest('[data-theme]'), was = theme.dataset.theme;
+    const read = t => {
+      theme.dataset.theme = t;
+      const value = getComputedStyle(el, pseudo)[prop];
+      return rgb(prop === 'boxShadow' ? value.match(/(?:rgba?|color)\([^)]+\)/)[0] : value);
+    };
+    const pair = `${read('light')}|${read('dark')}`; theme.dataset.theme = was;
+    return pair === 'rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)' ? undefined : tokens[pair] || pair;
+  };
+  const paint = (el, pseudo, frame) => {
+    const s = getComputedStyle(el, pseudo), fill = token(el, 'backgroundColor', pseudo);
+    if (!frame) return { fill };
+    const line = parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none' ? token(el, 'borderTopColor', pseudo)
+      : el.matches('.mcell, .mblock-pack, .mexp') && s.boxShadow !== 'none' ? token(el, 'boxShadow') : undefined;
+    return { fill, line, radius: parseFloat(s.borderTopLeftRadius) || undefined };
+  };
   phone.querySelectorAll('[data-k]').forEach(el => {
     const r = el.getBoundingClientRect(); if (!r.width && !r.height) return;
     const inPage = layer?.contains(el), top = inPage ? layer.getBoundingClientRect().top - layer.scrollTop : box.top, n = nodes[el.dataset.k] = { kind: el.dataset.kind }, place = q => { n.x = r1(q.left - box.left); n.y = r1(q.top - top); n.w = r1(q.right - q.left); n.h = r1(q.bottom - q.top); };
     if (!inPage) n.over = true; // 位置按整屏算，不随页面滚动
     if (n.kind !== 'text') place(r);
+    // 图标和胶囊的可见框小于点击区，分别量两层。
+    if (el.matches('button.icon, button.pill')) {
+      const icon = el.classList.contains('icon'), face = icon ? el : el.firstElementChild, pseudo = icon ? '::before' : null;
+      const s = getComputedStyle(face, pseudo), q = face.getBoundingClientRect();
+      const rect = icon ? [parseFloat(s.left), parseFloat(s.top), r.width - parseFloat(s.left) - parseFloat(s.right), r.height - parseFloat(s.top) - parseFloat(s.bottom)]
+        : [q.left - r.left, q.top - r.top, q.width, q.height];
+      n.face = { rect: rect.map(r1), ...paint(face, pseudo, true) };
+    }
     if (n.kind === 'input') { n.text = el.tagName === 'SELECT' ? (el.selectedOptions?.[0]?.textContent || el.value) : el.type === 'password' ? el.placeholder : el.value || el.placeholder; }
     const parts = own(el);
     if (parts.length) {
@@ -252,12 +318,13 @@ function measure(phone, layer, tokens) {
       if (n.kind === 'text') place(rect); else n.tx = [rect.left - box.left, rect.top - top, rect.right - rect.left, rect.bottom - rect.top].map(r1);
       n.lines = lines.map(l => l.text.trim());
     }
-    if (tokens) { // 颜色和字只量一次，不随宽度变
-      const s = getComputedStyle(el); let fade = 1; for (let p = el; p && p !== phone; p = p.parentElement) fade *= +getComputedStyle(p).opacity;
-      if (n.lines || n.kind === 'input') { const lead = parts[0]?.parentElement || el, f = getComputedStyle(lead); Object.assign(n, { ink: token(lead, 'color'), size: parseFloat(f.fontSize), weight: +f.fontWeight }); }
-      const fill = token(el, 'backgroundColor'); if (fill) n.fill = fill;
-      if (n.kind !== 'text') { if (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none') n.line = token(el, 'borderTopColor'); const radius = parseFloat(s.borderTopLeftRadius); if (radius) n.radius = radius; }
-      if (fade < 1) n.fade = Math.round(fade * 100) / 100;
+    // 大字号的实例动作从图标换成文字按钮，悬浮栏圆角也跟着高度变。
+    if (full || el.matches('.inst-ops .btn, .dock')) {
+      const style = full ? n : (n.style = {});
+      let fade = 1; for (let p = el; p && p !== phone; p = p.parentElement) fade *= +getComputedStyle(p).opacity;
+      if (n.lines || n.kind === 'input') { const lead = parts[0]?.parentElement || el, f = getComputedStyle(lead); Object.assign(style, { ink: token(lead, 'color'), size: parseFloat(f.fontSize) / scale, weight: +f.fontWeight }); }
+      Object.assign(style, paint(el, null, n.kind !== 'text'));
+      if (fade < 1) style.fade = Math.round(fade * 100) / 100;
     }
   });
   return nodes;
@@ -266,7 +333,7 @@ function measure(phone, layer, tokens) {
 /* ---------- 导出 ---------- */
 const server = http.createServer((req, res) => {
   const file = path.join(root, path.normalize(decodeURIComponent(req.url.split('?')[0])));
-  if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' }); fs.createReadStream(file).pipe(res);
 });
 await new Promise(done => server.listen(0, '127.0.0.1', done));
@@ -296,15 +363,14 @@ async function layoutOf({ w, fs: size }) {
     const scenes = await p.evalJS(`(async () => {
       const nameAll = ${nameAll}, measure = ${measure}, phone = document.getElementById('phone'), out = {};
       for (const { id } of Data.SCENES) {
-        if (${JSON.stringify(SKIP)}.includes(id)) continue;
         App.load(id); await new Promise(done => setTimeout(done, 60));
         const { layer, errors } = nameAll(phone);
-        out[id] = { errors, nodes: measure(phone, layer, ${full} ? ${JSON.stringify(tokens)} : null), tall: layer ? layer.scrollHeight : 0 };
+        out[id] = { errors, nodes: measure(phone, layer, ${JSON.stringify(tokens)}, ${full}, ${size}), tall: layer ? layer.scrollHeight : 0 };
       }
       return out;
     })()`);
     if (p.pageErrors.length) throw new Error(p.pageErrors[0]);
-    const input = full && await p.evalJS(`Object.fromEntries(Data.SCENES.filter(s => !${JSON.stringify(SKIP)}.includes(s.id)).map(s => [s.id, { name: s.name, group: s.group, ...s.make() }]))`);
+    const input = full && await p.evalJS(`Object.fromEntries(Data.SCENES.map(s => [s.id, { name: s.name, group: s.group, ...s.make() }]))`);
     return { w, fs: size, theme, scenes, input, now: await p.evalJS('Data.now()') };
   } finally { await p.close(); }
 }
@@ -313,7 +379,7 @@ async function layoutOf({ w, fs: size }) {
 async function motionOf() {
   const p = await open('motion=normal&w=390&fs=1', true);
   try {
-    return await p.evalJS(`(async () => {
+    const motion = await p.evalJS(`(async () => {
       const wait = ms => new Promise(done => setTimeout(done, ms)), phone = document.getElementById('phone'), steps = Array.from({ length: 11 }, (_, i) => i / 10), out = { size: [phone.clientWidth, phone.clientHeight], wipes: [], dock: [], pour: [], ribbon: [] };
       // 换页轮廓
       const at = { dash: [246], ops: [150, 340, 570], gpu: [[96, 170], [196, 268], [292, 520], [548, 660], [684, 812]], set: [0, 150, 276, 372], detail: [420], box: [208], notes: [318], bind: [186, 300] };
@@ -347,6 +413,8 @@ async function motionOf() {
       preact.render(null, host); host.remove();
       return out;
     })()`);
+    if (p.pageErrors.length) throw new Error(p.pageErrors[0]);
+    return motion;
   } finally { await p.close(); }
 }
 
