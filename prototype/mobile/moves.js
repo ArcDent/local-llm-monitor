@@ -4,8 +4,8 @@
  */
 (function (root) {
   'use strict';
-  const { h, Component, render } = preact, { useRef, useLayoutEffect, useEffect, useState } = preactHooks;
-  const { TURN, PAGE, clamp, mix, ease, tween, value, still, animate, FLOW, EXIT, rate } = Motion;
+  const { h, Component, render } = preact, { useRef, useLayoutEffect, useState } = preactHooks;
+  const { TURN, PAGE, clamp, mix, ease, tween, value, still, animate, FLOW } = Motion;
   const NS = 'http://www.w3.org/2000/svg';
 
   const n1 = v => v.toFixed(1);
@@ -64,33 +64,34 @@
     };
   }
 
+  function silent(el) {
+    el.inert = true; el.setAttribute('aria-hidden', 'true'); return el;
+  }
   function shadow(el) {
-    const copy = el.cloneNode(true), from = [el, ...el.querySelectorAll('*')], to = [copy, ...copy.querySelectorAll('*')];
-    from.forEach((node, i) => {
-      if (node.tagName === 'CANVAS' && node.width) to[i].getContext('2d').drawImage(node, 0, 0);
-      if (node.tagName === 'INPUT' || node.tagName === 'SELECT') to[i].value = node.value;
-    });
-    copy.setAttribute('aria-hidden', 'true'); copy.inert = true;
-    copy.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
-    return copy;
+    // 不能深拷贝含密钥的子树，连临时副本也只建空输入框。
+    const clone = node => {
+      if (node.nodeType !== 1) return node.cloneNode();
+      if (node.matches('input[type=password],input[name=key]')) {
+        const blank = document.createElement('input'); blank.className = node.className;
+        blank.type = 'password'; blank.placeholder = '••••••••'; return blank;
+      }
+      const copy = node.cloneNode(false);
+      for (const child of node.childNodes) copy.append(clone(child));
+      if (node.tagName === 'CANVAS' && node.width) copy.getContext('2d').drawImage(node, 0, 0);
+      if (node.tagName === 'SELECT') copy.value = node.value;
+      copy.removeAttribute('id'); return copy;
+    };
+    return silent(clone(el));
   }
   const keepScroll = (el, copy) => { copy.scrollTop = el.scrollTop; };
 
-  function leave(el, frames, ms = 120) {
-    if (!el || still()) return;
-    const copy = shadow(el);
-    copy.style.pointerEvents = 'none';
-    el.parentElement.append(copy);
-    keepScroll(el, copy);
-    const anim = animate(copy, frames, { duration: ms, easing: EXIT, fill: 'forwards' });
-    let timer = 0;
-    const off = Motion.onChange(() => { if (still()) drop(); });
-    const drop = () => { clearTimeout(timer); off(); anim.cancel(); copy.remove(); };
-    timer = setTimeout(drop, ms * rate());
-  }
-
   const out = (from, t) => from * (1 - clamp(t / .4, 0, 1));
   const into = (from, t) => (from ? mix(from, 1, clamp(t, 0, 1)) : clamp((t - .4) / .6, 0, 1));
+
+  function lockIncoming(inner, locked) {
+    inner.inert = locked;
+    inner.style.pointerEvents = locked ? 'none' : '';
+  }
 
   class Swap extends Component {
     getSnapshotBeforeUpdate(prev) {
@@ -98,7 +99,7 @@
       return { k: prev.k, tall: this.box.getBoundingClientRect().height, ghost: shadow(this.inner), o: this.run ? +this.inner.style.opacity || 0 : 1 };
     }
     componentDidUpdate(prev, _, snap) {
-      if (prev.k !== this.props.k && !snap) { this.end(); return; }
+      if (this.props.now || (prev.k !== this.props.k && !snap)) { this.end(); return; }
       if (!snap) return;
       const same = this.ghost && this.gk === this.props.k ? +this.ghost.style.opacity || 0 : 0;
       this.end();
@@ -110,15 +111,16 @@
         box.style.height = `${mix(snap.tall, to, ease.flow(t))}px`;
         snap.ghost.style.opacity = out(snap.o, t);
         inner.style.opacity = into(same, t);
+        lockIncoming(this.inner, t < 0.4);
       };
       step(0);
-      this.run = tween(TURN, step, () => this.end(), ease.linear);
+      this.run = tween(this.props.ms || TURN, step, () => this.end(), ease.linear);
     }
     end() {
       this.run?.cancel(); this.run = null;
       this.ghost?.remove(); this.ghost = null;
       if (this.box) this.box.style.cssText = '';
-      if (this.inner) this.inner.style.opacity = '';
+      if (this.inner) { this.inner.style.opacity = ''; lockIncoming(this.inner, false); }
     }
     componentWillUnmount() { this.end(); }
     render({ children, cls = '' }) { return h('div', { class: `swap ${cls}`, ref: el => { this.box = el; } }, h('div', { ref: el => { this.inner = el; } }, children)); }
@@ -128,41 +130,64 @@
     size() {
       const el = this.inner.firstElementChild;
       const mode = this.props.mode;
-      const r = mode === 'sure' ? 12 : mode === 'bar' ? 14 : (48 + 16 * this.props.fs) / 2;
+      const r = mode === 'sure' || mode === 'bar' ? 18 : (48 + 16 * this.props.fs) / 2;
       return { w: el.offsetWidth + 2, h: el.offsetHeight + 2, r };
     }
-    put({ w, h: tall, r }) { Object.assign(this.box.style, { width: `${w}px`, height: `${tall}px`, borderRadius: `${r}px` }); this.at = { w, h: tall, r }; }
-    componentDidMount() { this.put(this.size()); }
+    measure() { this.props.measure(this.at.h * (1 - this.tuck.now)); }
+    put({ w, h: tall, r }) { Object.assign(this.box.style, { width: `${w}px`, height: `${tall}px`, borderRadius: `${r}px` }); this.at = { w, h: tall, r }; this.measure(); }
+    componentDidMount() {
+      this.tuck = value(+this.props.tucked, p => { this.box.style.setProperty('--tuck', p); this.measure(); });
+      this.put(this.size()); this.tuck.set(+this.props.tucked);
+    }
     getSnapshotBeforeUpdate(prev) {
-      if (prev.k === this.props.k) return null;
+      if (prev.k === this.props.k || prev.hidden || this.props.hidden) return null;
       return { k: prev.k, at: this.at, ghost: shadow(this.inner), o: this.inner.style.opacity === '' ? 1 : +this.inner.style.opacity };
     }
     componentDidUpdate(prev, _, snap) {
+      if (prev.tucked !== this.props.tucked) this.tuck.go(+this.props.tucked);
+      if (this.props.hidden) { this.end(false); return; }
+      if (prev.hidden) {
+        this.put(this.size());
+        animate(this.box, [{ transform: 'translateY(100px)' }, { transform: 'none' }], { duration: TURN, easing: FLOW });
+        return;
+      }
       if (!snap) {
-        if (!this.run) this.put(this.size());
-        if (prev.hidden && !this.props.hidden) animate(this.box, [{ transform: 'translateY(100px)' }, { transform: 'none' }], { duration: this.props.pace, easing: FLOW });
+        if (this.peekFrom) return;
+        const to = this.size();
+        // 读数换行时更新目标尺寸，不提前解除交接前 40% 的点击锁。
+        if (this.run && this.ghost) { Object.assign(this.dest, to); return; }
+        if (this.run && this.dest?.h === to.h && this.dest?.w === to.w) return;
+        if (this.at.h !== to.h || this.at.w !== to.w) {
+          const from = this.at; this.end(false); this.dest = to;
+          this.run = tween(TURN, p => this.put({ w: mix(from.w, to.w, p), h: mix(from.h, to.h, p), r: mix(from.r, to.r, p) }), () => this.end());
+        }
         return;
       }
       const same = this.ghost && this.gk === this.props.k ? +this.ghost.style.opacity || 0 : 0;
-      this.end();
-      const to = this.size();
-      if (still() || this.props.now) { this.put(to); return; }
+      this.end(false);
+      const to = this.dest = this.size();
+      const cancel = this.inner.querySelector('.sure button');
+      if (still() || this.props.now) { this.put(to); cancel?.focus({ preventScroll: true }); return; }
       this.ghost = snap.ghost; this.gk = snap.k; snap.ghost.classList.add('ghost');
       this.box.append(snap.ghost);
       const step = t => {
         const q = ease.flow(t);
         this.put({ w: mix(snap.at.w, to.w, q), h: mix(snap.at.h, to.h, q), r: mix(snap.at.r, to.r, q) });
-        snap.ghost.style.opacity = out(snap.o, t);
-        this.inner.style.opacity = into(same, t);
+        snap.ghost.style.opacity = prev.tucked ? 0 : out(snap.o, t);
+        this.inner.style.opacity = this.props.tucked ? 0 : into(same, t);
+        const unlocking = this.inner.inert && t >= .4;
+        lockIncoming(this.inner, t < 0.4);
+        if (unlocking) cancel?.focus({ preventScroll: true });
       };
       step(0);
-      this.run = tween(prev.k === 'tabs' || this.props.k === 'tabs' || prev.k === 'launch' || this.props.k === 'launch' ? this.props.pace : TURN, step, () => this.end(), ease.linear);
+      const page = [prev.k, this.props.k].some(k => k === 'tabs' || k === 'launch') && !prev.tucked && !this.props.tucked && prev.mode !== 'sure' && this.props.mode !== 'sure';
+      this.run = tween(page ? this.props.pace : TURN, step, () => this.end(), ease.linear);
     }
     peek(p, vnode, k) {
-      if (!this.ghost || this.gk !== k) {
+      if (!this.peekFrom || this.gk !== k) {
         this.end();
         this.peekFrom = { ...this.at };
-        this.ghost = document.createElement('div');
+        this.ghost = silent(document.createElement('div'));
         this.ghost.className = 'dock-in ghost';
         this.gk = k;
         render(vnode, this.ghost);
@@ -175,7 +200,7 @@
       this.inner.style.opacity = out(1, t); this.ghost.style.opacity = into(0, t);
     }
     unpeek(left) {
-      if (!this.ghost) return;
+      if (!this.peekFrom) return;
       const a = +this.inner.style.opacity, b = +this.ghost.style.opacity, ghost = this.ghost, inner = this.inner;
       const cur = { ...this.at }, backTo = this.peekFrom || this.size();
       this.run = tween(Math.max(120, PAGE * left), t => {
@@ -185,14 +210,15 @@
         inner.style.opacity = mix(a, 1, t);
       }, () => this.end(), ease.linear);
     }
-    end() {
+    end(settle = true) {
       this.run?.cancel(); this.run = null;
+      if (this.peekFrom && this.ghost) { render(null, this.ghost); this.peekFrom = null; }
       this.ghost?.remove(); this.ghost = null;
-      if (this.inner) this.inner.style.opacity = '';
-      if (this.box && this.inner?.firstElementChild) this.put(this.size());
+      if (this.inner) { this.inner.style.opacity = ''; lockIncoming(this.inner, false); }
+      if (settle && this.box && this.inner?.firstElementChild) this.put(this.size());
     }
-    componentWillUnmount() { this.run?.cancel(); }
-    render({ children, hidden, away, label }) { return h('div', { class: 'dock', hidden, inert: away, role: 'group', 'aria-label': label, ref: el => { this.box = el; } }, h('div', { class: 'dock-in', ref: el => { this.inner = el; } }, children)); }
+    componentWillUnmount() { this.tuck.stop(); this.run?.cancel(); if (this.peekFrom && this.ghost) render(null, this.ghost); }
+    render({ children, hidden, tucked, away, label }) { return h('div', { class: 'dock', hidden, inert: away || tucked, role: 'group', 'aria-label': label, ref: el => { this.box = el; } }, h('div', { class: 'dock-in', ref: el => { this.inner = el; } }, children)); }
   }
 
   function Glider({ index, count, inset = 0, wide = 32, ms = PAGE, full = false }) {
@@ -213,7 +239,7 @@
       const da = a - from[0], db = b - from[1], out = Math.min(8, Math.abs(da) / 2, Math.abs(db) / 2);
       run.current = tween(ms, t => { const q = ease.flow(t), e = 2 * out * q * (1 - q); put(from[0] + da * q - e, from[1] + db * q + e); }, () => { run.current = null; }, ease.linear);
     }, [index, count]);
-    useEffect(() => {
+    useLayoutEffect(() => {
       const watch = new ResizeObserver(() => { if (bar.current && !run.current) { const [a, b] = spot(now.current); put(a, b); } });
       watch.observe(bar.current.parentElement);
       return () => { watch.disconnect(); run.current?.cancel(); };
@@ -240,13 +266,13 @@
       if (!from || still() || Math.abs(from[0] - next[0]) < .5) { put(next[0], next[1]); return; }
       run.current = tween(TURN, p => put(mix(from[0], next[0], p), mix(from[1], next[1], p)), () => { run.current = null; });
     }, [watchKey]);
-    useEffect(() => () => run.current?.cancel(), []);
+    useLayoutEffect(() => () => run.current?.cancel(), []);
     return h('i', { class: 'glider-y', ref: bar });
   }
 
-  function Fold({ open, children, cls = '', rise, fresh, snapIn, tag = 'div' }) {
+  function Fold({ open, children, cls = '', snapIn, tag = 'div', ms = TURN }) {
     const box = useRef(null), inner = useRef(null), run = useRef(null), last = useRef(children);
-    const init = useRef(open && !fresh), openRef = useRef(open);
+    const init = useRef(open), openRef = useRef(open);
     const [kept, setKept] = useState(open);
     openRef.current = open;
     if (open) last.current = children;
@@ -254,20 +280,20 @@
     const paint = p => {
       if (!box.current || !inner.current) return;
       box.current.style.height = p >= 1 ? '' : `${p * inner.current.getBoundingClientRect().height}px`;
-      box.current.style.overflow = p >= 1 || rise ? '' : 'hidden';
+      box.current.style.overflow = p >= 1 ? '' : 'hidden';
       box.current.style.pointerEvents = openRef.current ? '' : 'none';
       inner.current.style.opacity = p >= 1 ? '' : clamp((p - .25) / .75, 0, 1);
-      if (rise) inner.current.style.transform = p >= 1 ? '' : `translateY(${(1 - p) * 14}px)`;
+      if (ms === 180) inner.current.style.transform = `scale(${.94 + .06 * p})`;
     };
     useLayoutEffect(() => {
       if (open && !kept) setKept(true);
       if (!box.current) return;
-      run.current ??= value((init.current || (open && snapIn)) && !rise ? 1 : 0, paint);
+      run.current ??= value(init.current || (open && snapIn) ? 1 : 0, paint);
       if (open && snapIn) { run.current.set(1); return; }
       paint(run.current.now);
-      if (run.current.goal !== (open ? 1 : 0)) run.current.go(open ? 1 : 0, TURN, () => { if (!openRef.current) setKept(false); });
-    }, [open, show]);
-    useEffect(() => () => run.current?.stop(), []);
+      if (run.current.goal !== (open ? 1 : 0)) run.current.go(open ? 1 : 0, ms, () => { if (!openRef.current) setKept(false); });
+    }, [open, show, snapIn]);
+    useLayoutEffect(() => () => run.current?.stop(), []);
     if (!show) return null;
     return h(tag, { ref: box, class: `fold-box ${cls}`, 'aria-hidden': open ? undefined : 'true', inert: !open || undefined }, h('div', { ref: inner, class: 'fold-in' }, open ? children : last.current));
   }
@@ -322,7 +348,7 @@
         for (const k of ids) {
           const el = map.get(k), old = snap.items.get(k); if (!el || !old) continue;
           this.stopKey(k);
-          const dy = old.top - (el.getBoundingClientRect().top - base); if (Math.abs(dy) < .5) continue;
+          el.style.transform = ''; const dy = old.top - (el.getBoundingClientRect().top - base); if (Math.abs(dy) < .5) continue;
           el.style.transform = `translateY(${dy}px)`;
           const run = tween(TURN, p => { el.style.transform = `translateY(${dy * (1 - p)}px)`; }, () => { el.style.transform = ''; this.runs.delete(k); });
           this.runs.set(k, { cancel: () => { run.cancel(); el.style.transform = ''; } });
@@ -356,7 +382,7 @@
     if (still()) { sweeping?.cancel(); apply(); return; }
     const prev = sweeping ? sweeping.freeze() : null;
     const prevScrolls = prev ? [...prev.querySelectorAll('.layer')].map(el => [el, el.scrollTop]) : [];
-    const old = document.createElement('div');
+    const old = silent(document.createElement('div'));
     old.className = 'fade-theme'; old.dataset.theme = dark ? 'light' : 'dark'; old.style.background = 'var(--page)'; old.style.color = 'var(--ink)';
     const live = [...phone.children].filter(el => !el.classList.contains('fade-theme'));
     const copies = live.map(shadow);
@@ -366,7 +392,7 @@
     live.forEach((el, i) => keepScroll(el, copies[i]));
     prevScrolls.forEach(([el, top]) => { el.scrollTop = top; });
     apply();
-    const anim = old.animate(sweepFrames(x, y, phone.clientWidth, phone.clientHeight, dark), { duration: 555 * rate(), fill: 'both', easing: 'cubic-bezier(.32,.13,.23,1)' });
+    const anim = animate(old, sweepFrames(x, y, phone.clientWidth, phone.clientHeight, dark), { duration: 555, fill: 'both', easing: FLOW }, () => ctrl.cancel());
     const off = Motion.onChange(() => { if (still()) ctrl.cancel(); });
     const ctrl = {
       cancel() { off(); anim.cancel(); old.remove(); if (sweeping === ctrl) sweeping = null; },
@@ -379,8 +405,144 @@
       },
     };
     sweeping = ctrl;
-    anim.finished.then(() => ctrl.cancel(), () => {});
+
   }
 
-  root.Moves = { createWipe, shadow, keepScroll, leave, Swap, Dock, Glider, GliderY, Fold, Rows, sweepTheme };
+
+  // 退出期间只剩无交互的画面和拦截层，原触发按钮在最后一帧才拿回焦点。
+  class Popup extends Component {
+    getSnapshotBeforeUpdate(prev) {
+      if (!prev.kind || this.props.kind || still()) return null;
+      const copy = shadow(this.box.firstElementChild);
+      const menu = this.box.querySelector('.menu');
+      if (menu) this.scroll = menu.scrollTop;
+      return copy;
+    }
+    componentDidMount() { this.componentDidUpdate({}); }
+    componentDidUpdate(prev, _, copy) {
+      const { kind, trigger, fault } = this.props, box = this.box;
+      if (prev.kind === kind && !fault) return;
+      this.run?.cancel();
+      if (kind) {
+        const resumed = this.last === kind && this.ghost;
+        this.last = kind; this.trigger = trigger || this.trigger;
+        this.ghost?.remove(); this.ghost = null;
+        const body = box.querySelector('.menu,.save'), distance = body.classList.contains('save') ? 14 : body.style.bottom ? 5 : -5;
+        const from = resumed ? +box.style.opacity : 0, y = resumed ? this.y : distance;
+        const step = p => { box.style.opacity = mix(from, 1, p); this.y = y * (1 - p); body.style.transform = `translateY(${this.y}px)`; };
+        box.dataset.phase = 'entering'; step(0);
+        this.run = tween(fault ? 0 : 170, step, () => { box.dataset.phase = 'open'; });
+        if (!resumed) body.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+      } else if (prev.kind) {
+        box.dataset.phase = 'exiting'; this.ghost = copy;
+        if (copy) { box.append(copy); const menu = copy.querySelector('.menu'); if (menu) menu.scrollTop = this.scroll; }
+        const from = +box.style.opacity;
+        this.run = tween(120, p => { box.style.opacity = from * (1 - p); }, () => {
+          copy?.remove(); this.ghost = null; delete box.dataset.phase;
+          this.props.closed(); this.trigger?.focus({ preventScroll: true }); this.trigger = null;
+        }, ease.exit);
+      }
+    }
+    componentWillUnmount() { this.run?.cancel(); }
+    render({ children }) { return h('div', { class: 'popup', ref: el => { this.box = el; } }, children); }
+  }
+
+  function installPress(phone, ctx) {
+    const active = new Map(), blocked = new Set();
+    let finger, released, serial = 0;
+    const draw = (g, p) => {
+      g.p = p; g.el.style.setProperty('--p', p); g.el.rail?.(p);
+    };
+    function stop(g, reset = true) {
+      if (!g) return;
+      clearTimeout(g.timer); cancelAnimationFrame(g.frame); g.run?.cancel(); active.delete(g.el);
+      if (reset) draw(g, 0);
+    }
+    const valid = g => !g.invalid && g.el.isConnected && !g.el.disabled && !g.el.closest('[inert],.rest,[hidden]') && g.key === ctx.key(g.el);
+    function rise(g) {
+      clearTimeout(g.timer); g.run?.cancel();
+      const from = g.p;
+      g.run = tween(Math.max(1000 / 120, 60 * (1 - from)), t => {
+        draw(g, mix(from, 1, t));
+        if (g.p >= .8 && g.quick && !g.frame && !still()) g.frame = requestAnimationFrame(() => release(g));
+      }, null, ease.touch);
+    }
+    function release(g, cancelled = false) {
+      if (active.get(g.el) !== g) return;
+      stop(g, false);
+      if (g.p < .001 || still()) { draw(g, 0); return; }
+      const from = g.p; active.set(g.el, g);
+      g.run = tween(cancelled ? Math.max(1000 / 120, 60 * from) : 120, t => draw(g, from * (1 - t)), () => active.delete(g.el), cancelled ? ease.touch : ease.exit);
+    }
+    function cancel(hard = false) {
+      const g = finger || released; if (!g) return;
+      finger = released = null; blocked.add(g.id);
+      if (hard) stop(g); else release(g, true);
+      ctx.unhold();
+    }
+    const down = e => {
+      if (e.button) return;
+      if (!phone.contains(e.target)) { cancel(); return; }
+      if (finger) { cancel(); blocked.add(e.pointerId); return; }
+      released = null; blocked.delete(e.pointerId);
+      const el = e.target.closest('button');
+      if (!el || el.disabled || el.closest('[inert]')) { blocked.add(e.pointerId); return; }
+      const old = active.get(el); stop(old, false);
+      const g = finger = { el, id: e.pointerId, seq: ++serial, p: old?.p || 0, key: ctx.key(el), rect: el.getBoundingClientRect(), x: e.clientX, y: e.clientY };
+      ctx.hold(el); active.set(el, g);
+      if (e.pointerType === 'touch' && el.closest('.layer,.menu,.dialog-body')) g.timer = setTimeout(() => { if (finger === g && valid(g)) rise(g); }, 100);
+      else rise(g);
+    };
+    const move = e => {
+      if (!finger || finger.id !== e.pointerId) return;
+      const { rect: r, x, y } = finger, a = e.clientX, b = e.clientY;
+      if (a < r.left || a > r.right || b < r.top || b > r.bottom || Math.hypot(a - x, b - y) >= 8) cancel();
+    };
+    function up(e) {
+      move(e);
+      if (finger?.id !== e.pointerId) return;
+      if (!valid(finger)) { cancel(true); return; }
+      released = finger; finger = null; clearTimeout(released.timer);
+      const g = released;
+      g.frame = requestAnimationFrame(() => { if (released === g) { ctx.unhold(); release(g, true); released = null; } });
+    }
+    addEventListener('pointerdown', down, true); addEventListener('pointermove', move, true); addEventListener('pointerup', up, true);
+    for (const type of ['lostpointercapture', 'pointercancel']) addEventListener(type, e => { if (finger?.id === e.pointerId) cancel(); }, true);
+    addEventListener('blur', () => cancel());
+    phone.addEventListener('scroll', e => { if (finger && e.target.contains(finger.el)) cancel(); }, true);
+    phone.addEventListener('keydown', e => {
+      if (!e.repeat && ['Enter', ' '].includes(e.key) && e.target.matches('button')) down({ target: e.target, pointerId: -1 });
+    }, true);
+    phone.addEventListener('keyup', e => { if (finger?.id === -1 && e.key === ' ') up({ pointerId: -1 }); }, true);
+    phone.addEventListener('click', e => {
+      const el = e.target.closest('button');
+      const g = released || (finger?.id === -1 ? finger : null);
+      if (e.target.closest('[inert],.popup[data-phase=exiting]') || (e.detail && (blocked.has(e.pointerId) || !g || !valid(g) || g.el !== el)) || (el && el.disabled)) {
+        if (!el && !e.target.closest('.popup[data-phase=exiting],[inert]')) return;
+        e.preventDefault(); e.stopImmediatePropagation(); cancel(true); return;
+      }
+      if (!el) return;
+      const hit = g || { el, key: ctx.key(el), seq: ++serial, p: 0 };
+      const p = hit.p; stop(hit); released = finger = null;
+      // 先清旧控件再执行业务，只有原入口仍在时才恢复按压进度。
+      const after = () => {
+        ctx.unhold();
+        if (!valid(hit) || still() || hit.seq !== serial || el.matches('.auto-arrows button')) return;
+        active.set(el, hit); draw(hit, p); hit.frame = 0;
+        if (p >= .8) release(hit); else { hit.quick = true; rise(hit); }
+      };
+      phone.addEventListener('click', after, { once: true });
+    }, true);
+    const validate = () => {
+      for (const g of active.values()) if (!valid(g)) {
+        if (g === finger || g === released) { blocked.add(g.id); g.invalid = true; }
+        stop(g);
+      }
+    };
+    const clear = () => { cancel(true); for (const g of active.values()) stop(g); blocked.clear(); };
+    Motion.onChange(() => { if (still()) for (const g of active.values()) if (g !== finger) stop(g); });
+    return { validate, clear, cancel };
+  }
+
+  root.Moves = { cancelTheme: () => sweeping?.cancel(), createWipe, shadow, keepScroll, silent, installPress, Popup, Swap, Dock, Glider, GliderY, Fold, Rows, sweepTheme };
 })(window);

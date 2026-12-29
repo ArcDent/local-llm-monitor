@@ -3,10 +3,13 @@ package llmon.app.ui.draw
 import android.graphics.PathIterator
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.requiredWidth
-import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
 import androidx.compose.ui.unit.dp
@@ -96,7 +99,7 @@ class SparkTest {
                                 color = Colors.dark.ink,
                                 focusPoints = listOf(8.0, 18.0, 25.0),
                                 focusColor = Colors.dark.lanes[0],
-                                active = true,
+                                focusId = "chatbot",
                             )
                             MetricPlot(lines = lines, metric = MetricId.GENERATION_SPEED, range = MetricRange.H1, now = now)
                         }
@@ -105,10 +108,50 @@ class SparkTest {
             }
         }
         waitForIdle()
-        onNodeWithTag("mexp.plot", useUnmergedTree = true).assertExists()
+        onNodeWithTag("mexp.plot", useUnmergedTree = true).assertHeightIsEqualTo(84.dp)
         onNodeWithTag("mexp.tick.0", useUnmergedTree = true).assertExists()
         onNodeWithTag("mexp.axis.0", useUnmergedTree = true).assertExists()
         onNodeWithTag("mexp.axis.1", useUnmergedTree = true).assertExists()
         onNodeWithTag("mexp.axis.2", useUnmergedTree = true).assertTextEquals("现在")
+    }
+
+    @Test fun focusSwitchHandsOverAt72msAndEndsAt180ms() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+    ) {
+        var target by mutableStateOf("a")
+        var shown = FocusFrame<String>(null, 0f)
+        runOnUiThread {
+            activity!!.setContent {
+                val frame = focusFrame(target) { it }
+                SideEffect { shown = frame }
+                Column(Modifier.requiredWidth(160.dp)) {
+                    Spark(listOf(1.0, 2.0, null, 3.0), Colors.light.ink,
+                        listOf(1.0, null, 2.0, 1.0), Colors.light.lanes[0], Modifier.testTag("spark"), target)
+                    Pour(.5f, true, "核对", Modifier.height(16.dp).testTag("low"))
+                    Pour(.5f, false, "下载", Modifier.testTag("full"))
+                }
+            }
+        }
+        mainClock.autoAdvance = false
+        repeat(3) { mainClock.advanceTimeByFrame() }
+        onNodeWithTag("spark").assertHeightIsEqualTo(30.dp)
+        onNodeWithTag("low").assertHeightIsEqualTo(16.dp)
+        onNodeWithTag("full").assertHeightIsEqualTo(32.dp)
+        assertEquals(FocusFrame("a", 1f), shown)
+        runOnUiThread {
+            target = "b"
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        fun step(ms: Int) = focusAt(FocusFrame("a", 1f), "b", ms / 180f) { it }
+        assertEquals("a", step(71).item)
+        assertTrue(step(71).amount > 0f)
+        assertEquals(0f, step(72).amount, .0001f)
+        assertEquals("b", step(73).item)
+        assertTrue(step(73).amount > 0f)
+        assertEquals(1f, step(180).amount, .0001f)
+        val trace = List(16) { mainClock.advanceTimeByFrame(); shown }
+        assertTrue(trace.any { it.item == "a" && it.amount in .001f.. .999f })
+        assertTrue(trace.any { it.item == "b" && it.amount in .001f.. .999f })
+        assertEquals(FocusFrame("b", 1f), shown)
     }
 }

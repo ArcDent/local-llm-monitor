@@ -1,25 +1,22 @@
 package llmon.app.ui.board
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import java.time.ZoneId
-import llmon.app.core.Machine
-import llmon.app.core.Trouble
-import llmon.app.core.Via
-import llmon.app.core.Words
-import llmon.app.core.label
+import llmon.app.core.*
+import llmon.app.ui.draw.crossesDay
+import llmon.app.ui.draw.snapshotTime
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
@@ -36,18 +33,20 @@ internal fun Machine.woes(): List<String> = buildList {
     if (isOffline() && trouble !in setOf(Trouble.KEY, Trouble.OLD)) add("连不上")
 }
 
-/** 读数有多新。连不上又从来没读到过时没有时间可写。 */
+internal fun Machine.routeLabel() = if (loading) "正在连接" else addresses.getOrNull(route)?.via?.label
+
+internal val Machine.historyEnd get() = sampleTsMs ?: historyTicks.lastOrNull()
+
 internal fun Machine.freshness(zone: ZoneId): String {
-    val staleAt = staleSince ?: checkedAt.takeIf { it > 0L }
-    return when {
-        isOffline() -> if (staleAt != null) "数据停在 ${Words.clock(staleAt, zone)}" else "连不上"
-        loading -> "正在连接"
-        else -> "刚刚更新"
-    }
+    if (!isOffline()) return if (loading) "正在连接" else "刚刚更新"
+    val end = historyEnd ?: return "离线 · 没有缓存"
+    val cross = cachedRange?.let { crossesDay(end, it, zone) } == true
+    val label = if (exactSampleTs) "数据截至" else "历史数据至"
+    return "离线 · $label ${snapshotTime(end, zone, cross)}"
 }
 
 /** 打开软件就连不上，一次数据都没读到过，这时不能写 0，也不能说没有。 */
-internal fun Machine.neverRead(): Boolean = isOffline() && instances.isEmpty() && gpus.isEmpty()
+internal fun Machine.neverRead(): Boolean = isOffline() && instances.isEmpty() && gpus.isEmpty() && cachedRange == null && historyEnd == null
 
 internal fun Machine.domainHost(): String =
     addresses.firstOrNull { it.via == Via.DOMAIN }?.url
@@ -66,87 +65,48 @@ internal fun troubleDetail(machine: Machine): Pair<Tone, String>? = when (machin
 fun MachineHead(
     machine: Machine,
     many: Boolean,
-    addrsOpen: Boolean,
-    onToggleAddrs: () -> Unit,
     onOpenMachines: () -> Unit,
 ) {
     val c = LocalColors.current
     val zone = LocalClock.current.zone
     val late = machine.isOffline()
 
-    // 多台机器时在样式稿里 mh 为 display:contents，不套 92dp 的最小高度。
-    Column(if (many) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(min = 92.dp)) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            Arrangement.spacedBy(12.dp),
-            Alignment.CenterVertically,
-        ) {
-            val source = remember { MutableInteractionSource() }
-            Row(
-                Modifier.weight(1f).heightIn(min = 48.dp)
-                    .semantics { contentDescription = if (many) "切换推理机器，当前 ${machine.name}" else machine.name }
-                    .let { if (many) it.clickable(source, null, role = Role.Button, onClick = onOpenMachines) else it }
-                    .k("head.machine"),
-                Arrangement.spacedBy(6.dp),
-                Alignment.CenterVertically,
-            ) {
-                BasicText(
-                    machine.name.wrappable(),
-                    Modifier.weight(1f, fill = false).k("head.name"),
-                    style = type(17, 600, c.ink, leading = 1.3f),
-                )
-                if (many) Icon(Glyph.DOWN, 16.dp, c.ink)
-            }
-            Row(
-                Modifier.k("head.fresh"),
-                Arrangement.spacedBy(6.dp),
-                Alignment.CenterVertically,
-            ) {
-                if (late) Icon(Glyph.BROKEN, 14.dp, c.warnFg)
-                val fresh = machine.freshness(zone)
-                BasicText(
-                    fresh,
-                    style = type(13, if (late) 600 else 450, if (late) c.warnFg else c.soft),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+    val press = rememberPressProgress(many, survivesClick = false, targetKey = machine.id)
+    val shape = RoundedCornerShape(8.dp)
+    val fresh = machine.freshness(zone)
+    val nameStyle = type(17, 600, c.ink, leading = 1.3f)
+    val freshStyle = type(13, if (late) 600 else 450, if (late) c.warnFg else c.soft)
+    val measure = rememberTextMeasurer()
+    val density = LocalDensity.current
+    @Composable fun Fresh() {
+        Row(Modifier.widthIn(min = 120.dp).k("head.fresh"), Arrangement.spacedBy(6.dp, Alignment.End), Alignment.CenterVertically) {
+            if (late) Icon(Glyph.BROKEN, 14.dp, c.warnFg)
+            BasicText(fresh, style = freshStyle)
         }
-        val routeText = when {
-            late -> when (machine.trouble) {
-                Trouble.KEY -> "管理密钥无效"
-                Trouble.DOMAIN -> "域名没登记"
-                Trouble.OLD -> "版本太旧"
-                Trouble.AWAY -> "当前网络到不了"
-                else -> "所有地址都连不上"
-            }
-            machine.loading -> "正在试 ${machine.addresses.size} 个地址"
-            else -> machine.addresses.getOrNull(machine.route)?.via?.label.orEmpty()
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // 先按两项的自然宽度分行，机器名称再占满所在行的剩余宽度。
+        val below = with(density) {
+            val nameWidth = measure.measure(machine.name, nameStyle, softWrap = false).size.width.toDp() + if (many) 44.dp else 0.dp
+            val freshWidth = measure.measure(fresh, freshStyle, softWrap = false).size.width.toDp() + if (late) 20.dp else 0.dp
+            (nameWidth + 12.dp + maxOf(120.dp, freshWidth)).roundToPx() > constraints.maxWidth
         }
-        val routeSource = remember { MutableInteractionSource() }
-        Box(
-            Modifier.marginTop((-8).dp).heightIn(min = 44.dp)
-                .semantics {
-                    contentDescription = "连接方式：$routeText"
-                    stateDescription = if (addrsOpen) "已展开" else "已收起"
+        Column {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).heightIn(min = 48.dp)
+                    .then(if (!many) Modifier else Modifier
+                        .semantics { contentDescription = "切换推理机器，当前 ${machine.name}" }
+                        .pressFeedback(press, onClick = onOpenMachines)
+                        .background(srgbMixOver(c.surface, c.wash, c.wash.alpha * press.value), shape)
+                        .border(1.dp, srgbLerp(c.controlLine, c.controlHover, press.value), shape))
+                    .k("head.machine").padding(horizontal = if (many) 11.dp else 0.dp),
+                    Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                    BasicText(machine.name.wrappable(), Modifier.weight(1f).k("head.name"), style = nameStyle)
+                    if (many) Icon(Glyph.MENU_DOWN, 16.dp, c.ink)
                 }
-                .clickable(routeSource, null, role = Role.Button, onClick = onToggleAddrs)
-                .k("head.route"),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            BasicText(
-                routeText,
-                style = type(13, 450, c.soft).copy(textDecoration = TextDecoration.Underline),
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        Fold(open = addrsOpen) {
-            Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).edgeLine(c.line, top = false, bottom = true)) {
-                machine.addresses.forEachIndexed { i, addr ->
-                    AddrRow(addr, using = !late && i == machine.route, index = i, topDivider = true)
-                }
+                if (!below) Fresh()
             }
+            if (below) Fresh()
         }
     }
 }

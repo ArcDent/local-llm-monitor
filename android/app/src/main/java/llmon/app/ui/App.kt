@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -21,6 +23,7 @@ import llmon.app.ui.gpu.GpuPage
 import llmon.app.ui.ops.*
 import llmon.app.ui.parts.AnimatedPopMenu
 import llmon.app.ui.parts.MenuItem
+import llmon.app.ui.parts.LocalPopups
 import llmon.app.ui.settings.MachinePage
 import llmon.app.ui.settings.NoticePage
 import llmon.app.ui.settings.SettingsPage
@@ -29,6 +32,11 @@ import llmon.app.ui.theme.*
 @Composable
 fun App(state: AppState, nav: Nav, send: (Action) -> Unit) {
     val c = LocalColors.current
+    val owner = LocalOps.current as? NavigationOwner
+    DisposableEffect(nav, owner) {
+        owner?.visibleNav = nav
+        onDispose { if (owner?.visibleNav === nav) owner.visibleNav = null }
+    }
     // 解绑会先删数据，当前机器变化还会重置换页。等推理机器页退完才把这次变化交给 Frame。
     val last = remember(nav) { arrayOf(state) }
     val leaving = nav.turn?.top as? Page.MachinePage
@@ -60,7 +68,9 @@ fun App(state: AppState, nav: Nav, send: (Action) -> Unit) {
                 Page.Bind -> (state.binding ?: nav.lastBinding)?.let { Bind(it, state, send) }
             }
         }
-        MachinesMenu(nav.place.machinesMenu && state.machines.size > 1, state, nav, send)
+        CompositionLocalProvider(LocalPopups provides nav.popups) {
+            MachinesMenu(nav.place.machinesMenu && state.machines.size > 1, state, nav, send)
+        }
     }
 }
 
@@ -81,7 +91,7 @@ private fun MachinesMenu(open: Boolean, state: AppState, nav: Nav, send: (Action
             MenuItem(
                 onClick = {
                     nav.machinesMenu(false)
-                    if (!current) send(Action.ShowMachine(i))
+                    if (!current) nav.protect { send(Action.ShowMachine(i)) }
                 },
                 modifier = Modifier.k("menu.$i"),
                 selected = current,

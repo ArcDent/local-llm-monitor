@@ -12,8 +12,6 @@ import llmon.app.ui.frame.Nav
 import llmon.app.update.Updater
 import llmon.app.watch.Target
 
-private class UndoPoint(val id: String?, val restore: (Snapshot) -> Snapshot)
-
 class LiveSource(
     internal val store: Store, internal val vault: Vault, internal val router: Router,
     internal val network: StateFlow<NetworkState>, internal val scope: CoroutineScope,
@@ -34,13 +32,14 @@ class LiveSource(
     private val loaded = CompletableDeferred<Unit>()
     private val binding = BindingFlow(this)
     private val edits = Mutex()
-    private val undos = ArrayDeque<UndoPoint>()
-    private var sequence = 0L
+    private val snacks = SnackQueue<Snapshot>(scope, elapsed) { n -> changes.value = changes.value.copy(snack = n) }
     private var place = Place()
     private var offered = ""
     private var seen = emptySet<String>()
+    private var preferredRange: MetricRange? = null
+    internal val historyRange get() = preferredRange ?: saved.prefs.metricRange
     private val operating get() = readers.values.any { it.controls.busy }
-    val busy get() = operating || state.value.snack?.undo == true
+    val busy get() = operating || snacks.busy
 
     init {
         scope.launch {
@@ -48,11 +47,17 @@ class LiveSource(
             store.data.collect { next ->
                 val before = saved
                 saved = next
+                if (before.current != next.current) snacks.clear()
+                for (m in next.machines) {
+                    val old = before.machines.find { it.id == m.id } ?: continue
+                    if (m.ciphertext.value != old.ciphertext.value || m.scope < old.scope) snacks.invalidate(m.id)
+                }
+                snacks.validate(next)
                 for (id in readers.keys - next.machines.map { it.id }.toSet()) {
                     readers.remove(id)?.stop()
                     ops.clear(id, remove = true)
                     router.reset(id)
-                    undos.removeAll { it.id == id }
+                    snacks.invalidate(id)
                 }
                 // 后台检查会清掉已经恢复的，下次画面更新时按存下来的重新判断。
                 seen = emptySet()
@@ -79,7 +84,8 @@ class LiveSource(
         current?.showDetail(place.detail.takeIf { page == null && visible != null })
         val update = updater?.state?.value ?: Update()
         var next = changes.value.copy(machines = saved.machines.mapNotNull { readers[it.id]?.machine },
-            current = saved.machines.indexOfFirst { it.id == saved.current }.coerceAtLeast(0), prefs = saved.prefs,
+            current = saved.machines.indexOfFirst { it.id == saved.current }.coerceAtLeast(0),
+            prefs = saved.prefs.copy(metricRange = historyRange),
             // 切换推理机器时，同一帧就要换掉上一台的管理数据。
             ops = current?.let { ops.state(it.id).value } ?: OpsSnapshot(),
             network = network.value.network, binding = page, update = update)
@@ -89,7 +95,7 @@ class LiveSource(
             if (place == Place() && current?.fresh == true) next.machine?.let(::markSeen)
             if (place != Place(Tab.SET) && !busy && next.snack == null && update.step == UpdateStep.READY && offered != update.version) {
                 offered = update.version
-                next = next.copy(snack = Snack(++sequence, "$offered 已下载", action = "安装", send = Action.Install))
+                next = next.copy(snack = snacks.show("$offered 已下载", saved.current, action = "安装", send = Action.Install))
             }
         }
         changes.value = next
@@ -105,9 +111,7 @@ class LiveSource(
         } }
     }
 
-    internal fun snack(text: String, undo: Boolean = false) {
-        changes.value = changes.value.copy(snack = Snack(++sequence, text, undo))
-    }
+    internal fun snack(text: String) { snacks.show(text, saved.current) }
 
     fun showing(next: Place) {
         if (place == Place(Tab.SET) && next != place) updater?.leave()
@@ -127,6 +131,7 @@ class LiveSource(
         try {
             network.collect { sync() }
         } finally {
+            snacks.pause(true)
             visible = null
             readers.values.forEach { it.stop() }
         }
@@ -134,6 +139,8 @@ class LiveSource(
 
     suspend fun navigate(target: Target): Nav {
         loaded.await()
+        val previous = ops.visibleNav
+        if (previous != null && !previous.canLeave()) return previous
         val id = target.machineId
         binding.reset()
         current?.controls?.cancelAsk()
@@ -155,7 +162,7 @@ class LiveSource(
 
     internal suspend fun bound(id: String, update: Boolean) {
         state.first { it.machine?.id == id }
-        undos.removeAll { it.id == id }
+        snacks.invalidate(id)
         if (update) snack("已更新绑定")
     }
 
@@ -163,52 +170,85 @@ class LiveSource(
         store.edit { it.copy(prefs = it.prefs.copy(metrics = metrics.distinct())) }
     }
 
-    fun setMetricRange(range: MetricRange = MetricRange.M15) = scope.launch {
-        store.edit { it.copy(prefs = it.prefs.copy(metricRange = range)) }
+    fun setMetricRange(range: MetricRange = MetricRange.M15): Job {
+        // 同一帧的下一次点击也要看到新目标，不能等偏好写盘才作废旧请求。
+        preferredRange = range
+        sync()
+        return scope.launch { store.edit { it.copy(prefs = it.prefs.copy(metricRange = range)) } }
     }
 
-    private fun settings(action: Action) = scope.launch {
-        edits.withLock {
-            if (action == Action.Undo) {
-                val last = undos.removeLastOrNull() ?: return@withLock
-                store.edit(last.restore)
-                send(Action.DismissSnack)
-                return@withLock
+    private fun undo(key: Long) {
+        val point = snacks.claim(key) ?: return
+        scope.launch {
+            try {
+                edits.withLock { store.edit { s -> snacks.undo(point, s) } }
+            } finally {
+                snacks.finish(point)
+                render()
             }
-            var point: UndoPoint? = null
-            var said = ""
-            store.edit { s ->
-                val p = s.prefs
-                when (action) {
-                    is Action.Mute -> {
-                        val kind = action.kind
-                        fun Prefs.mute(on: Boolean) = copy(muted = if (on) muted + kind else muted - kind)
-                        point = UndoPoint(null) { it.copy(prefs = it.prefs.mute(kind in p.muted)) }
-                        said = if (action.muted) "已关闭提醒" else "已开启提醒"
-                        s.copy(prefs = p.mute(action.muted))
+        }
+    }
+
+    private fun settings(action: Action) {
+        val owner = saved.current
+        val machineId = (action as? Action.SaveAddresses)?.machineId ?: owner
+        val generation = snacks.generation(machineId)
+        scope.launch {
+            edits.withLock {
+                var notice: (() -> Unit)? = null
+                store.edit { s ->
+                    if (s.current != owner || generation != snacks.generation(machineId)) return@edit s
+                    val p = s.prefs
+                    when (action) {
+                        is Action.Mute -> {
+                            val kind = action.kind
+                            val was = kind in p.muted
+                            fun Prefs.mute(on: Boolean) = copy(muted = if (on) muted + kind else muted - kind)
+                            notice = {
+                                snacks.show(if (action.muted) "已关闭提醒" else "已开启提醒", owner, "mute:$kind",
+                                    matches = { (kind in it.prefs.muted) == action.muted },
+                                    restore = { it.copy(prefs = it.prefs.mute(was)) })
+                            }
+                            s.copy(prefs = p.mute(action.muted))
+                        }
+                        is Action.HotAt -> {
+                            val was = p.hotAt
+                            notice = {
+                                snacks.show("提醒温度已改为 ${action.celsius}°C", owner, "hotAt",
+                                    matches = { it.prefs.hotAt == action.celsius },
+                                    restore = { it.copy(prefs = it.prefs.copy(hotAt = was)) })
+                            }
+                            s.copy(prefs = p.copy(hotAt = action.celsius))
+                        }
+                        is Action.ChangeLook -> s.copy(prefs = p.copy(look = action.look))
+                        is Action.SaveAddresses -> {
+                            val id = action.machineId
+                            val old = s.machines.find { it.id == id } ?: return@edit s
+                            val urls = action.urls.map { (Address.parse(it) as? Parsed.Ok)?.address ?: return@edit s }
+                            val next = s.changeAddresses(id, urls)
+                            if (next == s) return@edit s
+                            val expected = urls.map { it.url }
+                            val previous = old.addresses
+                            val keyId = old.keyId
+                            notice = {
+                                snacks.show(action.said, id, "addresses:$id", matches = { snapshot ->
+                                    snapshot.machines.any { it.id == id && it.keyId == keyId && it.addresses.map { a -> a.url } == expected }
+                                }, restore = { snapshot -> snapshot.update(id) { machine ->
+                                    val live = machine.addresses.associateBy { it.url }
+                                    machine.copy(addresses = previous.map { live[it.url] ?: it })
+                                } })
+                            }
+                            next
+                        }
+                        is Action.Unbind -> s.unbind(action.machineId)
+                        else -> s
                     }
-                    is Action.HotAt -> {
-                        point = UndoPoint(null) { it.copy(prefs = it.prefs.copy(hotAt = p.hotAt)) }
-                        said = "提醒温度已改为 ${action.celsius}°C"
-                        s.copy(prefs = p.copy(hotAt = action.celsius))
-                    }
-                    is Action.ChangeLook -> s.copy(prefs = p.copy(look = action.look))
-                    is Action.SaveAddresses -> {
-                        val id = action.machineId
-                        val old = s.machines.find { it.id == id }?.addresses ?: return@edit s
-                        val urls = action.urls.map { (Address.parse(it) as? Parsed.Ok)?.address ?: return@edit s }
-                        val next = s.changeAddresses(id, urls)
-                        if (next == s) return@edit s
-                        point = UndoPoint(id) { snapshot -> snapshot.update(id) { it.copy(addresses = old) } }
-                        said = action.said
-                        next
-                    }
-                    is Action.Unbind -> { said = "已解除绑定"; s.unbind(action.machineId) }
-                    else -> s
                 }
+                if (action is Action.Unbind) {
+                    snacks.invalidate(action.machineId)
+                    snack("已解除绑定")
+                } else if (owner == saved.current && generation == snacks.generation(machineId)) notice?.invoke()
             }
-            point?.let { undos.addLast(it) }
-            if (said.isNotEmpty()) snack(said, point != null)
         }
     }
 
@@ -227,7 +267,10 @@ class LiveSource(
     override fun send(action: Action) {
         val controls = current?.controls
         when (action) {
-            is Action.ShowMachine -> saved.machines.getOrNull(action.index)?.let { scope.launch { select(it.id) } }
+            is Action.ShowMachine -> saved.machines.getOrNull(action.index)?.takeIf { it.id != saved.current }?.let {
+                snacks.clear()
+                scope.launch { select(it.id) }
+            }
             Action.Retry -> if (binding.page != null) binding.retry() else current?.retry()
             Action.CheckNow -> checkNow()
             is Action.DismissPast -> current?.id?.let { id -> scope.launch {
@@ -237,9 +280,16 @@ class LiveSource(
             is Action.Confirm -> controls?.confirm(action.ask)
             Action.CancelAsk -> controls?.cancelAsk()
             is Action.Reread -> controls?.reread(action.instanceId)
-            is Action.Mute, is Action.HotAt, is Action.ChangeLook, is Action.SaveAddresses, is Action.Unbind, Action.Undo -> settings(action)
+            is Action.Mute, is Action.HotAt, is Action.ChangeLook, is Action.SaveAddresses, is Action.Unbind -> settings(action)
+            is Action.Undo -> undo(action.key)
+            is Action.PauseSnack -> snacks.pause(action.paused, action.key)
             is Action.SetMetrics -> setMetrics(action.metrics)
-            is Action.SetMetricRange -> setMetricRange(action.range)
+            is Action.SetMetricRange -> state.value.machine?.let { m ->
+                if (m.staleSince == null && m.trouble == Trouble.NONE && network.value.network != Network.NONE &&
+                    action.range != (m.pendingRange ?: m.cachedRange)) {
+                    if (historyRange == action.range) current?.retry() else setMetricRange(action.range)
+                }
+            }
             is Action.ShowSnack -> snack(action.text)
             is Action.StartBinding -> {
                 controls?.cancelAsk()
@@ -259,17 +309,18 @@ class LiveSource(
             Action.Download -> updater?.download()
             Action.CancelDownload -> updater?.cancel()
             Action.Install -> if (operating) snack("等启停有了结果再安装") else {
-                if (state.value.snack?.send == Action.Install) send(Action.DismissSnack)
+                state.value.snack?.takeIf { it.send == Action.Install }?.let { snacks.dismiss(it.id) }
                 updater?.install()
             }
             Action.UpdateSeen -> updater?.seen()
             is Action.OpenSystemSettings, Action.OpenReleasePage -> open(action)
-            Action.DismissSnack -> { changes.value = changes.value.copy(snack = null); render() }
+            is Action.DismissSnack -> { snacks.dismiss(action.key); render() }
         }
     }
 }
 
-class LiveOpsGateway internal constructor(private val controller: OpsController) : OpsGateway {
+class LiveOpsGateway internal constructor(private val controller: OpsController) : OpsGateway, NavigationOwner {
+    override var visibleNav: Nav? = null
     override fun state(machineId: String) = controller.state(machineId)
     internal fun clear(id: String, remove: Boolean = false) = controller.clear(id, remove)
     internal suspend fun readForward(machineId: String, silent: Boolean) = controller.readForward(machineId, silent)

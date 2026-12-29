@@ -1,9 +1,9 @@
 package llmon.app.ui.ops
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -11,6 +11,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -25,9 +30,13 @@ import llmon.app.ui.Action
 import llmon.app.ui.AppState
 import llmon.app.ui.LocalOps
 import llmon.app.ui.Sub
+import llmon.app.ui.frame.DockForm
+import llmon.app.ui.frame.DockFormSlot
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.SubmitLock
+import llmon.app.ui.frame.TURN
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
@@ -66,7 +75,6 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     val ops = LocalOps.current
     val machine = state.machine
     val c = LocalColors.current
-    val scope = rememberCoroutineScope()
 
     if (machine == null) {
         PageColumn(Page.OpsSub(Sub.Launch)) { BackBar("返回") { nav.back() } }
@@ -81,6 +89,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
         }
         return
     }
+    val scope = rememberCoroutineScope()
 
     var loading by remember(machine.id) { mutableStateOf(true) }
     var loadError by remember(machine.id) { mutableStateOf("") }
@@ -118,10 +127,26 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     var previewCmd by remember(machine.id) { mutableStateOf("") }
     var previewBusy by remember(machine.id) { mutableStateOf(false) }
 
-    var ignoreWarning by remember(machine.id) { mutableStateOf(false) }
-    var submitting by remember(machine.id) { mutableStateOf(false) }
+    fun warningSnapshot() = listOf(machine.id, selectedFwId, selectedModelPath, argRows, newFlag, newFlagVal,
+        env, recommend, selectedTierId)
+    val warningKey = remember(machine.id, selectedFwId, selectedModelPath, argRows, newFlag, newFlagVal,
+        env, recommend, selectedTierId) { Any() }
+    var confirmedWarning by remember(machine.id) { mutableStateOf<List<Any?>?>(null) }
+    val ignoreWarning = confirmedWarning == warningSnapshot()
+    val lock = remember(machine.id) { SubmitLock() }
+    val submitting = lock.busy
+    var appliedRows by remember { mutableStateOf(argRows) }
+    val manual = argRows != appliedRows || newFlag.isNotBlank() || newFlagVal.isNotBlank()
+    var pendingTier by remember { mutableStateOf<RecommendTier?>(null) }
+    var expired by remember { mutableStateOf(false) }
+    val generation = nav.activation(Page.OpsSub(Sub.Launch))
+    val changed = manual || nameEdited || modelIdsEdited || autostart || portMode != "auto"
+    if (generation != null) DisposableEffect(changed) {
+        nav.dirty = changed
+        onDispose { nav.dirty = false }
+    }
     var submitError by remember(machine.id) { mutableStateOf("") }
-    var resourceConflict by remember(machine.id) { mutableStateOf<ResourceConflictSnap?>(null) }
+    var resourceConflict by remember(warningKey) { mutableStateOf<ResourceConflictSnap?>(null) }
 
     val connected = machine.isConnected()
 
@@ -133,38 +158,43 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
         recommendError = ""
         selectedTierId = ""
         argRows = emptyList()
+        appliedRows = argRows
+        pendingTier = null
         env = emptyList()
         previewCmd = ""
-        ignoreWarning = false
+        confirmedWarning = null
         resourceConflict = null
     }
 
     fun loadInitial() {
         scope.launch {
             loading = true
-            loadError = ""
-            val fwDeferred = async { ops.frameworks(machine.id) }
-            val modelDeferred = async { ops.models(machine.id) }
-            val fwRes = fwDeferred.await()
-            val modelRes = modelDeferred.await()
-            when (fwRes) {
-                is Reply.Ok -> {
-                    frameworks = fwRes.value
-                    if (selectedFwId.isEmpty() || fwRes.value.none { it.id == selectedFwId }) {
-                        selectedFwId = fwRes.value.firstOrNull { it.state == "ready" }?.id
-                            ?: fwRes.value.firstOrNull()?.id.orEmpty()
+            try {
+                loadError = ""
+                val fwDeferred = async { ops.frameworks(machine.id) }
+                val modelDeferred = async { ops.models(machine.id) }
+                val fwRes = fwDeferred.await()
+                val modelRes = modelDeferred.await()
+                when (fwRes) {
+                    is Reply.Ok -> {
+                        frameworks = fwRes.value
+                        if (selectedFwId.isEmpty() || fwRes.value.none { it.id == selectedFwId }) {
+                            selectedFwId = fwRes.value.firstOrNull { it.state == "ready" }?.id
+                                ?: fwRes.value.firstOrNull()?.id.orEmpty()
+                        }
                     }
+                    is Reply.Err -> loadError = replyErrorMessage(fwRes)
                 }
-                is Reply.Err -> loadError = replyErrorMessage(fwRes)
-            }
-            when (modelRes) {
-                is Reply.Ok -> {
-                    models = modelRes.value.models.filterNot(::isCompanionWeight)
-                    modelWarnings = modelRes.value.warnings
+                when (modelRes) {
+                    is Reply.Ok -> {
+                        models = modelRes.value.models.filterNot(::isCompanionWeight)
+                        modelWarnings = modelRes.value.warnings
+                    }
+                    is Reply.Err -> if (loadError.isEmpty()) loadError = replyErrorMessage(modelRes)
                 }
-                is Reply.Err -> if (loadError.isEmpty()) loadError = replyErrorMessage(modelRes)
+            } finally {
+                loading = false
             }
-            loading = false
         }
     }
 
@@ -191,7 +221,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                         if (selectedFwId == targetFwId) {
                             strataPrepared = res.value.prepared
                             if (selectedModelPath.isEmpty() || res.value.prepared.none { it.configPath == selectedModelPath }) {
-                                val first = res.value.prepared.firstOrNull()
+                                val first = res.value.prepared.firstOrNull { !it.filesMissing && it.engineReady }
                                 selectedModelPath = first?.configPath.orEmpty()
                                 if (first != null && !nameEdited) {
                                     val slug = suggestSlug(first.name.ifEmpty { first.model })
@@ -222,20 +252,28 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     fun applyTier(tier: RecommendTier) {
         selectedTierId = tier.id
         argRows = toRows(tier.args)
+        appliedRows = argRows
+        newFlag = ""
+        newFlagVal = ""
         env = tier.env
         previewCmd = ""
-        ignoreWarning = false
+        confirmedWarning = null
         resourceConflict = null
     }
 
     LaunchedEffect(machine.id, selectedFwId, selectedModelPath, connected, recommendTick) {
-        resetDerivedSelection()
+        if (!connected) {
+            expired = true
+            resourceConflict = null
+            pendingTier = null
+        }
         val fwId = selectedFwId
         val modelPath = selectedModelPath
         if (!connected || fwId.isEmpty() || modelPath.isEmpty()) {
             recommendLoading = false
             return@LaunchedEffect
         }
+        recommendError = ""
         recommendLoading = true
         try {
             when (val res = ops.recommendModel(
@@ -245,10 +283,12 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 is Reply.Ok -> {
                     if (selectedFwId == fwId && selectedModelPath == modelPath) {
                         recommend = res.value
-                        val picked = res.value.tiers.firstOrNull { it.available && it.fit }
+                        expired = false
+                        val picked = res.value.tiers.firstOrNull { it.available && it.id == selectedTierId }
+                            ?: res.value.tiers.firstOrNull { it.available && it.fit }
                             ?: res.value.tiers.firstOrNull { it.available }
-                            ?: res.value.tiers.firstOrNull()
-                        if (picked != null) applyTier(picked)
+                        if (argRows == appliedRows && newFlag.isBlank() && newFlagVal.isBlank() && picked != null) applyTier(picked)
+                        else if (picked?.id != selectedTierId) selectedTierId = ""
                     }
                 }
                 is Reply.Err -> {
@@ -280,20 +320,22 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     }
 
     fun submitSnapshot(cfg: InstanceConfig, parsedIds: List<String>, forceIgnoreWarning: Boolean) {
-        scope.launch {
-            submitting = true
+        if (!connected || generation != nav.pageGeneration) return
+        lock.launch(scope) {
             submitError = ""
-            when (val res = ops.createInstance(
+            val res = ops.createInstance(
                 machineId = machine.id,
                 config = cfg,
                 modelIds = parsedIds,
                 ignoreResourceWarning = forceIgnoreWarning,
-            )) {
+            )
+            if (generation != nav.pageGeneration) return@launch
+            when (res) {
                 is Reply.Ok -> {
                     resourceConflict = null
                     val label = res.value.displayName.ifBlank { res.value.name }
                     send(Action.ShowSnack("已开启生产：$label"))
-                    nav.openDetail(res.value.id)
+                    nav.openDetail(res.value.id, replace = true)
                 }
                 is Reply.Err -> {
                     val conflict = res.conflict()
@@ -304,7 +346,6 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     }
                 }
             }
-            submitting = false
         }
     }
 
@@ -322,14 +363,19 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
             submitError = "监听端口需在 1 到 65535 之间。"
             return
         }
+        val currentNeedConfirm = recommend?.tiers?.find { it.id == selectedTierId }?.let { !it.fit } == true
+        val currentConfirmed = confirmedWarning == warningSnapshot()
+        if (currentNeedConfirm && !currentConfirmed && !forceIgnoreWarning) return
         val parsedIds = splitModelIds(modelIdsText)
-        submitSnapshot(cfg, parsedIds, forceIgnoreWarning)
+        submitSnapshot(cfg, parsedIds, if (forceIgnoreWarning) true else currentNeedConfirm && currentConfirmed)
     }
 
     val selectedTier = recommend?.tiers?.find { it.id == selectedTierId }
     val needConfirmFit = selectedTier != null && !selectedTier.fit
-    val canSubmit = !submitting && !recommendLoading && selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty() &&
-        serviceName.isNotBlank() && (!needConfirmFit || ignoreWarning)
+    val tierReady = recommend?.tiers.isNullOrEmpty() || selectedTier?.available == true || manual
+    val canSubmit = connected && !expired && !submitting && !recommendLoading && tierReady &&
+        selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty() && serviceName.isNotBlank() &&
+        (!needConfirmFit || ignoreWarning)
 
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.OpsSub(Sub.Launch)) {
@@ -341,10 +387,11 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 style = type(13, 450, c.soft),
             )
 
-            if (loading) {
+            if (loading && frameworks.isEmpty()) {
                 BusyNote("正在读取框架版本与模型权重…")
                 return@PageColumn
             }
+            if (!connected || expired) ErrorBar("推荐配置与估算已过期。手工参数已保留。")
             ErrorBar(loadError, onRetry = ::loadInitial)
 
             if (frameworks.isEmpty()) {
@@ -364,7 +411,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 RadioRow(
                     title = "${fw.framework} ${fw.version}".trim(),
                     subtitle = fw.problem.ifEmpty { fw.binaryPath.ifEmpty { fw.installRoot } },
-                    badge = if (fw.state == "ready") "就绪" to BadgeTone.GOOD else fw.state to BadgeTone.WARN,
+                    badge = if (fw.state == "ready") "就绪" to StaticTone.GOOD else fw.state to StaticTone.WARN,
                     selected = fw.id == selectedFwId,
                     enabled = !submitting,
                     topDivider = idx > 0,
@@ -382,7 +429,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
             SectionCap(
                 if (isStrata) "2. 选择已准备的 Strata 模型配置" else "2. 选择模型权重",
                 action = if (isStrata) {
-                    { Pill("准备 Strata 模型", onClick = { nav.openSub(Sub.Models("strata")) }) }
+                    { Pill("准备 Strata 模型", onClick = { nav.openStrata() }) }
                 } else null,
             )
             if (isStrata) {
@@ -393,7 +440,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                         Tone.WARN,
                         "当前 Strata 框架下还没有已准备好的模型配置。",
                         actions = {
-                            Pill("去准备 Strata 模型", main = true, onClick = { nav.openSub(Sub.Models("strata")) })
+                            Pill("去准备 Strata 模型", main = true, onClick = { nav.openStrata() })
                         },
                     )
                 } else {
@@ -401,9 +448,13 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                         RadioRow(
                             title = sm.title.ifEmpty { sm.name },
                             subtitle = sm.configPath,
-                            badge = if (sm.filesMissing) "文件缺失" to BadgeTone.BAD else "已就绪" to BadgeTone.GOOD,
+                            badge = when {
+                                sm.filesMissing -> "文件缺失" to StaticTone.BAD
+                                !sm.engineReady -> "缺少引擎" to StaticTone.WARN
+                                else -> "已就绪" to StaticTone.GOOD
+                            },
                             selected = sm.configPath == selectedModelPath,
-                            enabled = !submitting,
+                            enabled = !submitting && !sm.filesMissing && sm.engineReady,
                             topDivider = idx > 0,
                             modifier = Modifier.k("launch.model.$idx"),
                             onClick = {
@@ -422,7 +473,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     }
                 }
             } else {
-                if (models.size > 12) {
+                Fold(models.size > 12) {
                     MonoField(
                         label = "",
                         value = modelQuery,
@@ -433,7 +484,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     )
                 }
                 val shownModels = models.filter {
-                    modelQuery.isBlank() || it.name.contains(modelQuery, ignoreCase = true)
+                    models.size <= 12 || modelQuery.isBlank() || it.name.contains(modelQuery, ignoreCase = true)
                 }
                 if (shownModels.isEmpty()) {
                     Note(
@@ -444,7 +495,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                         },
                     )
                 } else {
-                    shownModels.forEachIndexed { idx, w ->
+                    Rows(shownModels, key = { it.path }) { idx, w ->
                         RadioRow(
                             title = w.name,
                             subtitle = "${w.format} · ${w.role.ifEmpty { "主权重" }} · ${Words.gib(w.sizeBytes)}",
@@ -475,9 +526,9 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
             if (selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty()) {
                 SectionCap(
                     "3. 推荐配置档位",
-                    action = { Pill("刷新推荐", onClick = { recommendTick++ }, enabled = !recommendLoading && !submitting) },
+                    action = { Pill("刷新推荐", onClick = { recommendTick++ }, enabled = connected && !recommendLoading && !submitting) },
                 )
-                if (recommendLoading) {
+                if (recommendLoading && recommend == null) {
                     BusyNote("正在计算推荐配置…")
                 } else if (recommendError.isNotEmpty()) {
                     ErrorBar(recommendError, onRetry = { recommendTick++ })
@@ -486,53 +537,62 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     if (rec != null && !rec.eligible && rec.ineligibleReason.isNotEmpty()) {
                         Note(Tone.WARN, rec.ineligibleReason)
                     }
-                    rec?.tiers?.forEach { tier ->
-                        val picked = tier.id == selectedTierId
-                        val badgeText = when {
-                            !tier.available -> "不可用"
-                            tier.fit -> "放得下"
-                            else -> "显存不足"
-                        }
-                        val badgeTone = when {
-                            !tier.available -> BadgeTone.NEUTRAL
-                            tier.fit -> BadgeTone.GOOD
-                            else -> BadgeTone.BAD
-                        }
-                        val source = remember(tier.id) { MutableInteractionSource() }
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (picked) c.selectedBg else c.surface)
-                                .border(1.dp, if (picked) c.accent else c.line, RoundedCornerShape(10.dp))
+                    TierList(selectedTierId) { mark ->
+                        rec?.tiers?.forEach { tier ->
+                            val picked = tier.id == selectedTierId
+                            val badgeText = when {
+                                !tier.available -> "不可用"
+                                tier.fit -> "放得下"
+                                else -> "显存不足"
+                            }
+                            val badgeTone = when {
+                                !tier.available -> StaticTone.NEUTRAL
+                                tier.fit -> StaticTone.GOOD
+                                else -> StaticTone.WARN
+                            }
+                            val enabled = connected && tier.available && !submitting
+                            val press = rememberPressProgress(enabled, survivesClick = !manual || picked, targetKey = tier.id)
+                            val base = if (picked) srgbMixOver(c.surface, c.selectedBg, c.selectedBg.alpha) else c.surface
+                            val fill = srgbLerp(base, srgbMixOver(c.surface, c.wash, c.wash.alpha), press.value)
+                            val edge = if (picked) c.accent else srgbLerp(c.controlLine, c.controlHover, press.value)
+                            val shape = RoundedCornerShape(10.dp)
+                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).heightIn(min = 88.dp)
+                                .then(if (picked) mark else Modifier).clip(shape)
+                                .background(if (enabled) fill else c.well)
+                                .border(1.dp, if (enabled) edge else c.frame, shape)
                                 .semantics { selected = picked }
-                                .clickable(source, null, enabled = tier.available && !submitting, role = Role.RadioButton) { applyTier(tier) }
-                                .padding(12.dp)
-                                .k("tier.${tier.id}"),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            TierGlyph(tier.concurrency)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    Arrangement.SpaceBetween,
-                                    Alignment.CenterVertically,
-                                ) {
-                                    BasicText(tier.label, style = type(14, 600, c.ink))
-                                    Badge(badgeText, badgeTone)
-                                }
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    val ctxText = if (tier.contextLength >= 1024) "${tier.contextLength / 1024}K" else "${tier.contextLength}"
-                                    BasicText("上下文 $ctxText", style = type(12, 450, c.soft))
-                                    BasicText("并发 ${tier.concurrency}", style = type(12, 450, c.soft))
-                                    BasicText("显存 ${Words.gib(tier.usage.vramTotalBytes)}", style = type(12, 450, c.soft))
-                                    BasicText("内存 ${Words.gib(tier.usage.ramTotalBytes)}", style = type(12, 450, c.soft))
-                                }
-                                if (!tier.available && tier.unavailableReason.isNotEmpty()) {
-                                    BasicText(tier.unavailableReason, style = type(12, 450, c.soft))
+                                .pressFeedback(press, Role.RadioButton) {
+                                    if (!picked) {
+                                        if (manual) pendingTier = tier else applyTier(tier)
+                                    }
+                                }.padding(12.dp).k("tier.${tier.id}"),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioMark(picked, enabled)
+                                if (LocalDensity.current.fontScale <= 1.15f) TierGlyph(tier.concurrency)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        Arrangement.SpaceBetween,
+                                        Alignment.CenterVertically,
+                                    ) {
+                                        BasicText(tier.label, Modifier.weight(1f), style = type(14, 600, if (enabled) c.ink else c.soft))
+                                        StaticBadge(badgeText, badgeTone)
+                                    }
+                                    FlowRow(
+                                        maxItemsInEachRow = 2,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        val ctxText = if (tier.contextLength >= 1024) "${tier.contextLength / 1024}K" else "${tier.contextLength}"
+                                        BasicText("上下文 $ctxText", style = type(12, 450, c.soft))
+                                        BasicText("并发 ${tier.concurrency}", style = type(12, 450, c.soft))
+                                        BasicText("显存 ${Words.gib(tier.usage.vramTotalBytes)}", style = type(12, 450, c.soft))
+                                        BasicText("内存 ${Words.gib(tier.usage.ramTotalBytes)}", style = type(12, 450, c.soft))
+                                    }
+                                    if (!tier.available && tier.unavailableReason.isNotEmpty()) {
+                                        BasicText(tier.unavailableReason, style = type(12, 450, c.soft))
+                                    }
                                 }
                             }
                         }
@@ -626,16 +686,11 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 modifier = Modifier.k("launch.autostart"),
             )
 
-            SectionCap(
-                "高级启动参数与命令预览",
-                action = {
-                    Pill(if (advOpen) "收起" else "展开", onClick = { advOpen = !advOpen }, modifier = Modifier.k("launch.adv"))
-                },
-            )
+            ExpandRow("高级启动参数与命令预览", advOpen, { advOpen = !advOpen }, Modifier.k("launch.adv"))
             Fold(open = advOpen) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    argRows.forEachIndexed { idx, row ->
-                        key(row.key) {
+                    Rows(argRows, key = { it.key }) { idx, row ->
+                        Column(Modifier.fillMaxWidth().padding(top = if (idx > 0) 8.dp else 0.dp)) {
                             val isSecret = isSensitiveArgName(row.entry.flag)
                             if (row.valuesDraft != null) {
                                 Column(
@@ -827,15 +882,18 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     }
                     Pill(
                         if (previewBusy) "正在生成…" else "预览启动命令",
-                        enabled = !previewBusy && selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty(),
+                        enabled = connected && !previewBusy && selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty(),
                         onClick = {
                             scope.launch {
                                 previewBusy = true
-                                when (val res = ops.previewInstance(machine.id, buildConfig())) {
-                                    is Reply.Ok -> previewCmd = res.value
-                                    is Reply.Err -> submitError = replyErrorMessage(res)
+                                try {
+                                    when (val res = ops.previewInstance(machine.id, buildConfig())) {
+                                        is Reply.Ok -> previewCmd = res.value
+                                        is Reply.Err -> submitError = replyErrorMessage(res)
+                                    }
+                                } finally {
+                                    previewBusy = false
                                 }
-                                previewBusy = false
                             }
                         },
                         modifier = Modifier.k("launch.preview"),
@@ -846,58 +904,45 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
-            Column(
-                Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(c.surface)
-                    .border(1.dp, c.line, RoundedCornerShape(10.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    Arrangement.SpaceBetween,
-                    Alignment.CenterVertically,
-                ) {
-                    val estText = selectedTier?.let {
-                        "预计显存 ${Words.gib(it.usage.vramTotalBytes)} · 内存 ${Words.gib(it.usage.ramTotalBytes)}"
-                    } ?: "选好框架和模型后自动估算显存"
-                    BasicText(estText, Modifier.weight(1f), style = type(13, 500, c.ink))
-                    if (selectedTier != null) {
-                        Badge(
-                            if (selectedTier.fit) "放得下" else "显存不足",
-                            if (selectedTier.fit) BadgeTone.GOOD else BadgeTone.BAD,
-                        )
+            DockFormSlot(DockForm.LaunchSubmit) { compact ->
+                Column(Modifier.fillMaxWidth()) {
+                    if (needConfirmFit) CheckRow("仍要尝试开启", "预计显存不足，开启生产可能失败。",
+                        checked = ignoreWarning, enabled = !submitting && connected,
+                        onToggle = {
+                            val snapNow = warningSnapshot()
+                            confirmedWarning = if (confirmedWarning == snapNow) null else snapNow
+                            resourceConflict = null
+                        },
+                        modifier = Modifier.k("launch.ignore_warning"))
+                    ErrorBar(submitError)
+                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                        if (!compact) {
+                            val estimate = when {
+                                expired || !connected -> "推荐与估算已过期"
+                                manual -> "已修改手工参数，估算仅供参考"
+                                selectedTier == null -> "选好框架和模型后自动估算显存"
+                                else -> "预计显存 ${Words.gib(selectedTier.usage.vramTotalBytes)} · 内存 ${Words.gib(selectedTier.usage.ramTotalBytes)}"
+                            }
+                            BasicText(estimate, Modifier.weight(1f), style = type(13, 500, c.ink))
+                        }
+                        Btn(if (submitting) "正在开启…" else "开启生产", BtnKind.MAIN,
+                            enabled = canSubmit, wide = compact, immediate = true,
+                            onClick = { submit(false) }, modifier = Modifier.widthIn(min = 104.dp).k("launch.submit"))
                     }
                 }
-                if (needConfirmFit) {
-                    SwitchRow(
-                        label = "仍要尝试开启",
-                        subtitle = "当前预计显存不足，勾选后将继续尝试创建并启动",
-                        checked = ignoreWarning,
-                        enabled = !submitting,
-                        onToggle = { ignoreWarning = !ignoreWarning; resourceConflict = null },
-                        modifier = Modifier.k("launch.ignore_warning"),
-                    )
-                }
-                ErrorBar(submitError)
-                Btn(
-                    text = if (submitting) "正在开启…" else "开启生产",
-                    kind = BtnKind.MAIN,
-                    enabled = canSubmit,
-                    wide = true,
-                    onClick = { submit(ignoreWarning) },
-                    modifier = Modifier.k("launch.submit"),
-                )
             }
-            Spacer(Modifier.height(24.dp))
         }
 
+        SureSheet(open = pendingTier != null, label = "覆盖手工参数", title = "用推荐配置覆盖手工参数？",
+            confirmLabel = "覆盖参数", onDismiss = { pendingTier = null }, onConfirm = {
+                pendingTier?.let(::applyTier)
+                pendingTier = null
+            })
         val snap = resourceConflict
         val conflict = snap?.conflict
         SureSheet(
             open = snap != null,
+            immediate = snap != null,
             label = "显存余量变化",
             title = "推理机器可用显存已变化，仍要继续开启？",
             text = buildString {
@@ -916,9 +961,27 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
             onConfirm = {
                 val frozen = snap ?: return@SureSheet
                 resourceConflict = null
-                ignoreWarning = true
                 submitSnapshot(frozen.config, frozen.modelIds, forceIgnoreWarning = true)
             },
         )
+    }
+}
+
+@Composable
+private fun TierList(selected: String, content: @Composable ColumnScope.(Modifier) -> Unit) {
+    val accent = LocalColors.current.accent
+    var bounds by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    val target = bounds.takeIf { selected.isNotEmpty() }
+    val top = target?.let { animateFloatAsState(it.first, tween(TURN, easing = FLOW)) }
+    val bottom = target?.let { animateFloatAsState(it.second, tween(TURN, easing = FLOW)) }
+    Column(Modifier.fillMaxWidth().drawWithContent {
+        drawContent()
+        if (top != null && bottom != null) drawLine(accent, Offset(1.5.dp.toPx(), top.value + 8.dp.toPx()),
+            Offset(1.5.dp.toPx(), bottom.value - 8.dp.toPx()), 3.dp.toPx())
+    }) {
+        content(Modifier.onPlaced {
+            val y = it.positionInParent().y
+            bounds = y to y + it.size.height
+        })
     }
 }

@@ -4,11 +4,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,7 +21,6 @@ import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -31,6 +30,7 @@ import llmon.app.core.AlertKind
 import llmon.app.core.Look
 import llmon.app.core.MetricId
 import llmon.app.ui.*
+import llmon.app.ui.board.routeLabel
 import llmon.app.ui.board.woes
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.PAGE
@@ -38,6 +38,7 @@ import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.frame.anchor
 import llmon.app.ui.frame.mix
+import llmon.app.ui.ops.rowPress
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -89,7 +90,7 @@ fun SettingsPage(state: AppState, send: (Action) -> Unit) {
                 val woes = machine.woes()
                 val right = if (woes.isNotEmpty()) {
                     woes.first() + if (woes.size > 1) "，另有 ${woes.size - 1} 项" else ""
-                } else "${machine.addresses.size} 个地址"
+                } else machine.routeLabel() ?: "${machine.addresses.size} 个地址"
                 val tag = if (state.machines.size > 1 && i == state.current) "看板正在看" else null
                 SettingsGoRow(
                     id = "row.${machine.id}",
@@ -124,12 +125,11 @@ fun SettingsPage(state: AppState, send: (Action) -> Unit) {
             )
             SettingsGoRow(
                 id = "row.dash-metrics",
-                name = "看板指标默认组合",
+                name = "选择看板指标",
                 right = "已选 ${state.prefs.metrics.size} / ${MetricId.entries.size} 项",
                 topDivider = true,
                 onClick = {
-                    nav.openMetricPicker = true
-                    nav.show(Tab.DASH)
+                    nav.chooseMetrics()
                 },
             )
         }
@@ -152,8 +152,6 @@ private fun SettingsGoRow(
     onClick: (Rect?) -> Unit,
 ) {
     val c = LocalColors.current
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
     var bounds by remember { mutableStateOf<Rect?>(null) }
     val rightColor = when (tone) {
         Tone.BAD -> c.badFg
@@ -164,11 +162,10 @@ private fun SettingsGoRow(
         Modifier.fillMaxWidth().heightIn(min = 56.dp)
             .trackBounds { bounds = it }
             .let { if (topDivider) it.edgeLine(c.line, top = true) else it }
-            .background(if (pressed) c.wash else Color.Transparent)
             .semantics {
                 contentDescription = listOfNotNull(name, tag, right.takeIf { it.isNotEmpty() }).joinToString("，")
             }
-            .clickable(source, null, role = Role.Button) { onClick(bounds) }
+            .rowPress(rememberPressProgress(survivesClick = false, targetKey = id)) { onClick(bounds) }
             .k(id),
     ) {
         WrapEndRow(
@@ -211,26 +208,42 @@ private fun LookButton(look: Look, onChange: (Look) -> Unit) {
     val wasDark = if (look == Look.SYSTEM) sysDark else look == Look.DARK
     val nextDark = if (next == Look.SYSTEM) sysDark else next == Look.DARK
     var bounds by remember { mutableStateOf(Rect.Zero) }
-    val source = remember { MutableInteractionSource() }
-    Row(
-        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .trackBounds { bounds = it }
-            .semantics { contentDescription = "外观：${lookLabel(look)}，点一下换成${lookLabel(next)}" }
-            .clickable(source, null, role = Role.Button) {
-                if (wasDark != nextDark) sweep.start(bounds.center) { onChange(next) } else onChange(next)
-            }
-            .k("look")
-            .padding(start = 12.dp),
-        Arrangement.spacedBy(8.dp),
-        Alignment.CenterVertically,
-    ) {
-        BasicText(lookLabel(look), Modifier.k("look.text"), style = type(13, 450, c.soft), maxLines = 1, softWrap = false)
-        LookIcon(look, 20.dp, c.ink)
+    val press = rememberPressProgress(survivesClick = wasDark == nextDark)
+    val shape = RoundedCornerShape(8.dp)
+    Box(Modifier.size(44.dp).k("look").trackBounds { bounds = it }
+        .semantics { contentDescription = "外观：${lookLabel(look)}，点一下换成${lookLabel(next)}" }
+        .pressFeedback(press) {
+            if (wasDark != nextDark) sweep.start(bounds.center) { onChange(next) } else onChange(next)
+        }, Alignment.Center) {
+        Box(Modifier.size(36.dp)
+            .background(srgbMixOver(c.surface, c.wash, c.wash.alpha * press.value), shape)
+            .border(1.dp, srgbLerp(c.controlLine, c.controlHover, press.value), shape), Alignment.Center) {
+            LookIcon(look, c.ink)
+        }
     }
 }
 
 @Composable
-private fun LookIcon(look: Look, size: Dp, color: Color) {
+internal fun IconPill(
+    text: String, tag: String, width: Dp, modifier: Modifier = Modifier, enabled: Boolean = true,
+    onClick: () -> Unit, icon: @Composable (Color) -> Unit,
+) {
+    val c = LocalColors.current
+    val press = rememberPressProgress(enabled, survivesClick = false)
+    val bg = srgbMixOver(c.surface, c.wash, c.wash.alpha * press.value)
+    val fg = if (enabled) c.ink else c.soft
+    Box(modifier.width(width).heightIn(min = 44.dp).k(tag).pressFeedback(press, onClick = onClick), Alignment.Center) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 34.dp).background(if (enabled) bg else c.well, CircleShape)
+            .border(1.dp, if (enabled) srgbLerp(c.controlLine, c.controlHover, press.value) else c.frame, CircleShape)
+            .padding(4.dp), Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
+            Box(Modifier.size(16.dp).k("$tag.icon")) { icon(fg) }
+            BasicText(text, Modifier.k("$tag.text"), style = type(13, 600, fg, 18f / 13))
+        }
+    }
+}
+
+@Composable
+private fun LookIcon(look: Look, color: Color) {
     val spec = tween<Float>(PAGE, easing = flow)
     val coreScale by animateFloatAsState(if (look == Look.LIGHT) 0.52f else 1f, spec)
     val bite by animateFloatAsState(if (look == Look.DARK) 1f else 0f, spec)
@@ -248,7 +261,7 @@ private fun LookIcon(look: Look, size: Dp, color: Color) {
     val cut = remember { Path() }
     val out = remember { Path() }
 
-    Canvas(Modifier.size(size)) {
+    Canvas(Modifier.size(20.dp).k("look.icon")) {
         scale(this.size.width / 20f, pivot = Offset.Zero) {
             val coreR = 7f * coreScale
             val biteX = mix(15f, 4.6f, bite)

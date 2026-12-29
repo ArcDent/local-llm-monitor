@@ -42,6 +42,7 @@ class Colors private constructor(dark: Boolean) {
     val badgeGoodBg = if (dark) Color(0xFF272B45) else Color(0xFFEAF2F2)
     val badgeWarnBg = if (dark) Color(0xFF322940) else Color(0xFFF3F0EC)
     val badgeBadBg = if (dark) Color(0xFF322543) else Color(0xFFF6ECF0)
+    val bannerNeutralBg = well
     val bannerAccentBg = if (dark) Color(0xFF221D3C) else Color(0xFFE9ECF6)
     val bannerGoodBg = if (dark) Color(0xFF1E2038) else Color(0xFFE7F0F0)
     val bannerBadBg = if (dark) Color(0xFF261B36) else Color(0xFFEFEAF0)
@@ -94,6 +95,7 @@ fun Colors.named(token: String): Color = when (token) {
     "badge-good-bg" -> badgeGoodBg
     "badge-warn-bg" -> badgeWarnBg
     "badge-bad-bg" -> badgeBadBg
+    "banner-neutral-bg" -> bannerNeutralBg
     "banner-accent-bg" -> bannerAccentBg
     "banner-good-bg" -> bannerGoodBg
     "banner-bad-bg" -> bannerBadBg
@@ -118,3 +120,14 @@ fun LlmonTheme(dark: Boolean, content: @Composable () -> Unit) {
         content = content,
     )
 }
+
+/** 两端都是 sRGB；直接插值编码通道，不经过其他色彩空间。 */
+fun srgbLerp(a: Color, b: Color, t: Float): Color {
+    val p = t.coerceIn(0f, 1f)
+    fun channel(x: Float, y: Float) = x * (1f - p) + y * p
+    return Color(channel(a.red, b.red), channel(a.green, b.green), channel(a.blue, b.blue), channel(a.alpha, b.alpha))
+}
+
+/** alpha 是最终覆盖率，如 srgbMixOver(c.surface, c.wash, c.wash.alpha)。 */
+fun srgbMixOver(base: Color, overlay: Color, alpha: Float): Color =
+    srgbLerp(base, overlay.copy(alpha = 1f), alpha)

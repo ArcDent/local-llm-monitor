@@ -1,15 +1,13 @@
 package llmon.app.ui.parts
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.updateTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.draw.clipToBounds
+import llmon.app.ui.frame.into
+import llmon.app.ui.frame.out
+import llmon.app.ui.frame.mix
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -65,48 +63,107 @@ private fun Modifier.room(room: Progress, cover: Boolean): Modifier {
         )
 }
 
-/** 展开和收起，半途反向从眼前的高度接着走。首次出现在画面里时直接到位。 */
-@Composable
-fun Fold(open: Boolean, modifier: Modifier = Modifier, arrive: Arrive = Arrive.FOLD, content: @Composable () -> Unit) {
-    val scope = rememberCoroutineScope()
-    val room = remember { Progress(if (open) 1f else 0f) }
-    var cover by remember { mutableStateOf(false) }
-    val was = remember { booleanArrayOf(open) }
-    if (open != was[0]) {
-        was[0] = open
-        cover = open && arrive == Arrive.COVER
-        // 当帧就要到位，不能等画完再通知。
-        Snapshot.withoutReadObservation { if (open && arrive == Arrive.NOW) room.set(1f) }
+/** 实测终点改变时从上次排出的像素高度接续，不重新乘以新内容的全高。 */
+private class Height(initiallyClosed: Boolean = false) {
+    private var target = if (initiallyClosed) 0 else -1
+    private var from = 0
+    private var shown = 0
+    private val progress = Progress(1f)
+    val moving get() = progress.now < 1f
+
+    fun measure(scope: CoroutineScope, goal: Int, snap: Boolean, done: () -> Unit = {}): Int {
+        if (target < 0 || snap || scope.speedScale == 0f) {
+            progress.set(1f)
+        } else if (target != goal) {
+            from = shown
+            progress.set(0f)
+            progress.go(scope, 1f, done = done)
+        }
+        target = goal
+        shown = mix(from.toFloat(), goal.toFloat(), progress.now).roundToInt()
+        return shown
     }
-    LaunchedEffect(open) { room.go(scope, if (open) 1f else 0f) }
-    val there by remember { derivedStateOf { room.now > 0f } }
-    if (open || there) Box(modifier.room(room, cover).then(if (open) Modifier else Modifier.locked())) { content() }
 }
 
-/** 有值就展开，没值时带着最后一份内容收起。 */
 @Composable
-fun <T : Any> Held(value: T?, modifier: Modifier = Modifier, arrive: Arrive = Arrive.FOLD, content: @Composable (T) -> Unit) {
+fun Fold(open: Boolean, modifier: Modifier = Modifier, arrive: Arrive = Arrive.FOLD,
+         immediate: Boolean = false, content: @Composable () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val height = remember { Height(!open) }
+    val urgent = open && (immediate || arrive == Arrive.NOW)
+    val cover = open && arrive == Arrive.COVER
+    val still = scope.speedScale == 0f
+    var mounted by remember { mutableStateOf(open) }
+    if (!open && (!mounted || still)) {
+        if (mounted) SideEffect { mounted = false; height.measure(scope, 0, true) }
+        return
+    }
+    val fade = remember { Progress(if (mounted) 1f else 0f) }
+    LaunchedEffect(open, urgent, still) {
+        if (open) mounted = true
+        if (urgent || still) fade.set(if (open) 1f else 0f)
+        else fade.go(this, if (open) 1f else 0f)
+    }
+    val page = LocalColors.current.page
+    Box(modifier.zIndex(if (cover && height.moving) 1f else 0f)
+        .drawWithContent {
+            if (urgent || cover || !height.moving) drawContent()
+            else clipRect(-size.width, 0f, size.width * 2, size.height) { this@drawWithContent.drawContent() }
+        }.layout { measurable, limits ->
+            val child = measurable.measure(limits.copy(minHeight = 0))
+            val h = height.measure(scope, if (open) child.height else 0, urgent || still) {
+                if (!open) mounted = false
+            }
+            layout(child.width, h) { child.place(0, 0) }
+        }.then(if (cover) Modifier.background(page) else Modifier.graphicsLayer {
+            alpha = if (urgent || still) 1f else ((fade.now - .25f) / .75f).coerceIn(0f, 1f)
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+        }).then(if (open) Modifier else Modifier.locked())) { content() }
+}
+
+@Composable
+fun <T : Any> Held(value: T?, modifier: Modifier = Modifier, arrive: Arrive = Arrive.FOLD,
+                   immediate: Boolean = false, content: @Composable (T) -> Unit) {
     val last = remember { mutableListOf<T>() }
     if (value != null) { last.clear(); last += value }
     val shown = value ?: last.firstOrNull()
-    Fold(value != null, modifier, arrive) { if (shown != null) content(shown) }
+    Fold(value != null, modifier, arrive, immediate) { if (shown != null) content(shown) }
 }
 
-/** 旧内容前 104ms 淡完，新内容后 156ms 显出，高度 260ms 走到位。[key] 不变时内容当帧更新。 */
+private class SwapItem<T>(val id: Any?, val value: T)
+
+/** 只用新内容测终点；在 104ms 交接透明度，旧内容从换入第一帧就不接手势。 */
 @Composable
-fun <T> Swap(state: T, modifier: Modifier = Modifier, key: (T) -> Any? = { it }, content: @Composable (T) -> Unit) {
-    val turn = updateTransition(state, "swap")
-    turn.AnimatedContent(
-        modifier = modifier,
-        transitionSpec = {
-            (fadeIn(tween(156, 104, LinearEasing)) togetherWith fadeOut(tween(104, easing = LinearEasing)))
-                .using(SizeTransform(clip = true) { _, _ ->
-                    // 同一份内容自己变高，比如冒出错误提示，当帧到位。
-                    if (key(turn.currentState) == key(turn.targetState)) snap() else tween(TURN, easing = flow)
-                })
-        },
-        contentKey = key,
-    ) { content(it) }
+fun <T> Swap(state: T, modifier: Modifier = Modifier, key: (T) -> Any? = { it },
+             immediate: Boolean = false, content: @Composable (T) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val height = remember { Height() }
+    val snap = immediate || scope.speedScale == 0f
+    val id = key(state)
+    val last = remember { arrayOf(SwapItem(id, state)) }
+    val old = remember(id) { mutableStateOf(last[0].takeIf { it.id != id }) }
+    val q = remember(id) { Progress(if (snap || old.value == null) 1f else 0f) }
+    SideEffect { last[0] = SwapItem(id, state) }
+    LaunchedEffect(q, snap) {
+        if (snap) q.set(1f) else q.go(this, 1f, TURN, LinearEasing)
+    }
+    val outgoing by remember(q) { derivedStateOf { q.now < .4f } }
+    val prior = old.value
+    if (prior != null && (snap || !outgoing)) SideEffect { old.value = null }
+    Layout(modifier = modifier.then(if (snap) Modifier else Modifier.clipToBounds()), content = {
+        if (!snap && prior != null && outgoing) androidx.compose.runtime.key(prior.id) {
+            Box(Modifier.locked().graphicsLayer { alpha = out(q.now) }) { content(prior.value) }
+        }
+        androidx.compose.runtime.key(id) {
+            val incoming = if (!snap && prior != null && outgoing) Modifier.locked() else Modifier
+            Box(incoming.graphicsLayer { alpha = if (snap) 1f else into(q.now) }) { content(state) }
+        }
+    }) { children, limits ->
+        val items = children.map { it.measure(limits.copy(minHeight = 0)) }
+        val next = items.last()
+        val h = height.measure(scope, next.height, snap)
+        layout(next.width, h) { items.forEach { it.place(0, 0) } }
+    }
 }
 
 private class RowSlot<T>(val key: Any, item: T, index: Int, val arrive: Arrive, first: Boolean) {

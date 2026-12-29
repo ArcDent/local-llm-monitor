@@ -24,6 +24,17 @@ class ControlTest {
     }
     private fun submitting() = confirm().on(Event.Read(row)).state as State.Submitting
 
+    @Test fun impactDistinguishesMissingCountsAndEachOperation() {
+        assertEquals("模型加载需要一些时间，期间可以离开页面", Ask("id", Op.START, null, null).impact())
+        assertEquals("本次启动会立即中止，模型不会完成加载", Ask("id", Op.ABORT, 2, 1).impact())
+        assertEquals("会中断 3 个请求，重新加载期间暂不可用", waitFor().ask.impact())
+        assertEquals("当前没有请求，停止后不再接收新请求", Ask("id", Op.STOP, 0, 0).impact())
+        for ((processing, queued) in listOf(0 to null, null to 0)) {
+            assertEquals("暂时读不到请求数，正在处理和排队的请求会中断，停止后不再接收新请求",
+                Ask("id", Op.STOP, processing, queued).impact())
+        }
+    }
+
     @Test fun allStatesScopesAndRestrictions() {
         val operations = mapOf(RunState.RUNNING to setOf(Op.RESTART, Op.STOP), RunState.STARTING to setOf(Op.ABORT),
             RunState.STOPPED to setOf(Op.START), RunState.FAILED to setOf(Op.START),

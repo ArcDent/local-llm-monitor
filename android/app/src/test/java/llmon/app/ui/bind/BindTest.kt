@@ -19,7 +19,6 @@ import llmon.app.core.*
 import llmon.app.ui.*
 import llmon.app.ui.frame.Nav
 import llmon.app.ui.theme.LlmonTheme
-import llmon.app.ui.theme.wrappable
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,15 +40,20 @@ class BindTest {
     }
 
     @Test fun finderOpensWithFadeIn() = film(step(BindStep.HOME)) {
-        val width = frames({ state = step(BindStep.SCAN) }, 26) {
-            if (node("finder") == null) 0 else {
+        val width = frames({ state = step(BindStep.SCAN) }, 24) {
+            if (node("finder") == null) null else {
                 val img = test.onNodeWithTag("finder", true).captureToImage().toPixelMap()
-                (0 until img.width).count { img[it, img.height / 2].red < .92f }
+                val y = img.height / 2
+                val edge = img[10, y].red
+                val center = img[img.width / 2, y].red
+                if (center - edge < .02f) return@frames null
+                val threshold = (edge + center) / 2f
+                (0 until img.width).count { img[it, y].red > threshold } / 3f
             }
         }
-        assertTrue(width.last() > 900)
-        assertTrue(width[12] in 1..width.last() / 2)
-        assertSmooth("取景孔", width.map { it / 3f })
+        assertEquals(280f, width.last()!!, 1f)
+        assertTrue(width.filterNotNull().any { it in 210f..277f })
+        assertSmooth("取景孔", width)
     }
 
     private val still = object : MotionDurationScale { override val scaleFactor = 0f }
@@ -94,18 +98,20 @@ class BindTest {
         }
         onNodeWithTag("dock", useUnmergedTree = true).assertDoesNotExist()
         onNodeWithTag("back", useUnmergedTree = true).assertDoesNotExist()
-        onNodeWithTag("lead", useUnmergedTree = true).assertTextContains("还没有绑定推理机器", substring = true)
+        val lead = "请在推理机器的网页新建管理密钥（推荐选择「完全」权限），再用手机扫描二维码。"
+        onNodeWithTag("lead", useUnmergedTree = true).assertTextEquals(lead)
 
-        // 已有机器时首屏换文案并显示返回按钮。
+        // 已有机器时首屏显示返回按钮，绑定说明不变。
         runOnIdle { state = AppState(machines = listOf(sampleMachine()), binding = Binding(BindStep.HOME)) }
         onNodeWithTag("dock", useUnmergedTree = true).assertDoesNotExist()
         onNodeWithTag("back", useUnmergedTree = true).assertExists()
-        onNodeWithTag("lead", useUnmergedTree = true).assertTextContains("请在那台推理机器的网页", substring = true)
+        onNodeWithTag("lead", useUnmergedTree = true).assertTextEquals(lead)
 
         // NOTICE 页没有返回按钮，两个按钮分别发出 Notices(true/false)。
         runOnIdle { state = state.copy(binding = Binding(BindStep.NOTICE, name = "home-linux")) }
         onNodeWithTag("back", useUnmergedTree = true).assertDoesNotExist()
-        onNodeWithTag("title", useUnmergedTree = true).assertTextEquals("已绑定 home-linux".wrappable())
+        onNodeWithTag("title", useUnmergedTree = true).assertTextEquals("接收通知")
+        onNodeWithTag("lead", useUnmergedTree = true).assertTextEquals("生产实例异常时接收提醒。")
         onNodeWithTag("act.0", useUnmergedTree = true).performClick()
         onNodeWithTag("act.1", useUnmergedTree = true).performClick()
         runOnIdle { assertEquals(listOf(Action.Notices(true), Action.Notices(false)), sent) }
@@ -145,6 +151,8 @@ class BindTest {
         assertEquals(BindStep.MANUAL, state.binding?.step)
         onNodeWithTag("field.0", useUnmergedTree = true).performTextInput("https://llm.example.com")
         onNodeWithTag("field.1", useUnmergedTree = true).performTextInput("llmon_k3f9a2bc_demo")
+        onNodeWithTag("field.1", true).performImeAction()
+        runOnIdle { assertTrue(sent.none { it is Action.Connect }) }
         onNodeWithTag("act.0", useUnmergedTree = true).performClick()
         runOnIdle {
             assertEquals(Action.Connect("https://llm.example.com", "llmon_k3f9a2bc_demo"), sent.last())
@@ -377,6 +385,9 @@ class BindTest {
             )
         }
         onNodeWithTag("kv.1.value", useUnmergedTree = true).assertTextEquals("只读")
+        onNodeWithText("以只读权限绑定").assertIsEnabled()
+        runOnIdle { state = state.copy(binding = state.binding!!.copy(addresses = emptyList())) }
+        onNodeWithText("以只读权限绑定").assertIsNotEnabled()
         onNodeWithText("这把管理密钥只能查看状态和日志，不能启停或修改配置。", useUnmergedTree = true).assertExists()
     }
 }

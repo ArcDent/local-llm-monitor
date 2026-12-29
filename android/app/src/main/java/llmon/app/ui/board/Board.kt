@@ -1,18 +1,13 @@
 package llmon.app.ui.board
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -21,8 +16,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -32,21 +29,19 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -59,23 +54,39 @@ import kotlinx.coroutines.launch
 import llmon.app.core.*
 import llmon.app.ui.*
 import llmon.app.ui.bind.scanStep
+import llmon.app.ui.draw.HistoryAxis
 import llmon.app.ui.draw.Lane
 import llmon.app.ui.draw.Pour
 import llmon.app.ui.draw.Stream
+import llmon.app.ui.draw.flowLevel
+import llmon.app.ui.frame.LocalDockController
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.frame.Progress
 import llmon.app.ui.frame.TURN
 import llmon.app.ui.frame.anchor
+import llmon.app.ui.frame.locked
 import llmon.app.ui.frame.speedScale
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
 @Composable
 fun BoardPage(state: AppState, send: (Action) -> Unit) {
+    key(state.machine?.id) { BoardContent(state, send) }
+}
+
+@Composable
+private fun BoardContent(state: AppState, send: (Action) -> Unit) {
     val nav = LocalNav.current
     val machine = state.machine
+    val dock = LocalDockController.current
+    fun cancelAsk() {
+        if (state.ask != null || state.checking.isNotEmpty() || dock.handoff != null) {
+            dock.handoff = null
+            send(Action.CancelAsk)
+        }
+    }
     var focusModelId by remember(machine?.id) { mutableStateOf<String?>(null) }
     var pickerOpen by remember(machine?.id) { mutableStateOf(false) }
     var expandedMetric by remember(machine?.id) { mutableStateOf<MetricId?>(null) }
@@ -90,8 +101,9 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
     }
 
     val running = remember(machine?.instances) { machine?.running.orEmpty() }
-    if (focusModelId != null && running.none { it.id == focusModelId }) {
+    if (focusModelId != null && machine != null && !machine.loading && !machine.isOffline() && running.none { it.id == focusModelId }) {
         focusModelId = null
+        SideEffect { send(Action.ShowSnack("该生产实例已停止，已显示全部模型")) }
     }
     if (expandedMetric != null && expandedMetric !in state.prefs.metrics) {
         expandedMetric = null
@@ -100,12 +112,13 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
         modelsMenuOpen = false
     }
 
-    BackHandler(
-        enabled = nav.place == Place(Tab.DASH) && state.ask == null && !nav.place.machinesMenu &&
-            !modelsMenuOpen && (expandedMetric != null || pickerOpen),
-    ) {
-        expandedMetric = null
-        pickerOpen = false
+    DisposableEffect(nav, pickerOpen) {
+        nav.setPanel(BackPanel.metricsPicker, pickerOpen, Page.Dash) { pickerOpen = false }
+        onDispose { nav.setPanel(BackPanel.metricsPicker, false, Page.Dash) }
+    }
+    DisposableEffect(nav, expandedMetric) {
+        nav.setPanel(BackPanel.metricsDetail, expandedMetric != null, Page.Dash) { expandedMetric = null }
+        onDispose { nav.setPanel(BackPanel.metricsDetail, false, Page.Dash) }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -113,8 +126,6 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
             if (machine == null) return@PageColumn
             val c = LocalColors.current
             val now = LocalClock.current.millis()
-            val bigFont = LocalDensity.current.fontScale > 1.15f
-            var addrsOpen by remember(machine.id) { mutableStateOf(false) }
             var pastOpen by remember(machine.id) { mutableStateOf(false) }
             var query by remember(machine.id) { mutableStateOf("") }
             var onlyAlerts by remember(machine.id) { mutableStateOf(false) }
@@ -122,11 +133,9 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
             MachineHead(
                 machine = machine,
                 many = state.machines.size > 1,
-                addrsOpen = addrsOpen,
-                onToggleAddrs = { addrsOpen = !addrsOpen },
                 onOpenMachines = { nav.machinesMenu(true) },
             )
-            if (machine.loading) {
+            if (machine.loading && machine.woes().isEmpty()) {
                 BasicText(
                     "正在连接 ${machine.name}",
                     Modifier.padding(vertical = 48.dp).k("empty.0"),
@@ -144,14 +153,7 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
                     temp != null && temp >= state.prefs.hotAt
                 } else true
             }
-            val streamHeight = when {
-                running.size >= 4 -> 108.dp
-                running.isEmpty() && visibleAlerts.isNotEmpty() -> 108.dp
-                bigFont -> 176.dp
-                else -> 160.dp
-            }
-
-            LostSection(machine, onShowAddrs = { addrsOpen = true }, send = send)
+            LostSection(machine, onShowAddrs = { nav.openSub(Sub.MachinePage(machine.id)) }, send = send)
             TodoSection(machine.id, visibleAlerts, board, nav::show, nav::openDetail) {
                 nav.machinesMenu(true)
             }
@@ -164,10 +166,9 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
             FlowSection(
                 machine = machine,
                 range = state.prefs.metricRange,
-                height = streamHeight,
                 focusModelId = focusModelId,
                 late = late,
-                onToggleFocus = { id -> focusModelId = if (focusModelId == id) null else id },
+                onToggleFocus = { id -> cancelAsk(); focusModelId = if (focusModelId == id) null else id },
                 onOpenPackMenu = { rect ->
                     modelsMenuAnchorY = rect.bottom
                     modelsMenuOpen = true
@@ -181,7 +182,7 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
                 pickerOpen = pickerOpen,
                 expandedMetric = expandedMetric,
                 onTogglePicker = { pickerOpen = !pickerOpen },
-                onClearFocus = { focusModelId = null },
+                onClearFocus = { cancelAsk(); focusModelId = null },
                 onExpand = { expandedMetric = it },
                 onOpenDetail = nav::openDetail,
                 send = send,
@@ -190,13 +191,15 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
 
             InstancesHeader(
                 count = machine.instances.size,
-                canLaunch = machine.scope == Scope.FULL,
+                canLaunch = machine.scope == Scope.FULL && machine.instances.isNotEmpty(),
+                enabled = !late,
                 onLaunch = { rect -> nav.openSub(Sub.Launch, rect) },
             )
 
             val find = machine.instances.size > 8
-            if (find) {
-                SearchRow(query, onlyAlerts, onQuery = { query = it }, onToggleOnly = { onlyAlerts = !onlyAlerts })
+            Fold(find) {
+                SearchRow(query, onlyAlerts, onFocus = ::cancelAsk,
+                    onQuery = { cancelAsk(); query = it }, onToggleOnly = { cancelAsk(); onlyAlerts = !onlyAlerts })
             }
 
             val activeQuery = if (find) query else ""
@@ -212,13 +215,14 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
             // 手指按在列表上时固定可见行位置（含被删除的占位），读数仍随最新状态更新；松手时目标行变了就不触发。
             var frozenRows by remember(machine.id) { mutableStateOf<List<Board.Row>?>(null) }
             var pressedAt by remember(machine.id) { mutableStateOf<Pair<Int, String>?>(null) }
-            val shownRows = if (frozenRows == null) {
-                liveFiltered
-            } else {
-                val byId = board.rows.associateBy { it.instance.id }
-                val kept = frozenRows!!.map { old -> byId[old.instance.id] ?: old }
-                val seen = kept.mapTo(HashSet()) { it.instance.id }
-                kept + liveFiltered.filter { it.instance.id !in seen }
+            val shownRows = frozenRows?.let { order ->
+                val live = board.rows.associateBy { it.instance.id }
+                order.map { live[it.instance.id] ?: it }
+            } ?: liveFiltered
+            val ask = state.ask
+            if (ask != null && nav.activation(Page.Dash) != null && (activeQuery.isNotEmpty() || activeOnly || focusModelId != null) &&
+                shownRows.none { it.instance.id == ask.instanceId }) {
+                LaunchedEffect(ask) { cancelAsk() }
             }
             val latestShown by rememberUpdatedState(shownRows)
             val latestLiveFiltered by rememberUpdatedState(liveFiltered)
@@ -235,14 +239,14 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
                             "开启生产",
                             BtnKind.MAIN,
                             onClick = { nav.openSub(Sub.Launch, launchBounds) },
-                            wide = true,
+                            wide = true, enabled = !late,
                             modifier = Modifier.trackBounds { launchBounds = it }.k("empty.act.0"),
                         )
                         Btn(
                             "接管已有服务",
                             BtnKind.NORMAL,
                             onClick = { nav.openSub(Sub.Takeover, takeoverBounds) },
-                            wide = true,
+                            wide = true, enabled = !late,
                             modifier = Modifier.trackBounds { takeoverBounds = it }.k("empty.act.1"),
                         )
                     }
@@ -254,17 +258,16 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
                     )
                 }
             } else if (shownRows.isEmpty()) {
-                BasicText(
-                    "没有符合的实例",
-                    Modifier.padding(vertical = 48.dp).k("empty.0"),
-                    style = type(14, 450, c.soft),
-                )
+                Column(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    BasicText("没有符合的实例", Modifier.k("empty.0"), style = type(14, 450, c.soft))
+                    Pill("清除筛选", onClick = { cancelAsk(); query = ""; onlyAlerts = false })
+                }
             } else {
                 val scope = rememberCoroutineScope()
                 val pin = remember(machine.id) { Progress() }
                 val tops = remember(machine.id) { mutableMapOf<String, Int>() }
                 val held = remember(machine.id) { mutableMapOf<String, Int>() }
-                Column(
+                BoxWithConstraints(
                     Modifier.fillMaxWidth()
                         .pointerInput(machine.id) {
                             awaitEachGesture {
@@ -274,60 +277,63 @@ fun BoardPage(state: AppState, send: (Action) -> Unit) {
                                 held.putAll(tops)
                                 pin.set(1f)
                                 // 等子控件判定点击，滚动手势一旦接手就不再固定行。
-                                while (true) {
-                                    val end = awaitPointerEvent(PointerEventPass.Final)
-                                    val scrolling = end.changes.any { it.isConsumed && it.position.y != it.previousPosition.y }
-                                    if (!scrolling && end.changes.any { it.pressed }) continue
+                                var scrolling = false
+                                try {
+                                    do {
+                                        val end = awaitPointerEvent(PointerEventPass.Final)
+                                        scrolling = end.changes.any { it.isConsumed && it.position.y != it.previousPosition.y }
+                                    } while (!scrolling && end.changes.any { it.pressed })
+                                } finally {
                                     if (scrolling || (tops == held && latestShown == latestLiveFiltered)) pin.set(0f)
                                     else pin.go(scope, 0f)
                                     frozenRows = null
                                     pressedAt = null
-                                    break
                                 }
                             }
                         },
                 ) {
-                    shownRows.forEachIndexed { index, row ->
-                        key(row.instance.id) {
-                            val id = row.instance.id
-                            // 用屏幕坐标抵消上方内容高度和列表顺序的变化，松手再让位。
-                            Box(Modifier.layout { child, limits ->
-                                val p = child.measure(limits)
-                                layout(p.width, p.height) {
-                                    val y = coordinates?.positionInRoot()?.y?.roundToInt() ?: 0
-                                    val dy = (((held[id] ?: y) - y) * pin.now).roundToInt()
-                                    tops[id] = if (frozenRows == null) y + dy else y
-                                    p.place(0, dy)
-                                }
-                            }.background(c.page)) {
-                                InstanceRow(
-                                    row = row,
-                                    machine = machine,
-                                    state = state,
-                                    dimInk = dimInk,
-                                    onPress = { if (pressedAt == null) pressedAt = index to row.instance.id },
-                                    allowTap = {
-                                        if (id !in latestCurrentIds) false
-                                        else pressedAt.let { hit ->
-                                            hit == null || (hit.second == id && latestLiveFiltered.getOrNull(hit.first)?.instance?.id == id)
-                                        }
-                                    },
-                                    onOpen = { rect -> nav.openDetail(row.instance.id, rect) },
-                                    send = send,
-                                )
+                    val stacked = LocalDensity.current.fontScale > 1.15f || maxWidth < 319.5.dp
+                    Rows(shownRows, key = { it.instance.id }) { index, row ->
+                        val id = row.instance.id
+                        // 用屏幕坐标抵消上方内容高度和列表顺序的变化，松手再让位。
+                        Box(Modifier.layout { child, limits ->
+                            val p = child.measure(limits)
+                            layout(p.width, p.height) {
+                                val y = coordinates?.positionInRoot()?.y?.roundToInt() ?: 0
+                                val dy = (((held[id] ?: y) - y) * pin.now).roundToInt()
+                                tops[id] = if (frozenRows == null) y + dy else y
+                                p.place(0, dy)
                             }
+                        }.background(c.page)) {
+                            InstanceRow(
+                                row = row,
+                                stacked = stacked,
+                                machine = machine,
+                                state = state,
+                                dimInk = dimInk,
+                                onPress = { if (pressedAt == null) pressedAt = index to row.instance.id },
+                                allowTap = {
+                                    if (id !in latestCurrentIds) false
+                                    else pressedAt.let { hit ->
+                                        hit == null || (hit.second == id && latestLiveFiltered.getOrNull(hit.first)?.instance?.id == id)
+                                    }
+                                },
+                                onOpen = { rect -> nav.openDetail(row.instance.id, rect) },
+                                send = send,
+                            )
                         }
                     }
                 }
             }
         }
         RunningModelsMenu(
-            open = modelsMenuOpen && running.isNotEmpty(),
+            open = modelsMenuOpen && running.size >= 4,
             running = running,
             focusModelId = focusModelId,
             anchorBottomPx = modelsMenuAnchorY,
             onDismiss = { modelsMenuOpen = false },
             onSelectFocus = { id ->
+                cancelAsk()
                 modelsMenuOpen = false
                 focusModelId = id
             },
@@ -474,21 +480,21 @@ private fun TodoSection(
                                 val warn = entry.warn
                                 val bar = if (warn) c.warn else c.bad
                                 val iconTint = if (warn) c.warnFg else c.badFg
-                                val source = remember { MutableInteractionSource() }
-                                val pressed by source.collectIsPressedAsState()
+                                val target = a.kind == AlertKind.HOT || board.rows.any { it.instance.id == a.instanceId }
+                                val press = rememberPressProgress(target, survivesClick = false, targetKey = a.id)
                                 var bounds by remember { mutableStateOf<Rect?>(null) }
                                 Row(
                                     Modifier.fillMaxWidth().heightIn(min = 52.dp)
                                         .trackBounds { bounds = it }
-                                        .background(if (pressed) c.wash else Color.Transparent)
+                                        .background(c.wash.copy(alpha = c.wash.alpha * press.value))
                                         .drawBehind {
                                             drawRoundRect(bar, Offset(0f, 11.dp.toPx()), Size(3.dp.toPx(), size.height - 22.dp.toPx()), CornerRadius(2.dp.toPx()))
                                         }
                                         .semantics { contentDescription = "${a.title}，${a.text}" }
-                                        .clickable(source, null, role = Role.Button) {
+                                        .then(if (!target) Modifier else Modifier.pressFeedback(press) {
                                             if (a.kind == AlertKind.HOT) onShowTab(Tab.GPU)
                                             else if (a.instanceId != null) onOpenDetail(a.instanceId, bounds)
-                                        }
+                                        })
                                         .k("todo.$i")
                                         .padding(start = 15.dp, top = 8.dp, bottom = 8.dp),
                                     Arrangement.spacedBy(10.dp),
@@ -499,24 +505,23 @@ private fun TodoSection(
                                         BasicText(a.title.wrappable(), Modifier.k("todo.$i.title"), style = type(14, 600, c.ink, leading = 1.45f))
                                         BasicText(a.text.wrappable(), Modifier.k("todo.$i.text"), style = type(13, 450, c.soft, leading = 1.54f))
                                     }
-                                    Icon(Glyph.RIGHT, 16.dp, c.soft)
+                                    if (target) Icon(Glyph.RIGHT, 16.dp, c.soft)
                                 }
                             }
                             is TodoEntry.More -> {
-                                val source = remember { MutableInteractionSource() }
-                                val pressed by source.collectIsPressedAsState()
+                                val press = rememberPressProgress(survivesClick = false)
                                 Row(
                                     Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                        .background(if (pressed) c.wash else Color.Transparent)
+                                        .background(c.wash.copy(alpha = c.wash.alpha * press.value))
                                         .semantics { contentDescription = entry.text }
-                                        .clickable(source, null, role = Role.Button, onClick = onOpenMachines)
+                                        .pressFeedback(press, onClick = onOpenMachines)
                                         .k("todo.more")
                                         .padding(vertical = 8.dp),
                                     Arrangement.spacedBy(10.dp),
                                     Alignment.CenterVertically,
                                 ) {
                                     BasicText(entry.text, Modifier.weight(1f).k("todo.more.text"), style = type(14, 450, c.ink, leading = 1.45f))
-                                    Icon(Glyph.RIGHT, 16.dp, c.soft)
+                                    Icon(Glyph.MENU_DOWN, 16.dp, c.soft)
                                 }
                             }
                         }
@@ -532,172 +537,145 @@ private fun TodoSection(
 private fun PastSection(machineId: String, list: List<PastAlert>, open: Boolean, onToggle: () -> Unit, onDismiss: (String) -> Unit) {
     val c = LocalColors.current
     val zone = LocalClock.current.zone
+    val big = LocalDensity.current.fontScale > 1.15f
     key(machineId) {
-        Held(list.takeIf { it.isNotEmpty() }, Modifier.fillMaxWidth()) { shown ->
-            Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
-                Swap(shown, Modifier.fillMaxWidth(), key = { it.size > 1 }) { cur ->
-                    if (cur.size == 1) {
-                        val r = cur.first()
-                        key(r.id) {
-                            SwipeDismissRow(r.id, onDismiss = { onDismiss(r.id) }) {
-                                Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 48.dp).k("past"),
-                                    Arrangement.spacedBy(8.dp),
-                                    Alignment.CenterVertically,
-                                ) {
-                                    Icon(Glyph.CHECK, 16.dp, c.soft)
-                                    BasicText(
-                                        "${r.name} ${Words.shortClock(r.from, zone)} ${r.what}，${Words.shortClock(r.to, zone)} 已恢复".wrappable(),
-                                        Modifier.weight(1f).k("past.text"),
-                                        style = type(14, 450, c.soft),
-                                    )
-                                }
-                            }
+        val scope = rememberCoroutineScope()
+        val entries = list.map { item -> key(item.id) { PastEntry(item, remember { DismissMotion() }) } }
+        val previous = remember { arrayOf(list.size to open) }
+        val before = remember(list.size, open) { previous[0] }
+        SideEffect { previous[0] = list.size to open }
+        // 只有跨零时由外层收高，跨单条时由 Swap 接管，同为多条时交给列表。
+        Held(entries.takeIf { it.isNotEmpty() }, Modifier.fillMaxWidth(), immediate = before.first != 0) { shown ->
+            Swap(shown, Modifier.fillMaxWidth(), key = { it.size > 1 },
+                immediate = before.first > 1 && shown.size > 1) { cur ->
+                val many = cur.size > 1
+                Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                    if (many) {
+                        val press = rememberPressProgress(survivesClick = true)
+                        val angle = 180f * flowLevel(open, TURN)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .semantics { stateDescription = if (open) "已展开" else "已收起" }
+                            .pressFeedback(press, onClick = onToggle).background(c.wash.copy(alpha = c.wash.alpha * press.value))
+                            .k("past"), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                            BasicText("已恢复异常 ${cur.size} 条", Modifier.weight(1f).k("past.text"), style = type(14, 450, c.ink))
+                            Box(Modifier.rotate(angle)) { Icon(Glyph.DOWN, 16.dp, c.soft) }
                         }
-                    } else {
-                        Column(Modifier.fillMaxWidth()) {
-                            val angle by animateFloatAsState(if (open) 180f else 0f, tween(TURN, easing = flow))
-                            val source = remember { MutableInteractionSource() }
-                            val summary = "24 小时内有 ${cur.size} 次异常，都已恢复"
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                    .semantics {
-                                        contentDescription = summary
-                                        stateDescription = if (open) "已展开" else "已收起"
+                    }
+                    Fold(!many || open, immediate = !many || before.second && before.first != cur.size) {
+                        Rows(cur, key = { it.record.id }) { i, (record, flight) ->
+                            val tag = if (many) "past.item.$i" else "past"
+                            SwipeDismissRow(record.id, flight, scope, { onDismiss(record.id) }) { dismiss ->
+                                Column(Modifier.fillMaxWidth().heightIn(min = 60.dp).edgeLine(c.line).k(tag)
+                                    .padding(top = if (big) 9.dp else 1.dp), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+                                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                                        Icon(Glyph.CHECK, 14.dp, c.goodFg)
+                                        val text = if (record.from > 0 && record.to >= record.from) {
+                                            val from = Words.shortClock(record.from, zone)
+                                            val to = Words.shortClock(record.to, zone)
+                                            "${record.name} $from ${record.what}，$to 已恢复"
+                                        } else record.what
+                                        BasicText(text.wrappable(), Modifier.weight(1f).k("$tag.text"), style = type(14, 450, c.ink))
+                                        if (!big) Pill("划掉", glyph = Glyph.CROSS, onClick = dismiss, modifier = Modifier.k("$tag.dismiss"))
                                     }
-                                    .clickable(source, null, role = Role.Button, onClick = onToggle)
-                                    .k("past"),
-                                Arrangement.spacedBy(8.dp),
-                                Alignment.CenterVertically,
-                            ) {
-                                Icon(Glyph.CHECK, 16.dp, c.soft)
-                                BasicText(summary, Modifier.weight(1f).k("past.text"), style = type(14, 450, c.soft))
-                                Box(Modifier.rotate(angle)) { Icon(Glyph.DOWN, 16.dp, c.soft) }
-                            }
-                            Fold(open = open) {
-                                Rows(cur, key = { it.id }) { i, r ->
-                                    SwipeDismissRow(r.id, onDismiss = { onDismiss(r.id) }) {
-                                        Column(
-                                            Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                                .edgeLine(c.line, top = true)
-                                                .padding(start = 24.dp, top = 8.dp, bottom = 8.dp)
-                                                .k("past.item.$i"),
-                                            verticalArrangement = Arrangement.Center,
-                                        ) {
-                                            BasicText("${r.name} ${r.what}".wrappable(), style = type(14, 450, c.ink, leading = 1.45f))
-                                            BasicText(
-                                                "${Words.shortClock(r.from, zone)} 开始，${Words.shortClock(r.to, zone)} 恢复",
-                                                style = type(13, 450, c.soft, leading = 1.45f),
-                                            )
-                                        }
-                                    }
+                                    if (big) Pill("划掉", glyph = Glyph.CROSS, onClick = dismiss, modifier = Modifier.align(Alignment.End).k("$tag.dismiss"))
                                 }
                             }
                         }
                     }
+                    BasicText("划掉仅隐藏手机上的记录", style = type(12, 450, c.soft, 16f / 12))
                 }
             }
         }
     }
 }
 
+internal fun dismissDistance(dx: Float) = abs(dx) > 110f
+internal fun dragOpacity(dx: Float) = 1f - minOf(abs(dx) / 260f, .8f)
+
+private data class PastEntry(val record: PastAlert, val motion: DismissMotion)
+
+private class DismissMotion {
+    val dx = Animatable(0f)
+    val fade = Animatable(1f)
+    var dismissed by mutableStateOf(false)
+}
+
 @Composable
-private fun SwipeDismissRow(id: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
-    val dx = remember(id) { Animatable(0f) }
-    val flyAlpha = remember(id) { Animatable(1f) }
-    var dismissed by remember(id) { mutableStateOf(false) }
-    var widthPx by remember(id) { mutableFloatStateOf(0f) }
+private fun SwipeDismissRow(id: String, motion: DismissMotion, scope: kotlinx.coroutines.CoroutineScope,
+                            onDismiss: () -> Unit, content: @Composable (() -> Unit) -> Unit) {
+    val density = LocalDensity.current.density
+    val dx = motion.dx
+    val fade = motion.fade
+    var width by remember(id) { mutableFloatStateOf(0f) }
+    var left by remember(id) { mutableFloatStateOf(0f) }
     val currentDismiss by rememberUpdatedState(onDismiss)
-    val threshold = with(density) { 110.dp.toPx() }
-    val fadeRange = with(density) { 260.dp.toPx() }
-    val dragAlpha = 1f - (abs(dx.value) / fadeRange).coerceAtMost(0.8f)
-    Box(
-        Modifier.fillMaxWidth()
-            .onSizeChanged { if (it.width > 0) widthPx = it.width.toFloat() }
-            .semantics {
-                customActions = listOf(CustomAccessibilityAction("划掉") { currentDismiss(); true })
+    fun dismiss() {
+        if (motion.dismissed) return
+        motion.dismissed = true
+        val opacity = dragOpacity(dx.value / density)
+        val end = if (dx.value > 0) width else -width
+        scope.launch { dx.animateTo(end, tween(TURN, easing = FLOW)) }
+        scope.launch { fade.snapTo(opacity); fade.animateTo(0f, tween(156, easing = LinearEasing)) }
+        currentDismiss()
+    }
+    Box(Modifier.fillMaxWidth().clipToBounds().onGloballyPositioned {
+        width = it.size.width.toFloat(); left = it.positionInRoot().x
+    }.pointerInput(id) {
+        awaitEachGesture {
+            // 「划掉」按钮也在行内。先观察按下，确认横滑后才拦截，点按仍交给按钮。
+            val down = awaitFirstDown(pass = PointerEventPass.Initial)
+            if (motion.dismissed || down.position.x + left <= 24.dp.toPx()) return@awaitEachGesture
+            var horizontal = false
+            var distance = 0f
+            var released = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val finger = event.changes.singleOrNull() ?: break
+                if (finger.id != down.id || finger.isConsumed) break
+                val delta = finger.position - down.position
+                if (!horizontal && abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) >= abs(delta.x)) break
+                if (abs(delta.x) > viewConfiguration.touchSlop) horizontal = true
+                if (horizontal) {
+                    distance = delta.x
+                    finger.consume()
+                    scope.launch { dx.snapTo(delta.x) }
+                }
+                if (!finger.pressed) { released = true; break }
             }
-            .offset { IntOffset(dx.value.roundToInt(), 0) }
-            .alpha(if (dismissed) flyAlpha.value else dragAlpha)
-            .pointerInput(id) {
-                detectHorizontalDragGestures(
-                    onHorizontalDrag = { _, drag ->
-                        if (!dismissed) scope.launch { dx.snapTo(dx.value + drag) }
-                    },
-                    onDragEnd = {
-                        if (dismissed) return@detectHorizontalDragGestures
-                        if (abs(dx.value) > threshold) {
-                            dismissed = true
-                            val startAlpha = 1f - (abs(dx.value) / fadeRange).coerceAtMost(0.8f)
-                            val targetX = (if (dx.value < 0f) -1f else 1f) * (if (widthPx > 0f) widthPx else fadeRange)
-                            // 松手后同向滑出并淡完，与外层 Rows / Swap / Held 的 260ms 收高度并行。
-                            if (scope.speedScale > 0f) {
-                                scope.launch { dx.animateTo(targetX, tween(TURN, easing = flow)) }
-                                scope.launch {
-                                    flyAlpha.snapTo(startAlpha)
-                                    flyAlpha.animateTo(0f, tween(156, easing = LinearEasing))
-                                }
-                            }
-                            currentDismiss()
-                        } else {
-                            scope.launch {
-                                if (scope.speedScale == 0f) dx.snapTo(0f)
-                                else dx.animateTo(0f, tween(TURN, easing = flow))
-                            }
-                        }
-                    },
-                    onDragCancel = {
-                        if (!dismissed) {
-                            scope.launch {
-                                if (scope.speedScale == 0f) dx.snapTo(0f)
-                                else dx.animateTo(0f, tween(TURN, easing = flow))
-                            }
-                        }
-                    },
-                )
-            },
-    ) { content() }
+            if (horizontal && released && dismissDistance(distance / density)) dismiss()
+            else if (horizontal) scope.launch { dx.animateTo(0f, tween(TURN, easing = FLOW)) }
+        }
+    }) {
+        Box(Modifier.fillMaxWidth().offset { IntOffset(dx.value.roundToInt(), 0) }
+            .alpha(if (motion.dismissed) fade.value else dragOpacity(dx.value / density))
+            .then(if (motion.dismissed) Modifier.locked() else Modifier.semantics {
+                customActions = listOf(CustomAccessibilityAction("划掉") { dismiss(); true })
+            })) { content(::dismiss) }
+    }
 }
 
 @Composable
 private fun FiguresSection(board: Board, machine: Machine, dimInk: Color) {
     val c = LocalColors.current
     val fs = LocalDensity.current.fontScale
-    val bigFont = fs > 1.15f
+    val measure = rememberTextMeasurer()
     val qHot = (board.queued ?: 0) > 0
     val qWarn = qHot && machine.instances.any { it.queueAlert }
+    val throughput = Words.tokens(board.generation ?: 0.0)
 
     val genBlock: @Composable (Modifier) -> Unit = { mod ->
         Column(mod) {
             BasicText("总生成吞吐", Modifier.k("fig.gen.label"), style = type(13, 500, c.soft, leading = 1.54f), maxLines = 1, softWrap = false)
             Spacer(Modifier.height(4.dp))
-            if (board.generation == null) {
-                BasicText(board.throughput, Modifier.k("fig.gen"), style = type(24, 360, dimInk, leading = 1.17f))
-            } else {
-                // CSS letter-spacing: -.035em 也缩掉最后一个数字后的间距，且大数允许向右贴近下一列而不裁切。
-                Row(
-                    Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
-                        .offset(x = (-2.8f * fs).dp)
-                        .k("fig.gen"),
-                ) {
-                    BasicText(
-                        board.throughput,
-                        Modifier.alignByBaseline(),
-                        style = type(54, 240, dimInk, leading = 1f).copy(letterSpacing = (-0.035).em),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Spacer(Modifier.width((6f - 1.89f * fs).dp))
-                    BasicText(
-                        "tok/s",
-                        Modifier.alignByBaseline(),
-                        style = type(13, 500, dimInk, leading = 1f),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
+            // CSS letter-spacing: -.035em 也缩掉最后一个数字后的间距。
+            Row(Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+                .offset(x = (-2.8f * fs).dp).k("fig.gen")) {
+                BasicText(throughput, Modifier.alignByBaseline(),
+                    style = type(54, 240, dimInk, leading = 1f).copy(letterSpacing = (-0.035).em),
+                    maxLines = 1, softWrap = false)
+                Spacer(Modifier.width((6f - 1.89f * fs).dp))
+                BasicText("tok/s", Modifier.alignByBaseline(), style = type(13, 500, dimInk, leading = 1f),
+                    maxLines = 1, softWrap = false)
             }
         }
     }
@@ -726,77 +704,62 @@ private fun FiguresSection(board: Board, machine: Machine, dimInk: Color) {
         }
     }
 
-    if (bigFont) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            genBlock(Modifier.fillMaxWidth())
-            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
-                procBlock(Modifier.weight(1f))
-                queueBlock(Modifier.weight(1f))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val grade = remember(fs, maxWidth) { ReadingGrade() }
+        val text = measure.measure(throughput, type(54, 240)).size.width + measure.measure("tok/s", type(13, 500)).size.width
+        val room = with(LocalDensity.current) { maxWidth - 158.dp - text.toDp() - 6.dp }
+        val level = grade.update((machine.liveSeq to machine.requestId) to (machine.historyEnd ?: throughput), if (room < 0.dp) 1 else 0,
+            if (room < 4.dp) 1 else 0, board.generation != null)
+        Swap(Unit, Modifier.fillMaxWidth()) {
+            if (level == 1) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    genBlock(Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
+                        procBlock(Modifier.weight(1f))
+                        queueBlock(Modifier.weight(1f))
+                    }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth().heightIn(min = 78.dp), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
+                    genBlock(Modifier.weight(1f))
+                    procBlock(Modifier.width(67.dp))
+                    queueBlock(Modifier.width(67.dp))
+                }
             }
-        }
-    } else {
-        Row(Modifier.fillMaxWidth().heightIn(min = 78.dp), Arrangement.spacedBy(12.dp), Alignment.Bottom) {
-            genBlock(Modifier.weight(1f))
-            procBlock(Modifier.width(67.dp))
-            queueBlock(Modifier.width(67.dp))
         }
     }
 }
 
 @Composable
-private fun TaskStripSection(machineId: String, tasks: List<BgTask>, onOpenTasks: (Rect?) -> Unit) {
+internal fun TaskStripSection(machineId: String, tasks: List<BgTask>, onOpenTasks: (Rect?) -> Unit) {
     val c = LocalColors.current
-    val active = tasks.firstOrNull { it.isActive }
+    val active = tasks.filter { it.isActive }
     key(machineId) {
-        Held(active, Modifier.fillMaxWidth()) { task ->
-            val source = remember { MutableInteractionSource() }
-            val pressed by source.collectIsPressedAsState()
-            var bounds by remember { mutableStateOf<Rect?>(null) }
-            val hasTotal = task.totalBytes > 0L
-            val progress = if (hasTotal) (task.doneBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-            Box(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .trackBounds { bounds = it }
-                        .edgeLine(c.line, top = true, bottom = true)
-                        .background(if (pressed) c.wash else Color.Transparent)
-                        .drawBehind {
-                            drawRoundRect(c.accent, Offset(0f, 10.dp.toPx()), Size(3.dp.toPx(), size.height - 20.dp.toPx()), CornerRadius(2.dp.toPx()))
-                        }
-                        .semantics { contentDescription = "${task.title}，${task.step}，查看后台任务" }
-                        .clickable(source, null, role = Role.Button) { onOpenTasks(bounds) }
-                        .k("task.strip")
-                        .padding(start = 14.dp, top = 10.dp, bottom = 10.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BasicText(task.title.wrappable(), Modifier.weight(1f).k("task.strip.title"), style = type(14, 600, c.ink))
-                        if (task.step.isNotEmpty()) {
-                            BasicText(task.step, Modifier.padding(start = 8.dp).k("task.strip.step"), style = type(13, 450, c.soft))
-                        }
+        val last = remember { arrayOf(active.firstOrNull()?.id) }
+        val replacing = remember(active.firstOrNull()?.id) { last[0] != null }
+        SideEffect { last[0] = active.firstOrNull()?.id }
+        Held(active.takeIf { it.isNotEmpty() }, Modifier.fillMaxWidth(), immediate = replacing) { shown ->
+            Swap(shown, Modifier.fillMaxWidth(), key = { it.first().id }) { group ->
+                val task = group.first()
+                val press = rememberPressProgress(survivesClick = false, targetKey = task.id)
+                var bounds by remember { mutableStateOf<Rect?>(null) }
+                val shape = RoundedCornerShape(10.dp)
+                Column(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 14.dp).heightIn(min = 76.dp)
+                    .trackBounds { bounds = it }.pressFeedback(press) { onOpenTasks(bounds) }
+                    .background(srgbMixOver(c.surface, c.wash, c.wash.alpha * press.value), shape)
+                    .border(1.dp, srgbLerp(c.frame, c.controlHover, press.value), shape).k("task.strip").padding(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                        Spacer(Modifier.size(3.dp, 18.dp).background(c.accent))
+                        BasicText(if (group.size > 1) "后台任务 · ${group.size} 项" else "后台任务", Modifier.weight(1f), style = type(14, 600))
+                        Icon(Glyph.RIGHT, 16.dp, c.soft)
                     }
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Pour(
-                            progress = progress,
-                            calm = !hasTotal,
-                            label = task.title,
-                            modifier = Modifier.weight(1f).k("task.strip.pour"),
-                        )
-                        if (hasTotal) {
-                            BasicText(
-                                "${(progress * 100f).roundToInt()}%",
-                                Modifier.k("task.strip.pct"),
-                                style = type(13, 450, c.soft),
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                    BasicText(task.title.wrappable(), Modifier.k("task.strip.title"), style = type(14))
+                    if (task.step.isNotEmpty()) BasicText(task.step, Modifier.k("task.strip.step"), style = type(13, 450, c.soft, 1.54f))
+                    if (task.totalBytes > 0) {
+                        val progress = (task.doneBytes.toDouble() / task.totalBytes).coerceIn(0.0, 1.0)
+                        Row(Modifier.fillMaxWidth().padding(top = 4.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                            Pour(progress.toFloat(), false, task.title, Modifier.weight(1f).k("task.strip.pour"), tall = 16.dp)
+                            BasicText("${(progress * 100).toInt()}%", Modifier.k("task.strip.pct"), style = type(13, 450, c.soft, 1.54f))
                         }
                     }
                 }
@@ -806,7 +769,7 @@ private fun TaskStripSection(machineId: String, tasks: List<BgTask>, onOpenTasks
 }
 
 @Composable
-private fun InstancesHeader(count: Int, canLaunch: Boolean, onLaunch: (Rect?) -> Unit) {
+private fun InstancesHeader(count: Int, canLaunch: Boolean, enabled: Boolean, onLaunch: (Rect?) -> Unit) {
     val c = LocalColors.current
     var bounds by remember { mutableStateOf<Rect?>(null) }
     Row(
@@ -828,7 +791,7 @@ private fun InstancesHeader(count: Int, canLaunch: Boolean, onLaunch: (Rect?) ->
         if (canLaunch) {
             Pill(
                 text = "+ 开启生产",
-                main = count == 0,
+                enabled = enabled,
                 onClick = { onLaunch(bounds) },
                 modifier = Modifier.trackBounds { bounds = it }.k("insts.launch"),
                 textModifier = Modifier.k("insts.launch.text"),
@@ -837,123 +800,69 @@ private fun InstancesHeader(count: Int, canLaunch: Boolean, onLaunch: (Rect?) ->
     }
 }
 
-private class FlowData(
-    val lanes: List<Lane>,
-    val focusLane: Lane?,
-    val running: List<Instance>,
-    val shift: Int,
-    val sum: Boolean,
-    val count: Int,
-    val now: Long,
-    val range: MetricRange,
-)
+private data class FlowData(
+    val shown: List<Instance>, val running: List<Instance>, val range: MetricRange, val end: Long?, val ticks: List<Long>,
+) {
+    val sum get() = shown.size > 8
+}
+
+private fun List<Instance>.combine(pick: (Instance) -> List<Double?>): List<Double?> {
+    val n = maxOf { pick(it).size }
+    return List(n) { k ->
+        val values = mapNotNull { item ->
+            val points = pick(item)
+            points.getOrNull(k - n + points.size)?.takeIf { it.isFinite() }
+        }
+        if (values.isEmpty()) null else values.sum()
+    }
+}
 
 @Composable
 private fun FlowSection(
-    machine: Machine,
-    range: MetricRange,
-    height: Dp,
-    focusModelId: String?,
-    late: Boolean,
-    onToggleFocus: (String) -> Unit,
-    onOpenPackMenu: (Rect) -> Unit,
+    machine: Machine, range: MetricRange, focusModelId: String?, late: Boolean,
+    onToggleFocus: (String) -> Unit, onOpenPackMenu: (Rect) -> Unit,
 ) {
     val c = LocalColors.current
-    val clock = LocalClock.current
-    val now = clock.millis()
-    val screenWidth = LocalConfiguration.current.screenWidthDp
-    val bigFont = LocalDensity.current.fontScale > 1.15f
-    val railWidth = if (screenWidth <= 360 || bigFont) 96.dp else 108.dp
-    val shown = machine.instances.filter { inst -> inst.series.any { it != null } }
+    val fs = LocalDensity.current.fontScale
+    val still = rememberCoroutineScope().speedScale == 0f
+    val shown = machine.instances.filter { inst -> inst.series.any { it?.isFinite() == true } }
     val running = machine.running
-
-    // 只在有数据时更新签名，清空时 Held 带着最后一份数据收起，不触发多余位移。
-    val last = remember(machine.id) { arrayOf<Pair<Any?, Int>>(null to 0) }
-    val data = if (shown.isEmpty()) null else {
-        val sum = shown.size > 8
-        val lanes = if (sum) {
-            fun combine(pick: (Instance) -> List<Double?>): List<Double?> {
-                val len = shown.maxOfOrNull { pick(it).size } ?: 0
-                return List(len) { k ->
-                    var hasAny = false
-                    var total = 0.0
-                    for (inst in shown) {
-                        val v = pick(inst).getOrNull(k)
-                        if (v != null) { hasAny = true; total += v }
-                    }
-                    if (hasAny) total else null
-                }
-            }
-            listOf(Lane(c.ink, combine { it.series }, combine { it.past }, focused = if (focusModelId != null) false else null))
-        } else {
-            shown.map { inst ->
-                Lane(
-                    color = c.lanes[(inst.color - 1).mod(c.lanes.size)],
-                    series = inst.series,
-                    past = inst.past,
-                    focused = focusModelId?.let { inst.id == it },
-                )
-            }
-        }
-        val focusLane = if (sum && focusModelId != null) {
-            shown.find { it.id == focusModelId }?.let { inst ->
-                Lane(c.lanes[(inst.color - 1).mod(c.lanes.size)], inst.series, inst.past, focused = true)
-            }
-        } else null
-        val sig = shown.map { Triple(it.id, it.past, it.series) }
-        val (previous, step) = last[0]
-        val shift = if (previous == null || previous == sig) step else step + 1
-        SideEffect { last[0] = sig to shift }
-        FlowData(lanes, focusLane, running, shift, sum, shown.size, now, range)
-    }
-
-    // 样式稿流线刻度固定 line-height: 16px，用定高容器对齐，大字号下不撑高底部留白。
-    val axisStyle = type(12, 500, c.soft, leading = 1f)
-    key(machine.id) {
-        Held(data, Modifier.fillMaxWidth()) { cur ->
-            Row(
-                Modifier.fillMaxWidth().padding(top = 14.dp).anchor(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                Column(Modifier.weight(1f).bleedStart(20.dp)) {
-                    Box(Modifier.fillMaxWidth()) {
-                        Stream(
-                            lanes = cur.lanes,
-                            height = height,
-                            shift = cur.shift,
-                            focusLane = cur.focusLane,
-                            label = "最近 ${cur.range.label} 的生成吞吐",
-                            modifier = Modifier.k("stream"),
-                        )
-                        if (cur.sum) {
-                            BasicText(
-                                "${cur.count} 个实例合计",
-                                Modifier.padding(start = 20.dp, top = 4.dp).k("stream.sum"),
-                                style = type(12, 450, c.soft, leading = 1.4f),
-                            )
+    val data = if (shown.isEmpty() && running.isEmpty()) null else
+        FlowData(shown, running, machine.cachedRange ?: range, machine.historyEnd, machine.historyTicks)
+    // 已挂载时两列直接跟随联合高度，首次出现和最后消失才让外层 Fold 测高。
+    val previous = remember { arrayOf(data?.running?.size) }
+    val resize = remember(data?.running?.size) { previous[0] != null && data != null }
+    SideEffect { previous[0] = data?.running?.size }
+    Held(data, Modifier.fillMaxWidth(), immediate = resize) { cur ->
+        val target = flowHeight(cur.running.size, fs)
+        val height = if (still) target else animateDpAsState(target, tween(TURN, easing = FLOW)).value
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 14.dp).anchor()) {
+            val width = railWidth(maxWidth + 40.dp, fs > 1.15f)
+            val room = flowLevel(cur.running.isNotEmpty(), TURN)
+            val kept = remember { arrayOf(cur.running) }
+            if (cur.running.isNotEmpty()) SideEffect { kept[0] = cur.running }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Swap(cur, Modifier.weight(1f).bleedStart(20.dp), key = { Triple(it.range, it.sum, it.shown.isEmpty()) },
+                    immediate = height != target) { plot ->
+                    Column(Modifier.fillMaxWidth()) {
+                        Box(Modifier.fillMaxWidth().height(height)) {
+                            if (plot.shown.isEmpty()) {
+                                BasicText("等待采样", Modifier.align(Alignment.Center).k("stream.wait"), style = type(13, 450, c.soft, 20f / 13))
+                            } else {
+                                FlowPlot(plot, focusModelId, height)
+                                if (plot.sum) BasicText("${plot.shown.size} 个实例合计",
+                                    Modifier.padding(start = 20.dp).background(c.page).k("stream.sum"), style = type(12, 450, c.soft))
+                            }
                         }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 20.dp, top = 4.dp, end = 2.dp).height(16.dp),
-                        Arrangement.SpaceBetween,
-                        Alignment.CenterVertically,
-                    ) {
-                        BasicText(Words.clock(cur.now - cur.range.durationMs, clock.zone), Modifier.k("stream.axis.0"), style = axisStyle)
-                        BasicText(Words.clock(cur.now - cur.range.durationMs / 2, clock.zone), Modifier.k("stream.axis.1"), style = axisStyle)
-                        BasicText("现在", Modifier.k("stream.axis.2"), style = axisStyle)
+                        if (plot.shown.isNotEmpty()) HistoryAxis(plot.range, plot.end, late, "stream")
                     }
                 }
-                if (cur.running.isNotEmpty()) {
-                    ModelRail(
-                        running = cur.running,
-                        focusModelId = focusModelId,
-                        height = height,
-                        late = late,
-                        onToggleFocus = onToggleFocus,
-                        onOpenPackMenu = onOpenPackMenu,
-                        modifier = Modifier.width(railWidth),
-                    )
+                if (room > 0f || cur.running.isNotEmpty()) {
+                    Box(Modifier.width((width + 8.dp) * room).clipToBounds().wrapContentWidth(Alignment.Start, unbounded = true)
+                        .then(if (cur.running.isEmpty()) Modifier.locked() else Modifier).padding(start = 8.dp)) {
+                        ModelRail(cur.running.ifEmpty { kept[0] }, focusModelId, height, late, onToggleFocus, onOpenPackMenu,
+                            Modifier.width(width))
+                    }
                 }
             }
         }
@@ -961,9 +870,35 @@ private fun FlowSection(
 }
 
 @Composable
+private fun FlowPlot(plot: FlowData, focus: String?, height: Dp) {
+    val c = LocalColors.current
+    val items = plot.shown
+    fun Instance.lane() = Lane(c.lanes[color - 1], series, past, focus?.let { it == id }, id)
+    val lanes = remember(items, c, focus) {
+        if (plot.sum) listOf(Lane(c.ink, items.combine { it.series }, items.combine { it.past },
+            focus?.let { false }, "total")) else items.map { it.lane() }
+    }
+    val overlay = if (plot.sum) items.find { it.id == focus }?.lane() else null
+    // 移出左边的点只在同一时间窗前移时使用，聚焦、重复刷新不触发横移。
+    val previous = remember { arrayOf(plot) }
+    val step = remember { intArrayOf(0) }
+    val old = previous[0]
+    val newStart = plot.ticks.firstOrNull()
+    val oldStart = old.ticks.firstOrNull()
+    // 时间格合并了所有指标，其他指标的旧采样可能让首格不动。
+    val advanced = plot.range == old.range && when {
+        newStart != null && oldStart != null && newStart != oldStart -> newStart > oldStart
+        else -> items.any { item -> item.past.isNotEmpty() && old.shown.any { it.id == item.id && it.past != item.past } }
+    }
+    val shift = step[0] + if (advanced) 1 else 0
+    SideEffect { previous[0] = plot; step[0] = shift }
+    Stream(lanes, height, shift, Modifier.k("stream"), overlay, "最近 ${plot.range.label} 的生成吞吐")
+}
+
+@Composable
 private fun GlanceSection(machine: Machine, hotAt: Int, dimInk: Color, onOpenGpu: () -> Unit) {
     val c = LocalColors.current
-    Spacer(Modifier.height(12.dp))
+    Spacer(Modifier.height(18.dp))
     if (machine.gpus.isEmpty()) {
         Box(
             Modifier.fillMaxWidth().heightIn(min = 56.dp).edgeLine(c.line, top = true, bottom = true),
@@ -975,17 +910,16 @@ private fun GlanceSection(machine: Machine, hotAt: Int, dimInk: Color, onOpenGpu
     }
     val top = machine.gpus.maxBy { it.temperature ?: -1.0 }
     val hot = top.temperature != null && top.temperature >= hotAt
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
+    val press = rememberPressProgress(survivesClick = false, targetKey = top.id)
     val tempLabel = if (top.temperature == null) "温度不可用" else "${top.temperature.roundToInt()}°C"
     val freeLabel = if (top.usedBytes != null && top.totalBytes != null) Words.gib(maxOf(0L, top.totalBytes - top.usedBytes)) else "不可用"
     val prefix = if (machine.gpus.size > 1) "最热的是显卡 ${top.index}，" else "显卡 ${top.index}　"
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp)
             .edgeLine(c.line, top = true, bottom = true)
-            .background(if (pressed) c.wash else Color.Transparent)
+            .background(c.wash.copy(alpha = c.wash.alpha * press.value))
             .semantics { contentDescription = "$prefix$tempLabel，剩 $freeLabel，查看显卡" }
-            .clickable(source, null, role = Role.Button, onClick = onOpenGpu)
+            .pressFeedback(press, onClick = onOpenGpu)
             .k("glance"),
         Arrangement.spacedBy(10.dp),
         Alignment.CenterVertically,
@@ -1014,7 +948,7 @@ private fun GlanceSection(machine: Machine, hotAt: Int, dimInk: Color, onOpenGpu
 }
 
 @Composable
-private fun SearchRow(query: String, only: Boolean, onQuery: (String) -> Unit, onToggleOnly: () -> Unit) {
+private fun SearchRow(query: String, only: Boolean, onFocus: () -> Unit, onQuery: (String) -> Unit, onToggleOnly: () -> Unit) {
     val c = LocalColors.current
     val shape = RoundedCornerShape(6.dp)
     val style = type(16, 450, c.ink)
@@ -1028,6 +962,7 @@ private fun SearchRow(query: String, only: Boolean, onQuery: (String) -> Unit, o
                 value = query,
                 onValueChange = onQuery,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .onFocusChanged { if (it.isFocused) onFocus() }
                     .semantics { contentDescription = "查找实例" }
                     .k("find.input")
                     .background(c.surface, shape).border(1.dp, c.controlLine, shape)
@@ -1044,12 +979,6 @@ private fun SearchRow(query: String, only: Boolean, onQuery: (String) -> Unit, o
             )
             Box(Modifier.padding(start = 12.dp)) { Icon(Glyph.FIND, 16.dp, c.soft) }
         }
-        Btn(
-            "只看异常",
-            kind = if (only) BtnKind.MAIN else BtnKind.NORMAL,
-            onClick = onToggleOnly,
-            small = true,
-            modifier = Modifier.semantics { selected = only }.k("find.only"),
-        )
+        MetricChip("只看异常", only, Modifier.k("find.only"), onToggleOnly)
     }
 }

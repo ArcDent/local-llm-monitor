@@ -1,6 +1,10 @@
 package llmon.app.ui
 
 import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import llmon.app.core.*
@@ -115,8 +119,125 @@ enum class UpdateStep { IDLE, CHECKING, LATEST, AVAILABLE, NOT_ALLOWED, LOADING,
 
 data class Update(val step: UpdateStep = UpdateStep.IDLE, val version: String = "", val totalBytes: Long = 0, val gotBytes: Long = 0, val seen: Boolean = false)
 
-/** key 每次都不同，同样的文字连着出现两次也能重新计时。undo 为真时带「撤销」，发 Action.Undo。 */
-data class Snack(val key: Long, val text: String, val undo: Boolean = false, val action: String = "", val send: Action? = null)
+data class Snack(
+    val id: Long, val text: String, val undo: Boolean = false, val action: String = "", val send: Action? = null,
+    val machineId: String? = null, val bindGeneration: Long = 0L, val targetKey: String = "",
+    val expectedVersion: Long = 0L, val remainingMs: Long = if (undo) 6500L else 3500L, val paused: Boolean = false,
+) {
+    val key get() = id
+}
+
+/** 只保存被改字段的判定和反向操作；不保存整台机器或整份偏好。 */
+internal class UndoPoint<T>(var snack: Snack, val matches: (T) -> Boolean, val restore: (T) -> T)
+
+/** 新提示挤占旧提示时，只有仍能撤销的记录进入等待队列。 */
+internal class SnackQueue<T>(private val scope: CoroutineScope, private val elapsed: () -> Long,
+                             private val publish: (Snack?) -> Unit) {
+    private val waiting = ArrayDeque<UndoPoint<T>>()
+    private val generations = mutableMapOf<String?, Long>()
+    private val versions = mutableMapOf<String, Long>()
+    private var sequence = 0L
+    private var timer: Job? = null
+    private var started = 0L
+    private var active: UndoPoint<T>? = null
+    private var inFlight: UndoPoint<T>? = null
+    private var executing: Long? = null
+    val busy get() = inFlight != null || waiting.isNotEmpty() || active?.snack?.let { it.undo && remaining(it) > 0 } == true
+    fun generation(id: String?) = generations[id] ?: 0L
+    private fun remaining(n: Snack) = if (n.paused) n.remainingMs else n.remainingMs - (elapsed() - started)
+
+    fun show(text: String, machineId: String?, targetKey: String = "", action: String = "", send: Action? = null,
+             matches: (T) -> Boolean = { true }, restore: (T) -> T = { it }): Snack {
+        timer?.cancel()
+        val undo = targetKey.isNotEmpty()
+        active?.let {
+            val n = it.snack
+            val left = remaining(n)
+            if (n.undo && n.targetKey != targetKey && left > 0) {
+                it.snack = n.copy(paused = true, remainingMs = left)
+                waiting.addLast(it)
+            }
+        }
+        if (undo) waiting.removeAll { it.snack.targetKey == targetKey }
+        val version = if (undo) (versions[targetKey] ?: 0L) + 1 else 0L
+        if (undo) versions[targetKey] = version
+        val n = Snack(++sequence, text, undo, action, send, machineId, generation(machineId), targetKey, version, paused = true)
+        active = UndoPoint(n, matches, restore)
+        publish(n)
+        return n
+    }
+
+    fun pause(paused: Boolean, key: Long = -1) {
+        val point = active ?: return
+        val n = point.snack
+        if (key != -1L && key != n.id || n.paused == paused) return
+        timer?.cancel()
+        val left = remaining(n)
+        if (left <= 0) return dismiss(n.id)
+        point.snack = n.copy(paused = paused, remainingMs = left)
+        if (!paused) {
+            started = elapsed()
+            timer = scope.launch { delay(left); dismiss(n.id) }
+        }
+        publish(point.snack)
+    }
+
+    fun dismiss(key: Long) {
+        val n = active?.snack ?: return
+        if (key != -1L && n.id != key) return
+        timer?.cancel()
+        active = waiting.removeLastOrNull()
+        publish(active?.snack)
+    }
+
+    fun invalidate(id: String?) {
+        generations[id] = generation(id) + 1
+        inFlight?.takeIf { it.snack.machineId == id }?.let(::finish)
+        waiting.removeAll { it.snack.machineId == id }
+        active?.snack?.takeIf { it.machineId == id }?.let { dismiss(it.id) }
+    }
+
+    fun clear() {
+        inFlight?.let(::finish)
+        waiting.clear()
+        active?.let { dismiss(it.snack.id) }
+    }
+
+    fun validate(value: T) {
+        waiting.removeAll { !it.matches(value) }
+        active?.takeUnless { it.matches(value) }?.let { dismiss(it.snack.id) }
+    }
+
+    fun claim(key: Long): UndoPoint<T>? {
+        val point = active ?: return null
+        val n = point.snack
+        if (!n.undo || executing != null || n.paused || key != -1L && n.id != key) return null
+        if (remaining(n) <= 0) { dismiss(n.id); return null }
+        timer?.cancel()
+        inFlight = point
+        executing = n.id
+        active = null
+        publish(null)
+        return point
+    }
+
+    fun undo(point: UndoPoint<T>, value: T): T {
+        val n = point.snack
+        return if (inFlight === point && executing == n.id && n.bindGeneration == generation(n.machineId) &&
+            n.targetKey.isNotEmpty() && n.expectedVersion == versions[n.targetKey] &&
+            point.matches(value)) point.restore(value) else value
+    }
+
+    fun finish(point: UndoPoint<T>) {
+        if (inFlight !== point) return
+        inFlight = null
+        executing = null
+        if (active == null) {
+            active = waiting.removeLastOrNull()
+            publish(active?.snack)
+        }
+    }
+}
 
 data class AppState(
     val machines: List<Machine> = emptyList(),
@@ -159,7 +280,7 @@ sealed interface Action {
     data class ChangeLook(val look: Look) : Action
     data class SetMetrics(val metrics: List<MetricId>) : Action
     data class SetMetricRange(val range: MetricRange) : Action
-    data object Undo : Action
+    data class Undo(val key: Long = -1L) : Action
 
     data class StartBinding(val step: BindStep, val rekey: String? = null) : Action
     data class BindTo(val step: BindStep) : Action
@@ -179,7 +300,8 @@ sealed interface Action {
 
     data class OpenSystemSettings(val page: SystemPage) : Action
     data class ShowSnack(val text: String) : Action
-    data object DismissSnack : Action
+    data class DismissSnack(val key: Long = -1L) : Action
+    data class PauseSnack(val paused: Boolean, val key: Long = -1L) : Action
 }
 
 enum class SystemPage { NOTICES, BATTERY, INSTALL, CAMERA }

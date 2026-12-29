@@ -1,13 +1,8 @@
 package llmon.app.ui.parts
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -22,66 +17,142 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import llmon.app.ui.frame.Progress
+import llmon.app.ui.frame.speedScale
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import llmon.app.ui.Action
 import llmon.app.ui.Snack
 import llmon.app.ui.theme.*
 
 @Composable
-private fun Modifier.panel(): Modifier {
+private fun Modifier.panel(radius: Dp): Modifier {
     val c = LocalColors.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(radius)
     val shadow = if (c === Colors.dark) Shadow(40.dp, Color(0x85070510), offset = DpOffset(0.dp, 16.dp))
         else Shadow(32.dp, Color(0x1F151B2B), offset = DpOffset(0.dp, 12.dp))
     return dropShadow(shape, shadow).clip(shape).background(c.surfaceElevated, shape).border(1.dp, c.frame, shape)
 }
 
-@Composable
-fun AnimatedPopMenu(
-    open: Boolean,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-    machines: Boolean = false,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    var mounted by remember { mutableStateOf(open) }
-    val alpha = remember { Animatable(if (open) 1f else 0f) }
-    val shift = remember { Animatable(0f) }
+enum class PopupPhase { UNMOUNTED, ENTERING, OPEN, EXITING }
 
-    LaunchedEffect(open) {
+internal class PopupStack {
+    val entries = mutableStateListOf<Any>()
+    val covered get() = entries.isNotEmpty()
+}
+internal val LocalPopups = staticCompositionLocalOf<PopupStack?> { null }
+
+/** 关闭后只画最后一帧的绘图指令。业务内容、输入节点和回调均在退出首帧卸载。 */
+@Composable
+fun PopupHost(open: Boolean, onDismiss: () -> Unit, shift: Dp = 14.dp, modal: Boolean = true,
+              immediate: Boolean = false, content: @Composable BoxScope.(PopupPhase) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val snap = scope.speedScale == 0f || immediate
+    val fade = remember { Progress() }
+    val rise = remember { Progress() }
+    var phase by remember { mutableStateOf(PopupPhase.UNMOUNTED) }
+    var touching by remember { mutableStateOf(false) }
+    val stack = LocalPopups.current
+    val token = remember { Any() }
+    val covered = stack != null && token in stack.entries && stack.entries.lastOrNull() !== token
+    val skip = snap || (!open && covered)
+    LaunchedEffect(open, skip) {
         if (open) {
-            if (!mounted) {
-                mounted = true
-                alpha.snapTo(0f)
-                shift.snapTo(-5f)
+            phase = if (skip) PopupPhase.OPEN else PopupPhase.ENTERING
+            if (skip) { fade.set(1f); rise.set(1f) }
+            else {
+                rise.go(this, 1f, 170, FLOW)
+                fade.go(this, 1f, 170, FLOW) { phase = PopupPhase.OPEN }
             }
-            // 菜单进 170ms，轻微下移落位；关动画时 animateTo 直接到终态。
-            launch { shift.animateTo(0f, tween(170, easing = flow)) }
-            alpha.animateTo(1f, tween(170, easing = flow))
-        } else if (mounted) {
-            alpha.animateTo(0f, tween(120, easing = LinearEasing))
-            mounted = false
+        } else {
+            rise.set(rise.now)
+            phase = PopupPhase.EXITING
+            fun finish() { phase = PopupPhase.UNMOUNTED; rise.set(0f) }
+            if (skip || fade.now == 0f) { fade.set(0f); finish() }
+            else fade.go(this, 0f, 120, EXIT, ::finish)
         }
     }
+    if (!open && !touching && (phase == PopupPhase.UNMOUNTED || skip)) return
+    val focused = LocalWindowInfo.current.isWindowFocused
+    if (covered || !focused) SideEffect { touching = false }
+    DisposableEffect(stack, token) {
+        stack?.entries?.add(token)
+        onDispose { stack?.entries?.remove(token) }
+    }
+    val interactive by rememberUpdatedState(open && !covered)
+    val close by rememberUpdatedState(onDismiss.takeIf { open })
+    BackHandler(enabled = !covered) { if (interactive) close?.invoke() }
+    val image = rememberGraphicsLayer()
+    val c = LocalColors.current
+    val offset = remember { arrayOf(shift) }
+    if (open) SideEffect { offset[0] = shift }
+    Box(Modifier.fillMaxSize().zIndex(if (covered) -1f else 1f).pointerInput(covered, focused) {
+        try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    touching = !covered && focused && event.changes.any { it.pressed }
+                    if (!interactive) event.changes.forEach { it.consume() }
+                }
+            }
+        } finally {
+            touching = false
+        }
+    }) {
+        Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { if (interactive) close?.invoke() } }
+            .graphicsLayer { alpha = if (skip) (if (open) 1f else 0f) else fade.now }
+            .background(if (modal) c.backdrop else Color.Transparent))
+        Box(Modifier.matchParentSize().graphicsLayer {
+            alpha = if (skip) (if (open) 1f else 0f) else fade.now
+            translationY = if (skip) 0f else (if (open) shift else offset[0]).toPx() * (1f - rise.now)
+        }.drawWithContent {
+            if (open && !covered) image.record { this@drawWithContent.drawContent() }
+            drawLayer(image)
+        }) {
+            if (open && !covered) content(if (snap || phase == PopupPhase.OPEN) PopupPhase.OPEN else PopupPhase.ENTERING)
+        }
+    }
+}
 
-    if (!mounted) return
-    BackHandler(enabled = open, onBack = onDismiss)
-    Box(Modifier.fillMaxSize()) {
-        if (open) {
-            Box(Modifier.matchParentSize().pointerInput(onDismiss) { detectTapGestures { onDismiss() } })
+@Composable
+fun AnimatedPopMenu(
+    open: Boolean, onDismiss: () -> Unit, modifier: Modifier = Modifier, machines: Boolean = false,
+    upwards: Boolean = false, content: @Composable ColumnScope.() -> Unit,
+) {
+    PopupHost(open, onDismiss, if (upwards) 5.dp else (-5).dp, modal = false) {
+        val menu = if (machines) Modifier.padding(horizontal = 20.dp).then(modifier).fillMaxWidth()
+            else modifier.width(196.dp)
+        Column(menu.heightIn(max = 366.dp).panel(12.dp).pointerInput(Unit) { detectTapGestures { } }
+            .padding(7.dp).verticalScroll(rememberScrollState()), content = content)
+    }
+}
+
+@Composable
+fun ModalSheetFrame(open: Boolean, label: String, onDismiss: () -> Unit, modifier: Modifier = Modifier,
+                    immediate: Boolean = false, actions: @Composable RowScope.() -> Unit,
+                    content: @Composable ColumnScope.() -> Unit) {
+    val bars = LocalInsets.current
+    val density = LocalDensity.current
+    val ime = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    PopupHost(open, onDismiss, immediate = immediate) {
+        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            .padding(start = 20.dp, end = 20.dp, top = bars.top + 16.dp, bottom = maxOf(bars.bottom, ime) + 36.dp)
+            .then(modifier).panel(16.dp).pointerInput(Unit) { detectTapGestures { } }
+            .semantics { dialog(); contentDescription = label }.padding(16.dp)) {
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()), content = content)
+            Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(8.dp, Alignment.End),
+                Alignment.CenterVertically, content = actions)
         }
-        val menu = if (machines) Modifier.padding(horizontal = 20.dp).then(modifier)
-            .fillMaxWidth().heightIn(max = 366.dp) else modifier.width(188.dp)
-        val motion = Modifier.graphicsLayer {
-            this.alpha = alpha.value
-            translationY = shift.value * density
-        }
-        Column(menu.then(motion).panel().padding(7.dp).verticalScroll(rememberScrollState()), content = content)
     }
 }
 
@@ -89,36 +160,45 @@ fun AnimatedPopMenu(
 fun MenuItem(onClick: () -> Unit, modifier: Modifier = Modifier, selected: Boolean = false,
              machines: Boolean = false, content: @Composable RowScope.() -> Unit) {
     val c = LocalColors.current
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    val fill = when { pressed -> c.wash; selected -> c.selectedBg; else -> Color.Transparent }
+    val press = rememberPressProgress(survivesClick = false)
+    val neutral = c.surfaceElevated
+    val fill = if (selected) srgbMixOver(neutral, c.selectedBg, c.selectedBg.alpha) else neutral
     Row(modifier.fillMaxWidth().heightIn(min = if (machines) 68.dp else 44.dp)
-        .semantics { this.selected = selected }.tap(source, true, onClick)
-        .background(fill, RoundedCornerShape(6.dp)).padding(12.dp, 7.dp),
-        Arrangement.spacedBy(12.dp), Alignment.CenterVertically, content)
+        .semantics { this.selected = selected }.pressFeedback(press, onClick = onClick)
+        .background(srgbLerp(fill, srgbMixOver(neutral, c.wash, c.wash.alpha), press.value), RoundedCornerShape(6.dp))
+        .padding(12.dp, 7.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically, content)
 }
 
 @Composable
-fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier, open: Boolean = true) {
+fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier, open: Boolean = true, managed: Boolean = false) {
     val c = LocalColors.current
-    val action = if (snack.undo) Action.Undo else snack.send
+    val action = if (snack.undo) Action.Undo(snack.id) else snack.send
     val duration = if (snack.undo) 6500 else 3500
-    val progress = remember(snack.key) { Animatable(1f) }
+    var progress by remember(snack.id, snack.remainingMs) { mutableFloatStateOf(snack.remainingMs.toFloat() / duration) }
+    val active = open && !snack.paused
     val currentSend by rememberUpdatedState(send)
     // 关闭动画不能同时缩短用户可以点「撤销」的时间。
-    if (open) LaunchedEffect(snack.key) { delay(duration.toLong()); currentSend(Action.DismissSnack) }
-    if (open && action != null) LaunchedEffect(snack.key) { progress.animateTo(0f, tween(duration, easing = LinearEasing)) }
+    if (active && !managed) LaunchedEffect(snack.id) {
+        delay(snack.remainingMs)
+        currentSend(Action.DismissSnack(snack.id))
+    }
+    if (active && action != null && rememberCoroutineScope().speedScale > 0f) LaunchedEffect(snack.id, snack.remainingMs) {
+        val start = withFrameNanos { it }
+        while (speedScale > 0f && progress > 0f) {
+            val elapsed = (withFrameNanos { it } - start) / 1e6f
+            progress = ((snack.remainingMs - elapsed) / duration).coerceAtLeast(0f)
+        }
+    }
     Row(Modifier.padding(horizontal = 20.dp).then(modifier).fillMaxWidth().heightIn(min = 48.dp)
-        .panel().semantics { liveRegion = LiveRegionMode.Polite }
+        .panel(16.dp).semantics { liveRegion = LiveRegionMode.Polite }
         .drawBehind {
-            if (action != null) drawRect(c.accent, Offset(0f, size.height - 3.dp.toPx()), Size(size.width * progress.value, 2.dp.toPx()))
+            if (action != null) drawRect(c.accent, Offset(0f, size.height - 3.dp.toPx()), Size(size.width * progress, 2.dp.toPx()))
         }.padding(17.dp, 5.dp, 7.dp, 5.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
         BasicText(snack.text.wrappable(), Modifier.weight(1f), style = type())
         if (action != null) {
-            val source = remember { MutableInteractionSource() }
-            val pressed by source.collectIsPressedAsState()
-            Box(Modifier.sizeIn(44.dp, 44.dp).then(if (open) Modifier.tap(source, true) { send(action) } else Modifier)
-                .background(if (pressed) c.wash else Color.Transparent).padding(horizontal = 12.dp), Alignment.Center) {
+            val press = rememberPressProgress(active, survivesClick = false, immediate = true, targetKey = snack.id)
+            Box(Modifier.sizeIn(44.dp, 44.dp).then(if (active) Modifier.pressFeedback(press) { send(action) } else Modifier)
+                .background(c.wash.copy(alpha = c.wash.alpha * press.value)).padding(horizontal = 12.dp), Alignment.Center) {
                 BasicText(if (snack.undo) "撤销" else snack.action, style = type(14, 600, c.accent))
             }
         }

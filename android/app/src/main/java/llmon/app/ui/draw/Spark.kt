@@ -1,10 +1,11 @@
 package llmon.app.ui.draw
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -12,10 +13,18 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.ZoneId
+import kotlin.math.ceil
 import kotlin.math.roundToLong
 import llmon.app.core.*
+import llmon.app.ui.frame.Progress
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
+import llmon.app.ui.parts.FLOW
 import llmon.app.ui.theme.*
 
 internal fun sparkRange(vararg lists: List<Double?>): Pair<Double, Double>? {
@@ -65,7 +74,7 @@ internal fun sparkPath(
             lineTo(x, y)
         } else {
             moveTo(x, y)
-            if (!hasNext) lineTo((x + 0.5f).coerceAtMost(width), y)
+            if (!hasNext) lineTo(if (x == width) x - .5f else x + .5f, y)
         }
         pen = true
     }
@@ -108,6 +117,35 @@ internal fun metricLineColor(c: Colors, line: MetricLine, index: Int, total: Int
     else -> c.ink
 }
 
+internal data class FocusFrame<out T>(val item: T?, val amount: Float)
+
+// 共用一只 180ms 时钟，交接点不受普通过渡 120ms 下限影响。
+@Composable
+internal fun <T> focusFrame(item: T?, id: (T) -> String): FocusFrame<T> {
+    val still = rememberCoroutineScope().speedScale == 0f
+    val goal = if (item == null) 0f else 1f
+    val last = remember { arrayOf(FocusFrame(item, goal)) }
+    val start = remember(item?.let(id), still) { last[0] }
+    val t = remember(start, item?.let(id), still) { Progress(if (still || start == FocusFrame(item, goal)) 1f else 0f) }
+    LaunchedEffect(t) { t.go(this, 1f, 180, LinearEasing) }
+    val frame = focusAt(start, item, t.now, id)
+    SideEffect { last[0] = frame }
+    return frame
+}
+
+internal fun <T> focusAt(start: FocusFrame<T>, item: T?, p: Float, id: (T) -> String): FocusFrame<T> {
+    val goal = if (item == null) 0f else 1f
+    val switch = item != null && start.item != null && id(start.item) != id(item)
+    return when {
+        p == 1f -> FocusFrame(item, goal)
+        switch && p < .4f -> FocusFrame(start.item, start.amount * (1 - FLOW.transform(p / .4f)))
+        switch -> FocusFrame(item, FLOW.transform((p - .4f) / .6f))
+        else -> FocusFrame(item ?: start.item, start.amount + (goal - start.amount) * FLOW.transform(p))
+    }
+}
+
+private data class FocusCurve(val id: String, val points: List<Double?>, val color: Color)
+
 @Composable
 fun Spark(
     points: List<Double?>,
@@ -115,44 +153,82 @@ fun Spark(
     focusPoints: List<Double?>? = null,
     focusColor: Color? = null,
     modifier: Modifier = Modifier,
-    active: Boolean = false,
+    focusId: String? = null,
+    background: Color = LocalColors.current.surface,
 ) {
     val c = LocalColors.current
-    Box(
-        modifier.fillMaxWidth().height(28.dp).drawWithCache {
-            val w = size.width / density
-            val h = size.height / density
-            val focus = focusPoints?.takeIf { focusColor != null && it.any { v -> v != null && v.isFinite() } }
-            val range = if (focus != null) sparkRange(points, focus) else sparkRange(points)
-            val mainPath = range?.let { (lo, hi) -> sparkPath(points, lo, hi, w, h) }
-            val focusPath = if (focus != null && range != null) sparkPath(focus, range.first, range.second, w, h) else null
-            val dash = PathEffect.dashPathEffect(floatArrayOf(3f, 4f))
-            val mainStroke = Stroke(1.35f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            val focusStroke = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            onDrawBehind {
-                scale(density, Offset.Zero) {
-                    val baseY = h - 1f
-                    drawLine(
-                        color = if (active) c.accent else c.line,
-                        start = Offset(0f, baseY),
-                        end = Offset(w, baseY),
-                        strokeWidth = if (active) 2f else 1f,
-                    )
-                    if (mainPath == null && focusPath == null) {
-                        val mid = h / 2f
-                        drawLine(c.line, Offset(0f, mid), Offset(w, mid), strokeWidth = 1f, alpha = 0.7f, pathEffect = dash)
-                    } else {
-                        if (mainPath != null) {
-                            drawPath(mainPath, color, alpha = if (focusPath != null) 0.32f else 1f, style = mainStroke)
-                        }
-                        if (focusPath != null && focusColor != null) {
-                            drawPath(focusPath, focusColor, alpha = 1f, style = focusStroke)
-                        }
-                    }
+    val curve = if (focusPoints != null && focusColor != null)
+        FocusCurve(focusId ?: focusColor.toString(), focusPoints, focusColor) else null
+    val q = flowLevel(curve != null)
+    val frame = focusFrame(curve) { it.id }
+    val focus = frame.item
+    val high = maxOf(1.0, sparkRange(points, focus?.points.orEmpty())?.second ?: 0.0) * 1.08
+    val ink by rememberUpdatedState(srgbLerp(color, c.soft, q))
+    val base by rememberUpdatedState(background)
+    val amount by rememberUpdatedState(q)
+    Box(modifier.fillMaxWidth().height(30.dp).drawWithCache {
+        val w = size.width / density
+        val h = size.height / density
+        val path = sparkPath(points, 0.0, high, w, h, padBottom = 3f)
+        val solid = Stroke(1.5f, cap = StrokeCap.Butt, join = StrokeJoin.Round)
+        val dash = Stroke(1.5f, join = StrokeJoin.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 3f)))
+        val gap = Stroke(1.5f, join = StrokeJoin.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 4f), 3f))
+        onDrawBehind {
+            scale(density, Offset.Zero) {
+                drawLine(c.line, Offset(0f, h - .5f), Offset(w, h - .5f), 1f)
+                if (amount == 0f) drawPath(path, ink, style = solid)
+                else {
+                    drawPath(path, ink, style = dash)
+                    if (amount < 1f) drawPath(path, ink, alpha = 1 - amount, style = gap)
                 }
             }
-        },
-    )
+        }
+    }) {
+        if (focus != null) Box(Modifier.matchParentSize().graphicsLayer {
+            compositingStrategy = CompositingStrategy.Offscreen
+            alpha = frame.amount
+        }.drawWithCache {
+            val path = sparkPath(focus.points, 0.0, high, size.width / density, size.height / density, padBottom = 3f)
+            val separate = Stroke(4f, join = StrokeJoin.Round)
+            val stroke = Stroke(2f, join = StrokeJoin.Round)
+            onDrawBehind {
+                scale(density, Offset.Zero) {
+                    drawPath(path, base, style = separate)
+                    drawPath(path, focus.color, style = stroke)
+                }
+            }
+        })
+    }
+}
+
+internal fun crossesDay(end: Long, range: MetricRange, zone: ZoneId): Boolean =
+    Instant.ofEpochMilli(end).atZone(zone).toLocalDate() != Instant.ofEpochMilli(end - range.durationMs).atZone(zone).toLocalDate()
+
+internal fun snapshotTime(time: Long, zone: ZoneId, date: Boolean, separator: String = " "): String {
+    val t = Instant.ofEpochMilli(time).atZone(zone)
+    val prefix = if (date) "${t.monthValue}月${t.dayOfMonth}日$separator" else ""
+    return prefix + Words.clock(time, zone)
+}
+
+@Composable
+internal fun HistoryAxis(range: MetricRange, end: Long?, offline: Boolean, tag: String) {
+    if (end == null) return
+    val zone = LocalClock.current.zone
+    val cross = crossesDay(end, range, zone)
+    val dated = cross && offline
+    val style = type(12, 500, LocalColors.current.soft, leading = 16f / 12)
+    val fs = LocalDensity.current.fontScale
+    val line = ceil(16 * fs).dp
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = if (tag == "stream") 20.dp else 0.dp, top = 4.dp, end = 2.dp)) {
+        Row(Modifier.fillMaxWidth().height(if (dated) line * 2 else line), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            BasicText(snapshotTime(end - range.durationMs, zone, dated, "\n"), Modifier.k("$tag.axis.0"), style = style)
+            if (!cross && this@BoxWithConstraints.maxWidth >= (124 * fs + 16).dp) {
+                BasicText(Words.clock(end - range.durationMs / 2, zone), Modifier.k("$tag.axis.1"), style = style)
+            }
+            BasicText(if (offline) snapshotTime(end, zone, dated, "\n") else "现在", Modifier.k("$tag.axis.2"),
+                style = style.copy(textAlign = TextAlign.End))
+        }
+    }
 }
 
 @Composable
@@ -160,18 +236,17 @@ fun MetricPlot(
     lines: List<MetricLine>,
     metric: MetricId,
     range: MetricRange,
-    now: Long,
+    now: Long?,
     modifier: Modifier = Modifier,
+    offline: Boolean = false,
 ) {
     val c = LocalColors.current
-    val zone = LocalClock.current.zone
     val rawRange = sparkRange(*lines.map { it.points }.toTypedArray())
     val bounds = rawRange?.let { (lo, hi) -> metricPlotBounds(metric, lo, hi) }
-    val tickStyle = type(11, 600, c.soft, leading = 1.1f)
-    val axisStyle = type(12, 500, c.soft, leading = 1f)
+    val tickStyle = type(11, 600, c.soft, leading = 14f / 11)
 
     Column(modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().height(100.dp).k("mexp.plot")) {
+        Box(Modifier.fillMaxWidth().height(84.dp).k("mexp.plot")) {
             Box(
                 Modifier.matchParentSize().drawWithCache {
                     val w = size.width / density
@@ -211,7 +286,7 @@ fun MetricPlot(
                     ticks.forEachIndexed { idx, label ->
                         BasicText(
                             label,
-                            Modifier.background(c.surface.copy(alpha = 0.85f), RoundedCornerShape(3.dp))
+                            Modifier.background(c.surface, RoundedCornerShape(3.dp))
                                 .padding(horizontal = 3.dp, vertical = 1.dp)
                                 .k("mexp.tick.$idx"),
                             style = tickStyle,
@@ -222,14 +297,6 @@ fun MetricPlot(
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().padding(top = 4.dp).height(16.dp),
-            Arrangement.SpaceBetween,
-            Alignment.CenterVertically,
-        ) {
-            BasicText(Words.clock(now - range.durationMs, zone), Modifier.k("mexp.axis.0"), style = axisStyle, maxLines = 1, softWrap = false)
-            BasicText(Words.clock(now - range.durationMs / 2, zone), Modifier.k("mexp.axis.1"), style = axisStyle, maxLines = 1, softWrap = false)
-            BasicText("现在", Modifier.k("mexp.axis.2"), style = axisStyle, maxLines = 1, softWrap = false)
-        }
+        HistoryAxis(range, now, offline, "mexp")
     }
 }

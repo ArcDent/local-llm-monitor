@@ -26,16 +26,19 @@ import java.util.TimeZone
 import kotlin.math.nextUp
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.float
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import llmon.app.Baseline
 import llmon.app.FakeOpsGateway
 import llmon.app.MainActivity
+import llmon.app.Scene
 import llmon.app.SharedPrefsStore
 import llmon.app.core.*
-import llmon.app.loadScene
 import llmon.app.loadSceneOps
+import llmon.app.readScene
+import llmon.app.sceneId
 import llmon.app.ui.frame.Nav
 import llmon.app.ui.theme.Insets
 import llmon.app.ui.theme.LlmonTheme
@@ -49,18 +52,11 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 @OptIn(ExperimentalTestApi::class)
 class PagesTest {
-    private val scenes = listOf(
-        "daily", "focus", "allmetrics", "picker", "crowd", "alerts", "empty",
-        "ops", "launch", "entry", "models", "frameworks", "takeover", "autostart", "tasks",
-        "detail", "detail_cfg", "detail_portbad", "failed", "gpu",
-        "settings", "operate_key", "viewer", "stale", "bind_full", "box", "notes", "upnew", "upload",
-        "manual", "verify", "readonly", "update",
-    )
-
-    private val forbiddenWords = listOf("本机", "路由", "迁移", "主机", "服务器", "节点", "预设", "默认配置")
+    private val forbiddenWords = listOf("本机", "路由", "迁移", "主机", "服务器", "节点", "预设", "默认配置", "手机端", "移动端", "部署", "网关", "代理")
     private val index = Json.parseToJsonElement(
         PagesTest::class.java.getResource("/baseline/index.json")!!.readText(),
     ).jsonObject
+    private val scenes = index.getValue("scenes").jsonArray.map { it.jsonPrimitive.content }
     private val zone = ZoneId.of("Asia/Shanghai")
     private val fixedClock = Clock.fixed(Instant.ofEpochMilli(index.getValue("now").jsonPrimitive.long), zone)
     private val topInset = index.getValue("top").jsonPrimitive.float.dp
@@ -76,20 +72,35 @@ class PagesTest {
         return gw
     }
 
+    private fun SemanticsNodeInteractionsProvider.openPanels(scene: Scene) {
+        fun tap(tag: String) = onNodeWithTag(tag, true).performSemanticsAction(SemanticsActions.OnClick)
+        scene.focus?.let { id ->
+            val running = scene.state.machine!!.running
+            val i = running.indexOfFirst { it.id == id }
+            if (running.size < 4) tap("model.$i") else {
+                tap("model.pack")
+                tap("menu.$i")
+            }
+        }
+        if (scene.picker) tap("metrics.pick")
+        scene.expanded?.let { tap("metric.${scene.state.prefs.metrics.indexOf(it)}") }
+    }
+
     private fun checkBaseline(
         scene: String,
         only: List<String>? = null,
-        skip: List<String> = emptyList(),
         mono: String? = null,
     ) {
         val json = PagesTest::class.java.getResource("/baseline/scenes/$scene.json")!!.readText()
-        val (state, place) = loadScene(json)
+        val input = readScene(json)
+        val (state, place) = input
         val ops = sceneOps(state, json)
         val errors = mutableListOf<String>()
         for (width in listOf(360, 390, 430)) {
             for (scale in listOf(1f, 1.3f)) {
                 runCatching {
-                    Baseline.check(scene, width, scale, dark = false, only = only, skip = skip, mono = mono) {
+                    Baseline.check(scene, width, scale, dark = false, only = only, mono = mono,
+                        prepare = { openPanels(input) }) {
                         CompositionLocalProvider(LocalOps provides ops) {
                             val nav = remember { Nav(place) }
                             App(state, nav) {}
@@ -101,11 +112,10 @@ class PagesTest {
         val idx = scenes.indexOf(scene).coerceAtLeast(0)
         val darkWidth = listOf(360, 390, 430)[idx % 3]
         val darkScale = if (idx % 2 == 0) 1f else 1.3f
-        // 深色由外观设置决定，这时右上角写的是「深色」，和导出的「浅色」不同。
         val dark = state.copy(prefs = state.prefs.copy(look = Look.DARK))
-        val darkSkip = (skip + "look.text").distinct()
         runCatching {
-            Baseline.check(scene, darkWidth, darkScale, dark = true, only = only, skip = darkSkip, mono = mono) {
+            Baseline.check(scene, darkWidth, darkScale, dark = true, only = only, mono = mono,
+                prepare = { openPanels(input) }) {
                 CompositionLocalProvider(LocalOps provides ops) {
                     val nav = remember { Nav(place) }
                     App(dark, nav) {}
@@ -121,7 +131,8 @@ class PagesTest {
         clickableTags: List<String> = emptyList(),
     ) {
         val json = PagesTest::class.java.getResource("/baseline/scenes/$scene.json")!!.readText()
-        val (state, place) = loadScene(json)
+        val input = readScene(json)
+        val (state, place) = input
         val errors = mutableListOf<String>()
         val originalZone = TimeZone.getDefault()
         try {
@@ -172,6 +183,7 @@ class PagesTest {
                                 }
                             }
                         }
+                        openPanels(input)
                         waitForIdle()
                         val root = onRoot(useUnmergedTree = true).fetchSemanticsNode()
                         val allNodes = mutableListOf<SemanticsNode>()
@@ -197,6 +209,47 @@ class PagesTest {
                             }
                         }
 
+                        for (tag in listOf("gpu.0.part.other", "gpu.0.part.free", "model.title", "stream.wait", "metrics.tip",
+                            "about", "about.name", "about.version", "up.right", "up.version", "up.say", "up.pour", "up.pct", "up.cancel.slot")) {
+                            if (byTag[tag].orEmpty().any { SemanticsActions.OnClick in it.config }) {
+                                errors += "$label 纯展示项 $tag 不应有点击动作"
+                            }
+                        }
+                        if ("up" in byTag) {
+                            val busy = state.update.step in setOf(UpdateStep.CHECKING, UpdateStep.LOADING, UpdateStep.VERIFYING, UpdateStep.INSTALLING)
+                            val check = onNodeWithTag("up", true)
+                            if (busy) check.assertIsNotEnabled() else check.assertIsEnabled()
+                            for (tag in listOf("up.act", "up.drop")) if (tag in byTag) onNodeWithTag(tag, true).assertIsEnabled()
+                            onNodeWithTag("look.text", true).assertDoesNotExist()
+                            onNodeWithTag("look", true).assertContentDescriptionContains(if (dark) "外观：深色" else "外观：浅色", substring = true)
+                        }
+                        if ("head.machine" in byTag) onNodeWithTag("head.route", true).assertDoesNotExist()
+                        if (scene == "entry" || scene == "autostart") {
+                            onNodeWithTag("dock", true).assertDoesNotExist()
+                            onNodeWithTag(if (scene == "entry") "forward.save" else "auto.save", true).assertDoesNotExist()
+                        }
+                        if (input.picker) onNodeWithText("当前组合 · 常用 6", useUnmergedTree = true).assertExists()
+                        if ("past" in byTag) onNodeWithText("划掉仅隐藏手机上的记录", useUnmergedTree = true).assertExists()
+                        if (scene == "unknown") {
+                            onNodeWithTag("task.strip.pour", true).assertDoesNotExist()
+                            onNodeWithTag("task.strip.pct", true).assertDoesNotExist()
+                        }
+                        val machine = state.machine
+                        if ("metrics.tip" in byTag && machine?.staleSince != null) {
+                            MetricRange.entries.forEachIndexed { i, range ->
+                                val button = onNodeWithTag("metrics.range.$i", true)
+                                if (range == machine.cachedRange) button.assertIsSelected()
+                                else button.assertIsNotSelected().assertIsNotEnabled()
+                            }
+                        }
+                        val large = scale > 1.15f
+                        for ((tag, dp) in listOf("look" to 44, "look.icon" to 20, "up" to if (large) 116 else 100,
+                            "up.pct" to if (large) 71 else 54, "up.cancel.slot" to 44)) {
+                            val item = byTag[tag]?.singleOrNull() ?: continue
+                            if (kotlin.math.abs(item.size.width / density.density - dp) > 1) {
+                                errors += "$label $tag 应为 ${dp}dp 宽"
+                            }
+                        }
                         // 校验所有可见节点无横向溢出。
                         val tol = with(density) { 2.dp.toPx() }
                         for ((tag, list) in byTag) {
@@ -238,25 +291,44 @@ class PagesTest {
         only: List<String>?,
         requiredTags: List<String>,
         clickableTags: List<String> = emptyList(),
-        skip: List<String> = emptyList(),
     ) {
-        checkBaseline(scene, only = only, skip = skip)
-        checkStructureAndOverflow(scene, requiredTags, clickableTags)
+        val pixels = runCatching { checkBaseline(scene, only = only) }
+        val controls = runCatching { checkStructureAndOverflow(scene, requiredTags, clickableTags) }
+        val failures = listOfNotNull(pixels.exceptionOrNull(), controls.exceptionOrNull())
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n") { it.message.orEmpty() })
     }
 
     @Test fun boardScenes() {
         val failures = mutableListOf<String>()
-        val rangeAndPick = listOf("metrics.pick", "metrics.range.0", "metrics.range.1", "metrics.range.2")
+        val header = listOf("head.", "dock", "tab.")
+        val board = header + listOf("fig.", "stream", "model.title", "metrics.pick", "metrics.range.")
+        val offline = board + listOf("note.", "metrics.tip")
+        val tasks = listOf("task.strip", "task.strip.title", "task.strip.step")
         val cases = listOf(
-            Triple("daily", listOf("head.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("stream", "model.0", "metrics.title", "metrics.pick", "metric.0", "glance", "insts.title", "inst.chatbot") to listOf("metrics.pick", "inst.chatbot.open")),
-            Triple("focus", listOf("head.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("stream", "model.0", "metrics.title", "metric.0", "inst.chatbot") to listOf("model.0", "metrics.pick")),
-            Triple("allmetrics", listOf("head.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("stream", "metrics.title", "metric.0", "metric.5", "inst.chatbot") to listOf("metrics.pick", "metric.0")),
-            Triple("picker", listOf("head.", "fig.", "metrics.range.0", "metrics.range.1", "metrics.range.2", "dock", "tab."), listOf("stream", "metrics.title", "metrics.pick", "inst.chatbot") to listOf("metrics.pick")),
-            Triple("crowd", listOf("head.", "todo.", "dock", "tab."), listOf("todo.0", "task.strip", "fig.gen", "stream", "metrics.title", "find.input", "inst.chatbot") to listOf("todo.0", "task.strip")),
-            Triple("alerts", listOf("head.", "todo.", "dock", "tab."), listOf("todo.0", "task.strip", "fig.gen", "stream", "metrics.title", "inst.chatbot") to listOf("todo.0", "task.strip")),
-            Triple("empty", listOf("head.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("metrics.title", "glance.text", "empty.act.0", "empty.act.1") to listOf("metrics.pick", "empty.act.0", "empty.act.1")),
-            Triple("viewer", listOf("head.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("stream", "model.0", "metrics.title", "inst.chatbot") to listOf("metrics.pick", "inst.chatbot.open")),
-            Triple("stale", listOf("head.", "note.", "fig.") + rangeAndPick + listOf("dock", "tab."), listOf("note.0", "note.1", "fig.gen", "stream", "metrics.title", "inst.chatbot") to listOf("note.0.act.0", "note.1.act.0")),
+            Triple("daily", board + listOf("model.0.name", "model.0.gen", "metric.1.tag", "metric.3.tag", "inst.chatbot.restart", "inst.chatbot.stop"),
+                listOf("stream", "model.title", "model.0", "metrics.title", "metrics.pick", "metric.0", "glance", "insts.title", "inst.chatbot") to
+                    listOf("metrics.pick", "inst.chatbot.open", "inst.chatbot.restart", "inst.chatbot.stop")),
+            Triple("focus", board + "model.1.name", listOf("stream", "model.0", "metrics.title", "metric.0", "inst.chatbot", "metrics.focus") to
+                listOf("model.0", "metrics.pick", "metrics.focus")),
+            Triple("four", board + "model.pack", listOf("model.title", "model.pack.tile.3", "model.pack.count") to listOf("model.pack")),
+            Triple("seven", board + "model.pack", listOf("model.pack.check.4", "model.pack.tile.5", "metrics.focus") to listOf("model.pack", "metrics.focus")),
+            Triple("waiting", board, listOf("stream.wait", "model.title", "model.0") to listOf("model.0")),
+            Triple("allmetrics", board + listOf("metric.8.tag", "mexp.close"), listOf("stream", "metrics.title", "metric.0", "metric.5", "metric.12", "mexp.plot", "inst.chatbot") to
+                listOf("metrics.pick", "metric.0", "mexp.close")),
+            Triple("picker", board + "metrics.preset.", listOf("stream", "metrics.title", "metrics.pick", "metrics.opt.3.5", "inst.chatbot") to
+                listOf("metrics.pick", "metrics.preset.0", "metrics.preset.1", "metrics.preset.2", "metrics.preset.3")),
+            Triple("crowd", header + listOf("todo.", "task.strip.title", "model.pack"), tasks +
+                listOf("todo.0", "fig.gen", "stream", "metrics.title", "find.input", "inst.chatbot") to listOf("todo.0", "task.strip", "find.only", "model.pack")),
+            Triple("alerts", header + listOf("todo.", "task.strip.title"), tasks +
+                listOf("todo.0", "fig.gen", "stream", "metrics.title", "inst.chatbot") to listOf("todo.0", "task.strip")),
+            Triple("unknown", header + "task.strip.title", tasks to listOf("task.strip")),
+            Triple("recovered", header + listOf("past.text", "past.dismiss"), listOf("past", "past.text", "past.dismiss") to listOf("past.dismiss")),
+            Triple("recent", header + "past.text", listOf("past", "past.text") to listOf("past")),
+            Triple("empty", board, listOf("metrics.title", "glance.text", "empty.act.0", "empty.act.1") to listOf("metrics.pick", "empty.act.0", "empty.act.1")),
+            Triple("viewer", board, listOf("stream", "model.0", "metrics.title", "inst.chatbot") to listOf("metrics.pick", "inst.chatbot.open")),
+            Triple("stale", offline, listOf("note.0", "note.1", "fig.gen", "stream", "metrics.title", "metrics.tip", "inst.chatbot") to listOf("note.0.act.0", "note.1.act.0")),
+            Triple("overnight", offline, listOf("stream.axis.0", "stream.axis.2", "metrics.tip") to listOf("note.0.act.0", "metrics.pick")),
+            Triple("no_cache", offline, listOf("stream.wait", "metrics.tip") to listOf("note.0.act.0", "metrics.pick")),
         )
         for ((scene, only, tags) in cases) {
             runCatching { verifyPartial(scene, only, tags.first, tags.second) }.onFailure { failures += "$scene:\n${it.message}" }
@@ -267,10 +339,14 @@ class PagesTest {
     @Test fun opsScenes() {
         val failures = mutableListOf<String>()
         val cases = listOf(
-            Triple("ops", listOf("head.", "dock", "tab."), listOf("ops.quick.0", "ops.quick.1", "task.strip", "row.entry", "row.models", "row.frameworks", "row.tasks", "row.takeover", "row.autostart") to listOf("ops.quick.0", "ops.quick.1", "row.entry", "row.models", "row.frameworks", "row.tasks", "row.takeover", "row.autostart")),
+            Triple("ops", listOf("head.", "dock", "tab.", "task.strip.title"), listOf("ops.quick.0", "ops.quick.1", "task.strip", "task.strip.title", "task.strip.step", "row.entry", "row.models", "row.frameworks", "row.tasks", "row.takeover", "row.autostart") to listOf("ops.quick.0", "ops.quick.1", "row.entry", "row.models", "row.frameworks", "row.tasks", "row.takeover", "row.autostart")),
             Triple("operate_key", listOf("head.", "dock", "tab."), listOf("perm.gate", "perm.rekey", "row.entry", "row.models", "row.frameworks", "row.tasks", "row.takeover", "row.autostart") to listOf("perm.rekey", "row.entry", "row.frameworks", "row.tasks")),
             Triple("launch", listOf("back", "title"), listOf("launch.fw.0", "launch.model.0", "launch.name", "launch.model_ids", "launch.autostart", "launch.submit") to listOf("back", "launch.fw.0", "launch.submit")),
-            Triple("entry", listOf("back", "title"), listOf("forward.state", "forward.listen", "forward.enable", "forward.save", "forward.model.0") to listOf("back", "forward.enable", "forward.save")),
+            Triple("many_weights", listOf("back", "title"), listOf("launch.model.12", "launch.submit") to listOf("back", "launch.model.0")),
+            Triple("weights", listOf("back", "title"), listOf("seg.0", "models.weight.0") to listOf("back", "models.refresh")),
+            Triple("install", listOf("back", "title"), listOf("seg.1", "fw.scan") to listOf("back", "fw.scan")),
+            Triple("entry", listOf("back", "title", "sub", "entry.", "cap.", "go.", "switch.", "field.", "facts.", "chip.0", "forward.adopt.btn"),
+                listOf("entry.state", "entry.addr", "switch.0", "entry.act.0", "go.0", "forward.adopt.ids", "forward.adopt.btn") to listOf("back", "switch.0", "entry.act.0", "go.0")),
             Triple("models", listOf("back", "title"), listOf("seg.0", "seg.1", "strata.mirror.official", "strata.prepare") to listOf("back", "seg.0", "seg.1", "strata.prepare")),
             Triple("frameworks", listOf("back", "title"), listOf("seg.0", "seg.1", "fw.dir.value", "fw.reg.0", "fw.refresh.0") to listOf("back", "seg.0", "seg.1", "fw.dir.edit")),
             Triple("takeover", listOf("back", "title"), listOf("takeover.scan", "takeover.svc.0") to listOf("back", "takeover.scan")),
@@ -286,10 +362,10 @@ class PagesTest {
     @Test fun gpuAndDetailScenes() {
         val failures = mutableListOf<String>()
         val cases = listOf(
-            Triple("gpu", listOf("head.", "gpu.0.name", "gpu.0.temp", "gpu.0.power", "gpu.0.util", "gpu.0.vram", "gpu.0.track", "gpu.0.part.", "gpu.0.plot.", "dock", "tab."), listOf("gpu.0.monitor", "gpu.0.note", "gpu.reprobe") to listOf("gpu.0.monitor", "gpu.0.note", "gpu.reprobe")),
+            Triple("gpu", listOf("head.", "gpu.0.name", "gpu.0.temp", "gpu.0.power", "gpu.0.util", "gpu.0.vram", "gpu.0.track", "gpu.0.part.", "gpu.0.plot.", "dock", "tab."), listOf("gpu.0.monitor", "gpu.0.note", "gpu.0.part.chatbot", "gpu.reprobe") to listOf("gpu.0.monitor", "gpu.0.note", "gpu.0.part.chatbot", "gpu.reprobe")),
             Triple("detail", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "ribbon", "ttft", "kv", "speed", "itl", "facts.title", "facts.key.0", "dock.act.0") to listOf("back", "seg.0", "seg.1", "dock.act.0")),
-            Triple("detail_cfg", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "cfg.root", "cfg.host", "cfg.port", "cfg.model_path", "cfg.delete") to listOf("back", "seg.0", "seg.1", "cfg.delete")),
-            Triple("detail_portbad", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "addr.value", "addr.change_port", "facts.title") to listOf("back", "seg.0", "seg.1", "addr.change_port")),
+            Triple("detail_cfg", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "cfg.root", "cfg.host", "cfg.port", "cfg.model_path", "cfg.estimate", "cfg.delete") to listOf("back", "seg.0", "seg.1", "cfg.estimate", "cfg.delete")),
+            Triple("detail_portbad", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "addr.value", "addr.edit_port", "addr.change_port", "facts.title") to listOf("back", "seg.0", "seg.1", "addr.change_port")),
             Triple("failed", listOf("back", "title", "state", "since", "dock"), listOf("seg.0", "seg.1", "fail", "log", "log.more", "ttft", "kv", "facts.title") to listOf("back", "seg.0", "seg.1", "log.more")),
         )
         for ((scene, only, tags) in cases) {
@@ -300,59 +376,52 @@ class PagesTest {
 
     @Test fun settingsAndUpdateScenes() {
         val failures = mutableListOf<String>()
-        // notes 与 settings 全量像素比对
-        for ((scene, req, taps) in listOf(
-            Triple("notes", listOf("back", "title", "switch.lost", "temp"), listOf("back", "switch.lost", "temp")),
-            Triple("settings", listOf("cap.0", "cap.act", "row.home-linux", "row.nas-lab", "row.office-4090", "row.notes", "row.dash-metrics", "about", "up"), listOf("look", "cap.act", "row.home-linux", "row.notes", "row.dash-metrics", "up")),
-        )) {
-            runCatching {
-                checkBaseline(scene)
-                checkStructureAndOverflow(scene, req, taps)
-            }.onFailure { failures += "$scene:\n${it.message}" }
+        val about = listOf("about", "about.name", "about.version", "up", "up.icon", "up.text")
+        val rows = listOf("look", "cap.act", "row.home-linux", "row.notes", "row.dash-metrics")
+        val progress = listOf("up.version", "up.pour", "up.pct", "up.cancel.slot")
+        val action = listOf("up.act", "up.act.text")
+        val cases = buildList {
+            add(Triple("notes", listOf("back", "title", "switch.lost", "temp"), listOf("back", "switch.lost", "temp")))
+            add(Triple("settings", about + rows + listOf("cap.0", "row.nas-lab", "row.office-4090"), rows + "up"))
+            for (id in listOf("box", "trying")) {
+                add(Triple(id, listOf("addr.0", "addr.1", "addr.1.state", "addr.2", "addr.add", "rekey", "unbind"),
+                    listOf("back", "addr.0.open", "addr.1.more", "addr.add", "rekey", "unbind")))
+            }
+            for (step in UpdateStep.entries) {
+                val result = when (step) {
+                    UpdateStep.IDLE, UpdateStep.CHECKING -> emptyList()
+                    UpdateStep.LATEST -> listOf("up.right")
+                    UpdateStep.LOADING -> progress + "up.drop"
+                    UpdateStep.VERIFYING, UpdateStep.INSTALLING -> progress
+                    UpdateStep.AVAILABLE, UpdateStep.NOT_ALLOWED, UpdateStep.READY, UpdateStep.PAUSED -> action + "up.version"
+                    else -> action + "up.say"
+                }
+                val taps = rows + listOfNotNull("up".takeUnless { step == UpdateStep.CHECKING || "up.pour" in result },
+                    "up.act".takeIf { it in result }, "up.drop".takeIf { it in result })
+                add(Triple(step.sceneId, about + rows + "cap.0" + result, taps))
+            }
         }
-        // upnew 与 upload 全量像素比对，仅跳过未纳入本轮调整的更新条局部控件
-        runCatching {
-            verifyPartial(
-                scene = "upnew",
-                only = null,
-                requiredTags = listOf("row.dash-metrics", "about", "up", "up.version", "up.act"),
-                clickableTags = listOf("look", "row.dash-metrics", "up", "up.act"),
-                skip = listOf("up.right"),
-            )
-        }.onFailure { failures += "upnew:\n${it.message}" }
-        runCatching {
-            verifyPartial(
-                scene = "upload",
-                only = null,
-                requiredTags = listOf("row.dash-metrics", "about", "up", "up.version", "up.pour", "up.pct"),
-                clickableTags = listOf("look", "row.notes", "row.dash-metrics"),
-                skip = listOf("up.version", "up.pour", "up.pct", "up.drop"),
-            )
-        }.onFailure { failures += "upload:\n${it.message}" }
-        runCatching {
-            verifyPartial(
-                scene = "box",
-                only = listOf("back", "title", "sub", "cap.0"),
-                requiredTags = listOf("addr.0", "addr.1", "addr.2", "addr.add", "rekey", "unbind"),
-                clickableTags = listOf("back", "addr.0.open", "addr.add", "rekey", "unbind"),
-            )
-        }.onFailure { failures += "box:\n${it.message}" }
+        for ((scene, req, taps) in cases) {
+            runCatching { verifyPartial(scene, null, req, taps) }.onFailure { failures += "$scene:\n${it.message}" }
+        }
         if (failures.isNotEmpty()) fail(failures.joinToString("\n\n"))
     }
 
     @Test fun bindScenes() {
         val failures = mutableListOf<String>()
-        // manual 与 update 保留全量像素比对
         for ((scene, req, taps) in listOf(
+            Triple("bind_home", listOf("title", "lead", "act.0", "act.1"), listOf("act.0", "act.1")),
             Triple("manual", listOf("back", "title", "field.0", "field.1", "act.0"), listOf("back", "act.0")),
             Triple("update", listOf("back", "title", "lead", "diff.0.name", "act.0", "act.1"), listOf("back", "act.0", "act.1")),
         )) {
             runCatching {
-                checkBaseline(scene)
-                checkStructureAndOverflow(scene, req, taps)
+                verifyPartial(scene, null, req, taps)
             }.onFailure { failures += "$scene:\n${it.message}" }
         }
         val partial = listOf(
+            Triple("bind_permission", listOf("back", "title"), listOf("lead", "camera.settings") to listOf("back", "act.0", "camera.settings", "act.1")),
+            Triple("bind_scan", listOf("back", "title", "finder"), listOf("finder", "act.0") to listOf("back", "act.0")),
+            Triple("bind_notice", listOf("act.0", "act.1"), listOf("title", "lead", "act.0", "act.1") to listOf("act.0", "act.1")),
             Triple("verify", listOf("back", "title", "kv.", "note.", "addr."), listOf("kv.0.value", "kv.1.value", "note.0", "addr.0", "act.0") to listOf("back", "act.0")),
             Triple("readonly", listOf("back", "title", "kv.", "note.", "addr."), listOf("kv.0.value", "kv.1.value", "note.0", "addr.0", "act.0", "act.1") to listOf("back", "act.0", "act.1")),
             Triple("bind_full", listOf("back", "title", "kv.0."), listOf("kv.0.value", "kv.1.value", "addr.0", "act.0") to listOf("back", "act.0")),
@@ -388,7 +457,7 @@ class PagesTest {
             }
         }
         onNodeWithTag("inst.coder.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNode(hasAnyAncestor(hasTestTag("inst.coder.queue")) and hasText("排队 不可用"), useUnmergedTree = true).assertExists()
+        onNodeWithTag("inst.coder.queue", true).assertTextEquals("排队 不可用")
         onAllNodesWithText("空闲", useUnmergedTree = true).assertCountEquals(0)
     }
 
@@ -424,7 +493,9 @@ class PagesTest {
                 }
             }
         }
-        onNodeWithTag("inst.a.name", useUnmergedTree = true).assertTextEquals(longName)
+        val display = onNodeWithTag("inst.a.name", true).fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        assertTrue(display.startsWith(longName.take(4)) && display.endsWith(longName.takeLast(4)) && "…" in display)
+        onNodeWithTag("inst.a.open", true).assertContentDescriptionContains(longName, substring = true)
         onNodeWithTag("inst.a.read", useUnmergedTree = true).assertTextEquals("正在核对状态")
         onNodeWithTag("inst.b.read", useUnmergedTree = true).assertTextEquals("正在启动")
         onNodeWithTag("inst.a.restart", useUnmergedTree = true).assert(
@@ -490,7 +561,10 @@ class PagesTest {
         onNode(hasSetTextAction(), useUnmergedTree = true).performTextReplacement("https://edited.example.com")
         onNodeWithTag("back", useUnmergedTree = true).performClick()
         onNodeWithText("放弃没保存的改动？", useUnmergedTree = true).assertIsDisplayed()
-        onNodeWithText("放弃", useUnmergedTree = true).performClick()
+        onNodeWithText("放弃改动", useUnmergedTree = true).performClick()
+        onNode(hasSetTextAction(), true).assertDoesNotExist()
+        runOnIdle { assertEquals(Sub.MachinePage("m1"), navRef!!.place.sub) }
+        onNodeWithTag("back", true).performClick()
         runOnIdle { assertNull(navRef!!.place.sub) }
 
         // 验证 SharedPrefsStore 真正落盘并可恢复。

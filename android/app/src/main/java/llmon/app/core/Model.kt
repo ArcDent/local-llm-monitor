@@ -97,6 +97,8 @@ data class Alert(val id: String, val kind: AlertKind, val instanceId: String? = 
 /** 24 小时内出现过、已经恢复的异常。 */
 data class PastAlert(val id: String, val name: String, val what: String, val from: Long, val to: Long)
 
+typealias HistoryRange = MetricRange
+
 data class Machine(
     val id: String,
     val name: String,
@@ -123,6 +125,16 @@ data class Machine(
     val cpuSeries: List<Double?> = emptyList(),
     val forward: ForwardInfo? = null,
     val tasks: List<BgTask> = emptyList(),
+    /** 和曲线一起发布。requestId 是已接受的编号，不是下一次请求的编号。 */
+    val cachedRange: HistoryRange? = null,
+    val sampleTsMs: Long? = null,
+    val exactSampleTs: Boolean = false,
+    val requestId: Long = 0L,
+    /** 每次最新实时读数更新递增，供读数缩高防抖计数，与历史曲线快照解耦。 */
+    val liveSeq: Long = 0L,
+    val historyTicks: List<Long> = emptyList(),
+    val pendingRange: HistoryRange? = null,
+    val historyError: String = "",
 )
 
 enum class Look { SYSTEM, LIGHT, DARK }
@@ -141,6 +153,17 @@ data class Prefs(val muted: Set<AlertKind> = emptySet(), val hotAt: Int = 85, va
 
 /** 等用户确认的启停。请求数是最近一次读到的，读不到是 null。 */
 data class Ask(val instanceId: String, val op: Op, val processing: Int?, val queued: Int?) {
+    fun impact(): String {
+        if (op == Op.START) return "模型加载需要一些时间，期间可以离开页面"
+        if (op == Op.ABORT) return "本次启动会立即中止，模型不会完成加载"
+        val cut = when {
+            processing == null || queued == null -> "暂时读不到请求数，正在处理和排队的请求会中断"
+            processing + queued > 0 -> "会中断 ${processing + queued} 个请求"
+            else -> "当前没有请求"
+        }
+        return if (op == Op.STOP) "$cut，停止后不再接收新请求" else "$cut，重新加载期间暂不可用"
+    }
+
     fun text(name: String): String {
         if (op == Op.ABORT) return "停止加载后，这次启动会中止。"
         if (processing == null || queued == null) return "暂时读不到请求数。${op.label}会中断正在处理和排队的请求。"

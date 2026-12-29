@@ -32,17 +32,21 @@ private fun taskKindLabel(kind: String): String = when (kind) {
     else -> kind.ifEmpty { "后台任务" }
 }
 
-private fun taskStateBadge(state: String): Pair<String, BadgeTone> = when (state.lowercase()) {
-    "queued" -> "排队中" to BadgeTone.ACCENT
-    "running" -> "进行中" to BadgeTone.ACCENT
-    "rolling_back" -> "正在回退" to BadgeTone.WARN
-    "rolled_back" -> "已回退" to BadgeTone.NEUTRAL
-    "done", "completed", "succeeded" -> "已完成" to BadgeTone.GOOD
-    "failed" -> "失败" to BadgeTone.BAD
-    "cancelled", "canceled" -> "已取消" to BadgeTone.NEUTRAL
-    "interrupted" -> "已中断" to BadgeTone.WARN
-    else -> state.ifEmpty { "未知" } to BadgeTone.NEUTRAL
+private fun taskStateBadge(state: String): Pair<String, StaticTone> = when (state.lowercase()) {
+    "queued" -> "排队中" to StaticTone.ACCENT
+    "running" -> "进行中" to StaticTone.ACCENT
+    "rolling_back" -> "正在回退" to StaticTone.WARN
+    "rolled_back" -> "已回退" to StaticTone.NEUTRAL
+    "done", "completed", "succeeded" -> "已完成" to StaticTone.GOOD
+    "failed" -> "失败" to StaticTone.BAD
+    "cancelled", "canceled" -> "已取消" to StaticTone.NEUTRAL
+    "interrupted" -> "已中断" to StaticTone.WARN
+    else -> state.ifEmpty { "未知" } to StaticTone.NEUTRAL
 }
+
+private fun BgTask.canCancel() = isActive && state in setOf("queued", "running") && kind in setOf("download", "prepare")
+private fun BgTask.canRetry() = !isActive && kind == "prepare" &&
+    state.lowercase() in setOf("failed", "cancelled", "canceled", "interrupted")
 
 @Composable
 fun TasksPage(state: AppState, send: (Action) -> Unit) {
@@ -69,16 +73,19 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
     fun reload() {
         scope.launch {
             loading = loadedTasks == null && machine.tasks.isEmpty()
-            error = ""
-            when (val r = ops.tasks(machine.id)) {
-                is Reply.Ok -> {
-                    loadedTasks = r.value
-                    loadedAtById = machine.tasks.associateBy { it.id }
-                    overrides = emptyMap()
+            try {
+                error = ""
+                when (val r = ops.tasks(machine.id)) {
+                    is Reply.Ok -> {
+                        loadedTasks = r.value
+                        loadedAtById = machine.tasks.associateBy { it.id }
+                        overrides = emptyMap()
+                    }
+                    is Reply.Err -> error = replyErrorMessage(r)
                 }
-                is Reply.Err -> error = replyErrorMessage(r)
+            } finally {
+                loading = false
             }
-            loading = false
         }
     }
 
@@ -109,6 +116,7 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
             val ov = overrides[id]
             if (ov != null && live == ov.second) return ov.first
             if (live != null && (loaded == null || live != loadedAtById[id])) return live
+            if (live == null && id in loadedAtById) return null
             return loaded ?: live
         }
         val ids = LinkedHashSet<String>()
@@ -123,8 +131,33 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
         }
         ids.mapNotNull(::pick)
     }
+    val latestTasks by rememberUpdatedState(tasks)
+    val writable by rememberUpdatedState(full && connected)
     val active = tasks.filter { it.isActive }
     val past = tasks.filterNot { it.isActive }
+
+    fun submit(task: BgTask, cancel: Boolean) {
+        if (!writable || busyId != null) return
+        val current = latestTasks.find { it.id == task.id } ?: return
+        if (cancel && !current.canCancel() || !cancel && !current.canRetry()) return
+        busyId = task.id
+        scope.launch {
+            try {
+                error = ""
+                val r = if (cancel) ops.cancelTask(machine.id, task.id) else ops.retryTask(machine.id, task.id)
+                when (r) {
+                    is Reply.Ok -> {
+                        val liveSnap = machine.tasks.find { it.id == r.value.id }
+                        overrides = overrides + (r.value.id to (r.value to liveSnap))
+                        send(Action.ShowSnack(if (cancel) "已取消 ${task.title}" else "已重试 ${task.title}"))
+                    }
+                    is Reply.Err -> error = replyErrorMessage(r)
+                }
+            } finally {
+                busyId = null
+            }
+        }
+    }
 
     PageColumn(Page.OpsSub(Sub.Tasks), onRefresh = ::reload) {
         BackBar("返回管理") { nav.back() }
@@ -137,6 +170,7 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
             BusyNote("正在读取后台任务…")
             return@PageColumn
         }
+        if (!connected && error.isEmpty()) ErrorBar("推理机器离线，暂时不能取消或重试任务。")
         ErrorBar(error, onRetry = ::reload)
 
         if (tasks.isEmpty()) {
@@ -151,68 +185,56 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
         if (active.isNotEmpty()) {
             SectionCap("进行中（${active.size}）")
             active.forEachIndexed { idx, task ->
-                val (badgeLabel, badgeTone) = taskStateBadge(task.state)
-                val progress = if (task.totalBytes > 0L) (task.doneBytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) else 0.5f
-                val bytesInfo = formatBytesProgress(task.doneBytes, task.totalBytes)
-                val canCancel = full && task.kind in setOf("download", "prepare")
-                Column(
-                    Modifier.fillMaxWidth()
-                        .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                        .padding(vertical = 12.dp)
-                        .k("task.${task.id}"),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                        FlowRow(
-                            Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Badge(taskKindLabel(task.kind), BadgeTone.NEUTRAL)
-                            BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
-                        }
-                        Badge(badgeLabel, badgeTone)
-                    }
-                    val detailLine = listOfNotNull(
-                        task.step.takeIf { it.isNotEmpty() },
-                        bytesInfo.takeIf { it.isNotEmpty() },
-                        if (task.totalBytes > 0L) "${(progress * 100).roundToInt()}%" else null,
-                    ).joinToString(" · ")
-                    if (detailLine.isNotEmpty()) {
-                        BasicText(detailLine, style = type(13, 450, c.soft))
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        Arrangement.spacedBy(10.dp),
-                        Alignment.CenterVertically,
+                key(task.id) {
+                    val (badgeLabel, badgeTone) = taskStateBadge(task.state)
+                    val progress = if (task.totalBytes > 0L) (task.doneBytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) else 0f
+                    val bytesInfo = formatBytesProgress(task.doneBytes, task.totalBytes)
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
+                            .padding(vertical = 12.dp)
+                            .k("task.${task.id}"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Pour(
-                            progress = progress,
-                            calm = task.totalBytes <= 0L,
-                            label = task.title,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (canCancel) {
-                            Pill(
-                                if (busyId == task.id) "取消中…" else "取消",
-                                enabled = busyId == null,
-                                onClick = {
-                                    scope.launch {
-                                        busyId = task.id
-                                        error = ""
-                                        when (val r = ops.cancelTask(machine.id, task.id)) {
-                                            is Reply.Ok -> {
-                                                val liveSnap = machine.tasks.find { it.id == r.value.id }
-                                                overrides = overrides + (r.value.id to (r.value to liveSnap))
-                                                send(Action.ShowSnack("已取消 ${task.title}"))
-                                            }
-                                            is Reply.Err -> error = replyErrorMessage(r)
-                                        }
-                                        busyId = null
-                                    }
-                                },
-                                modifier = Modifier.k("task.${task.id}.cancel"),
+                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                            FlowRow(
+                                Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StaticBadge(taskKindLabel(task.kind), StaticTone.NEUTRAL)
+                                BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
+                            }
+                            StaticBadge(badgeLabel, badgeTone)
+                        }
+                        val detailLine = listOfNotNull(
+                            task.step.takeIf { it.isNotEmpty() },
+                            bytesInfo.takeIf { task.totalBytes > 0L && it.isNotEmpty() },
+                            if (task.totalBytes > 0L) "${(progress * 100).roundToInt()}%" else null,
+                        ).joinToString(" · ")
+                        if (detailLine.isNotEmpty()) {
+                            BasicText(detailLine, style = type(13, 450, c.soft))
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            Arrangement.spacedBy(10.dp),
+                            Alignment.CenterVertically,
+                        ) {
+                            if (task.totalBytes > 0L) Pour(
+                                progress = progress,
+                                calm = false,
+                                label = task.title,
+                                modifier = Modifier.weight(1f).height(32.dp).k("task.${task.id}.pour"),
                             )
+                            if (full && task.canCancel()) {
+                                Pill(
+                                    if (busyId == task.id) "取消中…" else "取消",
+                                    enabled = connected && busyId == null,
+                                    targetKey = task.id,
+                                    onClick = { submit(task, cancel = true) },
+                                    modifier = Modifier.k("task.${task.id}.cancel"),
+                                )
+                            }
                         }
                     }
                 }
@@ -222,53 +244,40 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
         if (past.isNotEmpty()) {
             SectionCap("最近记录（${past.size}）")
             past.forEachIndexed { idx, task ->
-                val (badgeLabel, badgeTone) = taskStateBadge(task.state)
-                val canRetry = full && task.kind == "prepare" &&
-                    task.state.lowercase() in setOf("failed", "cancelled", "canceled", "interrupted")
-                Column(
-                    Modifier.fillMaxWidth()
-                        .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                        .padding(vertical = 12.dp)
-                        .k("task.${task.id}"),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                        FlowRow(
-                            Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Badge(taskKindLabel(task.kind), BadgeTone.NEUTRAL)
-                            BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
+                key(task.id) {
+                    val (badgeLabel, badgeTone) = taskStateBadge(task.state)
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
+                            .padding(vertical = 12.dp)
+                            .k("task.${task.id}"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                            FlowRow(
+                                Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StaticBadge(taskKindLabel(task.kind), StaticTone.NEUTRAL)
+                                BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
+                            }
+                            StaticBadge(badgeLabel, badgeTone)
                         }
-                        Badge(badgeLabel, badgeTone)
-                    }
-                    val summary = task.error.ifEmpty { task.step }
-                    if (summary.isNotEmpty()) {
-                        BasicText(summary.wrappable(), style = type(13, 450, if (task.isFailed) c.badFg else c.soft))
-                    }
-                    if (canRetry) {
-                        Pill(
-                            if (busyId == task.id) "提交中…" else "重试",
-                            main = true,
-                            enabled = busyId == null,
-                            onClick = {
-                                scope.launch {
-                                    busyId = task.id
-                                    error = ""
-                                    when (val r = ops.retryTask(machine.id, task.id)) {
-                                        is Reply.Ok -> {
-                                            val liveSnap = machine.tasks.find { it.id == r.value.id }
-                                            overrides = overrides + (r.value.id to (r.value to liveSnap))
-                                            send(Action.ShowSnack("已重试 ${task.title}"))
-                                        }
-                                        is Reply.Err -> error = replyErrorMessage(r)
-                                    }
-                                    busyId = null
-                                }
-                            },
-                            modifier = Modifier.k("task.${task.id}.retry"),
-                        )
+                        val summary = task.error.ifEmpty { task.step }
+                        if (summary.isNotEmpty()) {
+                            BasicText(summary.wrappable(), style = type(13, 450, if (task.isFailed) c.badFg else c.soft))
+                        }
+                        if (full && task.canRetry()) {
+                            Pill(
+                                if (busyId == task.id) "提交中…" else "重试",
+                                main = true,
+                                enabled = connected && busyId == null,
+                                targetKey = task.id,
+                                onClick = { submit(task, cancel = false) },
+                                modifier = Modifier.k("task.${task.id}.retry"),
+                            )
+                        }
                     }
                 }
             }

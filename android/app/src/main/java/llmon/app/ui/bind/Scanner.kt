@@ -20,7 +20,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -40,6 +39,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.*
 import llmon.app.core.BindCode
 import llmon.app.ui.BindStep
+import llmon.app.ui.frame.speedScale
 
 internal fun hasCameraPermission(context: Context): Boolean =
     context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -170,7 +170,7 @@ internal fun Scanner(
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val gate = remember { ScanGate() }
+    val gate = remember(resetToken, active) { ScanGate() }
     val currentOnScanned by rememberUpdatedState(onScanned)
     val currentOnCameraError by rememberUpdatedState(onCameraError)
     val currentActive by rememberUpdatedState(active)
@@ -183,8 +183,7 @@ internal fun Scanner(
     var done by remember { mutableStateOf(false) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
 
-    LaunchedEffect(resetToken) {
-        gate.reset()
+    LaunchedEffect(gate) {
         frozen = null
         hitBounds = null
         pendingCode = null
@@ -194,19 +193,20 @@ internal fun Scanner(
     LaunchedEffect(rejected) { if (rejected.isNotEmpty()) { frozen = null; hitBounds = null } }
 
     // 退场时先停识别，预览随旧画面一起释放。扫到有效码仍立即停相机。
-    LaunchedEffect(hasPermission, done, lifecycleOwner) {
-        if (!hasPermission || done) {
+    LaunchedEffect(hasPermission, done, lifecycleOwner, gate) {
+        if (!hasPermission || !active || done) {
             surfaceRequest = null
             return@LaunchedEffect
         }
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val session = coroutineContext.job
             val executor = Executors.newSingleThreadExecutor()
             val decoder = QrDecoder()
             var provider: ProcessCameraProvider? = null
             try {
                 provider = ProcessCameraProvider.awaitInstance(context)
                 currentOnCameraError(false)
-                val preview = Preview.Builder().build().apply { setSurfaceProvider { surfaceRequest = it } }
+                val preview = Preview.Builder().build().apply { setSurfaceProvider { if (session.isActive) surfaceRequest = it } }
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     // 默认 640×480，带五个地址的码离远一点就认不出。
@@ -215,7 +215,7 @@ internal fun Scanner(
                     .build()
                 analysis.setAnalyzer(executor) { proxy ->
                     try {
-                        if (!currentActive) return@setAnalyzer
+                        if (!session.isActive || !currentActive) return@setAnalyzer
                         val hit = decoder.decode(proxy) ?: return@setAnalyzer
                         when (val outcome = gate.accept(hit)) {
                             is ScanOutcome.Valid -> {
@@ -224,7 +224,7 @@ internal fun Scanner(
                                 val uh = if (rot % 180 == 0) proxy.height else proxy.width
                                 val snap = runCatching { rotateBitmap(proxy.toBitmap(), rot).asImageBitmap() }.getOrNull()
                                 scope.launch(Dispatchers.Main.immediate) {
-                                    if (!currentActive) return@launch
+                                    if (!session.isActive || !currentActive) return@launch
                                     frozen = snap
                                     hitBounds = mapCropBounds(outcome.bounds, uw, uh, viewSize.width.toFloat(), viewSize.height.toFloat())
                                     pendingCode = outcome.text
@@ -232,7 +232,7 @@ internal fun Scanner(
                                 }
                             }
                             is ScanOutcome.Invalid -> scope.launch(Dispatchers.Main.immediate) {
-                                if (currentActive) currentOnScanned(outcome.text)
+                                if (session.isActive && currentActive) currentOnScanned(outcome.text)
                             }
                             ScanOutcome.Ignore -> Unit
                         }
@@ -255,11 +255,17 @@ internal fun Scanner(
         }
     }
 
-    LaunchedEffect(pendingCode, active) {
+    LaunchedEffect(pendingCode, active, gate) {
         val code = pendingCode ?: return@LaunchedEffect
-        if (!active) return@LaunchedEffect
+        if (!active || !gate.locked) return@LaunchedEffect
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        if ((coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f) > 0f) delay(340L)
+        if (speedScale > 0f) {
+            val start = withFrameNanos { it }
+            while (speedScale > 0f) {
+                if (withFrameNanos { it } - start >= 340_000_000L) break
+            }
+        }
+        if (!currentActive || !gate.locked) return@LaunchedEffect
         pendingCode = null
         currentOnScanned(code)
     }

@@ -33,7 +33,9 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     private var alerts = emptyAlerts
     private var latest: Wire.Latest? = null
     private var range = emptyList<Wire.Series>()
-    private var window = app.saved.prefs.metricRange
+    private var rangeSequence = 0L
+    private var liveSequence = 0L
+    private var window = app.historyRange
     private var extras: Job? = null
     private var activeTasks: Job? = null
     private var past = emptyMap<String, List<Double?>>()
@@ -90,11 +92,12 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
             (next.scope != saved.scope && next.scope != machine.scope)
         val changed = keyChanged || next.addresses.map { it.url } != addresses.map { it.url }
         val switched = current != selected
-        val rangeChanged = window != app.saved.prefs.metricRange
+        val rangeChanged = window != app.historyRange
         if (rangeChanged) {
-            window = app.saved.prefs.metricRange
-            range = emptyList()
-            past = emptyMap()
+            window = app.historyRange
+            invalidateRange()
+            if (selected && app.visible != null && app.network.value.network != Network.NONE)
+                machine = machine.copy(pendingRange = window, historyError = "")
         }
         if (keyChanged) clearOps(next.scope)
         val network = net != app.network.value
@@ -148,7 +151,13 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         restart()
     }
 
+    private fun invalidateRange() {
+        rangeSequence++
+        machine = machine.copy(pendingRange = null)
+    }
+
     private fun stopExtras() {
+        invalidateRange()
         extras?.cancel()
         activeTasks?.cancel()
     }
@@ -190,6 +199,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         val until = lastTick + 10_000
         expiry = app.visible?.launch {
             delay(until - app.elapsed())
+            invalidateRange()
             machine = machine.copy(staleSince = lastRead, trouble = trouble)
             app.render()
         }
@@ -337,6 +347,11 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     private suspend fun round(link: Route, read: Boolean, issues: Boolean, curves: Boolean) = coroutineScope {
         val a = if (issues) async { link.api.alerts() } else null
         val requested = window
+        val request = if (curves) ++rangeSequence else rangeSequence
+        if (curves && requested != machine.cachedRange) {
+            machine = machine.copy(pendingRange = requested, historyError = "")
+            app.render()
+        }
         val r = if (curves) async { link.api.range(requested) } else null
         val m = if (!current && issues && !read) async { link.api.latest() } else null
         val checking = controls.queries
@@ -344,19 +359,34 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         val report = a?.await()
         val series = r?.await()
         val other = m?.await()
-        if (link === route) {
+        ensureActive()
+        if (link === route && link.info.machineId == id) {
             if (current) {
                 if (report is Reply.Ok) {
                     alerts = report.value
                     trimDismissed()
                 }
-                if (series is Reply.Ok && requested == window) shift(series.value)
+                var accepted: Long? = null
+                if (curves && request == rangeSequence && requested == window && app.saved.current == id &&
+                    app.readers[id] === this@Readings && app.network.value == net && net.network != Network.NONE) {
+                    val online = app.visible != null && status !is Reply.Err && machine.staleSince == null && trouble == Trouble.NONE
+                    if (online && series is Reply.Ok) {
+                        shift(series.value)
+                        accepted = request
+                    } else {
+                        machine = machine.copy(pendingRange = null, historyError = when {
+                            machine.cachedRange == null -> "读取历史数据失败"
+                            requested != machine.cachedRange -> "读取失败，已恢复上次时间范围"
+                            else -> "读取历史数据失败，已保留上次数据"
+                        })
+                    }
+                }
                 if (status is Reply.Err && !status.limited) {
                     val cause = troubleOf(status.failure)
                     fail(if (cause == Trouble.NONE) Trouble.UNREACHABLE else cause)
                 }
                 if (status is Reply.Ok && report is Reply.Ok) fresh = true
-                compose(refresh = status is Reply.Ok)
+                compose(refresh = status is Reply.Ok, accepted = accepted)
             } else if (report is Reply.Ok && other is Reply.Ok) {
                 val summary = machineView(link.info, emptyList(), report.value, other.value, emptyList(), app.saved.prefs)
                 trouble = Trouble.NONE
@@ -374,7 +404,8 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
     }
 
     private fun shift(next: List<Wire.Series>) {
-        if (window != MetricRange.M15) {
+        if (window != MetricRange.M15 || machine.cachedRange != window) {
+            past = emptyMap()
             range = next
             return
         }
@@ -420,7 +451,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         }
     }
 
-    private fun compose(refresh: Boolean = false) {
+    private fun compose(refresh: Boolean = false, accepted: Long? = null) {
         val data = latest ?: return
         failures.entries.removeAll { (id, failure) ->
             val expired = items.none { it.id == id && it.state == RunState.FAILED && it.invocationId == failure.batch }
@@ -435,10 +466,18 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
             edit { it.copy(colors = palette.mapValues { entry -> entry.value.slot }) }
         }
         val snapshot = app.ops.state(id).value
-        val view = machineView(info, items, alerts, data, range, app.saved.prefs, machine, colors,
+        val view = machineView(info, items, alerts, data, range, app.saved.prefs.copy(metricRange = window), machine, colors,
             snapshot.forward, snapshot.tasks, snapshot.gpuSettings)
+        val history = if (accepted != null) view.copy(requestId = accepted) else machine
+        val sample = data.ts?.takeIf {
+            history.pendingRange == null && history.historyError.isEmpty() &&
+                (accepted != null || history.historyTicks.isEmpty() && history.sampleTsMs == null)
+        }
         // 建连时读取的权限可能已过期，不能盖掉 403 后重新核对的权限。
-        machine = view.copy(scope = machine.scope, addresses = machine.addresses, route = machine.route, checkedAt = machine.checkedAt,
+        machine = view.copy(cachedRange = history.cachedRange, requestId = history.requestId, liveSeq = liveSequence,
+            pendingRange = history.pendingRange, historyError = history.historyError, historyTicks = history.historyTicks,
+            sampleTsMs = sample ?: history.sampleTsMs, exactSampleTs = sample != null || history.exactSampleTs,
+            scope = machine.scope, addresses = machine.addresses, route = machine.route, checkedAt = machine.checkedAt,
             trouble = machine.trouble, staleSince = machine.staleSince, past = view.past.filterNot { it.id in saved.dismissed },
             instances = view.instances.map {
                 val failure = failures[it.id]
@@ -463,6 +502,7 @@ internal class Readings(val app: LiveSource, private var saved: SavedMachine) {
         val rows = (list as Reply.Ok).value
         items = if (before === items) rows else rows.map { row -> items.find { it.id == row.id && it !in before } ?: row }
         latest = (data as Reply.Ok).value
+        liveSequence++
         success()
         Reply.Ok(Unit)
     }

@@ -3,6 +3,7 @@ package llmon.app.ui.frame
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -31,7 +33,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import kotlin.math.abs
 import kotlinx.coroutines.*
+import llmon.app.core.Network
+import llmon.app.core.Scope
+import llmon.app.core.Trouble
 import llmon.app.ui.*
+import llmon.app.ui.board.isOffline
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -88,6 +94,24 @@ class Nav(start: Place = Place()) {
     var dirty by mutableStateOf(false)
     var sheetOpen by mutableStateOf(false)
     var openMetricPicker by mutableStateOf(false)
+    internal var revealPicker by mutableStateOf(false)
+    internal val popups = PopupStack()
+    var pageGeneration by mutableLongStateOf(0L)
+        private set
+    var portLocateIntent by mutableStateOf<PortLocateIntent?>(null)
+        private set
+    private var locateSequence = 0L
+    private data class ReturnTo(val place: Place, val origin: Rect?, val scroll: Int)
+    private val history = mutableListOf<ReturnTo>()
+    val returnPlace get() = parent
+    private val panels = mutableStateMapOf<Page, List<BackPanel>>()
+    private val closers = mutableMapOf<Pair<Page, BackPanel>, () -> Unit>()
+    val panelStack get() = panels[current].orEmpty()
+    private var discardAction: (() -> Unit)? = null
+    private var stayAction: (() -> Unit)? = null
+    private var discardGen: Long = -1L
+    private var discardWasEditor: Boolean = false
+    private var closeEditor by mutableStateOf<(() -> Unit)?>(null)
     internal var discard by mutableStateOf(false)
     internal var turn by mutableStateOf<Turn?>(null)
         private set
@@ -96,7 +120,8 @@ class Nav(start: Place = Place()) {
     private var origin: Rect? = null
     private var bindOrigin: Rect? = null
     private var scope: CoroutineScope? = null
-    private var state: AppState? = null
+    private var state by mutableStateOf<AppState?>(null)
+    private var dock: DockController? = null
     internal val enteringBind get() = state != null && state?.binding == null
     private var bindingSince: String? = null
     internal var lastBinding: Binding? = null
@@ -106,30 +131,145 @@ class Nav(start: Place = Place()) {
         next.machine != null && next.machine?.id == bindingSince
     private var send: (Action) -> Unit = {}
     private val current get() = if (state?.binding != null) Page.Bind else place.page()
-    private val parent get() = when {
+
+    // 预测返回只挂载预览，真正切页后才给目标页本次激活的代次。
+    internal fun activation(page: Page): Long? = pageGeneration.takeIf { current == page }
+
+    private val parent get() = history.lastOrNull()?.place ?: when {
         place.sub != null -> place.copy(sub = null)
         place.detail != null -> place.copy(detail = null, detailTab = "over")
         else -> Place()
     }
     private val target get() = if (current == Page.Bind) place.page() else parent.page()
-    private val guarded get() = discard || state?.ask != null || place.machinesMenu || dirty
+    private val question get() = state?.let { shown ->
+        shown.ask ?: dock?.handoff?.takeIf { current == Page.Dash && it.second in shown.checking }
+    }
+    private val guarded get() = discard || question != null || place.machinesMenu || dirty || closeEditor != null ||
+        sheetOpen || popups.covered || panelStack.isNotEmpty()
+
+    fun setPanel(panel: BackPanel, open: Boolean, page: Page = current, onClose: () -> Unit = {}) {
+        val stack = panels[page].orEmpty() - panel
+        if (open) {
+            panels[page] = stack + panel
+            closers[page to panel] = onClose
+        } else {
+            panels[page] = stack
+            closers.remove(page to panel)
+        }
+    }
+
+    fun setEditor(onClose: (() -> Unit)?) {
+        closeEditor = onClose
+        if (onClose == null && discard && discardWasEditor) resolveDiscard(false)
+    }
+    val editing get() = closeEditor != null
+
+    fun protect(onStay: () -> Unit = {}, proceed: () -> Unit) {
+        if (!dirty) { proceed(); return }
+        discardAction = proceed
+        stayAction = onStay
+        discardGen = pageGeneration
+        discardWasEditor = closeEditor != null
+        discard = true
+    }
+
+    internal fun resolveDiscard(drop: Boolean) {
+        val valid = discardGen == pageGeneration
+        val action = if (drop) discardAction else stayAction
+        discardAction = null
+        stayAction = null
+        discardWasEditor = false
+        discard = false
+        if (drop) {
+            if (!valid) return
+            dirty = false
+            val close = closeEditor
+            closeEditor = null
+            close?.invoke()
+        }
+        action?.invoke()
+    }
+
+    internal suspend fun canLeave(): Boolean {
+        if (!dirty) return true
+        val decision = CompletableDeferred<Boolean>()
+        protect(onStay = { decision.complete(false) }) { decision.complete(true) }
+        return try { decision.await() } finally { if (!decision.isCompleted) resolveDiscard(false) }
+    }
+
+    fun locatePort(machineId: String, instanceId: String): PortLocateIntent? {
+        if (place.detail != instanceId || state?.machine?.let { it.id != machineId || it.scope != Scope.FULL } == true) return null
+        return PortLocateIntent(machineId, instanceId, pageGeneration, ++locateSequence).also { portLocateIntent = it }
+    }
+
+    fun cancelPortLocate(intent: PortLocateIntent? = null) {
+        if (intent == null || portLocateIntent == intent) portLocateIntent = null
+    }
+    fun consumePortLocate(intent: PortLocateIntent): Boolean {
+        if (portLocateIntent != intent || pageGeneration != intent.pageGeneration) return false
+        cancelPortLocate()
+        return true
+    }
+
+    private fun leavingPage() {
+        if (current.tab() == null) {
+            val old = current
+            panels.remove(old)
+            closers.keys.removeAll { it.first == old }
+        }
+        pageGeneration++
+        if (current == Page.Dash) revealPicker = false
+        cancelPortLocate()
+        closeEditor = null
+    }
+
+    internal fun backTarget(): Any? {
+        if (popups.covered || sheetOpen) return null
+        val action = when {
+            discard -> discardAction
+            place.machinesMenu -> "machines"
+            question != null -> question
+            dirty || closeEditor != null -> closeEditor ?: "draft"
+            panelStack.isNotEmpty() -> closers[current to panelStack.last()]
+            current == Page.Bind && state?.machines.isNullOrEmpty() -> null
+            current != Page.Dash -> target
+            else -> null
+        } ?: return null
+        return listOf(pageGeneration, current, state?.machine?.id, state?.binding?.step, panelStack.lastOrNull(), dirty, action)
+    }
     private var dragStart = 0f
     internal var dragging by mutableStateOf(false)
         private set
 
-    internal fun attach(owner: CoroutineScope, next: AppState, dispatch: (Action) -> Unit) {
+    internal fun attach(owner: CoroutineScope, next: AppState, dock: DockController? = null, dispatch: (Action) -> Unit) {
         scope = owner
+        this.dock = dock
         send = dispatch
         val last = state
         val leaving = leavingBind(next)
         state = next
+        val machine = next.machine
+        val ask = next.ask
+        if (ask != null && (machine == null || machine.isOffline() || machine.scope == Scope.READ ||
+                next.network == Network.NONE || machine.instances.none { it.id == ask.instanceId } ||
+                last != null && last.machine?.id != machine.id ||
+                current != Page.Dash && (current as? Page.Detail)?.instanceId != ask.instanceId)) send(Action.CancelAsk)
         if (next.binding != null) {
             if (last?.binding == null) bindingSince = next.machine?.id
             lastBinding = next.binding
         }
+        portLocateIntent?.let { intent ->
+            if (machine == null || machine.scope != Scope.FULL || machine.instances.none { it.id == intent.instanceId } ||
+                machine.staleSince != null || machine.trouble != Trouble.NONE || next.network == Network.NONE || next.binding != null) cancelPortLocate()
+        }
         if (last == null) return
         if (last.machine?.id != next.machine?.id) {
             scrolls.clear()
+            history.clear()
+            panels.clear()
+            closers.clear()
+            leavingPage()
+            if (discard) resolveDiscard(false)
             dirty = false
             sheetOpen = false
             discard = false
@@ -148,7 +288,7 @@ class Nav(start: Place = Place()) {
         }
     }
 
-    internal fun detach() { stop(); scope = null; send = {}; state = null }
+    internal fun detach() { if (discard) resolveDiscard(false); stop(); scope = null; send = {}; state = null; dock = null }
     private fun stop() { turn?.q?.set(0f); turn = null; dragging = false }
     private fun prepare(a: Page, b: Page, closing: Boolean) {
         if (turn?.covers(a, b) == true) return
@@ -175,13 +315,15 @@ class Nav(start: Place = Place()) {
         }
     }
 
-    private fun go(next: Place, from: Rect? = null) {
+    private fun go(next: Place, from: Rect? = null, replace: Boolean = false) {
         val a = place.page(); val b = next.page()
         if (a == b || dragging) return
+        if (question != null) cancelQuestion()
+        if (b.tab() != null) history.clear()
+        else if (!replace) history.add(ReturnTo(place.copy(machinesMenu = false), origin, scrolls[a]?.value ?: 0))
+        leavingPage()
         place = next
         origin = from
-        // 通知直接打开详情时没有可供展开的行。
-        if (b is Page.Detail && from == null) { stop(); return }
         prepare(a, b, false)
         settle(b)
     }
@@ -192,11 +334,21 @@ class Nav(start: Place = Place()) {
             scope?.launch {
                 if (speedScale == 0f) scroll.scrollTo(0) else scroll.animateScrollTo(0, tween(TURN, easing = flow))
             }
-        } else go(Place(tab))
+        } else protect {
+            if (tab == Tab.DASH && openMetricPicker) revealPicker = true
+            go(Place(tab))
+        }
     }
-    fun openDetail(instanceId: String, from: Rect? = null, initialTab: String = "over") =
-        go(Place(if (place.sub == null) place.tab else Tab.DASH, instanceId, initialTab), from)
-    fun openSub(sub: Sub, from: Rect? = null) = go(place.copy(sub = sub, machinesMenu = false), from)
+
+    fun openDetail(instanceId: String, from: Rect? = null, initialTab: String = "over",
+                   replace: Boolean = place.sub == Sub.Launch) {
+        val next = Place(place.tab, instanceId, initialTab)
+        if (replace) { dirty = false; go(next, from, true) } else protect { go(next, from) }
+    }
+
+    fun openSub(sub: Sub, from: Rect? = null) = protect { go(Place(place.tab, sub = sub), from) }
+    fun openStrata(from: Rect? = null) = openSub(Sub.Models("strata"), from)
+    fun chooseMetrics() = protect { openMetricPicker = true; revealPicker = true; go(Place(Tab.DASH)) }
     fun machinesMenu(open: Boolean) { place = place.copy(machinesMenu = open) }
 
     internal fun drag(p: Float) {
@@ -211,13 +363,37 @@ class Nav(start: Place = Place()) {
     }
     internal fun cancelDrag() { if (dragging) settle(current) }
 
+    private fun cancelQuestion() {
+        dock?.handoff = null
+        send(Action.CancelAsk)
+    }
+
     fun back() {
         if (guarded) cancelDrag()
         when {
-            discard -> discard = false
-            state?.ask != null -> send(Action.CancelAsk)
+            discard -> resolveDiscard(false)
             place.machinesMenu -> machinesMenu(false)
-            dirty -> discard = true
+            question != null -> cancelQuestion()
+            closeEditor != null -> protect { val close = closeEditor; closeEditor = null; close?.invoke() }
+            dirty -> protect { leave() }
+            panelStack.isNotEmpty() -> {
+                val panel = panelStack.last()
+                val close = closers[current to panel]
+                setPanel(panel, false)
+                close?.invoke()
+            }
+            else -> leave()
+        }
+    }
+
+    internal fun leaveDeletedDetail() {
+        if (discard) resolveDiscard(false)
+        dirty = false
+        leave()
+    }
+
+    private fun leave() {
+        when {
             current == Page.Bind -> {
                 if (state?.machines.isNullOrEmpty()) return
                 prepare(Page.Bind, target, true)
@@ -226,7 +402,12 @@ class Nav(start: Place = Place()) {
             }
             current != Page.Dash -> {
                 prepare(current, target, current.tab() == null)
-                place = parent
+                val next = parent
+                val saved = history.removeLastOrNull()
+                leavingPage()
+                origin = saved?.origin
+                if (saved != null) scrolls.getOrPut(next.page()) { ScrollState(saved.scroll) }
+                place = next
                 settle(current)
             }
         }
@@ -307,10 +488,13 @@ private fun Layer(at: Page, move: Turn?, state: AppState, shown: Boolean, page: 
         }
     }
     CompositionLocalProvider(LocalBlocks provides blocks) {
-        Box(Modifier.layout { content, limits ->
-            val placed = content.measure(limits)
+        Layout({
+            Box(Modifier.then(if (shown) Modifier else Modifier.clearAndSetSemantics { })
+                .fillMaxSize().then(clip).graphicsLayer().background(c.page)) { drawn[0](at) }
+        }) { children, limits ->
+            val placed = children.single().measure(limits)
             layout(placed.width, placed.height) { if (shown) placed.place(0, 0) }
-        }.then(if (shown) Modifier else Modifier.clearAndSetSemantics { }).fillMaxSize().then(clip).graphicsLayer().background(c.page)) { drawn[0](at) }
+        }
     }
 }
 
@@ -321,7 +505,9 @@ internal fun Modifier.locked() = clearAndSetSemantics { }.pointerInput(Unit) {
 @Composable
 fun Frame(state: AppState, nav: Nav, send: (Action) -> Unit, page: @Composable (Page) -> Unit) {
     val dark = lookIsDark(state.prefs.look, LocalColors.current === Colors.dark)
-    CompositionLocalProvider(LocalNav provides nav, LocalColors provides if (dark) Colors.dark else Colors.light) {
+    val dock = remember(nav, state.machine?.id) { DockController() }
+    CompositionLocalProvider(LocalNav provides nav, LocalDockController provides dock,
+        LocalPopups provides nav.popups, LocalColors provides if (dark) Colors.dark else Colors.light) {
         PictureFrame(state) { shown, home -> Pages(shown, nav, send, home, page) }
     }
 }
@@ -330,17 +516,24 @@ fun Frame(state: AppState, nav: Nav, send: (Action) -> Unit, page: @Composable (
 private fun Pages(state: AppState, nav: Nav, send: (Action) -> Unit, home: Turn?, page: @Composable (Page) -> Unit) {
     val scope = rememberCoroutineScope()
     DisposableEffect(nav) { onDispose { nav.detach() } }
-    SideEffect { nav.attach(scope, state, send) }
+    val dock = LocalDockController.current
+    SideEffect { nav.attach(scope, state, dock, send) }
     // 绑定画面打开和收回的第一帧，换页还没开始，先画原来那一页。
-    val opening = state.machines.isNotEmpty() && nav.enteringBind && scope.speedScale > 0f
+    val opening = state.binding != null && state.machines.isNotEmpty() && nav.enteringBind && scope.speedScale > 0f
     val leaving = scope.speedScale > 0f && nav.leavingBind(state)
     val current = if (leaving || (state.binding != null && !opening)) Page.Bind else nav.place.page()
-    val back = if (current == Page.Bind) state.machines.isNotEmpty() else
-        state.ask != null || nav.discard || nav.place.machinesMenu || nav.dirty || current != Page.Dash
-    PredictiveBackHandler(enabled = back) { events ->
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    fun target() = if (ime.getBottom(density) == 0 && !opening && !leaving) nav.backTarget() else null
+    PredictiveBackHandler(enabled = target() != null) { events ->
+        val start = target()
+        var valid = start != null
         try {
-            events.collect { nav.drag(it.progress) }
-            nav.back()
+            events.collect {
+                if (target() != start) valid = false
+                if (valid) nav.drag(it.progress) else nav.cancelDrag()
+            }
+            if (valid && start == target()) nav.back() else nav.cancelDrag()
         } catch (e: CancellationException) {
             nav.cancelDrag()
             throw e
@@ -383,9 +576,10 @@ private fun Discard(nav: Nav) {
         open = nav.discard,
         label = "放弃改动",
         title = "放弃没保存的改动？",
-        confirmLabel = "放弃",
-        onDismiss = { nav.discard = false },
-        onConfirm = { nav.discard = false; nav.dirty = false; nav.back() },
+        confirmLabel = "放弃改动",
+        cancelLabel = "继续编辑",
+        onDismiss = { nav.resolveDiscard(false) },
+        onConfirm = { nav.resolveDiscard(true) },
     )
 }
 
@@ -393,13 +587,19 @@ private fun Discard(nav: Nav) {
 fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     val insets = LocalInsets.current
     val nav = LocalNav.current
+    val dock = LocalDockController.current
     val scroll = nav.scrolls.getOrPut(page) { ScrollState(0) }
     val scope = rememberCoroutineScope()
+    if (page is Page.Detail) LaunchedEffect(scroll, page) {
+        scroll.interactionSource.interactions.collect { event ->
+            if (event is DragInteraction.Start && nav.place.detail == page.instanceId) nav.cancelPortLocate()
+        }
+    }
     val pull = remember { Progress() }
     val haptic = LocalHapticFeedback.current
     val refresh by rememberUpdatedState(onRefresh)
     var ready by remember { mutableStateOf(false) }
-    val enabled = onRefresh != null && page != Page.Bind && !nav.place.machinesMenu
+    val enabled = onRefresh != null && page != Page.Bind && !nav.place.machinesMenu && !nav.popups.covered && nav.turn == null
     val density = LocalDensity.current.density
     val gesture = if (!enabled) Modifier else Modifier.nestedScroll(remember(scroll, density, haptic) {
         object : NestedScrollConnection {
@@ -438,7 +638,11 @@ fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable
     })
     Box(Modifier.fillMaxSize().then(gesture)) {
         Column(Modifier.fillMaxSize().graphicsLayer { translationY = pull.now * 90 * density }.verticalScroll(scroll)
-            .padding(start = 20.dp, end = 20.dp, top = insets.top, bottom = insets.bottom + 88.dp), content = content)
+            .layout { measurable, limits ->
+                val child = measurable.measure(limits)
+                val bottom = maxOf(insets.bottom.roundToPx(), dock.obstruction) + 12.dp.roundToPx()
+                layout(child.width, child.height + bottom) { child.place(0, 0) }
+            }.padding(start = 20.dp, end = 20.dp, top = insets.top), content = content)
         if (enabled) {
             val soft = LocalColors.current.soft
             Column(Modifier.align(Alignment.TopCenter).padding(top = insets.top)
@@ -449,6 +653,29 @@ fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable
                 }
                 BasicText(if (ready) "松手刷新" else "下拉刷新", style = type(13, color = soft))
             }
+        }
+    }
+}
+
+/** 放在选择器第一组实际可操作的行上，使用未裁切的终点，而不是 Fold 当前露出的高度。 */
+fun Modifier.metricPickerTarget(): Modifier = composed {
+    val nav = LocalNav.current
+    val dock = LocalDockController.current
+    val scope = rememberCoroutineScope()
+    val insets = LocalInsets.current
+    val density = LocalDensity.current
+    onGloballyPositioned { coords ->
+        if (!nav.revealPicker || nav.place.tab != Tab.DASH || coords.size.height == 0) return@onGloballyPositioned
+        val scroll = nav.scrolls[Page.Dash] ?: return@onGloballyPositioned
+        val top = coords.positionInRoot().y
+        val min = with(density) { insets.top.toPx() }
+        val max = scroll.viewportSize - dock.obstruction - with(density) { 12.dp.toPx() }
+        if (max <= min) return@onGloballyPositioned
+        nav.revealPicker = false
+        val by = if (top < min) top - min else maxOf(0f, top + coords.size.height - max)
+        val target = (scroll.value + by).toInt()
+        if (target != scroll.value && !scroll.isScrollInProgress) scope.launch {
+            if (speedScale == 0f) scroll.scrollTo(target) else scroll.animateScrollTo(target, tween(TURN, easing = FLOW))
         }
     }
 }

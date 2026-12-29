@@ -5,9 +5,13 @@ import androidx.compose.ui.graphics.*
 import kotlinx.serialization.json.*
 import llmon.app.loadScene
 import llmon.app.resource
+import llmon.app.ui.board.cornerPath
+import llmon.app.ui.board.railPaint
 import llmon.app.ui.frame.*
 import llmon.app.ui.parts.flow
 import llmon.app.ui.theme.Colors
+import llmon.app.ui.theme.srgbLerp
+import llmon.app.ui.theme.srgbMixOver
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,12 +88,10 @@ class StrandsTest {
         val frames = motion.list("pour")
         var time = 0.0
         var s = PourState(.1, time)
-        var lastPaint = time
         fun advance(ms: Double) {
             val end = time + ms
             while (time < end - 1e-6) {
                 val dt = minOf(end - time, 1000.0 / 60)
-                lastPaint = time
                 time += dt
                 s = s.step(dt / 1000, time)
             }
@@ -115,9 +117,69 @@ class StrandsTest {
         advance(1000.0); check(3)
         val start = time
         s = s.update(1.0, time); advance(130.0)
-        // 样式稿先画下载流线，再在同一帧更新收拢进度。
-        check(4, flow.transform(((lastPaint - start) / TURN).toFloat()))
+        // 收拢进度更新也会重画，导出的是推进到 130ms 后的路径。
+        check(4, flow.transform(((time - start) / TURN).toFloat()))
         advance(470.0); check(5, 1f)
         error.report()
+    }
+
+    @Test fun railStopsMatchSingleSrgbMixAndCornerRevealsAlongItsArc() {
+        for (c in listOf(Colors.light, Colors.dark)) for (lane in c.lanes) {
+            val neutral = c.railPaint(lane, false, false, false)
+            val selected = c.railPaint(lane, true, false, false)
+            val fill = srgbLerp(c.surface, lane, if (c == Colors.light) .08f else .1f)
+            assertEquals(listOf(srgbLerp(c.surface, lane, .1f), c.surface), neutral.stops(c.wash, 0f))
+            assertEquals(listOf(fill, fill), selected.stops(c.wash, 0f))
+            assertEquals(listOf(c.page, c.page), c.railPaint(lane, false, true, false).stops(c.wash, 0f))
+            assertEquals(c.well, c.railPaint(lane, false, true, true).b0)
+            val pressed = srgbMixOver(c.surface, c.wash, c.wash.alpha)
+            assertEquals(listOf(pressed, pressed), selected.stops(c.wash, 1f))
+            val halfway = neutral.towards(selected, .5f)
+            assertEquals(srgbLerp(srgbLerp(c.surface, fill, .5f), pressed, .35f), halfway.stops(c.wash, .35f)[1])
+        }
+        for (d in listOf(1f, 1.5f, 2f, 2.625f, 3f)) {
+            val measure = PathMeasure()
+            measure.setPath(cornerPath(76 * d, d, 1f), false)
+            val length = measure.length
+            val bounds = cornerPath(76 * d, d, 1f).getBounds()
+            assertEquals(63 * d, bounds.left, .01f)
+            assertEquals(74 * d, bounds.right, .01f)
+            assertEquals(2 * d, bounds.top, .01f)
+            assertEquals(12 * d, bounds.bottom, .01f)
+            measure.setPath(cornerPath(76 * d, d, .5f), false)
+            assertEquals(length / 2, measure.length, .4f)
+        }
+    }
+
+    @Test fun streamKeepsGapsAndUsesAggregateCoordinatesForFocus() {
+        val lane = Lane(Colors.light.ink, listOf(10.0, 10.0, null, Double.NaN, 10.0, 10.0))
+        val plot = streamPlot(listOf(lane), 100f, 120f, 0.0)
+        for (part in plot.paths) {
+            val xs = part.path.points().filterIndexed { i, _ -> i % 2 == 0 }
+            assertFalse(xs.any { it == 40f || it == 60f })
+        }
+        val target = Lane(Colors.light.lanes.first(), List(3) { 10.0 })
+        val over = overlayPaths(target, 100f, 120f, 6, 1.0)
+        val xy = over.flatMap { it.path.points().chunked(2) }
+        assertEquals(60f, xy.minOf { it.first() }, .01f)
+        assertEquals(100f, xy.maxOf { it.first() }, .01f)
+        assertEquals(55f, xy.minOf { it[1] }, .01f)
+        assertEquals(65f, xy.maxOf { it[1] }, .01f)
+        assertEquals(listOf(0f, 77f, 10f, 3f, 30f, 77f, 40f, 3f),
+            curve(listOf(0.0, 1.0, Double.NaN, 0.0, 1.0), 0.0, 1.0, 40f).points())
+    }
+
+    @Test fun stalledPourDropsAmplitudeWithoutMovingTheHead() {
+        val start = PourState(.6, 0.0, t = .6)
+        val at699 = start.step(.016, 699.0)
+        val at700 = at699.step(.016, 700.0)
+        assertEquals(start.amp, at699.amp, .0001)
+        assertTrue(at700.amp < at699.amp)
+        val wave = pourPlot(96f, at700, 0f, false)
+        val flat = pourPlot(96f, at700, 1f, false)
+        assertEquals(wave.head, flat.head, .001f)
+        assertEquals(56.8f, flat.head, .001f)
+        assertEquals(44f, flat.end - flat.tail, .01f)
+        repeat(7) { strand -> flat.points(strand) { _, y -> assertEquals(16f, y, .001f) } }
     }
 }

@@ -2,6 +2,14 @@ package llmon.app.live
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
+import llmon.app.data.*
+import llmon.app.net.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
+import javax.crypto.KeyGenerator
 import kotlinx.coroutines.test.*
 import llmon.app.core.*
 import llmon.app.ui.*
@@ -502,7 +510,9 @@ class LiveSourceTest {
         send(Action.HotAt(95))
         send(Action.ChangeLook(Look.DARK))
         store.edit { s -> s.update(main.id) { it.copy(checkedAt = 9821) } }
-        send(Action.Undo)
+        val undoId = state.snack!!.id
+        send(Action.PauseSnack(false, undoId))
+        send(Action.Undo(undoId))
         assertEquals(Look.DARK, state.prefs.look)
         assertEquals(9821L, machine.checkedAt)
         assertTrue(machine.past.isEmpty())
@@ -517,7 +527,7 @@ class LiveSourceTest {
         checks = listOf(Checked(main.id, main.id, trouble = Trouble.UNREACHABLE))
         send(Action.CheckNow)
         assertEquals("检查过了，还是连不上", state.snack?.text)
-        send(Action.DismissSnack)
+        send(Action.DismissSnack(state.snack!!.id))
         checks = listOf(Checked(main.id, main.id, Wire.alerts("""{"checked_at":2,"alerts":[{"kind":"slow","id":"new","since":1}]}""")))
         send(Action.CheckNow)
         assertNull(state.snack)
@@ -646,5 +656,166 @@ class LiveSourceTest {
         assertEquals("newkey00", saved.machines.single().keyId)
         assertTrue(AlertKind.QUEUE in saved.prefs.muted)
         assertEquals("已更新绑定", state.snack?.text)
+    }
+
+    @Test fun queuedUndoBlocksInstallAndNeverCrossesMachines() = fixture {
+        start(2)
+        send(Action.HotAt(78))
+        await { state.snack?.undo == true }
+        val first = state.snack!!
+        send(Action.PauseSnack(false, first.id))
+        tick(500)
+        send(Action.ShowSnack("检查结束"))
+        assertTrue(source.busy)
+        send(Action.DismissSnack(state.snack!!.id))
+        assertEquals(6000L, state.snack!!.remainingMs)
+        send(Action.HotAt(82))
+        await { state.snack?.expectedVersion == first.expectedVersion + 1 }
+        send(Action.Undo(first.id))
+        assertEquals(82, state.prefs.hotAt)
+        send(Action.ShowMachine(state.machines.indexOfFirst { it.id == other.id }))
+        assertFalse(source.busy)
+        assertNull(state.snack)
+    }
+
+    @Test fun rangeFailureKeepsThePreviousTicksAndCurves() = fixture {
+        start()
+        val first = machine
+        assertEquals(12L, first.sampleTsMs)
+        assertEquals(MetricRange.M15, first.cachedRange)
+        main.errors = mapOf("metrics/range" to 500)
+        send(Action.SetMetricRange(MetricRange.H1))
+        await { machine.historyError.isNotEmpty() }
+        assertEquals(first.requestId, machine.requestId)
+        assertEquals(first.historyTicks, machine.historyTicks)
+        assertEquals(first.instances.first().series, chatbot.series)
+        main.errors = emptyMap()
+        send(Action.SetMetricRange(MetricRange.H24))
+        send(Action.SetMetricRange(MetricRange.H1))
+        await { machine.cachedRange == MetricRange.H1 && machine.pendingRange == null }
+        assertTrue(machine.requestId > first.requestId)
+        assertTrue(machine.historyError.isEmpty())
+    }
+}
+
+/** 在请求离开进程前控制返回顺序，不依赖回环端口。 */
+@OptIn(ExperimentalCoroutinesApi::class)
+class LiveHistoryTest {
+    @get:Rule val dir = TemporaryFolder()
+
+    @Test fun lateFirstHourCannotReplaceSecondHourOrOtherFields() = runTest {
+        val store = Store(dir.newFolder().resolve("state.json"), backgroundScope)
+        val aes = KeyGenerator.getInstance("AES").generateKey()
+        val vault = Vault { aes }
+        val key = Secret(testKey)
+        val info = Wire.Info("m", "home", "v1", "v1", key.keyId, "手机", Scope.OPERATE)
+        store.edit { it.bind(info, listOf(SavedAddress(url, true)), vault.encrypt("m", key)!!, null, 0) }
+        val count = AtomicInteger()
+        val release = CountDownLatch(1)
+        val api = stubApi { request ->
+            when (request.url.encodedPath.removePrefix("/api/v1/")) {
+                "alerts" -> 200 to """{"checked_at":123,"complete":true}"""
+                "instances" -> 200 to """{"instances":[{"id":"i","name":"A","state":"running"}]}"""
+                "metrics/latest" -> 200 to """{"ts":97}"""
+                "metrics/range" -> {
+                    val n = count.incrementAndGet()
+                    if (n == 2) release.await(3, TimeUnit.SECONDS)
+                    200 to """{"series":[{"kind":"instance","id":"i","metric":"generation_tps","points":[[$n,$n]]}]}"""
+                }
+                else -> 404 to "{}"
+            }
+        }
+        val router = Router { address, _, _, _, _ -> Reply.Ok(Route(address, info, api, null)) }
+        val source = LiveSource(store, vault, router, MutableStateFlow(wifi), backgroundScope, { emptyList() }, elapsed = { currentTime })
+        val job = backgroundScope.launch { source.live() }
+        fun await(condition: () -> Boolean) {
+            val end = System.nanoTime() + 3_000_000_000
+            while (!condition()) {
+                check(System.nanoTime() < end) { "已收到 ${count.get()} 次历史请求" }
+                runCurrent()
+                LockSupport.parkNanos(500_000)
+            }
+        }
+        fun machine() = source.state.value.machine!!
+        try {
+            await { source.state.value.machine?.cachedRange == MetricRange.M15 }
+            val first = machine()
+            source.send(Action.SetMetricRange(MetricRange.H1))
+            await { count.get() == 2 }
+            assertEquals(first.requestId, machine().requestId)
+            assertEquals(first.historyTicks, machine().historyTicks)
+            source.send(Action.SetMetricRange(MetricRange.H24))
+            await { count.get() == 3 }
+            source.send(Action.SetMetricRange(MetricRange.H1))
+            await { machine().historyTicks == listOf(4L) }
+            release.countDown()
+            source.send(Action.HotAt(77))
+            await { source.state.value.snack?.undo == true }
+            val id = source.state.value.snack!!.id
+            source.send(Action.PauseSnack(false, id))
+            advanceTimeBy(900)
+            source.send(Action.PauseSnack(true, id))
+            assertTrue(source.busy)
+            assertEquals(5600L, source.state.value.snack!!.remainingMs)
+            source.send(Action.ChangeLook(Look.DARK))
+            source.send(Action.PauseSnack(false, id))
+            source.send(Action.Undo(id))
+            await { source.state.value.prefs == Prefs(look = Look.DARK, metricRange = MetricRange.H1) }
+            assertFalse(source.busy)
+            assertEquals(listOf(4L), machine().historyTicks)
+            assertEquals(97L, machine().sampleTsMs)
+            assertEquals(listOf(4.0), machine().instances.single().series)
+        } finally {
+            release.countDown()
+            job.cancel()
+        }
+    }
+
+    @Test fun latestPollKeepsCutoffUntilNextAcceptedRange() = runTest {
+        val store = Store(dir.newFolder().resolve("state.json"), backgroundScope)
+        val aes = KeyGenerator.getInstance("AES").generateKey()
+        val vault = Vault { aes }
+        val key = Secret(testKey)
+        val info = Wire.Info("m", "home", "v1", "v1", key.keyId, "手机", Scope.OPERATE)
+        store.edit { it.bind(info, listOf(SavedAddress(url, true)), vault.encrypt("m", key)!!, null, 0) }
+        val ts = AtomicInteger(100)
+        val api = stubApi { request ->
+            when (request.url.encodedPath.removePrefix("/api/v1/")) {
+                "alerts" -> 200 to """{"checked_at":123,"complete":true}"""
+                "instances" -> 200 to """{"instances":[{"id":"i","name":"A","state":"running"}]}"""
+                "metrics/latest" -> 200 to """{"ts":${ts.get()},"instances":[{"id":"i","requests_processing":${ts.get()}}]}"""
+                "metrics/range" -> 200 to """{"series":[{"kind":"instance","id":"i","metric":"generation_tps","points":[[${ts.get()},1]]}]}"""
+                else -> 404 to "{}"
+            }
+        }
+        val router = Router { address, _, _, _, _ -> Reply.Ok(Route(address, info, api, null)) }
+        val source = LiveSource(store, vault, router, MutableStateFlow(wifi), backgroundScope, { emptyList() }, elapsed = { currentTime })
+        val job = backgroundScope.launch { source.live() }
+        fun machine() = source.state.value.machine!!
+        fun await(condition: () -> Boolean) {
+            val end = System.nanoTime() + 3_000_000_000
+            while (!condition()) {
+                check(System.nanoTime() < end)
+                runCurrent()
+                LockSupport.parkNanos(500_000)
+            }
+        }
+        try {
+            await { source.state.value.machine?.historyTicks == listOf(100L) }
+            val first = machine()
+            assertEquals(100L, first.sampleTsMs)
+            ts.set(200)
+            advanceTimeBy(2000)
+            await { machine().instances.single().processing == 200 }
+            assertEquals(first.historyTicks, machine().historyTicks)
+            assertEquals(first.sampleTsMs, machine().sampleTsMs)
+            assertEquals(first.exactSampleTs, machine().exactSampleTs)
+            source.send(Action.SetMetricRange(MetricRange.H1))
+            await { machine().historyTicks == listOf(200L) }
+            assertEquals(200L, machine().sampleTsMs)
+            assertTrue(machine().exactSampleTs)
+        } finally {
+            job.cancel()
+        }
     }
 }

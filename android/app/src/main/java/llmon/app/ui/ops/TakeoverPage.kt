@@ -12,6 +12,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import llmon.app.core.*
 import llmon.app.net.Reply
@@ -32,7 +33,6 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
     val ops = LocalOps.current
     val machine = state.machine
     val c = LocalColors.current
-    val scope = rememberCoroutineScope()
 
     if (machine == null) {
         PageColumn(Page.OpsSub(Sub.Takeover)) { BackBar("返回管理") { nav.back() } }
@@ -47,6 +47,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
         }
         return
     }
+    val scope = rememberCoroutineScope()
 
     var services by remember(machine.id) { mutableStateOf<List<TakeoverService>>(emptyList()) }
     var tasks by remember(machine.id) { mutableStateOf(machine.tasks) }
@@ -65,24 +66,62 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
     fun loadAll() {
         scope.launch {
             loading = true
-            error = ""
-            val svcDeferred = async { ops.takeoverServices(machine.id) }
-            val taskDeferred = async { ops.tasks(machine.id) }
-            when (val r = svcDeferred.await()) {
-                is Reply.Ok -> services = r.value
-                is Reply.Err -> error = replyErrorMessage(r)
+            try {
+                error = ""
+                val svcDeferred = async { ops.takeoverServices(machine.id) }
+                val taskDeferred = async { ops.tasks(machine.id) }
+                when (val r = svcDeferred.await()) {
+                    is Reply.Ok -> services = r.value
+                    is Reply.Err -> error = replyErrorMessage(r)
+                }
+                when (val r = taskDeferred.await()) {
+                    is Reply.Ok -> tasks = r.value
+                    is Reply.Err -> Unit
+                }
+            } finally {
+                loading = false
             }
-            when (val r = taskDeferred.await()) {
-                is Reply.Ok -> tasks = r.value
-                is Reply.Err -> Unit
-            }
-            loading = false
         }
     }
 
     val connected = machine.isConnected()
 
+    val clock = LocalClock.current
+    var expired by remember(preview?.previewId) { mutableStateOf(false) }
+    LaunchedEffect(preview) {
+        val until = preview?.expiresAt ?: return@LaunchedEffect
+        if (until > 0) {
+            delay((until - clock.millis()).coerceAtLeast(0))
+            expired = true
+            askSwitch = false
+        }
+    }
+    fun generate(unit: String) {
+        previewUnit = unit
+        preview = null
+        acceptDiffs = false
+        previewLoading = true
+        error = ""
+        scope.launch {
+            try {
+                when (val r = ops.previewTakeover(machine.id, unit)) {
+                    is Reply.Ok -> preview = r.value
+                    is Reply.Err -> {
+                        error = replyErrorMessage(r)
+                        previewUnit = null
+                    }
+                }
+            } finally {
+                previewLoading = false
+            }
+        }
+    }
+
     LaunchedEffect(machine.id, connected) {
+        if (!connected) {
+            askSwitch = false
+            askRestoreTask = null
+        }
         if (connected) {
             loadAll()
         } else if (!machine.loading && services.isEmpty()) {
@@ -139,9 +178,9 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                 Modifier.weight(1f),
                                 style = type(14, 600, c.ink).copy(fontFamily = FontFamily.Monospace),
                             )
-                            Badge(
+                            StaticBadge(
                                 if (sv.eligible) "可接管" else "暂不支持",
-                                if (sv.eligible) BadgeTone.GOOD else BadgeTone.NEUTRAL,
+                                if (sv.eligible) StaticTone.GOOD else StaticTone.NEUTRAL,
                             )
                         }
                         val meta = listOfNotNull(
@@ -155,38 +194,13 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                             BasicText(sv.problem, style = type(13, 450, c.soft))
                         }
                         if (sv.eligible) {
-                            Pill(
-                                if (expanded) "收起方案" else "查看方案",
-                                main = !expanded,
-                                enabled = !previewLoading,
-                                onClick = {
-                                    if (expanded) {
-                                        previewUnit = null
-                                        preview = null
-                                        acceptDiffs = false
-                                    } else {
-                                        previewUnit = sv.unitName
-                                        preview = null
-                                        acceptDiffs = false
-                                        scope.launch {
-                                            previewLoading = true
-                                            error = ""
-                                            when (val r = ops.previewTakeover(machine.id, sv.unitName)) {
-                                                is Reply.Ok -> preview = r.value
-                                                is Reply.Err -> {
-                                                    error = replyErrorMessage(r)
-                                                    previewUnit = null
-                                                }
-                                            }
-                                            previewLoading = false
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.k("takeover.preview.$idx"),
-                            )
+                            ExpandRow("查看方案", expanded, enabled = !previewLoading && connected,
+                                modifier = Modifier.k("takeover.preview.$idx"), onClick = {
+                                    if (expanded) previewUnit = null else generate(sv.unitName)
+                                })
                         }
 
-                        if (expanded) {
+                        Fold(expanded, immediate = expired || preview?.blockers?.isNotEmpty() == true) {
                             if (previewLoading) {
                                 BusyNote("正在生成接管方案…")
                             } else {
@@ -235,8 +249,12 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                             BasicText(pv.ignored.joinToString("、"), style = type(12, 450, c.soft))
                                         }
 
-                                        if (pv.blockers.isEmpty()) {
-                                            SwitchRow(
+                                        if (expired) {
+                                            ErrorBar("接管方案已过期。")
+                                            Pill("重新生成方案", enabled = connected, onClick = { generate(sv.unitName) })
+                                        } else {
+                                            if (pv.differences.isNotEmpty()) CheckRow(
+                                                enabled = connected && !busy && pv.blockers.isEmpty(),
                                                 label = "确认接受上述差异",
                                                 checked = acceptDiffs,
                                                 onToggle = { acceptDiffs = !acceptDiffs },
@@ -246,7 +264,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                                 text = if (busy) "正在切换…" else "确认切换",
                                                 kind = BtnKind.MAIN,
                                                 wide = true,
-                                                enabled = !busy && (acceptDiffs || pv.differences.isEmpty()),
+                                                enabled = connected && !busy && pv.blockers.isEmpty() && (acceptDiffs || pv.differences.isEmpty()),
                                                 onClick = { askSwitch = true },
                                                 modifier = Modifier.k("takeover.switch"),
                                             )
@@ -278,7 +296,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                         }
                         Pill(
                             "恢复原服务",
-                            enabled = !busy,
+                            enabled = connected && !busy,
                             onClick = { askRestoreTask = task },
                             modifier = Modifier.k("takeover.restore.$idx"),
                         )
@@ -288,7 +306,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
         }
 
         SureSheet(
-            open = askSwitch && preview != null,
+            open = connected && askSwitch && preview != null && !expired,
             label = "确认接管切换",
             title = "确认切换到受管生产实例？",
             text = "工具会停掉旧服务、启动新生产实例并做健康与冒烟检查；如新实例无法启动，会自动停掉它并拉回原服务。旧服务文件保留不删。",
@@ -296,25 +314,33 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
             onDismiss = { askSwitch = false },
             onConfirm = {
                 val pv = preview ?: return@SureSheet
+                if (busy || !askSwitch) return@SureSheet
                 askSwitch = false
+                if (pv.expiresAt > 0 && pv.expiresAt <= clock.millis()) {
+                    expired = true
+                    return@SureSheet
+                }
+                busy = true
                 scope.launch {
-                    busy = true
-                    error = ""
-                    when (val r = ops.switchTakeover(machine.id, pv.previewId, acceptDiffs)) {
-                        is Reply.Ok -> {
-                            send(Action.ShowSnack("已开始接管切换"))
-                            nav.openSub(Sub.Tasks)
+                    try {
+                        error = ""
+                        when (val r = ops.switchTakeover(machine.id, pv.previewId, acceptDiffs)) {
+                            is Reply.Ok -> {
+                                send(Action.ShowSnack("已开始接管切换"))
+                                nav.openSub(Sub.Tasks)
+                            }
+                            is Reply.Err -> error = replyErrorMessage(r)
                         }
-                        is Reply.Err -> error = replyErrorMessage(r)
+                    } finally {
+                        busy = false
                     }
-                    busy = false
                 }
             },
         )
 
         val restoreTarget = askRestoreTask
         SureSheet(
-            open = restoreTarget != null,
+            open = connected && restoreTarget != null,
             label = "确认恢复原服务",
             title = "恢复原服务 ${restoreTarget?.title.orEmpty()}？",
             text = "将停掉接管后的生产实例并恢复原来的服务运行。",
@@ -322,18 +348,22 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
             onDismiss = { askRestoreTask = null },
             onConfirm = {
                 val task = restoreTarget ?: return@SureSheet
+                if (busy || task != askRestoreTask) return@SureSheet
                 askRestoreTask = null
+                busy = true
                 scope.launch {
-                    busy = true
-                    error = ""
-                    when (val r = ops.restoreTakeover(machine.id, task.id)) {
-                        is Reply.Ok -> {
-                            send(Action.ShowSnack("已开始恢复原服务"))
-                            nav.openSub(Sub.Tasks)
+                    try {
+                        error = ""
+                        when (val r = ops.restoreTakeover(machine.id, task.id)) {
+                            is Reply.Ok -> {
+                                send(Action.ShowSnack("已开始恢复原服务"))
+                                nav.openSub(Sub.Tasks)
+                            }
+                            is Reply.Err -> error = replyErrorMessage(r)
                         }
-                        is Reply.Err -> error = replyErrorMessage(r)
+                    } finally {
+                        busy = false
                     }
-                    busy = false
                 }
             },
         )

@@ -3,66 +3,66 @@
   "ui": {"bind":{"step":"manual"}},
   "machines": [],
   "style": {
-    "back": {"radius":50},
+    "back": {},
     "title": {"ink":"ink","size":26,"weight":550},
     "field.0.label": {"ink":"ink","size":13.5,"weight":500},
     "field.0": {"ink":"ink","size":15,"weight":450,"fill":"surface","line":"control-line","radius":6},
     "field.1.label": {"ink":"ink","size":13.5,"weight":500},
     "field.1": {"ink":"ink","size":15,"weight":450,"fill":"surface","line":"control-line","radius":6},
-    "act.0": {"ink":"page","size":14,"weight":600,"fill":"ink","line":"ink","radius":6}
+    "act.0": {"ink":"page","size":14,"weight":600,"fill":"ink","radius":8}
   },
   "360x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":141,"w":80.7,"h":18,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":167.3,"w":320,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":230.3,"w":54,"h":18,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":256.5,"w":320,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":324.5,"w":320,"h":48,"tx":[166,338.5,28,18],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":324.5,"w":320,"h":48,"tx":[166,339.5,28,18],"lines":["连接"]}
   },
   "360x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":152.3,"w":104.9,"h":23,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":183.8,"w":320,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":247.8,"w":70.2,"h":23,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":279.4,"w":320,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":347.4,"w":320,"h":48,"tx":[161.8,359.1,36.4,24],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":347.4,"w":320,"h":48,"tx":[161.8,358.9,36.4,24],"lines":["连接"]}
   },
   "390x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":141,"w":80.7,"h":18,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":167.3,"w":350,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":230.3,"w":54,"h":18,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":256.5,"w":350,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":324.5,"w":350,"h":48,"tx":[181,338.5,28,18],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":324.5,"w":350,"h":48,"tx":[181,339.5,28,18],"lines":["连接"]}
   },
   "390x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":152.3,"w":104.9,"h":23,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":183.8,"w":350,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":247.8,"w":70.2,"h":23,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":279.4,"w":350,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":347.4,"w":350,"h":48,"tx":[176.8,359.1,36.4,24],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":347.4,"w":350,"h":48,"tx":[176.8,358.9,36.4,24],"lines":["连接"]}
   },
   "430x1": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":141,"w":80.7,"h":18,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":167.3,"w":390,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":230.3,"w":54,"h":18,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":256.5,"w":390,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":324.5,"w":390,"h":48,"tx":[201,338.5,28,18],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":324.5,"w":390,"h":48,"tx":[201,339.5,28,18],"lines":["连接"]}
   },
   "430x1.3": {
-    "back": {"kind":"box","x":8,"y":42,"w":44,"h":44},
+    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
     "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["手动填写"]},
     "field.0.label": {"kind":"text","x":20,"y":152.3,"w":104.9,"h":23,"lines":["管理 API 地址"]},
     "field.0": {"kind":"input","x":20,"y":183.8,"w":390,"h":48,"text":"https://llm.example.com"},
     "field.1.label": {"kind":"text","x":20,"y":247.8,"w":70.2,"h":23,"lines":["管理密钥"]},
     "field.1": {"kind":"input","x":20,"y":279.4,"w":390,"h":48,"text":"llmon_ 开头"},
-    "act.0": {"kind":"button","x":20,"y":347.4,"w":390,"h":48,"tx":[196.8,359.1,36.4,24],"lines":["连接"]}
+    "act.0": {"kind":"button","x":20,"y":347.4,"w":390,"h":48,"tx":[196.8,358.9,36.4,24],"lines":["连接"]}
   }
 }

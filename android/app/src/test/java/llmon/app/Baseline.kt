@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.platform.LocalConfiguration
@@ -52,7 +53,8 @@ object Baseline {
     fun check(scene: String, width: Int, fontScale: Float, dark: Boolean = false,
               only: List<String>? = null, skip: List<String> = emptyList(),
               // 系统等宽字体在电脑和手机上字宽不同：这一个只比文字、样式和起点，它下面的内容减去多出或少掉的行高再比。
-              mono: String? = null, content: @Composable () -> Unit): Float {
+              mono: String? = null, prepare: (SemanticsNodeInteractionsProvider.() -> Unit)? = null,
+              content: @Composable () -> Unit): Float {
         val data = Json.parseToJsonElement(resource("scenes/$scene")).jsonObject
         val layout = "${width}x${fontScale.toString().removeSuffix(".0")}"
         val expected = data.getValue(layout).jsonObject
@@ -87,6 +89,7 @@ object Baseline {
                         }
                     }
                 }
+                prepare?.invoke(this)
                 val tag = SemanticsProperties.TestTag
                 val nodes = onAllNodes(SemanticsMatcher.keyIsDefined(tag), useUnmergedTree = true).fetchSemanticsNodes()
                 runOnIdle {
@@ -97,7 +100,8 @@ object Baseline {
                         val box = expected[name]?.jsonObject
                         diff.name = name
                         diff.equal("数量", if (box == null) 0 else 1, matches.size)
-                        if (box != null && matches.isNotEmpty()) diff.compare(box, style.getValue(name).jsonObject, matches.first(), name == mono)
+                        if (box != null && matches.isNotEmpty()) diff.compare(box,
+                            box["style"]?.jsonObject ?: style.getValue(name).jsonObject, matches.first(), name == mono)
                     }
                 }
             }
@@ -111,29 +115,45 @@ object Baseline {
 }
 
 // 测试读实际绘制用的修饰符，不要求画面再填一套样式数据。
-internal class Paint(node: SemanticsNode) {
+internal class Paint(private val layout: LayoutInfo) {
+    constructor(node: SemanticsNode) : this(node.layoutInfo)
+
     var fill: Color? = null
     var line: Color? = null
     var radius: Float? = null
+    var circle = false
     var fade = 1f
-    var bounds = node.layoutInfo.coordinates
+    var bounds = layout.coordinates
+
+    // 图标的可见框没有独立语义，LayoutInfo 公开接口只提供父布局。
+    fun face(): Paint {
+        val children = layout.javaClass.getMethod("getChildrenInfo").invoke(layout) as List<*>
+        return Paint(children.single() as LayoutInfo)
+    }
 
     init {
-        for (m in node.layoutInfo.getModifierInfo()) {
+        var tagged = false
+        for (m in layout.getModifierInfo()) {
             val info = m.modifier as? InspectableValue ?: continue
             val key = info.nameFallback
-            if (key == "testTag") bounds = m.coordinates
+            if (key == "testTag") { bounds = m.coordinates; tagged = true }
             if (key !in listOf("background", "border", "graphicsLayer", "alpha", "clip")) continue
             val props = info.inspectableElements.associate { it.name to it.value }
             val color = props["color"] as? Color ?: info.valueOverride as? Color
             when (key) {
-                "background" -> fill = color?.takeIf { it.alpha != 0f }
+                "background" -> {
+                    if (!tagged) bounds = m.coordinates
+                    // 悬浮栏标签的按压层在松手时完全透明，没有可见圆角。
+                    if (color?.alpha == 0f) continue
+                    fill = color
+                }
                 "border" -> line = color
                 "graphicsLayer", "alpha" -> fade *= props["alpha"] as? Float ?: info.valueOverride as? Float ?: 1f
             }
             val shape = props["shape"] as? RoundedCornerShape ?: continue
-            val density = node.layoutInfo.density
-            radius = if (shape == CircleShape) 50f else shape.topStart.toPx(Size.Zero, density) / density.density
+            val density = layout.density
+            circle = shape == CircleShape
+            radius = if (circle) 50f else shape.topStart.toPx(Size.Zero, density) / density.density
         }
     }
 }
@@ -198,10 +218,35 @@ private class Diff(val scene: String, val colors: Colors, val scale: Float, val 
             near("y", box.num("y"), (pos.y + dy) / d)
             near("w", box.num("w"), paint.bounds.size.width / d)
             near("h", box.num("h"), paint.bounds.size.height / d)
-            color("line", style.str("line"), paint.line)
-            equal("radius", style.str("radius")?.toFloat(), paint.radius)
+            fun frame(label: String, css: JsonObject, actual: Paint) {
+                color("${label}line", css.str("line"), actual.line)
+                val radius = css.str("radius")?.toFloat()
+                val expected = when {
+                    radius == 99f && actual.circle -> 50f
+                    // 样式稿用未取整的行高算半径，悬浮栏本身按整像素量高。
+                    name == "dock" && radius != null && (radius * 2).roundToInt().toFloat() == box.num("h") -> box.num("h") / 2
+                    else -> radius
+                }
+                equal("${label}radius", expected, actual.radius)
+            }
+            frame("", style, paint)
+            box["face"]?.jsonObject?.let { face ->
+                val inner = paint.face()
+                val offset = inner.bounds.positionInRoot() - pos
+                val (x, y, w, h) = face.getValue("rect").jsonArray.map { it.jsonPrimitive.float }
+                near("可见框 x", x, offset.x / d)
+                near("可见框 y", y, offset.y / d)
+                near("可见框 w", w, inner.bounds.size.width / d)
+                near("可见框 h", h, inner.bounds.size.height / d)
+                color("可见框 fill", face.str("fill"), inner.fill)
+                frame("可见框 ", face, inner)
+            }
         }
-        color("fill", style.str("fill"), paint.fill)
+        // IconPill 在文字和图标的共同父行画底色，文字本身仍须透明。
+        if (name == "up.text") {
+            color("fill", style.str("fill"), Paint(node.layoutInfo.parentInfo!!).fill)
+            color("文字底色", null, paint.fill)
+        } else color("fill", style.str("fill"), paint.fill)
         near("fade", style.str("fade")?.toFloat() ?: 1f, paint.fade, .02f)
         if (box.str("kind") == "box") return
         val parts = node.texts()

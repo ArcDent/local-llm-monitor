@@ -16,12 +16,12 @@ internal fun lineY(v: Double, low: Double, high: Double) = ((1 - (v - low) / (hi
 internal fun curve(values: List<Double?>, low: Double, high: Double, width: Float) = Path().apply {
     var pen = false
     values.forEachIndexed { i, v ->
-        if (v != null) {
+        if (v != null && v.isFinite()) {
             val x = i * width / maxOf(1, values.lastIndex)
             val y = lineY(v.coerceIn(low, high), low, high)
             if (pen) lineTo(x, y) else moveTo(x, y)
         }
-        pen = v != null
+        pen = v?.isFinite() == true
     }
 }
 

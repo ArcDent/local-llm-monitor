@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.*
 import llmon.app.ui.frame.Progress
@@ -26,8 +27,8 @@ internal data class PourState(val at: Double, val whenMs: Double, val amp: Doubl
 
     fun step(dt: Double, now: Double, scale: Float = 1f): PourState {
         val lively = when {
-            now - whenMs > 700 * scale -> .1
-            fast > 0 -> (.25 + .75 * rate / fast).coerceIn(.25, 1.0)
+            now - whenMs >= 700 * scale -> .18
+            fast > 0 -> (.28 + .72 * rate / fast).coerceIn(.28, 1.0)
             else -> .6
         }
         val d = minOf(.05, dt) / scale
@@ -42,7 +43,7 @@ internal data class PourPlot(val head: Float, val tail: Float, val end: Float, v
             val x = head.toDouble() * k / count
             val env = open * smooth(x / 30) * smooth((head - x) / 46)
             val y = 16 + env * ((i / 6.0 - .5) * 23 * (.64 + .36 * sin(x * .045 - t * 2.6)) +
-                sin(x * .07 - t * 3.4) * 2 + sin(x * .11 - t * 4.2 + i * .9) * 1.1)
+                sin(x * .07 - t * 3.4) * 1.8)
             emit(x.toFloat(), y.toFloat())
         }
     }
@@ -55,16 +56,15 @@ internal fun pourPlot(w: Float, s: PourState, fold: Float, still: Boolean): Pour
 }
 
 @Composable
-fun Pour(progress: Float, calm: Boolean, label: String, modifier: Modifier = Modifier) {
+fun Pour(progress: Float, calm: Boolean, label: String, modifier: Modifier = Modifier, tall: Dp = 32.dp) {
     val c = LocalColors.current
-    val clock = LocalClock.current
     var visible by remember { mutableStateOf(false) }
     val still = rememberCoroutineScope().speedScale == 0f
     val goal = if (calm) 1f else 0f
     val fold = remember { Progress(goal) }
-    var state by remember { mutableStateOf(PourState(progress.toDouble(), clock.millis().toDouble())) }
+    var state by remember { mutableStateOf(PourState(progress.toDouble(), android.os.SystemClock.uptimeMillis().toDouble())) }
     LaunchedEffect(progress, still, visible) {
-        val now = clock.millis().toDouble()
+        val now = android.os.SystemClock.uptimeMillis().toDouble()
         state = when {
             still -> PourState(progress.toDouble(), now, .8)
             !visible -> PourState(progress.toDouble(), now)
@@ -79,12 +79,12 @@ fun Pour(progress: Float, calm: Boolean, label: String, modifier: Modifier = Mod
             var last = withFrameNanos { it }
             while (speedScale > 0f) {
                 val time = withFrameNanos { it }
-                if (speedScale > 0f) state = state.step((time - last) / 1e9, clock.millis().toDouble(), speedScale)
+                if (speedScale > 0f) state = state.step((time - last) / 1e9, android.os.SystemClock.uptimeMillis().toDouble(), speedScale)
                 last = time
             }
         }
     }
-    Box(modifier.fillMaxWidth().height(32.dp).onVisibilityChanged(minFractionVisible = 0f) { visible = it }
+    Box(modifier.widthIn(min = 96.dp).fillMaxWidth().height(tall).onVisibilityChanged(minFractionVisible = 0f) { visible = it }
         .semantics {
             contentDescription = label
             progressBarRangeInfo = if (calm) ProgressBarRangeInfo.Indeterminate else ProgressBarRangeInfo(progress, 0f..1f)
@@ -95,8 +95,8 @@ fun Pour(progress: Float, calm: Boolean, label: String, modifier: Modifier = Mod
             onDrawBehind {
                 if (!visible) return@onDrawBehind
                 val q = if (still) goal else fold.now
-                val p = pourPlot(w, state, q, still)
-                scale(density, Offset.Zero) {
+                val p = pourPlot(w, if (still) PourState(progress.toDouble(), 0.0, .8) else state, q, still)
+                scale(density, size.height / 32, Offset.Zero) {
                     if (p.head < w - 5) drawLine(c.frame, Offset(p.head + 5, 16f), Offset(w, 16f), 1.2f)
                     if (q == 1f) drawLine(c.accent, Offset(0f, 16f), Offset(p.head, 16f), 1.2f)
                     else for (i in 0..6) {
@@ -104,8 +104,8 @@ fun Pour(progress: Float, calm: Boolean, label: String, modifier: Modifier = Mod
                         p.points(i) { x, y -> if (x == 0f) path.moveTo(x, y) else path.lineTo(x, y) }
                         drawPath(path, c.accent, if (i == 0 || i == 6) 1f else .5f, style = stroke)
                     }
-                    drawLine(c.accent, Offset(p.tail, 16f), Offset(p.end, 16f), 3f, StrokeCap.Round, alpha = q)
-                    drawCircle(c.accent, 3.5f, Offset(p.head, 16f), alpha = 1 - q)
+                    if (!still && q > 0f) drawLine(c.accent, Offset(p.tail, 16f), Offset(p.end, 16f), 3f, StrokeCap.Round, alpha = q)
+                    drawCircle(c.accent, 3.2f, Offset(p.head, 16f), alpha = 1 - q)
                 }
             }
         })

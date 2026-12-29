@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Easing
 import androidx.compose.runtime.*
 import androidx.compose.ui.MotionDurationScale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import llmon.app.ui.parts.flow
 
@@ -33,7 +34,11 @@ internal class Progress(initial: Float = 0f) {
             done()
             return
         }
-        val duration = if (left > .98f) ms.toFloat() else maxOf(120f, ms * left)
+        val duration = when {
+            ms <= 60 -> minOf(ms, maxOf(8, (ms * left).roundToInt())).toFloat()
+            left > .98f -> ms.toFloat()
+            else -> maxOf(120f, ms * left)
+        }
         job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var last = withFrameNanos { it }
             var elapsed = 0f

@@ -62,14 +62,19 @@ class SourceContractTest(private val live: Boolean) {
     }
 
     @Test fun settingsUndoAndUnbind() = contract { send, wait ->
+        fun undoVisible() {
+            val id = state.snack!!.id
+            send(Action.PauseSnack(false, id))
+            send(Action.Undo(id))
+        }
         val initial = state.prefs
         send(Action.Mute(AlertKind.SLOW, true))
         send(Action.HotAt(78))
         wait { state.prefs.hotAt == 78 && state.snack?.undo == true }
-        send(Action.Undo)
+        undoVisible()
         wait { state.prefs.hotAt == initial.hotAt }
         assertTrue(AlertKind.SLOW in state.prefs.muted)
-        send(Action.Undo)
+        undoVisible()
         wait { state.prefs == initial }
         val machine = state.machine!!
         val urls = machine.addresses.map { it.url }
@@ -78,13 +83,14 @@ class SourceContractTest(private val live: Boolean) {
         fun shown() = state.machine!!.addresses.map { it.url }
         send(Action.SaveAddresses(machine.id, added, "已添加地址"))
         wait { shown() == added && state.snack?.undo == true }
+        val removed = state.snack!!.id
         send(Action.SaveAddresses(machine.id, moved, "已移到最前"))
         wait { shown() == moved && state.snack?.text == "已移到最前" }
-        // 一次只撤一步：先回到移动之前，再回到添加之前。
-        send(Action.Undo)
+        // 移动和添加改的是同一份地址列表，不能再撤第二次。
+        undoVisible()
         wait { shown() == added && state.snack == null }
-        send(Action.Undo)
-        wait { shown() == urls }
+        send(Action.Undo(removed))
+        assertEquals(added, shown())
         send(Action.Unbind(machine.id))
         wait { state.machines.isEmpty() && state.snack?.text == "已解除绑定" }
     }

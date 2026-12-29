@@ -102,6 +102,20 @@ class DetailMotionTest {
         }
     }
 
+    @Test fun runningLogClosesBeforeLeavingDetail() {
+        film(withInst { it.copy(state = RunState.RUNNING, log = lines) }, detail) {
+            val toggle = node("runlog.toggle")!!.config[SemanticsActions.OnClick].action!!
+            val before = top("facts.title")!!
+            val positions = frames({ toggle() }) { top("facts.title") }
+            assertSmooth("展开运行日志", positions)
+            assertTrue(positions.last()!! - before >= 260f)
+            test.runOnUiThread { test.activity!!.onBackPressedDispatcher.onBackPressed() }
+            test.waitForIdle()
+            assertNull(node("log"))
+            assertNotNull(node("runlog.toggle"))
+        }
+    }
+
     @Test fun ribbonAppearsAndClearsSmoothly() {
         val noHist = withInst { it.copy(series = List(90) { null }) }
         val stoppedWithHist = withInst { it.copy(state = RunState.STOPPED, generation = null) }

@@ -1,4 +1,4 @@
-/* 手机样式稿 v2 的虚构数据。全部字段对照 docs/api-reference.md，主机名、地址与实例名均为虚构示例。 */
+/* 手机样式稿 v2 的虚构数据。全部字段对照 docs/api-reference.md，推理机器名、地址与实例名均为虚构示例。 */
 (function (root) {
   'use strict';
   const POINTS = 90, STEP = 10_000;
@@ -41,7 +41,7 @@
     kv_ratio: { id: 'kv_ratio', label: 'KV 缓存占用', unit: '%', scope: 'inst', agg: 'max', note: '各实例最高占比；llama.cpp/Strata 含可复用缓存，vLLM 等只算活跃请求' },
     ttft: { id: 'ttft', label: '首 token 延迟', unit: 'ms', scope: 'inst', agg: 'max', note: '最近请求中位数；llama.cpp 与 Strata 不含排队时间' },
     itl: { id: 'itl', label: 'token 间隔', unit: 'ms', scope: 'inst', agg: 'max', note: '生成相邻 token 间隔；vLLM 按解码步统计' },
-    vram: { id: 'vram', label: '显存', unit: 'GiB', scope: 'vram', agg: 'sum', note: '监控显卡上已占用的显存总量' },
+    vram: { id: 'vram', label: '显存', unit: 'GiB', scope: 'gpu', agg: 'sum', note: '监控显卡上已占用的显存总量' },
     memory: { id: 'memory', label: '内存', unit: 'GiB', scope: 'host', agg: 'sum', note: '推理机器当前已用物理内存' },
     cpu: { id: 'cpu', label: 'CPU 占用', unit: '核', scope: 'inst', agg: 'sum', note: '生产实例合计占用的逻辑核数' },
     gpu: { id: 'gpu', label: 'GPU 利用率', unit: '%', scope: 'gpu', agg: 'avg', note: '监控显卡平均算力利用率' },
@@ -49,7 +49,7 @@
     temp: { id: 'temp', label: '温度', unit: '°C', scope: 'gpu', agg: 'max', note: '监控显卡最高核心温度' },
   };
   const METRIC_ORDER = METRIC_GROUPS.flatMap(g => g.items);
-  const DEFAULT_METRICS = ['ttft', 'prompt_throughput', 'kv_ratio', 'vram', 'memory', 'gpu'];
+  const DEFAULT_METRICS = ['generation_speed', 'ttft', 'kv_ratio', 'vram', 'gpu', 'temp'];
   const METRIC_PRESETS = [
     { id: 'slim', label: '精简 4', list: ['ttft', 'kv_ratio', 'vram', 'gpu'] },
     { id: 'common', label: '常用 6', list: DEFAULT_METRICS },
@@ -198,7 +198,7 @@
     const insts = extra?.insts || [];
     const forwardModels = insts.flatMap(i => (i.ids || []).map(mid => ({ id: mid, inst: i.id })));
     return {
-      id: name, name, key: 'full', version: 'v0.3.0', addrs: ADDRS(), route: 0, stale: 0, checked: now() - 6 * 60_000,
+      ts: BASE - 8000, id: name, name, key: 'full', version: 'v0.3.0', addrs: ADDRS(), route: 0, stale: 0, checked: now() - 6 * 60_000,
       hostSpec: { cpu: 'AMD Ryzen 9 7950X', cores: 16, threads: 32, memTotal: 64, memUsed: 24.3, probedAt: '今天 08:12' },
       hostMemSeries: drift(88, 22.8, 24.3, .4),
       insts: [], gpus: [], alerts: [], recent: [],
@@ -309,14 +309,44 @@
     return [
       { id: 'speed', label: '速度优先', ctx: 16384, parallel: 1, vram: big ? 13.8 : 6.4, ram: 1.9, fit: 'good', fitText: '放得下', basis: '张量实账，已校准 3 次', args: [{ flag: '--ctx-size', value: '16384' }, { flag: '--parallel', value: '1' }, { flag: '--n-gpu-layers', value: '999' }] },
       { id: 'long_context', label: '长上下文', ctx: 65536, parallel: 1, vram: big ? 18.4 : 9.8, ram: 2.6, fit: big ? 'warn' : 'good', fitText: big ? '显存较紧' : '放得下', basis: 'KV 缓存用 q8_0', args: [{ flag: '--ctx-size', value: '65536' }, { flag: '--parallel', value: '1' }, { flag: '--cache-type-k', value: 'q8_0' }] },
-      { id: 'concurrent', label: '多并发', ctx: 32768, parallel: 4, vram: big ? 21.8 : 11.4, ram: 3.4, fit: big ? 'bad' : 'good', fitText: big ? '放不下' : '放得下', basis: '4 槽并行', eviction: big ? '停掉 coder 可腾出 10.0 GiB 显存，之后放得下' : '', args: [{ flag: '--ctx-size', value: '32768' }, { flag: '--parallel', value: '4' }] },
+      { id: 'concurrent', label: '多并发', unavailable: fwId === 'fw-strata', ctx: 32768, parallel: 4, vram: big ? 21.8 : 11.4, ram: 3.4, fit: big ? 'bad' : 'good', fitText: fwId === 'fw-strata' ? '该模型配置不可用' : big ? '显存不足' : '放得下', basis: '4 槽并行', args: [{ flag: '--ctx-size', value: '32768' }, { flag: '--parallel', value: '4' }] },
     ];
   }
 
   /* ---------- 演示场景 ---------- */
+  const UPDATES = 'IDLE CHECKING LATEST AVAILABLE NOT_ALLOWED LOADING PAUSED VERIFYING INSTALLING READY OFFLINE SOURCE_DOWN CUT NO_SPACE BAD_SUM BAD_SIGNATURE'.split(' ');
+  function sample(count, recorded = count) {
+    const x = dailyThree();
+    serial = 3;
+    x.insts = x.insts.slice(0, 3);
+    while (x.insts.length < Math.max(count, recorded)) x.insts.push(inst(`model-${serial + 1}`, { gen: 12, proc: 1 }));
+    x.insts.length = Math.max(count, recorded);
+    x.insts.forEach((i, n) => {
+      if (n >= count) i.state = 'stopped';
+      if (n >= recorded) { i.series.fill(null); Object.values(i.metrics).forEach(a => a.fill(null)); i.gen = null; }
+    });
+    x.gpus[0].parts = x.gpus[0].parts.filter(p => x.insts.some(i => i.id === p.id && i.state === 'running'));
+    x.forward.models = x.insts.flatMap(i => i.ids.map(id => ({ id, inst: i.id })));
+    return x;
+  }
   const SCENES = [
-    ['daily', '日常（色块 + 6 项指标）', '看板与指标', () => ({ machines: [dailyThree()] })],
-    ['focus', '聚焦模型色块联动', '看板与指标', () => ({ machines: [dailyThree()], ui: { focusModel: 'chatbot' } })],
+    ['daily', '日常（模型筛选 + 6 项指标）', '看板与指标', () => ({ machines: [dailyThree()] })],
+    ...[['history', 0, 2, '仅历史'], ['waiting', 1, 0, '等待采样'], ['one', 1, 1, '一个模型'], ['two', 2, 2, '两个模型'], ['four', 4, 4, '四个模型'], ['six', 6, 6, '六个模型'], ['seven', 7, 7, '第七个聚焦'], ['eight', 3, 8, '八条采样'], ['nine', 3, 9, '九条采样']].map(([id, n, k, name]) => [id, name, '模型筛选', () => ({ machines: [sample(n, k)], ui: id === 'seven' ? { focusModel: 'model-7' } : {} })]),
+    ...[1, 3].map(n => [n === 1 ? 'recovered' : 'recent', `已恢复异常 ${n} 条`, '看板与指标', () => {
+      const x = daily(); x.recent = ['chatbot 排队已恢复', '显卡 0 温度已恢复', 'coder 已恢复运行'].slice(0, n).map((text, id) => ({ id: String(id), text })); return { machines: [x] };
+    }]),
+    ['connecting', '首次连接', '权限与异常', () => ({ machines: [{ ...daily(), loading: true }] })],
+    ['read_error', '读取失败', '权限与异常', () => ({ machines: [{ ...daily(), error: '读取失败，请重试' }] })],
+    ['overnight', '跨日离线', '权限与异常', () => ({ machines: [{ ...daily(), ts: new Date(2026, 11, 28, 0, 6).getTime(), offline: true, away: true, stale: BASE }] })],
+    ['no_cache', '离线无缓存', '权限与异常', () => ({ machines: [{ ...sample(1, 0), ts: null, offline: true, stale: BASE }] })],
+    ['trying', '正在连接地址', '显卡与设置', () => { const x = daily(); x.addrs[1].state = 'trying'; return { machines: [x], ui: { tab: 'set', sub: { kind: 'box', id: x.id } } }; }],
+    ['many_weights', '查找权重', '管理操作', () => { const x = daily(); for (let n = 0; n < 12; n++) x.models.push({ ...x.models[0], name: `model-${n}.gguf`, path: `/srv/models/model-${n}.gguf` }); return { machines: [x], ui: { tab: 'ops', sub: { kind: 'launch' } } }; }],
+    ['unknown', '后台任务总量未知', '管理操作', () => { const x = daily(); x.tasks = TASKS(); x.tasks[0].totalMib = null; return { machines: [x] }; }],
+    ['weights', '模型权重', '管理操作', () => ({ machines: [daily()], ui: { tab: 'ops', sub: { kind: 'models' } } })],
+    ['install', '发现与安装', '管理操作', () => ({ machines: [daily()], ui: { tab: 'ops', sub: { kind: 'frameworks', seg: 'install' } } })],
+    ...['home', 'permission', 'scan', 'notice'].map((step, i) => ['bind_' + step, ['绑定首页', '相机权限', '扫码', '通知选择'][i], '绑定', () => ({ machines: step === 'notice' ? [daily()] : [], ui: { bind: { step } } })]),
+    ...UPDATES.map((st, i) => [st === 'LOADING' ? 'upload' : st === 'AVAILABLE' ? 'upnew' : 'up_' + st.toLowerCase(), ['待检查', '正在检查', '已是最新', '有新版本', '需要授权', '正在下载', '已暂停', '核对中', '安装中', '准备安装', '没有网络', '更新源不可用', '下载中断', '空间不足', '校验失败', '签名异常'][i], '更新', () => ({ machines: [daily()], ui: { tab: 'set', up: { st, got: 4 } } })]),
+    ['focus', '聚焦模型联动', '看板与指标', () => ({ machines: [dailyThree()], ui: { focusModel: 'chatbot' } })],
     ['allmetrics', '全选 13 项指标 + 展开详图', '看板与指标', () => ({ machines: [dailyThree()], ui: { metrics: [...METRIC_ORDER], expMetric: 'kv_ratio' } })],
     ['picker', '自选指标面板展开', '看板与指标', () => ({ machines: [dailyThree()], ui: { pickMetrics: true } })],
     ['crowd', '20 实例（紧凑色块拼块）', '看板与指标', () => ({ machines: [crowd()] })],
@@ -353,19 +383,27 @@
     ['settings', '设置首页', '显卡与设置', () => ({ machines: [daily(), home(), spare()], ui: { tab: 'set' } })],
     ['operate_key', '看和启停密钥（权限提示）', '权限与异常', () => { const m = daily(); m.key = 'operate'; return { machines: [m], ui: { tab: 'ops' } }; }],
     ['viewer', '只读密钥', '权限与异常', () => { const m = daily(); m.key = 'read'; return { machines: [m] }; }],
-    ['stale', '断线与数据过期', '权限与异常', () => { const m = daily(); Object.assign(m, { stale: now() - 100_000, offline: true, checked: now() - 52 * 60_000 }); m.addrs.forEach(a => { a.state = 'fail'; a.reason = '连接超时'; }); return { machines: [m] }; }],
+    ['stale', '断线与数据过期', '权限与异常', () => { const m = daily(); Object.assign(m, { ts: BASE - 108_000, stale: now() - 100_000, offline: true, checked: now() - 52 * 60_000 }); m.addrs.forEach(a => { a.state = 'fail'; a.reason = '连接超时'; }); return { machines: [m] }; }],
     ['bind_full', '绑定核对（推荐完全权限）', '权限与异常', () => ({ machines: [], ui: { bind: { step: 'verify', done: true, key: 'full' } } })],
 
     ['box', '一台推理机器', '显卡与设置', () => ({ machines: [daily()], ui: { tab: 'set', sub: { kind: 'box', id: 'home-linux' } } })],
     ['notes', '通知开关', '显卡与设置', () => ({ machines: [daily()], ui: { tab: 'set', sub: { kind: 'notes' } } })],
-    ['upnew', '有新版本', '更新', () => ({ machines: [daily()], ui: { tab: 'set', up: { st: 'new' } } })],
-    ['upload', '正在下载', '更新', () => ({ machines: [daily()], ui: { tab: 'set', up: { st: 'load', got: 4, auto: true } } })],
     ['manual', '手动填写', '绑定', () => ({ machines: [], ui: { bind: { step: 'manual' } } })],
     ['verify', '核对', '绑定', () => ({ machines: [], ui: { bind: { step: 'verify', done: true, key: 'operate' } } })],
     ['readonly', '扫到只读密钥', '绑定', () => ({ machines: [], ui: { bind: { step: 'verify', done: true, key: 'read' } } })],
     ['update', '同一台再扫一次', '绑定', () => ({ machines: [daily()], ui: { tab: 'set', bind: { step: 'update' } } })],
   ].map(([id, name, group, make]) => ({ id, name, group, make }));
 
+  // 各时间范围有独立样本，读取完成才替换整套曲线。
+  function history(x, range, request) {
+    const factor = { '15m': 1, '1h': 4, '24h': 96 }[range];
+    const points = a => factor === 1 ? a.slice() : a.map((v, i) => v == null ? null : a[(i * factor + 1) % a.length]);
+    return {
+      machineId: x.id, range, request, ts: x.ts, grid: x.grid,
+      insts: Object.fromEntries(x.insts.map(i => [i.id, { series: points(i.series), metrics: Object.fromEntries(Object.entries(i.metrics).map(([k, v]) => [k, points(v)])) }])),
+      gpus: x.gpus.map(g => ({ utils: points(g.utils), temps: points(g.temps), powers: points(g.powers) })), hostMemSeries: points(x.hostMemSeries)
+    };
+  }
   function tick(m, rnd = Math.random) {
     if (m.offline) return;
     for (const it of m.insts) {
@@ -387,6 +425,7 @@
   }
   function append(m, n = 3) {
     if (m.offline) return;
+    m.ts = (m.ts || BASE) + n * STEP;
     for (const it of m.insts) {
       for (let i = 0; i < n; i++) {
         it.series.shift();
@@ -434,19 +473,13 @@
 
     let val = null, aggSeries = null, focusSeries = null, breakdown = [];
     if (metricId === 'vram') {
-      if (focused) {
-        val = focused.state === 'running' ? focused.vram : 0;
-        focusSeries = focused.metrics.vram;
-      } else {
-        val = gpus.length ? gpus.reduce((n, g) => n + (g.legacy ? g.usedOnly : g.parts.reduce((a, p) => a + p.gib, 0) + g.other), 0) : null;
-      }
-      aggSeries = combineSeries(running.map(i => i.metrics.vram));
-      breakdown = running.map(i => ({ id: i.id, name: i.displayName || i.name, color: i.color, text: `${i.vram.toFixed(1)} GiB`, inst: true, series: i.metrics.vram }));
+      const used = g => g.legacy ? g.usedOnly : g.parts.reduce((a, p) => a + p.gib, 0) + g.other;
+      val = gpus.length ? gpus.reduce((n, g) => n + used(g), 0) : null;
+      breakdown = gpus.map(g => ({ id: g.id, name: `显卡 ${g.index} · ${g.name}`, color: 'var(--accent)', text: `${used(g).toFixed(1)} GiB`, series: drift(g.index + 13, used(g) * .8, used(g), .12) }));
+      aggSeries = combineSeries(breakdown.map(b => b.series));
     } else if (metricId === 'memory') {
-      val = focused ? focused.ram : m.hostSpec.memUsed;
-      aggSeries = m.hostMemSeries;
-      focusSeries = focused ? focused.metrics.memory : null;
-      breakdown = running.map(i => ({ id: i.id, name: i.displayName || i.name, color: i.color, text: `${i.ram.toFixed(1)} GiB`, inst: true, series: i.metrics.memory }));
+      val = m.hostSpec.memUsed; aggSeries = m.hostMemSeries;
+      breakdown = [{ id: m.id, name: m.name, color: 'var(--accent)', text: `${val.toFixed(1)} GiB`, series: aggSeries }];
     } else if (metricId === 'gpu') {
       val = gpus.length ? gpus.reduce((a, g) => a + g.util * 100, 0) / gpus.length : null;
       aggSeries = combineSeries(gpus.map(g => g.utils));
@@ -475,18 +508,18 @@
       }
       aggSeries = combineSeries(running.map(i => i.metrics[metricId]));
       focusSeries = focused ? focused.metrics[metricId] : null;
-      breakdown = running.map(i => {
+      breakdown = pool.map(i => {
         const v = pickVal(i), [t, u] = fmtNum(v);
         const tag = metricId === 'ttft' && i.noQueue ? '不含排队' : metricId === 'itl' && i.itlNote ? i.itlNote : metricId === 'kv_ratio' ? i.kvNote : '';
         return { id: i.id, name: i.displayName || i.name, color: i.color, text: u ? `${t} ${u}` : t, tag, inst: true, series: i.metrics[metricId] };
       });
     }
     const [text, unit] = typeof val === 'string' ? [val, def.unit] : fmtNum(val);
-    return { def, text, unit, aggSeries, focusSeries, breakdown, highest: def.agg === 'max' && breakdown.length > 1 && !focused };
+    return { def, text, unit, aggSeries, focusSeries, breakdown, highest: def.agg === 'max' && breakdown.length > 1 };
   }
 
   root.Data = {
-    POINTS, STEP, SCENES, METRICS, METRIC_GROUPS, METRIC_ORDER, DEFAULT_METRICS, METRIC_PRESETS,
+    POINTS, STEP, SCENES, UPDATES, sample, history, METRICS, METRIC_GROUPS, METRIC_ORDER, DEFAULT_METRICS, METRIC_PRESETS,
     FW_RELEASES, PARAM_CATALOG, STRATA_FAMILIES,
     now, clock, tick, append, daily, dailyThree, home, bursts, FAIL, recommendFor, metricSummary,
   };
