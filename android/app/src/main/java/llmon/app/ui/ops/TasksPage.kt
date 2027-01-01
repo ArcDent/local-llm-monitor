@@ -5,11 +5,13 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import llmon.app.core.BgTask
 import llmon.app.core.Scope
+import llmon.app.core.Words
 import llmon.app.net.Reply
 import llmon.app.ui.Action
 import llmon.app.ui.AppState
@@ -57,7 +59,7 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
     val scope = rememberCoroutineScope()
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Tasks)) { BackBar("返回管理") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Tasks)) { BackBar("返回管理", "后台任务") { nav.back() } }
         return
     }
 
@@ -160,12 +162,10 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
     }
 
     PageColumn(Page.OpsSub(Sub.Tasks), onRefresh = ::reload) {
-        BackBar("返回管理") { nav.back() }
-        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-            BasicText("后台任务", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-            Pill("刷新", enabled = !loading, onClick = ::reload, modifier = Modifier.k("tasks.refresh"))
-        }
-
+        BackBar("返回管理", "后台任务", right = {
+            Pill("刷新", enabled = !loading, onClick = ::reload, modifier = Modifier.padding(end = 10.dp).k("tasks.refresh"))
+        }) { nav.back() }
+        Spacer(Modifier.height(8.dp))
         if (loading) {
             BusyNote("正在读取后台任务…")
             return@PageColumn
@@ -182,104 +182,39 @@ fun TasksPage(state: AppState, send: (Action) -> Unit) {
             return@PageColumn
         }
 
-        if (active.isNotEmpty()) {
-            SectionCap("进行中（${active.size}）")
-            active.forEachIndexed { idx, task ->
-                key(task.id) {
-                    val (badgeLabel, badgeTone) = taskStateBadge(task.state)
-                    val progress = if (task.totalBytes > 0L) (task.doneBytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) else 0f
-                    val bytesInfo = formatBytesProgress(task.doneBytes, task.totalBytes)
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                            .padding(vertical = 12.dp)
-                            .k("task.${task.id}"),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                            FlowRow(
-                                Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                itemVerticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                StaticBadge(taskKindLabel(task.kind), StaticTone.NEUTRAL)
-                                BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
-                            }
-                            StaticBadge(badgeLabel, badgeTone)
+        listOf(active, past).filter { it.isNotEmpty() }.forEachIndexed { index, items ->
+            if (index > 0) Spacer(Modifier.height(GroupGap))
+            SectionHead(if (items.first().isActive) "进行中" else "最近记录", tag = "cap.$index")
+            Group(tag = "group.$index") {
+                items.forEach { task -> key(task.id) {
+                    val tag = "task.${task.id}"
+                    val (label, tone) = taskStateBadge(task.state)
+                    val retry = full && task.canRetry()
+                    val cancel = full && task.canCancel()
+                    val busy = busyId == task.id
+                    val ratio = if (task.isActive && task.totalBytes > 0) {
+                        (task.doneBytes.toDouble() / task.totalBytes).coerceIn(0.0, 1.0)
+                    } else null
+                    val meta = if (!task.isActive) task.error.ifEmpty { task.step } else listOfNotNull(
+                        task.step.ifBlank { label },
+                        if (ratio == null) null else formatBytesProgress(task.doneBytes, task.totalBytes),
+                    ).joinToString(" · ")
+                    Column(Modifier.fillMaxWidth().k(tag).semantics {
+                        stateDescription = "${taskKindLabel(task.kind)}，$label" + (ratio?.let { "，${Words.percent(it)}" } ?: "")
+                    }.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (retry) 6.dp else 12.dp)) {
+                        ItemHead(tag, task.title, meta, task.isFailed) {
+                            if (cancel) Pill("取消", danger = true, busy = busy, enabled = connected && busyId == null,
+                                targetKey = task.id, onClick = { submit(task, true) }, modifier = Modifier.k("$tag.cancel"))
+                            else StaticBadge(label, tone, Modifier.k("$tag.badge"))
                         }
-                        val detailLine = listOfNotNull(
-                            task.step.takeIf { it.isNotEmpty() },
-                            bytesInfo.takeIf { task.totalBytes > 0L && it.isNotEmpty() },
-                            if (task.totalBytes > 0L) "${(progress * 100).roundToInt()}%" else null,
-                        ).joinToString(" · ")
-                        if (detailLine.isNotEmpty()) {
-                            BasicText(detailLine, style = type(13, 450, c.soft))
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            Arrangement.spacedBy(10.dp),
-                            Alignment.CenterVertically,
-                        ) {
-                            if (task.totalBytes > 0L) Pour(
-                                progress = progress,
-                                calm = false,
-                                label = task.title,
-                                modifier = Modifier.weight(1f).height(32.dp).k("task.${task.id}.pour"),
-                            )
-                            if (full && task.canCancel()) {
-                                Pill(
-                                    if (busyId == task.id) "取消中…" else "取消",
-                                    enabled = connected && busyId == null,
-                                    targetKey = task.id,
-                                    onClick = { submit(task, cancel = true) },
-                                    modifier = Modifier.k("task.${task.id}.cancel"),
-                                )
-                            }
-                        }
+                        if (ratio != null) Pour(
+                            progress = ratio.toFloat(),
+                            calm = !connected, label = task.title, modifier = Modifier.fillMaxWidth().height(32.dp).k("$tag.pour"),
+                        )
+                        if (retry) Pill("重试", busy = busy, enabled = connected && busyId == null,
+                            targetKey = task.id, onClick = { submit(task, false) }, modifier = Modifier.padding(top = 2.dp).k("$tag.retry"))
                     }
-                }
-            }
-        }
-
-        if (past.isNotEmpty()) {
-            SectionCap("最近记录（${past.size}）")
-            past.forEachIndexed { idx, task ->
-                key(task.id) {
-                    val (badgeLabel, badgeTone) = taskStateBadge(task.state)
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                            .padding(vertical = 12.dp)
-                            .k("task.${task.id}"),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                            FlowRow(
-                                Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                itemVerticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                StaticBadge(taskKindLabel(task.kind), StaticTone.NEUTRAL)
-                                BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
-                            }
-                            StaticBadge(badgeLabel, badgeTone)
-                        }
-                        val summary = task.error.ifEmpty { task.step }
-                        if (summary.isNotEmpty()) {
-                            BasicText(summary.wrappable(), style = type(13, 450, if (task.isFailed) c.badFg else c.soft))
-                        }
-                        if (full && task.canRetry()) {
-                            Pill(
-                                if (busyId == task.id) "提交中…" else "重试",
-                                main = true,
-                                enabled = connected && busyId == null,
-                                targetKey = task.id,
-                                onClick = { submit(task, cancel = false) },
-                                modifier = Modifier.k("task.${task.id}.retry"),
-                            )
-                        }
-                    }
-                }
+                } }
             }
         }
     }

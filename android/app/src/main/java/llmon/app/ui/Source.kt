@@ -261,13 +261,17 @@ data class AppState(
     val machine: Machine? get() = machines.getOrNull(current)
 }
 
+internal data class SavedRevisionChanged(val instanceId: String) : Action {
+    companion object { const val message = "配置刚在别处改过，这次只保存，没有启停。" }
+}
+
 sealed interface Action {
     data class ShowMachine(val index: Int) : Action
     data object Retry : Action
     data object CheckNow : Action
     data class DismissPast(val id: String) : Action
 
-    data class Request(val instanceId: String, val op: Op) : Action
+    data class Request(val instanceId: String, val op: Op, val revisionId: String = "") : Action
     /** 带上按钮所在的那个确认框。它退场时还能点到，不能拿来确认后来换上的另一个。 */
     data class Confirm(val ask: Ask) : Action
     data object CancelAsk : Action

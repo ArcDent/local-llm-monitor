@@ -39,16 +39,21 @@ internal fun AboutSection(appVersion: String, update: Update, network: Network, 
     val shown = if (checking) previous[0] else update
     val more = shown?.takeUnless { it.step == UpdateStep.IDLE || it.step == UpdateStep.LATEST }
     val error = more?.step?.problem != null
-    val large = LocalDensity.current.fontScale > 1.15f
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().k("about").padding(vertical = 10.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
-                BasicText("local-llm-monitor", Modifier.k("about.name"), style = type(15, 600, c.ink, 22f / 15))
-                BasicText(appVersion, Modifier.k("about.version"), style = type(13, 450, c.soft, 20f / 13))
+    Column(Modifier.fillMaxWidth().padding(16.dp, 12.dp)) {
+        Row(Modifier.fillMaxWidth().k("about"), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                BasicText("local-llm-monitor", Modifier.k("about.name"), style = type(15, 500, c.ink, 22f / 15))
+                BasicText(appVersion, Modifier.k("about.version"), style = lineType(13, 20, color = c.soft))
             }
-            IconPill(if (checking) "正在检查" else "检查更新", "up", if (large) 116.dp else 100.dp,
-                enabled = !checking && !update.step.progress, onClick = { send(Action.CheckUpdate) }) {
-                Icon(Glyph.RESTART, color = it)
+            val press = rememberPressProgress(!checking && !update.step.progress, survivesClick = false)
+            val color = if (press.enabled) c.accent else c.muted
+            Box(Modifier.heightIn(min = 44.dp).k("up").pressFeedback(press) { send(Action.CheckUpdate) }, Alignment.Center) {
+                Row(Modifier.heightIn(min = 36.dp)
+                    .pressFill(press, if (press.enabled) c.badgeAccentBg else c.well, c.ink, radius = 99.dp)
+                    .padding(horizontal = 14.dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
+                    Box(Modifier.size(16.dp).k("up.icon")) { Icon(Glyph.RESTART, 16.dp, color) }
+                    BasicText(if (checking) "正在检查" else "检查更新", Modifier.k("up.text"), style = lineType(13, 18, 600, color))
+                }
             }
         }
         if (shown?.step == UpdateStep.LATEST) BasicText("已是最新版本", Modifier.k("up.right"), style = type(color = c.goodFg))
@@ -78,7 +83,7 @@ private fun UpdateRow(update: Update, network: Network, locked: Boolean, send: (
                 else -> ""
             }
             BasicText(listOf(update.version, suffix).filter(String::isNotBlank).joinToString(" · "),
-                Modifier.k("up.version"), style = type(15, 600, c.ink, 22f / 15))
+                Modifier.k("up.version"), style = lineType(15, 22, 500))
         }
         if (step.progress) {
             val calm = step != UpdateStep.LOADING
@@ -90,8 +95,11 @@ private fun UpdateRow(update: Update, network: Network, locked: Boolean, send: (
             }
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
                 Pour(if (calm) 1f else ratio, calm, "下载进度", Modifier.weight(1f).height(32.dp).k("up.pour"))
-                BasicText(status, Modifier.width(if (large) 71.dp else 54.dp).k("up.pct"),
-                    style = type(13, 450, c.soft).copy(textAlign = TextAlign.Center))
+                // 大字的状态文字可以用两侧留白，进度图和取消按钮不换位置。
+                Box(Modifier.width(54.dp), contentAlignment = Alignment.Center) {
+                    BasicText(status, Modifier.requiredWidth(if (large) 71.dp else 54.dp).k("up.pct"),
+                        style = lineType(13, 20, color = c.soft).copy(textAlign = TextAlign.Center))
+                }
                 Box(Modifier.size(44.dp).k("up.cancel.slot")) {
                     if (!calm) IconBtn(Glyph.CROSS, "取消下载", { send(Action.CancelDownload) },
                         enabled = !locked, modifier = Modifier.k("up.drop"))
@@ -112,7 +120,7 @@ private fun UpdateRow(update: Update, network: Network, locked: Boolean, send: (
         val loose = limits.copy(minWidth = 0)
         val text = children[0].measure(loose)
         val room = limits.maxWidth - text.width - 12.dp.roundToPx()
-        val minProgress = (if (large) 225.dp else 208.dp).roundToPx()
+        val minProgress = 208.dp.roundToPx()
         val wrapProgress = step.progress && room < minProgress
         val actions = children[1].measure(if (step.progress && !wrapProgress) loose.copy(maxWidth = room) else loose)
         val wrap = wrapProgress || room < actions.width

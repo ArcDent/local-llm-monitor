@@ -26,7 +26,7 @@ internal fun curve(values: List<Double?>, low: Double, high: Double, width: Floa
 }
 
 @Composable
-fun LineChart(values: List<Double?>, low: Double, high: Double, limit: Double? = null, modifier: Modifier = Modifier) {
+fun LineChart(values: List<Double?>, low: Double, high: Double, limit: Double? = null, modifier: Modifier = Modifier, offline: Boolean = false) {
     val c = LocalColors.current
     Box(modifier.fillMaxWidth().height(80.dp).drawWithCache {
         val w = size.width / density
@@ -39,7 +39,7 @@ fun LineChart(values: List<Double?>, low: Double, high: Double, limit: Double? =
                     val y = lineY(limit, low, high)
                     drawLine(c.warn, Offset(0f, y), Offset(w, y), 1.5f, pathEffect = dash)
                 }
-                drawPath(path, c.ink, style = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, if (offline) c.soft else c.ink, style = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
     })

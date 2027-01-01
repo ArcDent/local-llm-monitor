@@ -104,11 +104,12 @@ data class ModelScan(val models: List<ModelWeight>, val truncated: Boolean = fal
 
 @Serializable
 data class StrataSpec(val id: String, val about: String = "", val downloadBytes: Long = 0, val recommended: Boolean = false,
-                      val vision: Boolean = false, val verdict: String = "", val online: Boolean = false, val onlineReason: String = "")
+                      val vision: Boolean = false, val verdict: String = "", val online: Boolean = false, val onlineReason: String = "",
+                      val vramBytes: Long? = null, val ramBytes: Long? = null)
 
 @Serializable
 data class StrataFamily(val id: String, val title: String, val engineReady: Boolean, val engineBytes: Long,
-                        val contexts: List<Int>, val defaultContext: Int, val models: List<StrataSpec>)
+                        val contexts: List<Int>, val defaultContext: Int, val models: List<StrataSpec>, val about: String = "")
 
 @Serializable
 data class StrataModel(val configPath: String, val name: String, val family: String, val model: String,

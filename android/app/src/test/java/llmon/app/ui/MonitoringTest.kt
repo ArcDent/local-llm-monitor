@@ -29,6 +29,7 @@ import java.time.ZonedDateTime
 import llmon.app.MainActivity
 import llmon.app.core.*
 import llmon.app.ui.frame.Nav
+import llmon.app.ui.frame.Page
 import llmon.app.ui.theme.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -176,16 +177,14 @@ class MonitoringTest {
         var state by mutableStateOf(AppState(machines = listOf(machine())))
         mount { App(state, remember { Nav() }) {} }
 
-        val yHead = onNodeWithTag("head.name", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
+        fun y(tag: String) = onNodeWithTag(tag, true).fetchSemanticsNode().positionInRoot.y
         onNodeWithTag("head.route", true).assertDoesNotExist()
-        val yGen = onNodeWithTag("fig.gen", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val yStream = onNodeWithTag("stream", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val yGlance = onNodeWithTag("glance", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val yFirst = onNodeWithTag("inst.chatbot", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val ySecond = onNodeWithTag("inst.coder", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        assertTrue(yHead < yGen && yGen < yStream && yStream < yGlance && yGlance < yFirst && yFirst < ySecond)
+        val order = listOf("head.name", "fig.gen", "stream", "inst.chatbot", "inst.coder", "metrics.title", "glance")
+        order.zipWithNext().forEach { (a, b) -> assertTrue("$a 应在 $b 上方", y(a) < y(b)) }
         assertTrue(textOf("fig.gen").contains("46"))
-        assertTrue(textOf("glance.hot").contains("62°C"))
+        assertEquals("显卡 0 剩余显存", textOf("glance.name"))
+        assertEquals("5 GiB", textOf("glance.right"))
+        onNodeWithTag("glance", true).assertContentDescriptionContains("62°C", substring = true)
         assertEquals("运行中", textOf("inst.chatbot.state"))
 
         // 读数大幅变化后，行顺序保持不变。
@@ -197,9 +196,9 @@ class MonitoringTest {
             ))))
         }
         waitForIdle()
-        val afterFirst = onNodeWithTag("inst.chatbot", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        val afterSecond = onNodeWithTag("inst.coder", useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
-        assertTrue(afterFirst < afterSecond)
+        assertTrue(y("inst.chatbot") < y("inst.coder"))
+        assertEquals("1/s", textOf("model.0.gen"))
+        assertEquals("999/s", textOf("model.1.gen"))
     }
 
     @Test fun todoAlertsNavigateToDetailGpuAndOtherMachinesAndHideWhenEmpty() = uiTest { mount ->
@@ -220,21 +219,23 @@ class MonitoringTest {
 
         onNodeWithTag("todo.0.title", useUnmergedTree = true).assertTextEquals("chatbot 启动失败")
         onNodeWithTag("todo.0.text", useUnmergedTree = true).assertTextEquals("显存不足")
-        onNodeWithTag("todo.more.text", useUnmergedTree = true).assertTextEquals("另外 2 台推理机器有 3 项异常")
+        onNodeWithTag("todo.more.text", true).assertTextEquals("另有 2 项")
+        onNodeWithTag("todo.1", true).assertDoesNotExist()
 
         onNodeWithTag("todo.0", useUnmergedTree = true).performClick()
         runOnIdle { assertEquals("chatbot", nav.place.detail) }
         runOnIdle { nav.back() }
         waitForIdle()
 
-        onNodeWithTag("todo.1", useUnmergedTree = true).performClick()
+        onNodeWithTag("todo.more", true).performClick()
+        assertEquals("另外 2 台推理机器有 3 项异常", textOf("todo.machines.name"))
+        onNodeWithTag("todo.machines", true).performClick()
+        runOnIdle { assertTrue(nav.place.machinesMenu) }
+        runOnIdle { nav.machinesMenu(false) }
+        onNodeWithTag("todo.1", true).performClick()
         runOnIdle { assertEquals(Tab.GPU, nav.place.tab) }
         runOnIdle { nav.show(Tab.DASH) }
         waitForIdle()
-
-        onNodeWithTag("todo.more", useUnmergedTree = true).performClick()
-        runOnIdle { assertTrue(nav.place.machinesMenu) }
-        runOnIdle { nav.machinesMenu(false) }
 
         // 无异常时不占位。
         runOnUiThread { state = AppState(machines = listOf(machine())) }
@@ -250,8 +251,13 @@ class MonitoringTest {
         val p2 = PastAlert("r2", "coder", "排过队", t302 + 600_000, t304 + 600_000)
         val dismissed = mutableListOf<String>()
         var state by mutableStateOf(AppState(machines = listOf(machine(past = listOf(p1)))))
+        val nav = Nav()
+        fun scrollToBottom() {
+            runOnIdle { with(nav.scrolls.getValue(Page.Dash)) { dispatchRawDelta(maxValue.toFloat()) } }
+            waitForIdle()
+        }
         mount {
-            App(state, remember { Nav() }) { act ->
+            App(state, nav) { act ->
                 if (act is Action.DismissPast) {
                     dismissed += act.id
                     val m = state.machine!!
@@ -260,23 +266,25 @@ class MonitoringTest {
             }
         }
 
+        scrollToBottom()
         onNodeWithTag("past.text", useUnmergedTree = true).assertTextEquals("chatbot 3:02 崩溃过，3:04 已恢复")
-        onNodeWithTag("past", useUnmergedTree = true).performTouchInput { swipeRight(startX = 20f, endX = 600f) }
+        onNodeWithTag("past", useUnmergedTree = true).performTouchInput { swipeRight(startX = width * .15f, endX = width * .8f) }
         waitForIdle()
         assertEquals(listOf("r1"), dismissed)
         onNodeWithTag("past", useUnmergedTree = true).assertDoesNotExist()
 
         // 多条合成一行，点开后依次划掉第一条和第二条，不串位。
         runOnUiThread { state = AppState(machines = listOf(machine(past = listOf(p1, p2)))) }
-        waitForIdle()
-        onNodeWithTag("past.text", useUnmergedTree = true).assertTextEquals("已恢复异常 2 条")
+        scrollToBottom()
+        assertEquals("已恢复", textOf("cap.0"))
+        onNodeWithTag("past.text", true).assertTextEquals("2 条记录")
         onNodeWithTag("past", useUnmergedTree = true).performClick()
-        waitForIdle()
-        onNodeWithTag("past.item.0", useUnmergedTree = true).performTouchInput { swipeRight(startX = 20f, endX = 600f) }
+        scrollToBottom()
+        onNodeWithTag("past.item.0", useUnmergedTree = true).performTouchInput { swipeRight(startX = width * .15f, endX = width * .8f) }
         waitForIdle()
         assertEquals(listOf("r1", "r1"), dismissed)
         onNodeWithTag("past.text", useUnmergedTree = true).assertTextEquals("coder 3:12 排过队，3:14 已恢复")
-        onNodeWithTag("past", useUnmergedTree = true).performTouchInput { swipeRight(startX = 20f, endX = 600f) }
+        onNodeWithTag("past", useUnmergedTree = true).performTouchInput { swipeRight(startX = width * .15f, endX = width * .8f) }
         waitForIdle()
         assertEquals(listOf("r1", "r1", "r2"), dismissed)
         onNodeWithTag("past", useUnmergedTree = true).assertDoesNotExist()
@@ -295,19 +303,23 @@ class MonitoringTest {
         )
         mount { App(AppState(machines = listOf(machine(instances = list))), remember { Nav() }) {} }
 
-        onNodeWithTag("inst.allzero.gen", useUnmergedTree = true).assertTextEquals("空闲")
-        onNodeWithTag("inst.nogen.gen", useUnmergedTree = true).assertTextEquals("不可用")
-        onNodeWithTag("inst.noprompt.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNodeWithTag("inst.noproc.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNodeWithTag("inst.busypr.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNodeWithTag("inst.noqueue.gen", useUnmergedTree = true).assertTextEquals("0 tok/s")
-        onNodeWithTag("inst.noqueue.queue", useUnmergedTree = true).assertTextEquals("排队 不可用")
+        assertEquals("allzero", textOf("model.0.name"))
+        assertEquals("空闲", textOf("model.0.gen"))
+        assertEquals("nogen", textOf("model.1.name"))
+        assertEquals("不可用", textOf("model.1.gen"))
+        onNodeWithTag("inst.noqueue.queue", true).assertTextEquals("排队 不可用")
+        onNodeWithTag("model.rest", true).performClick()
+        listOf("noprompt", "noproc", "busypr", "noqueue").forEachIndexed { index, id ->
+            assertEquals(id, textOf("menu.$index.name"))
+            assertEquals("0 tok/s · 显存占用 8 GiB", textOf("menu.$index.text"))
+        }
 
-        // 已停止和失败不显示 0 读数。
+        // 已停止和失败不进入右栏，也不显示排队和显存的零读数。
         for (id in listOf("stopped", "failed")) {
-            onNodeWithTag("inst.$id.gen", useUnmergedTree = true).assertDoesNotExist()
-            onNodeWithTag("inst.$id.queue", useUnmergedTree = true).assertDoesNotExist()
-            onNodeWithTag("inst.$id.vram", useUnmergedTree = true).assertDoesNotExist()
+            onNode(hasText(id) and hasAnyAncestor(hasTestTag("menu")), true).assertDoesNotExist()
+            assertFalse(textOf("inst.$id").contains("0 tok/s"))
+            onNodeWithTag("inst.$id.queue", true).assertDoesNotExist()
+            onNodeWithTag("inst.$id.vram", true).assertDoesNotExist()
         }
         onNodeWithTag("inst.failed.read", useUnmergedTree = true).assertTextEquals("显存不足")
     }
@@ -398,7 +410,8 @@ class MonitoringTest {
         waitForIdle()
 
         assertEquals("nas-lab", textOf("head.name"))
-        assertTrue(textOf("gpu.0.name").contains("RTX 3060"))
+        assertEquals("显卡 0", textOf("gpu.0.name"))
+        assertEquals("RTX 3060", textOf("gpu.0.model"))
 
         onNodeWithTag("tab.dash", useUnmergedTree = true).performClick()
         waitForIdle()
@@ -466,7 +479,9 @@ class MonitoringTest {
             {"id":"b","name":"vllm-inst","state":"running","framework":"vllm","framework_version":"0.8.0","model":"qwen","address":"127.0.0.1:8002","model_ids":["b"],"revision":2,"started_at":${nowMs - 120_000},"restarts":1}
         ]}""")
         val range = Wire.range("""{"series":[{"kind":"instance","id":"b","metric":"generation_tps","points":[[1000,10],[11000,null],[21000,20]]}]}""")
-        val m = machineView(info, items, noAlerts, latest, range).copy(addresses = listOf(addr()), checkedAt = nowMs)
+        val view = machineView(info, items, noAlerts, latest, range)
+        val m = view.copy(addresses = listOf(addr()), checkedAt = nowMs,
+            instances = view.instances.map { it.copy(log = listOf("${it.id} started")) })
 
         // 刚创建的 a 没有历史数据：不显示曲线那一块，其他内容照常；llama.cpp 写「不含排队时间」。
         val nav = Nav(Place(detail = "a"))
@@ -480,20 +495,21 @@ class MonitoringTest {
         onNodeWithTag("ttft.why", useUnmergedTree = true).assertTextEquals("不含排队时间")
         onNodeWithTag("kv", useUnmergedTree = true).assertTextEquals("25 %")
         onNodeWithTag("kv.why", useUnmergedTree = true).assertTextEquals("包含留在槽里供复用的提示缓存")
-        onNodeWithTag("facts.key.0", useUnmergedTree = true).assertTextEquals("框架版本")
-        onNodeWithTag("facts.value.0", useUnmergedTree = true).assertTextEquals("llama.cpp b13302")
-        onNodeWithTag("facts.key.1", useUnmergedTree = true).assertTextEquals("模型")
-        onNodeWithTag("facts.value.1", useUnmergedTree = true).assertTextEquals("m.gguf")
-        onNodeWithTag("facts.key.2", useUnmergedTree = true).assertTextEquals("服务名")
-        assertEquals("llama-inst", textOf("facts.value.2"))
-        onNodeWithTag("facts.key.3", useUnmergedTree = true).assertTextEquals("直连地址")
-        onNodeWithTag("facts.value.3", useUnmergedTree = true).assertTextEquals("127.0.0.1:8001")
-        onNodeWithTag("facts.key.4", useUnmergedTree = true).assertTextEquals("模型标识")
-        onNodeWithTag("facts.value.4", useUnmergedTree = true).assertTextEquals("a")
-        onNodeWithTag("facts.key.5", useUnmergedTree = true).assertTextEquals("修订")
-        onNodeWithTag("facts.value.5", useUnmergedTree = true).assertTextEquals("#1")
-        onNodeWithTag("facts.key.6", useUnmergedTree = true).assertTextEquals("重启次数")
-        onNodeWithTag("facts.value.6", useUnmergedTree = true).assertTextEquals("0 次")
+        listOf("服务名" to "llama-inst", "框架版本" to "llama.cpp b13302", "模型权重" to "m.gguf",
+            "修订" to "#1", "重启次数" to "0 次").forEachIndexed { i, (key, value) ->
+            assertEquals(key, textOf("facts.key.$i"))
+            assertEquals(value, textOf("facts.value.$i"))
+        }
+        assertEquals("直连地址", textOf("addr.label"))
+        assertEquals("127.0.0.1:8001", textOf("addr.value"))
+        assertEquals("模型标识", textOf("model_ids.label"))
+        assertEquals("a", textOf("model_ids.chip.a"))
+
+        onNodeWithTag("log", true).assertDoesNotExist()
+        onNodeWithTag("runlog.toggle", true).performScrollTo().performClick()
+        assertEquals("a started", textOf("log"))
+        onNodeWithTag("runlog.toggle", true).performClick()
+        onNodeWithTag("log", true).assertDoesNotExist()
 
         // vLLM 有历史数据：显示曲线且写「含排队时间」与网页一致的 KV 口径。
         runOnIdle { nav.openDetail("b") }
@@ -533,7 +549,7 @@ class MonitoringTest {
 
         onNodeWithTag("log.more", useUnmergedTree = true).performClick()
         waitForIdle()
-        assertEquals("查看最近 200 行", textOf("log.more.text"))
+        assertEquals("看最近 200 行", textOf("log.more.text"))
         assertFalse(textOf("log").contains("line 001"))
         assertNull(onNodeWithTag("log", useUnmergedTree = true).fetchSemanticsNode()
             .config.getOrNull(SemanticsProperties.VerticalScrollAxisRange))
@@ -605,7 +621,9 @@ class MonitoringTest {
         assertTrue(textOf("note.0").contains("所有地址都连不上 home-linux"))
         assertTrue(textOf("fig.gen").contains("46"))
         assertEquals(Colors.light.soft, textColor(onNodeWithTag("fig.gen", useUnmergedTree = true).fetchSemanticsNode()))
-        assertEquals(Colors.light.soft, textColor(onNodeWithTag("inst.chatbot.gen", useUnmergedTree = true).fetchSemanticsNode()))
+        assertEquals("46/s", textOf("model.0.gen"))
+        assertEquals(Colors.light.soft, textColor(onNodeWithTag("model.0.gen", true).fetchSemanticsNode()))
+        assertEquals(Colors.light.soft, textColor(onNodeWithTag("model.0.name", true).fetchSemanticsNode()))
 
         // 显卡页：同样显示停在几点、原因、数字保留且变淡。
         runOnIdle { nav.show(Tab.GPU) }
@@ -645,6 +663,7 @@ class MonitoringTest {
         assertEquals("刚刚更新", textOf("head.fresh"))
         onNodeWithTag("note.0", useUnmergedTree = true).assertDoesNotExist()
         assertEquals(Colors.light.ink, textColor(onNodeWithTag("fig.gen", useUnmergedTree = true).fetchSemanticsNode()))
+        assertEquals(Colors.light.ink, textColor(onNodeWithTag("model.0.name", true).fetchSemanticsNode()))
     }
 
     @Test fun revokedKeyShowsTimestampReasonAndDimmedReadingsOnDetailAndGpuPages() = uiTest { mount ->
@@ -732,9 +751,9 @@ class MonitoringTest {
         onNodeWithTag("tab.set", true).performClick()
         assertEquals("经 Tailscale", textOf("row.home-linux.right"))
         onNodeWithTag("row.home-linux", true).performClick()
-        assertEquals("连接方式 · 经 Tailscale", textOf("cap.0"))
+        assertEquals("经 Tailscale", textOf("cap.0"))
         assertEquals("不是同一台，已停止使用", textOf("addr.0.state"))
-        assertEquals("当前使用", textOf("addr.1.state"))
+        assertEquals("正在使用", textOf("addr.1.state"))
     }
 
     @Test fun touchPressFreezesRowsAndCancelsTapWhenTargetChanges() = uiTest { mount ->
@@ -745,7 +764,7 @@ class MonitoringTest {
         var state by mutableStateOf(AppState(machines = listOf(machine(instances = listOf(a, b)))))
         mount { App(state, nav) { sent += it } }
 
-        // 看板新增自选指标区后实例列表位于首屏之下，先滚到可见区域（且避开底部悬浮栏）。
+        // 先把两行滚到悬浮栏上方，再按住第一行。
         onNodeWithTag("inst.b", useUnmergedTree = true).performScrollTo()
         waitForIdle()
         val boundsA = onNodeWithTag("inst.a", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot

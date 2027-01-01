@@ -276,7 +276,8 @@ class LiveSource(
             is Action.DismissPast -> current?.id?.let { id -> scope.launch {
                 store.edit { s -> s.update(id) { it.copy(dismissed = it.dismissed + action.id) } }
             } }
-            is Action.Request -> controls?.request(action.instanceId, action.op)
+            is Action.Request -> controls?.request(action.instanceId, action.op, action.revisionId)
+            is SavedRevisionChanged -> controls?.savedRevisionChanged(action.instanceId)
             is Action.Confirm -> controls?.confirm(action.ask)
             Action.CancelAsk -> controls?.cancelAsk()
             is Action.Reread -> controls?.reread(action.instanceId)

@@ -5,13 +5,12 @@ import androidx.compose.ui.graphics.*
 import kotlinx.serialization.json.*
 import llmon.app.loadScene
 import llmon.app.resource
-import llmon.app.ui.board.cornerPath
-import llmon.app.ui.board.railPaint
+import llmon.app.ui.board.checkPath
+import llmon.app.ui.board.railStops
 import llmon.app.ui.frame.*
 import llmon.app.ui.parts.flow
 import llmon.app.ui.theme.Colors
 import llmon.app.ui.theme.srgbLerp
-import llmon.app.ui.theme.srgbMixOver
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,13 +40,23 @@ class StrandsTest {
 
     @Test fun stream() {
         val colors = Colors.light
-        for (scene in listOf("daily", "crowd", "alerts")) {
+        val error = ErrorDp("生成吞吐流线")
+        for (frame in motion.list("stream")) {
+            val scene = frame.str("scene")
             val items = loadScene(resource("scenes/$scene")).first.machine!!.instances.filter { it.series.any { v -> v != null } }
-            val lanes = if (items.size > 8) listOf(Lane(colors.ink, List(90) { i -> items.sumOf { it.series[i] ?: 0.0 } }))
-                else items.mapIndexed { idx, inst -> Lane(colors.lanes[inst.color - 1], inst.series, focused = if (idx == 0) true else false) }
-            val w = 260f
-            val h = 160f
+            val lanes = if (items.size > 8) listOf(Lane(colors.ink, List(90) { i -> items.mapNotNull { it.series[i] }.takeIf { it.isNotEmpty() }?.sum() }))
+                else items.map { Lane(colors.lanes[it.color - 1], it.series, it.past) }
+            val w = frame.num("w") - 2f
+            val h = frame.num("h")
             val plot = streamPlot(lanes, w, h, 0.0)
+            val strokes = frame.list("strokes")
+            assertEquals(scene, strokes.size, plot.paths.size)
+            strokes.forEachIndexed { i, stroke ->
+                val path = plot.paths[i]
+                error.compare(stroke.str("d"), path.path.points(), "$scene 第 $i 条")
+                assertEquals(stroke.num("alpha"), path.alpha, .001f)
+                assertEquals(android.graphics.Color.parseColor(stroke.str("ink")), path.ink.toArgb())
+            }
             assertTrue("$scene 应生成流线路径", plot.paths.isNotEmpty())
             val xs = plot.paths.flatMap { it.path.points().filterIndexed { idx, _ -> idx % 2 == 0 } }
             val ys = plot.paths.flatMap { it.path.points().filterIndexed { idx, _ -> idx % 2 == 1 } }
@@ -57,6 +66,7 @@ class StrandsTest {
             assertTrue("$scene 纵向应在画布范围内：${ys.min()}..${ys.max()}", ys.min() >= 0f && ys.max() <= h)
             assertTrue("$scene 路径应保留车道索引", plot.paths.all { it.laneIndex in lanes.indices })
         }
+        error.report()
         // 15 分钟 / 1 小时 / 24 小时不同点数都铺满全宽。
         for (count in listOf(90, 120, 144)) {
             val plot = streamPlot(listOf(Lane(colors.lanes[0], List(count) { 25.0 })), 240f, 120f, 0.0)
@@ -123,30 +133,24 @@ class StrandsTest {
         error.report()
     }
 
-    @Test fun railStopsMatchSingleSrgbMixAndCornerRevealsAlongItsArc() {
+    @Test fun railStopsMatchSingleSrgbMixAndCheckRevealsAlongPath() {
         for (c in listOf(Colors.light, Colors.dark)) for (lane in c.lanes) {
-            val neutral = c.railPaint(lane, false, false, false)
-            val selected = c.railPaint(lane, true, false, false)
-            val fill = srgbLerp(c.surface, lane, if (c == Colors.light) .08f else .1f)
-            assertEquals(listOf(srgbLerp(c.surface, lane, .1f), c.surface), neutral.stops(c.wash, 0f))
-            assertEquals(listOf(fill, fill), selected.stops(c.wash, 0f))
-            assertEquals(listOf(c.page, c.page), c.railPaint(lane, false, true, false).stops(c.wash, 0f))
-            assertEquals(c.well, c.railPaint(lane, false, true, true).b0)
-            val pressed = srgbMixOver(c.surface, c.wash, c.wash.alpha)
-            assertEquals(listOf(pressed, pressed), selected.stops(c.wash, 1f))
-            val halfway = neutral.towards(selected, .5f)
-            assertEquals(srgbLerp(srgbLerp(c.surface, fill, .5f), pressed, .35f), halfway.stops(c.wash, .35f)[1])
+            val fill = srgbLerp(c.surfaceElevated, lane, .14f)
+            assertEquals(listOf(fill, c.surfaceElevated), c.railStops(lane, 0f, 0f))
+            assertEquals(listOf(fill, fill), c.railStops(lane, 1f, 0f))
+            assertEquals(srgbLerp(fill, c.ink, .07f), c.railStops(lane, 1f, 1f).first())
+            assertEquals(srgbLerp(srgbLerp(c.surfaceElevated, fill, .5f), c.ink, .07f * .35f), c.railStops(lane, .5f, .35f)[1])
         }
         for (d in listOf(1f, 1.5f, 2f, 2.625f, 3f)) {
             val measure = PathMeasure()
-            measure.setPath(cornerPath(76 * d, d, 1f), false)
+            measure.setPath(checkPath(d, 1f), false)
             val length = measure.length
-            val bounds = cornerPath(76 * d, d, 1f).getBounds()
-            assertEquals(63 * d, bounds.left, .01f)
-            assertEquals(74 * d, bounds.right, .01f)
-            assertEquals(2 * d, bounds.top, .01f)
-            assertEquals(12 * d, bounds.bottom, .01f)
-            measure.setPath(cornerPath(76 * d, d, .5f), false)
+            val bounds = checkPath(d, 1f).getBounds()
+            assertEquals(3 * d, bounds.left, .01f)
+            assertEquals(13 * d, bounds.right, .01f)
+            assertEquals(4.6f * d, bounds.top, .01f)
+            assertEquals(11.8f * d, bounds.bottom, .01f)
+            measure.setPath(checkPath(d, .5f), false)
             assertEquals(length / 2, measure.length, .4f)
         }
     }

@@ -1,5 +1,6 @@
 package llmon.app.ui.theme
 
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.*
@@ -45,8 +46,7 @@ enum class Glyph(d: String) {
     COPY("M6 5.5V3.5a1 1 0 0 1 1-1h5.5a1 1 0 0 1 1 1V9a1 1 0 0 1-1 1h-2M3.5 6H9a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1"),
     UP("M8 12.8V3.5M4.2 7.2L8 3.4l3.8 3.8"),
     DOWN_ARROW("M8 3.2v9.3M4.2 8.8L8 12.6l3.8-3.8"),
-    SLIDERS("M2.5 5h11M2.5 11h11M6 3.2v3.6M10.5 9.2v3.6"),
-    DOTS("M3.4 8h.01M8 8h.01M12.6 8h.01");
+    SLIDERS("M2.5 5h11M2.5 11h11M6 3.2v3.6M10.5 9.2v3.6");
 
     internal val outline = path(d)
 }
@@ -59,7 +59,7 @@ fun Icon(glyph: Glyph, size: Dp = if (glyph == Glyph.TRYING) 12.dp else 16.dp,
         scale(this.size.width / unit, pivot = Offset.Zero) {
             when (glyph) {
                 Glyph.MENU_DOWN -> drawPath(glyph.outline, color)
-                Glyph.MORE, Glyph.DOTS -> {
+                Glyph.MORE -> {
                     drawCircle(color, 1f, Offset(3.4f, 8f))
                     drawCircle(color, 1f, Offset(8f, 8f))
                     drawCircle(color, 1f, Offset(12.6f, 8f))
@@ -71,19 +71,19 @@ fun Icon(glyph: Glyph, size: Dp = if (glyph == Glyph.TRYING) 12.dp else 16.dp,
 }
 
 @Composable
-fun TryingRing(visible: Boolean) {
+fun TryingRing(visible: Boolean, size: Dp = 12.dp, color: Color = LocalColors.current.soft) {
     val spinning = visible && rememberCoroutineScope().speedScale > 0f
     var degrees by remember(spinning) { mutableFloatStateOf(0f) }
     if (spinning) LaunchedEffect(Unit) {
-        var last = withFrameNanos { it }
+        var last = withInfiniteAnimationFrameNanos { it }
         while (speedScale > 0f) {
-            val now = withFrameNanos { it }
+            val now = withInfiniteAnimationFrameNanos { it }
             if (speedScale > 0f) degrees = (degrees + (now - last) / 1_040_000_000f * 360f / speedScale) % 360f
             last = now
         }
         degrees = 0f
     }
-    Box(Modifier.graphicsLayer { rotationZ = degrees }) { Icon(Glyph.TRYING) }
+    Box(Modifier.graphicsLayer { rotationZ = degrees }) { Icon(Glyph.TRYING, size, color) }
 }
 
 private val wave = path("M3.02 10.54C4.71 9.51 6.64 8.91 8.78 8.91S13.93 10.97 16.5 10.97S19.51 10.63 20.9 10.11A9.1 9.1 0 1 1 3.02 10.54Z")

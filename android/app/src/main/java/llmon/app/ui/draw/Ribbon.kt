@@ -15,6 +15,8 @@ import llmon.app.ui.frame.Progress
 import llmon.app.ui.frame.speedScale
 import llmon.app.ui.theme.LocalColors
 
+private const val RibbonHeight = 96f
+
 internal fun smooth(v: Double) = v.coerceIn(0.0, 1.0).let { it * it * (3 - 2 * it) }
 
 internal fun ribbonPaths(series: List<Double?>, open: Double, width: Float): List<Path> {
@@ -31,7 +33,7 @@ internal fun ribbonPaths(series: List<Double?>, open: Double, width: Float): Lis
             val u = k.toDouble() / maxOf(1, series.lastIndex)
             val keep = 1 - smooth((u - .84) / .16) * (1 - open)
             val x = (u * width).toFloat()
-            val y = (39 + (sin(u * 7.3 + 1) * 3.2 + (i / 8.0 - .5) * (1.5 + avg[k] / peak * 65)) * keep).toFloat()
+            val y = (RibbonHeight / 2 + (sin(u * 7.3 + 1) * 3.2 + (i / 8.0 - .5) * (1.5 + avg[k] / peak * (RibbonHeight - 13))) * keep).toFloat()
             if (prev == null) path.moveTo(x, y) else {
                 val m = (prev.x + x) / 2
                 path.cubicTo(m, prev.y, m, y, x, y)
@@ -46,7 +48,7 @@ internal fun ribbonPaths(series: List<Double?>, open: Double, width: Float): Lis
 internal fun ribbonGaps(series: List<Double?>, width: Float) = Path().apply {
     val step = width / maxOf(1, series.lastIndex)
     for (k in series.indices) if (series[k]?.isFinite() != true) {
-        addRect(androidx.compose.ui.geometry.Rect((k - 1) * step, 0f, (k + 1) * step, 78f))
+        addRect(androidx.compose.ui.geometry.Rect((k - 1) * step, 0f, (k + 1) * step, RibbonHeight))
     }
 }
 
@@ -57,7 +59,7 @@ fun Ribbon(series: List<Double?>, color: Color, live: Boolean, modifier: Modifie
     val open = remember { Progress(goal) }
     val still = rememberCoroutineScope().speedScale == 0f
     LaunchedEffect(live, still) { if (still) open.set(goal) else open.go(this, goal) }
-    Box(modifier.fillMaxWidth().height(78.dp).drawWithCache {
+    Box(modifier.fillMaxWidth().height(RibbonHeight.dp).drawWithCache {
         val w = size.width / density
         val on = ribbonPaths(series, 1.0, w); val off = ribbonPaths(series, 0.0, w)
         val gaps = ribbonGaps(series, w)
@@ -80,7 +82,7 @@ fun Ribbon(series: List<Double?>, color: Color, live: Boolean, modifier: Modifie
                     }
                 }
                 if (series.lastOrNull()?.isFinite() != true) return@scale
-                val dot = Offset(w, 39 + sin(8.3f) * 3.2f * q)
+                val dot = Offset(w, RibbonHeight / 2 + sin(8.3f) * 3.2f * q)
                 drawCircle(if (q < .5f) c.page else color, 4f, dot)
                 if (q < .5f) drawCircle(c.soft, 3.25f, dot, style = Stroke(1.5f))
             }

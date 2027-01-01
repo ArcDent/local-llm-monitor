@@ -10,12 +10,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -23,7 +21,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -36,6 +36,7 @@ import llmon.app.ui.board.freshness
 import llmon.app.ui.board.isOffline
 import llmon.app.ui.board.troubleDetail
 import llmon.app.ui.draw.Ribbon
+import llmon.app.ui.frame.DockPortAction
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
@@ -44,21 +45,15 @@ import llmon.app.ui.frame.SubmitLock
 import llmon.app.ui.frame.mix
 import llmon.app.ui.ops.*
 import llmon.app.ui.parts.*
+import llmon.app.ui.parts.CheckRow
+import llmon.app.ui.settings.AddressMenu
 import llmon.app.ui.theme.*
 
-private class FailSnap(val reason: String, val log: List<String>, val portInUse: Boolean)
-private class RibbonSnap(val series: List<Double?>, val color: Color, val live: Boolean, val late: Boolean)
-private class MetricsSnap(
-    val ttftValue: String?,
-    val ttftUnit: String,
-    val ttftWhy: String,
-    val kvValue: String?,
-    val kvWhy: String,
-    val speedValue: String,
-    val speedUnit: String,
-    val itlValue: String,
-    val itlUnit: String,
-)
+private fun Modifier.toEdges() = layout { item, limits ->
+    val edge = PageEdge.roundToPx()
+    val child = item.measure(limits.copy(maxWidth = limits.maxWidth + 2 * edge))
+    layout(child.width - 2 * edge, child.height) { child.place(-edge, 0) }
+}
 
 @Composable
 fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
@@ -66,6 +61,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
     val ops = LocalOps.current
     val machine = state.machine
     val inst = machine?.instances?.find { it.id == instanceId }
+    val latestInst by rememberUpdatedState(inst)
     val scope = rememberCoroutineScope()
 
     val page = remember(instanceId) {
@@ -105,6 +101,11 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
     // 概览操作错误与忙碌状态
     var actionBusy by remember(instanceId) { mutableStateOf(false) }
     var actionError by remember(instanceId) { mutableStateOf("") }
+    var actionFailure by remember(instanceId) { mutableIntStateOf(0) }
+    fun showFailure(failure: Reply.Err) {
+        actionError = replyErrorMessage(failure)
+        actionFailure++
+    }
     val configError = remember(instanceId) { mutableStateOf("") }
     var savedRestart by remember(instanceId) { mutableStateOf(false) }
     var restartShown by remember(instanceId) { mutableStateOf(false) }
@@ -123,9 +124,9 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
     var configReloadTick by remember(instanceId) { mutableIntStateOf(0) }
 
     // 共享弹窗状态
-    var changePortPrompt by remember(instanceId) { mutableStateOf(false) }
+    var changePortFrom by remember(instanceId) { mutableStateOf<Instance?>(null) }
+    val changePortPrompt = changePortFrom != null
     var changePortStart by remember(instanceId) { mutableStateOf(false) }
-    var changePortRev by remember(instanceId) { mutableStateOf("") }
     var adoptBaseRev by remember(instanceId) { mutableStateOf<String?>(null) }
     var manualEditPrompt by remember(instanceId) { mutableStateOf<ManualEditPrompt?>(null) }
     var confirmPrompt by remember(instanceId) { mutableStateOf<ConfirmSheetPrompt?>(null) }
@@ -170,7 +171,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
         if (!writable) {
             if (machine?.scope != Scope.FULL || inst == null) closeEdit()
             takenConflict = null
-            changePortPrompt = false
+            changePortFrom = null
             adoptBaseRev = null
             manualEditPrompt = null
             confirmPrompt = null
@@ -202,10 +203,16 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
     fun openChangePort(defaultStart: Boolean) {
         val item = inst ?: return
         actionError = ""
-        changePortRev = item.revisionId
+        actionFailure = 0
+        changePortFrom = item
         changePortStart = defaultStart
-        changePortPrompt = true
     }
+
+    if (writable && !actionBusy && generation != null) DockPortAction(instanceId) {
+        if (canWrite() && !actionBusy) openChangePort(true)
+    }
+    var menuAnchor by remember(instanceId) { mutableStateOf<Rect?>(null) }
+    LaunchedEffect(writable, activeTab) { menuAnchor = null }
 
     fun loadLogs() {
         val m = machine ?: return
@@ -269,7 +276,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                 val cfgDoc = existingDoc ?: when (val cfgRes = ops.instanceConfig(m.id, item.id)) {
                     is Reply.Ok -> cfgRes.value
                     is Reply.Err -> {
-                        actionError = replyErrorMessage(cfgRes)
+                        showFailure(cfgRes)
                         return@launch
                     }
                 }
@@ -295,7 +302,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                                 onOverwrite = { resaveConfig(existingDoc = cfgDoc, overwriteManualEdit = true) },
                             )
                         } else {
-                            actionError = replyErrorMessage(patchRes)
+                            showFailure(patchRes)
                         }
                     }
                 }
@@ -316,8 +323,6 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
             val clock = LocalClock.current
             val now = clock.millis()
             val late = machine.isOffline()
-            val dimInk = if (late) c.soft else c.ink
-            val bigFont = LocalDensity.current.fontScale > 1.15f
             val on = inst.state == RunState.RUNNING
             val bad = inst.state == RunState.FAILED
             val hist = inst.series.any { it != null }
@@ -330,29 +335,10 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                 nav.place.tab == Tab.OPS -> "返回管理"
                 else -> "返回看板"
             }
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                BackBar(backLabel) { nav.back() }
-                if (late) {
-                    Row(
-                        Modifier.k("head.fresh"),
-                        Arrangement.spacedBy(6.dp),
-                        Alignment.CenterVertically,
-                    ) {
-                        Icon(Glyph.BROKEN, 14.dp, c.warnFg)
-                        BasicText(
-                            machine.freshness(clock.zone),
-                            style = type(13, 600, c.warnFg),
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-            }
-            LostSection(machine, onShowAddrs = null, send = send, showCheckLag = false)
-
-            Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                Swap(renaming && full, immediate = !full || renameErr.isNotEmpty()) { showEditor ->
-                    if (showEditor) {
+            Swap(renaming && full, immediate = !full || renameErr.isNotEmpty()) { showEditor ->
+                if (showEditor) {
+                    Column {
+                        BackBar(backLabel, "显示名称") { nav.back() }
                         val requester = remember { FocusRequester() }
                         InlineEdit(
                             busy = renameLock.busy,
@@ -381,145 +367,79 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                             },
                             topDivider = false,
                         )
-                    } else {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            Arrangement.spacedBy(6.dp),
-                            Alignment.Top,
-                        ) {
-                            BasicText(
-                                inst.name.wrappable(),
-                                Modifier.weight(1f).k("title"),
-                                style = type(26, 550, c.ink, leading = 1.31f),
-                            )
-                            if (full) {
-                                IconBtn(
-                                    glyph = Glyph.EDIT,
-                                    enabled = writable && !editingIds,
-                                    label = "修改显示名称",
-                                    onClick = {
-                                        renameText = inst.name
-                                        renameErr = ""
-                                        renameGeneration++
-                                        renaming = true
-                                    },
-                                    modifier = Modifier.k("rename"),
-                                )
-                            }
-                        }
                     }
-                }
-
-                val fs = LocalDensity.current.fontScale
-                FlowRow(
-                    Modifier.padding(top = 4.dp).heightIn(min = (4.3f + 17.7f * fs).dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StateLabel(inst.state, Modifier.k("state"))
-                    if (on && inst.since != null) {
-                        BasicText(
-                            "　${Words.ago(inst.since, now)}",
-                            Modifier.k("since"),
-                            style = type(13, 450, c.soft, leading = 1.54f),
-                        )
-                    } else if (inst.state == RunState.STARTING && inst.startedAt != null) {
-                        BasicText(
-                            "　已用 ${Words.spent(inst.startedAt, now)}，可以离开",
-                            Modifier.k("since"),
-                            style = type(13, 450, c.soft, leading = 1.54f),
-                        )
+                } else {
+                    val rename: @Composable () -> Unit = {
+                        IconBtn(Glyph.EDIT, "修改显示名称", enabled = writable && !editingIds,
+                            modifier = Modifier.k("rename"), onClick = {
+                                renameText = inst.name
+                                renameErr = ""
+                                renameGeneration++
+                                renaming = true
+                            })
                     }
-                    if (inst.revisionPending) {
-                        Box(Modifier.k("pending")) { StaticBadge("待重启生效", StaticTone.WARN) }
-                    }
+                    BackBar(backLabel, inst.name, right = if (full) rename else null) { nav.back() }
                 }
             }
-
-            Spacer(Modifier.height(10.dp))
-            SegBar(
-                items = listOf("over" to "概览", "cfg" to "配置与修订"),
-                active = activeTab,
-                onSelect = { changeTab(it) },
-            )
-
-            if (note.isNotEmpty()) {
-                BasicText(note, Modifier.padding(top = 10.dp), style = type(14, 450, c.warnFg))
+            FlowRow(Modifier.fillMaxWidth().heightIn(min = 28.dp).padding(start = 34.dp, end = 4.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                itemVerticalAlignment = Alignment.CenterVertically) {
+                StateLabel(inst.state, Modifier.k("state"))
+                val since = when {
+                    on && inst.since != null -> "已运行 ${Words.ago(inst.since, now)}"
+                    inst.state == RunState.STARTING && inst.startedAt != null -> "已用 ${Words.spent(inst.startedAt, now)}，可以离开"
+                    inst.state == RunState.STOPPED && inst.since != null -> "停了 ${Words.ago(inst.since, now)}"
+                    else -> null
+                }
+                if (since != null) BasicText(since, Modifier.k("since"), style = lineType(13, 20, color = c.soft))
+                if (inst.revisionPending) StaticBadge("配置已改，重启生效", StaticTone.WARN, Modifier.k("pending"))
+                if (late) Row(Modifier.k("head.fresh"), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                    Icon(Glyph.BROKEN, 14.dp, c.warnFg)
+                    BasicText(machine.freshness(clock.zone), style = lineType(13, 20, 600, c.warnFg))
+                }
             }
-            if (!changePortPrompt) ErrorBar(actionError)
+            LostSection(machine, onShowAddrs = null, send = send, showCheckLag = false)
+            UnderlineTabs(listOf("概览", "配置与修订"), if (activeTab == "over") 0 else 1, {
+                val next = if (it == 0) "over" else "cfg"
+                if (next != activeTab) changeTab(next)
+            }, Modifier.padding(top = 4.dp))
+            if (inst.needsReview) Note(Tone.WARN, "等待人工核对，暂时不能启停。", Modifier.padding(top = 12.dp))
+            val warning = note.ifEmpty { inst.warning }
+            if (warning.isNotEmpty() && warning != inst.reason) Note(Tone.WARN, warning, Modifier.padding(top = 12.dp))
+            if (!changePortPrompt) key(actionFailure) { ErrorBar(actionError, reveal = actionFailure != 0) }
 
             val urgent = if (activeTab == "cfg") configError.value.isNotEmpty()
                 else bad || logsError.isNotEmpty() || idsError.isNotEmpty()
             var overviewMounted by remember { mutableStateOf(activeTab == "over") }
-            Swap(activeTab, immediate = !full || late || urgent) { tab ->
-                Column(Modifier.fillMaxWidth()) {
+            Swap(activeTab, Modifier.toEdges(), immediate = !full || late || urgent) { tab ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = PageEdge)) {
                     if (tab == "over") {
                         DisposableEffect(Unit) {
                             overviewMounted = true
                             onDispose { overviewMounted = false }
                         }
-                        val fail = if (bad) FailSnap(inst.reason.ifEmpty { inst.shortReason }, inst.log, inst.portInUse) else null
-                        val ribbon = if (hist) RibbonSnap(inst.series, c.lanes[inst.color - 1], on, late) else null
-                        val metrics = if (hist || on) {
-                            val ttft = if (on && inst.ttftMs != null) Words.millis(inst.ttftMs) else null
-                            val kv = if (on && inst.kvRatio != null) (inst.kvRatio * 100).roundToInt().toString() else null
-                            val speed = if (on && inst.generationSpeed != null) Words.tenth(inst.generationSpeed) else "—"
-                            val itlPair = if (on && inst.itlMs != null) Words.millis(inst.itlMs) else null
-                            MetricsSnap(
-                                ttftValue = ttft?.first,
-                                ttftUnit = ttft?.second.orEmpty(),
-                                ttftWhy = if (inst.ttftWithQueue) "含排队时间" else "不含排队时间",
-                                kvValue = kv,
-                                kvWhy = inst.kvNote,
-                                speedValue = speed,
-                                speedUnit = if (on && inst.generationSpeed != null) "tok/s" else "",
-                                itlValue = itlPair?.first ?: "—",
-                                itlUnit = itlPair?.second.orEmpty(),
-                            )
-                        } else null
-
                         key(machine.id, inst.id) {
-                            Held(fail, Modifier.fillMaxWidth(), arrive = Arrive.NOW) { snap ->
-                                Column(Modifier.fillMaxWidth()) {
-                                    val failShape = RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp)
-                                    Box(
-                                        Modifier.fillMaxWidth().padding(top = 16.dp)
-                                            .k("fail")
-                                            .clip(failShape).background(c.bannerBadBg, failShape)
-                                            .drawBehind { drawRect(c.bad, Offset.Zero, Size(3.dp.toPx(), size.height)) }
-                                            .padding(start = 17.dp, top = 12.dp, end = 14.dp, bottom = 12.dp),
-                                    ) {
-                                        BasicText(snap.reason.wrappable(), style = type(14, 450, c.ink))
+                            Held(inst.takeIf { bad }, arrive = Arrive.NOW) { failed ->
+                                val fill = Brush.horizontalGradient(0f to c.bad, .5f to c.bad, .5f to c.bannerBadBg,
+                                    1f to c.bannerBadBg, endX = with(LocalDensity.current) { 8.dp.toPx() })
+                                Column(Modifier.fillMaxWidth().padding(top = 12.dp).k("fail")
+                                    .background(fill, RoundedCornerShape(18.dp)).padding(20.dp, 14.dp, 16.dp, 10.dp)) {
+                                    BasicText(failed.reason.ifEmpty { failed.shortReason }.wrappable(), style = type(14, 500))
+                                    if (failed.portInUse && !full) BasicText("换端口需要「完全」权限的管理密钥。",
+                                        Modifier.padding(top = 4.dp), style = lineType(13, 20, color = c.soft))
+                                    if (failed.log.isNotEmpty()) {
+                                        Spacer(Modifier.height(10.dp))
+                                        LogBox(failed.log, logOpen, c.surfaceElevated)
+                                        Pill(if (logOpen) "只看最后 5 行" else "看最近 200 行", expanded = logOpen,
+                                            onClick = { if (logOpen) closeLog() else logOpen = true },
+                                            modifier = Modifier.k("log.more"), textModifier = Modifier.k("log.more.text"))
                                     }
-
-                                    if (snap.portInUse && full) {
-                                        FlowRow(
-                                            Modifier.padding(top = 6.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Pill(
-                                                "换回环空闲端口并启动",
-                                                main = true,
-                                                enabled = writable && !actionBusy,
-                                                onClick = { openChangePort(defaultStart = true) },
-                                            )
-                                            Pill("修改端口", enabled = writable, onClick = { changeTab("cfg", locate = true) })
-                                        }
-                                    }
-
-                                    LogBox(snap.log, logOpen)
-
-                                    Pill(
-                                        if (logOpen) "只看最后 5 行" else "查看最近 200 行",
-                                        onClick = { if (logOpen) closeLog() else logOpen = true },
-                                        modifier = Modifier.k("log.more"),
-                                        textModifier = Modifier.k("log.more.text"),
-                                    )
                                 }
                             }
 
                             if (inst.blocked.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
                                 val prefix = if (on) "现在能继续用，停下后不能再启动" else "暂时不能启动"
                                 val blockedTag = if (late || troubleDetail(machine) != null) "note.1" else "note.0"
                                 when {
@@ -574,225 +494,139 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                                 }
                             }
 
-                            Held(ribbon, Modifier.fillMaxWidth()) { cur ->
-                                val ribbonCap = "最近 ${(machine.cachedRange ?: state.prefs.metricRange).label} 的生成吞吐"
-                                Column(Modifier.fillMaxWidth()) {
-                                    Spacer(Modifier.height(26.dp))
-                                    Ribbon(
-                                        series = cur.series,
-                                        color = cur.color,
-                                        live = cur.live,
-                                        modifier = Modifier.semantics { contentDescription = ribbonCap }
-                                            .let { if (cur.late) it.alpha(0.55f) else it }
-                                            .k("ribbon"),
-                                    )
-                                    BasicText(ribbonCap, Modifier.padding(top = 4.dp).k("ribbon.cap"), style = type(13, 450, c.soft))
+                            Held(inst.takeIf { hist }, Modifier.fillMaxWidth()) { cur ->
+                                val caption = "最近 ${(machine.cachedRange ?: state.prefs.metricRange).label}的生成吞吐"
+                                Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+                                    Ribbon(cur.series, if (late) c.soft else c.lanes[cur.color - 1], cur.state == RunState.RUNNING,
+                                        Modifier.toEdges().height(96.dp).semantics { contentDescription = caption }.k("ribbon"))
+                                    BasicText(caption, Modifier.padding(4.dp, 4.dp, 4.dp, 10.dp).k("ribbon.cap"),
+                                        style = lineType(13, 20, color = c.soft))
                                 }
                             }
-
-                            Held(metrics, Modifier.fillMaxWidth()) { cur ->
-                                Column(Modifier.fillMaxWidth().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp)) {
-                                        MetricCell(
-                                            label = "首 token 延迟",
-                                            value = cur.ttftValue,
-                                            unit = cur.ttftUnit,
-                                            tag = "ttft",
-                                            color = dimInk,
-                                            modifier = Modifier.weight(1f),
-                                            why = cur.ttftWhy,
-                                        )
-                                        MetricCell(
-                                            label = "KV 缓存占用",
-                                            value = cur.kvValue,
-                                            unit = "%",
-                                            tag = "kv",
-                                            color = dimInk,
-                                            modifier = Modifier.weight(1f),
-                                            why = cur.kvWhy,
-                                        )
-                                    }
-                                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp)) {
-                                        MetricCell(
-                                            label = "生成速度",
-                                            value = cur.speedValue,
-                                            unit = cur.speedUnit,
-                                            tag = "speed",
-                                            color = dimInk,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        MetricCell(
-                                            label = "token 间隔",
-                                            value = cur.itlValue,
-                                            unit = cur.itlUnit,
-                                            tag = "itl",
-                                            color = dimInk,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                }
+                            Held(inst.takeIf { hist || on }, Modifier.fillMaxWidth()) { cur ->
+                                Readings(cur, late, if (hist) Modifier else Modifier.padding(top = 16.dp))
                             }
                         }
-
-                        SectionCap("模型标识", action = {
-                            if (full && !editingIds) IconBtn(Glyph.EDIT, "编辑模型标识", enabled = writable && !renaming,
-                                modifier = Modifier.k("model_ids.edit"), onClick = {
-                                    baseIds = inst.modelIds
-                                    draftIds = inst.modelIds
-                                    newIdInput = ""
-                                    idsError = ""
-                                    editingIds = true
-                                })
-                        })
-                        Swap(editingIds && full, immediate = !full || idsError.isNotEmpty()) { showIds ->
-                            if (showIds) {
-                                val requester = remember { FocusRequester() }
-                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (draftIds.isNotEmpty()) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            draftIds.forEach { mid ->
-                                                Pill(
-                                                    text = "$mid ×",
-                                                    enabled = !idsBusy,
-                                                    onClick = { draftIds = draftIds.filterNot { it == mid } },
-                                                    modifier = Modifier.k("model_ids.chip.$mid"),
-                                                )
+                        val accessGroup = if (hist || on) 2 else 0
+                        SectionHead("访问", modifier = Modifier.padding(top = GroupGap), tag = "cap.0")
+                        Group(tag = "group.$accessGroup") {
+                            Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp, 8.dp, 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    BasicText("直连地址", Modifier.k("addr.label"), style = lineType(13, 20, color = c.soft))
+                                    BasicText(inst.address.ifEmpty { "不可用" }, Modifier.padding(top = 1.dp).k("addr.value"),
+                                        style = type(14, leading = 1.6f).copy(fontFamily = FontFamily.Monospace))
+                                }
+                                if (full) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Pill("修改端口", enabled = writable, onClick = { changeTab("cfg", locate = true) },
+                                        modifier = Modifier.k("addr.edit_port"))
+                                    var bounds by remember { mutableStateOf(Rect.Zero) }
+                                    IconBtn(Glyph.MORE, "直连地址的更多操作", { menuAnchor = bounds }, enabled = writable && !actionBusy,
+                                        modifier = Modifier.trackBounds { bounds = it }.k("addr.more"))
+                                }
+                            }
+                            Swap(editingIds && full, Modifier.padding(16.dp, 8.dp), immediate = !full || idsError.isNotEmpty()) { showIds ->
+                                if (showIds) {
+                                    val requester = remember { FocusRequester() }
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (draftIds.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                draftIds.forEach { mid ->
+                                                    Pill(
+                                                        text = "$mid ×",
+                                                        enabled = !idsBusy,
+                                                        onClick = { draftIds = draftIds.filterNot { it == mid } },
+                                                        modifier = Modifier.k("model_ids.chip.$mid"),
+                                                    )
+                                                }
                                             }
                                         }
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            MonoField(
+                                                label = "",
+                                                value = newIdInput,
+                                                enabled = !idsBusy,
+                                                focusRequester = requester,
+                                                inputModifier = Modifier.editFocus(requester, editingIds),
+                                                onChange = { newIdInput = it; idsError = "" },
+                                                placeholder = "输入模型标识，多个用逗号隔开",
+                                                modifier = Modifier.weight(1f).k("model_ids.input"),
+                                            )
+                                            Pill(
+                                                "添加",
+                                                enabled = newIdInput.isNotBlank() && !idsBusy,
+                                                onClick = {
+                                                    draftIds = (draftIds + splitModelIds(newIdInput)).distinct()
+                                                    newIdInput = ""
+                                                },
+                                                modifier = Modifier.k("model_ids.add"),
+                                            )
+                                        }
+                                        ErrorBar(idsError)
+                                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp, Alignment.End)) {
+                                            Btn("取消", enabled = !idsBusy, onClick = ::closeEdit)
+                                            Btn(
+                                                if (idsBusy) "保存中…" else "保存模型标识",
+                                                kind = BtnKind.MAIN,
+                                                enabled = !idsBusy && writable,
+                                                onClick = {
+                                                    val combined = (draftIds + splitModelIds(newIdInput)).distinct()
+                                                    submitModelIds(combined)
+                                                },
+                                                modifier = Modifier.k("model_ids.save"),
+                                            )
+                                        }
                                     }
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        MonoField(
-                                            label = "",
-                                            value = newIdInput,
-                                            enabled = !idsBusy,
-                                            focusRequester = requester,
-                                            inputModifier = Modifier.editFocus(requester, editingIds),
-                                            onChange = { newIdInput = it; idsError = "" },
-                                            placeholder = "输入模型标识，多个用逗号隔开",
-                                            modifier = Modifier.weight(1f).k("model_ids.input"),
-                                        )
-                                        Pill(
-                                            "添加",
-                                            enabled = newIdInput.isNotBlank() && !idsBusy,
-                                            onClick = {
-                                                draftIds = (draftIds + splitModelIds(newIdInput)).distinct()
+                                } else {
+                                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            BasicText("模型标识", Modifier.k("model_ids.label"), style = lineType(13, 20, color = c.soft))
+                                            if (inst.modelIds.isEmpty()) BasicText("没有挂到统一端口", style = lineType(15, 22))
+                                            else FlowRow(Modifier.padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                inst.modelIds.forEach { mid -> StaticBadge(mid, modifier = Modifier.k("model_ids.chip.$mid")) }
+                                            }
+                                        }
+                                        if (full) Pill("编辑", enabled = writable && !renaming,
+                                            modifier = Modifier.k("model_ids.edit").semantics { contentDescription = "编辑模型标识" }, onClick = {
+                                                baseIds = inst.modelIds
+                                                draftIds = inst.modelIds
                                                 newIdInput = ""
-                                            },
-                                            modifier = Modifier.k("model_ids.add"),
-                                        )
-                                    }
-                                    ErrorBar(idsError)
-                                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp, Alignment.End)) {
-                                        Btn("取消", enabled = !idsBusy, onClick = ::closeEdit)
-                                        Btn(
-                                            if (idsBusy) "保存中…" else "保存模型标识",
-                                            kind = BtnKind.MAIN,
-                                            enabled = !idsBusy && writable,
-                                            onClick = {
-                                                val combined = (draftIds + splitModelIds(newIdInput)).distinct()
-                                                submitModelIds(combined)
-                                            },
-                                            modifier = Modifier.k("model_ids.save"),
-                                        )
+                                                idsError = ""
+                                                editingIds = true
+                                            })
                                     }
                                 }
-                            } else {
-                                if (inst.modelIds.isEmpty()) {
-                                    BasicText("未挂到统一端口，仅直连访问", style = type(13, 450, c.soft))
-                                } else {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        inst.modelIds.forEach { mid ->
-                                            StaticBadge(mid)
+                            }
+                        }
+                        if (!bad) {
+                            Spacer(Modifier.height(GroupGap))
+                            Group(tag = "group.${accessGroup + 1}") {
+                                MoreRow("运行日志", logOpen, {
+                                    if (logOpen) closeLog() else {
+                                        logOpen = true
+                                        if (inst.log.isEmpty()) loadLogs()
+                                    }
+                                }, tag = "runlog.toggle") {
+                                    if (logsError.isEmpty()) Column(Modifier.padding(16.dp, 14.dp)) {
+                                        val logs = inst.log.ifEmpty { fetchedLogs.orEmpty() }
+                                        when {
+                                            logsLoading -> BusyNote("正在读取运行日志…")
+                                            logs.isNotEmpty() -> LogBox(logs, open = true)
+                                            else -> BasicText("暂无日志", style = type(color = c.soft))
                                         }
                                     }
                                 }
+                                if (logOpen && logsError.isNotEmpty()) ErrorBar(logsError, onRetry = ::loadLogs)
                             }
                         }
-
-                        // 直连地址区块
-                        SectionCap("直连地址")
-                        BasicText(
-                            inst.address.ifEmpty { "不可用" },
-                            Modifier.k("addr.value"),
-                            style = type(14, 500, c.ink).copy(fontFamily = FontFamily.Monospace),
-                        )
-                        if (full) {
-                            FlowRow(
-                                Modifier.padding(top = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Pill("修改端口", enabled = writable, onClick = { changeTab("cfg", locate = true) }, modifier = Modifier.k("addr.edit_port"))
-                                Pill(
-                                    "换回环空闲端口",
-                                    enabled = writable && !actionBusy,
-                                    onClick = { openChangePort(defaultStart = on || bad) },
-                                    modifier = Modifier.k("addr.change_port"),
-                                )
-                                Pill(
-                                    "让统一端口接过",
-                                    enabled = writable && !actionBusy,
-                                    onClick = { adoptBaseRev = inst.revisionId },
-                                    modifier = Modifier.k("addr.adopt"),
-                                )
-                            }
-                        }
-
-                        // 非失败状态始终展示「运行日志」入口，展开时若本地无日志则按需拉取最近 200 行
-                        if (!bad) {
-                            ExpandRow("运行日志", logOpen, {
-                                if (logOpen) closeLog() else {
-                                    logOpen = true
-                                    if (inst.log.isEmpty()) loadLogs()
-                                }
-                            }, Modifier.k("runlog.toggle"))
-                            Fold(open = logOpen, immediate = logsError.isNotEmpty()) {
-                                val displayLogs = inst.log.ifEmpty { fetchedLogs.orEmpty() }
-                                when {
-                                    logsLoading -> BusyNote("正在读取运行日志…")
-                                    logsError.isNotEmpty() -> ErrorBar(logsError, onRetry = ::loadLogs)
-                                    displayLogs.isNotEmpty() -> LogBox(displayLogs, open = true)
-                                    else -> BasicText("暂无运行日志。", Modifier.padding(vertical = 8.dp), style = type(13, 450, c.soft))
-                                }
-                            }
-                        }
-
-                        Column(Modifier.fillMaxWidth().padding(top = 28.dp)) {
-                            BasicText("基本信息", Modifier.k("facts.title"), style = type(17, 600, c.ink, leading = 1.4f))
-                            Spacer(Modifier.height(10.dp))
-                            val facts = listOf(
-                                "框架版本" to inst.framework.ifEmpty { "不可用" },
-                                "模型" to inst.model.ifEmpty { "不可用" },
-                                "服务名" to inst.serviceName.ifEmpty { inst.name },
-                                "直连地址" to inst.address.ifEmpty { "不可用" },
-                                "模型标识" to if (inst.modelIds.isEmpty()) "不可用" else inst.modelIds.joinToString("、"),
-                                "修订" to (inst.revision?.let { "#$it" } ?: "不可用"),
-                                "重启次数" to (inst.restarts?.let { "$it 次" } ?: "不可用"),
-                            )
-                            facts.forEachIndexed { i, (k, v) ->
-                                Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-                                if (bigFont) {
-                                    Column(Modifier.fillMaxWidth().padding(vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        BasicText(k, Modifier.k("facts.key.$i"), style = type(14, 450, c.soft))
-                                        BasicText(v.wrappable(), Modifier.k("facts.value.$i"), style = type(14, 450, c.ink))
-                                    }
-                                } else {
-                                    Row(Modifier.fillMaxWidth().padding(vertical = 11.dp), Arrangement.spacedBy(12.dp)) {
-                                        BasicText(k, Modifier.width(104.dp).k("facts.key.$i"), style = type(14, 450, c.soft))
-                                        BasicText(v.wrappable(), Modifier.weight(1f).k("facts.value.$i"), style = type(14, 450, c.ink))
-                                    }
-                                }
-                            }
-                        }
+                        Facts(inst, machine, accessGroup + if (bad) 1 else 2)
                     } else {
                         DetailConfigSection(
                             active = activeTab == "cfg" && generation != null,
@@ -805,13 +639,24 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                             inst = inst,
                             reloadTick = configReloadTick,
                             send = send,
-                            onAskChangePort = ::openChangePort,
-                            onAskAdopt = { baseRev -> adoptBaseRev = baseRev },
                             onShowManualEdit = { manualEditPrompt = it },
                             onShowConfirm = { confirmPrompt = it },
                         )
                     }
                 }
+            }
+        }
+
+        AddressMenu(menuAnchor.takeIf { writable && !actionBusy }, { menuAnchor = null }) {
+            MenuItem({
+                menuAnchor = null
+                if (canWrite()) openChangePort(inst?.state == RunState.RUNNING)
+            }, Modifier.k("addr.change_port")) { BasicText("换回环空闲端口", style = lineType(15, 22, 500)) }
+            if (inst?.state == RunState.RUNNING && !inst.address.startsWith("127.0.0.1:")) {
+                MenuItem({
+                    menuAnchor = null
+                    if (canWrite()) adoptBaseRev = inst.revisionId
+                }, Modifier.k("addr.adopt")) { BasicText("让统一端口接过", style = lineType(15, 22, 500)) }
             }
         }
 
@@ -839,16 +684,17 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
         ChangePortSheet(
             open = changePortPrompt && writable,
             immediate = changePortPrompt && (inst?.portInUse == true || actionError.isNotEmpty()),
-            instanceName = inst?.name.orEmpty(),
+            instance = inst,
             startAfter = changePortStart,
             busy = actionBusy,
             error = actionError,
             onToggleStart = { changePortStart = !changePortStart },
-            onDismiss = { if (!actionBusy) { changePortPrompt = false; actionError = "" } },
+            onDismiss = { if (!actionBusy) { changePortFrom = null; actionError = "" } },
             onConfirm = {
-                if (inst == null || !canWrite() || !changePortPrompt || actionBusy) return@ChangePortSheet
+                val frozen = changePortFrom ?: return@ChangePortSheet
+                if (inst == null || !canWrite() || actionBusy) return@ChangePortSheet
                 val startNow = changePortStart
-                val frozenRev = changePortRev
+                val frozenRev = frozen.revisionId
                 if (frozenRev != inst.revisionId) {
                     actionError = "生产实例配置已更新，请核对后再换端口"
                     return@ChangePortSheet
@@ -871,11 +717,16 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                             }
                         }
                         if (!canWrite()) return@launch
+                        val latest = latestInst ?: return@launch
+                        if (startNow && (latest.state != frozen.state || latest.invocationId != frozen.invocationId)) {
+                            actionError = "生产实例的状态刚变过，请核对后再换端口。"
+                            return@launch
+                        }
                         val r = ops.changePort(machine.id, inst.id, start = startNow)
                         if (generation != nav.pageGeneration) return@launch
                         when (r) {
                             is Reply.Ok -> {
-                                changePortPrompt = false
+                                changePortFrom = null
                                 configReloadTick++
                                 send(Action.ShowSnack("已换到 127.0.0.1 空闲端口"))
                             }
@@ -892,10 +743,11 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
         val adoptRev = adoptBaseRev
         SureSheet(
             open = adoptRev != null && writable,
-            label = "让统一端口接过",
-            title = "让统一端口接过 ${inst?.name.orEmpty()} 的地址？",
+            label = "由统一端口接过地址",
+            title = "让统一端口接过 ${inst?.address.orEmpty()}？",
             text = "统一端口将改用 ${inst?.address.orEmpty()}，这个生产实例会换到回环直连地址并重启一次。统一端口将改用该生产实例的密钥设置，所有挂在统一端口上的模型都会共用同一套鉴权，原有统一端口密钥会失效。",
             confirmLabel = "确认接过",
+            danger = false,
             onDismiss = { adoptBaseRev = null },
             onConfirm = {
                 val m = machine ?: return@SureSheet
@@ -915,7 +767,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
                                 send(Action.ShowSnack("已开始接过地址"))
                                 nav.openSub(Sub.Tasks)
                             }
-                            is Reply.Err -> actionError = replyErrorMessage(r)
+                            is Reply.Err -> showFailure(r)
                         }
                     } finally {
                         actionBusy = false
@@ -924,7 +776,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
             },
         )
 
-        // 配置/回滚通用确认弹窗
+        // 配置与回退修订的确认弹窗
         val cp = confirmPrompt
         SureSheet(
             open = cp != null && writable,
@@ -932,6 +784,7 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
             title = cp?.title.orEmpty(),
             text = cp?.text.orEmpty(),
             confirmLabel = cp?.confirmLabel.orEmpty(),
+            danger = cp?.danger == true,
             onDismiss = { confirmPrompt = null },
             onConfirm = {
                 val act = cp?.onConfirm
@@ -951,25 +804,92 @@ fun DetailPage(instanceId: String, state: AppState, send: (Action) -> Unit) {
 }
 
 @Composable
+private fun Readings(inst: Instance, late: Boolean, modifier: Modifier) {
+    val live = inst.takeIf { it.state == RunState.RUNNING }
+    val c = LocalColors.current
+    val color = if (late) c.soft else c.ink
+    val ttft = live?.ttftMs?.let(Words::millis)
+    val itl = live?.itlMs?.let(Words::millis)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        CellGrid(tag = "group.0") {
+            NumCell("生成速度", live?.generationSpeed?.let(Words::tenth), "tok/s", tag = "speed", color = color)
+            NumCell("首 token 延迟", ttft?.first, ttft?.second.orEmpty(), if (inst.ttftWithQueue) "含排队时间" else "不含排队时间", "ttft", color)
+            NumCell("KV 缓存占用", live?.kvRatio?.let { (it * 100).roundToInt().toString() }, "%", inst.kvNote, "kv", color)
+            NumCell("token 间隔", itl?.first, itl?.second.orEmpty(), tag = "itl", color = color)
+        }
+        CellGrid(3, tag = "group.1") {
+            NumCell("显存", live?.vramBytes?.let { Words.tenth(it / 1073741824.0) }, "GiB", tag = "res.vram", color = color)
+            NumCell("内存", live?.memoryBytes?.let { Words.tenth(it / 1073741824.0) }, "GiB", tag = "res.memory", color = color)
+            NumCell("CPU", live?.cpuCores?.let(Words::tenth), "核", tag = "res.cpu", color = color)
+        }
+    }
+}
+
+@Composable
+private fun Facts(inst: Instance, machine: Machine, group: Int) {
+    val large = LocalDensity.current.fontScale > 1.15f
+    val c = LocalColors.current
+    val order = machine.instances.takeWhile { it.id != inst.id }.count { it.autostart } + 1
+    val facts = listOf(
+        "服务名" to inst.serviceName.ifEmpty { inst.name },
+        "框架版本" to inst.framework.ifEmpty { "不可用" },
+        "模型权重" to inst.model.ifEmpty { "不可用" },
+        "修订" to (inst.revision?.let { "#$it" } ?: "不可用"),
+        "重启次数" to (inst.restarts?.let { "$it 次" } ?: "不可用"),
+        "开机自启" to if (inst.autostart) "第 $order 个启动" else "手动启动",
+    )
+    SectionHead("基本信息", modifier = Modifier.padding(top = GroupGap), tag = "cap.1")
+    Group(tag = "group.$group") {
+        Column(Modifier.padding(vertical = 6.dp)) {
+            facts.forEachIndexed { i, (name, value) ->
+                val row = Modifier.fillMaxWidth().padding(16.dp, 9.dp)
+                val label = Modifier.k("facts.key.$i")
+                val keyStyle = lineType(14, 22, color = c.soft)
+                val text = value.wrappable()
+                if (large) Column(row) {
+                    BasicText(name, label, style = keyStyle)
+                    BasicText(text, Modifier.k("facts.value.$i"), style = lineType(14, 22))
+                } else Row(row, Arrangement.spacedBy(12.dp)) {
+                    BasicText(name, label.width(88.dp), style = keyStyle)
+                    BasicText(text, Modifier.weight(1f).k("facts.value.$i"), style = lineType(14, 22))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChangePortSheet(
-    open: Boolean, immediate: Boolean, instanceName: String, startAfter: Boolean, busy: Boolean, error: String,
+    open: Boolean, immediate: Boolean, instance: Instance?, startAfter: Boolean, busy: Boolean, error: String,
     onToggleStart: () -> Unit, onDismiss: () -> Unit, onConfirm: () -> Unit,
 ) {
     val c = LocalColors.current
+    val running = instance?.state == RunState.RUNNING
+    val confirm = when {
+        busy -> "正在更换"
+        !startAfter -> "确认更换"
+        running -> "更换并重启"
+        else -> "更换并启动"
+    }
     ModalSheetFrame(open, "换回环空闲端口", onDismiss, Modifier.k("change_port.sheet"), immediate = immediate, actions = {
-        Btn("取消", onClick = onDismiss, enabled = !busy, immediate = true)
-        Btn(if (busy) "更换中…" else "确认更换", BtnKind.MAIN, onConfirm, enabled = !busy && error.isEmpty(), immediate = true, modifier = Modifier.k("change_port.confirm"))
+        Btn("取消", onClick = onDismiss, enabled = !busy, immediate = true, small = true, modifier = Modifier.weight(1f))
+        Btn(confirm, BtnKind.MAIN, onConfirm, enabled = error.isEmpty(), busy = busy, small = true,
+            immediate = true, modifier = Modifier.weight(1.35f).k("change_port.confirm"))
     }) {
-        BasicText("将 $instanceName 换到回环空闲端口？".wrappable(), style = type(15, 600, c.ink))
-        BasicText("监听地址会改为 127.0.0.1 的空闲端口。若生产实例正在运行，换端口会重启并中断当前请求。",
-            Modifier.padding(top = 6.dp), style = type(13, 450, c.soft, leading = 1.45f))
-        CheckRow("更换后自动启动", checked = startAfter, enabled = !busy, onToggle = onToggleStart, modifier = Modifier.k("change_port.start"))
+        BasicText("给 ${instance?.name.orEmpty()} 换一个空闲端口？".wrappable(), style = lineType(18, 24, 600))
+        val impact = if (instance != null && running && startAfter) {
+            "重启时${Ask(instance.id, Op.RESTART, instance.processing, instance.queued).impact()}。"
+        } else ""
+        BasicText("会改用 127.0.0.1 上的空闲端口，其他机器要经统一端口才能访问。$impact",
+            Modifier.padding(top = 6.dp), style = lineType(14, 22, color = c.soft))
+        CheckRow(if (running) "更换后立即重启" else "更换后立即启动", on = startAfter, enabled = !busy,
+            onToggle = onToggleStart, modifier = Modifier.k("change_port.start"))
         ErrorBar(error)
     }
 }
 
 @Composable
-private fun LogBox(lines: List<String>, open: Boolean) {
+private fun LogBox(lines: List<String>, open: Boolean, background: Color = LocalColors.current.well) {
     val c = LocalColors.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -989,7 +909,6 @@ private fun LogBox(lines: List<String>, open: Boolean) {
 
     val showFull = open || full
     val settledOpen by remember(open) { derivedStateOf { open && progress.now >= 1f } }
-    val logText = remember(lines, showFull) { (if (showFull) lines else lines.takeLast(5)).joinToString("\n") }
     // 初始值给大数，首次测量时 ScrollState 会自动收到 maxValue，展开落地即停在末尾。
     val logScroll = remember(settledOpen) { ScrollState(Int.MAX_VALUE) }
     var manual by remember(settledOpen) { mutableStateOf(false) }
@@ -999,38 +918,50 @@ private fun LogBox(lines: List<String>, open: Boolean) {
     LaunchedEffect(logScroll, manual) {
         if (!manual) snapshotFlow { logScroll.maxValue }.collect { logScroll.scrollTo(it) }
     }
-    val logShape = RoundedCornerShape(8.dp)
-    val style = type(12.5f, 400, c.ink, leading = 1.6f).copy(fontFamily = FontFamily.Monospace)
+    val logShape = RoundedCornerShape(12.dp)
+    val style = type(12, 400, c.ink, leading = 1.6f).copy(fontFamily = FontFamily.Monospace, letterSpacing = .0025.em)
     val targetH = with(density) { 260.dp.roundToPx() }
     val fallbackShortH = with(density) { 120.dp.roundToPx() }
 
-    val boxMod = Modifier.fillMaxWidth().padding(top = 8.dp)
+    val boxMod = Modifier.fillMaxWidth()
         .k("log")
         .clip(logShape)
-        .background(c.well, logShape)
+        .background(background, logShape)
 
-    when {
-        !showFull -> Box(
-            boxMod.onSizeChanged { if (it.height > 0) shortH = it.height }.padding(12.dp),
-        ) {
-            BasicText(logText, style = style)
+    BoxWithConstraints {
+        val measure = rememberTextMeasurer()
+        val width = constraints.maxWidth - with(density) { 24.dp.roundToPx() }
+        // 路径放不下时从下一行开始，避免把目录名接在上一句的末尾。
+        val logText = remember(lines, showFull, width, style) {
+            (if (showFull) lines else lines.takeLast(5)).joinToString("\n") { line ->
+                val path = line.indexOf(" /")
+                if (path > 0 && measure.measure(line, style, softWrap = false).size.width > width)
+                    line.replaceRange(path, path + 1, "\n") else line
+            }.wrappable()
         }
-        settledOpen -> Box(
-            boxMod.height(260.dp).verticalScroll(logScroll).padding(12.dp),
-        ) {
-            BasicText(logText, style = style)
-        }
-        else -> Box(
-            boxMod.layout { measurable, limits ->
-                val child = measurable.measure(limits.copy(minHeight = 0, maxHeight = Int.MAX_VALUE))
-                val fromH = if (shortH > 0) shortH else fallbackShortH
-                val h = mix(fromH.toFloat(), targetH.toFloat(), progress.now).roundToInt().coerceAtLeast(0)
-                layout(child.width, h) {
-                    child.place(0, minOf(0, h - child.height))
-                }
-            },
-        ) {
-            BasicText(logText, Modifier.padding(12.dp), style = style)
+        when {
+            !showFull -> Box(
+                boxMod.onSizeChanged { if (it.height > 0) shortH = it.height }.padding(12.dp),
+            ) {
+                BasicText(logText, style = style)
+            }
+            settledOpen -> Box(
+                boxMod.height(260.dp).verticalScroll(logScroll).padding(12.dp),
+            ) {
+                BasicText(logText, style = style)
+            }
+            else -> Box(
+                boxMod.layout { measurable, limits ->
+                    val child = measurable.measure(limits.copy(minHeight = 0, maxHeight = Int.MAX_VALUE))
+                    val fromH = if (shortH > 0) shortH else fallbackShortH
+                    val h = mix(fromH.toFloat(), targetH.toFloat(), progress.now).roundToInt().coerceAtLeast(0)
+                    layout(child.width, h) {
+                        child.place(0, minOf(0, h - child.height))
+                    }
+                },
+            ) {
+                BasicText(logText, Modifier.padding(12.dp), style = style)
+            }
         }
     }
 }

@@ -80,7 +80,7 @@ class MotionTest {
         val error = ErrorDp("悬浮栏")
         for (ms in 0..TURN) assertEquals("确认按钮锁定 $ms ms", ms < 104, flow.transform(ms.toFloat() / TURN) < dockUnlock)
         for ((i, film) in motion.list("dock").withIndex()) {
-            val a = Size(312f, 64f); val b = Size(350f, 131f)
+            val a = Size(312f, 64f); val b = Size(358f, 140f)
             for (frame in film.list("frames")) {
                 val t = frame.num("t")
                 val q = flow.transform(t / TURN)
@@ -91,6 +91,20 @@ class MotionTest {
             }
         }
         error.report()
+    }
+
+    @Test fun opsProfileUsesVisibleGroupsOncePerTurn() {
+        val move = Turn(Page.Dash, Page.Ops, false, null)
+        val blocks = mapOf<Any, Rect>(
+            "quick" to Rect(0f, -40f, 390f, 120f),
+            "core" to Rect(0f, 230f, 390f, 360f),
+            "sys" to Rect(0f, 390f, 390f, 900f),
+        )
+        val at = move.profile(blocks, 844f, 1f)
+        assertEquals(listOf(60f, 537f), at.map { it.center.y })
+        assertSame(at, move.profile(emptyMap(), 844f, 1f))
+        val clipped = Turn(Page.Dash, Page.Ops, false, null).profile(blocks, 230f, 1f)
+        assertEquals(listOf(230f * .28f, 230f * .65f), clipped.map { it.center.y })
     }
 
     @Test fun opsWipeMatchesEraserAndDiffersFromOtherTopLevelWipes() {
@@ -128,14 +142,14 @@ class MotionTest {
 
     @Test fun fourTabDockMorph() {
         val a = Size(312f, 64f)
-        val b = Size(350f, 131f)
+        val b = Size(358f, 140f)
         for (step in 0..10) {
             val q = flow.transform(step / 10f)
             val rect = dockBox(Size(390f, 808f), a, b, 32f, 18f, q)
             assertEquals(808f, rect.bottom, 0f)
             assertEquals(390f / 2f, (rect.left + rect.right) / 2f, 0.01f)
-            assertTrue(rect.width in 312f..350f)
-            assertTrue(rect.height in 64f..131f)
+            assertTrue(rect.width in 312f..358f)
+            assertTrue(rect.height in 64f..140f)
         }
     }
 }

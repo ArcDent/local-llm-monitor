@@ -10,6 +10,7 @@ import llmon.app.core.*
 import llmon.app.loadScene
 import llmon.app.resource
 import llmon.app.ui.*
+import llmon.app.ui.theme.Colors
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -95,7 +96,7 @@ class DetailMotionTest {
             val collapse = frames({ closeClick() }) {
                 Triple(height("log")!!, top("log.more")!!, pillText())
             }
-            assertEquals("收起按钮文字应当帧切换", "查看最近 200 行", collapse[2].third)
+            assertEquals("收起按钮文字应当帧切换", "看最近 200 行", collapse[2].third)
             assertEquals(fiveH, collapse.last().first, 1f)
             assertSmooth("日志收起高度", collapse.map { it.first })
             assertSmooth("日志收起按钮位置", collapse.map { it.second })
@@ -105,8 +106,8 @@ class DetailMotionTest {
     @Test fun runningLogClosesBeforeLeavingDetail() {
         film(withInst { it.copy(state = RunState.RUNNING, log = lines) }, detail) {
             val toggle = node("runlog.toggle")!!.config[SemanticsActions.OnClick].action!!
-            val before = top("facts.title")!!
-            val positions = frames({ toggle() }) { top("facts.title") }
+            val before = top("facts.key.0")!!
+            val positions = frames({ toggle() }) { top("facts.key.0") }
             assertSmooth("展开运行日志", positions)
             assertTrue(positions.last()!! - before >= 260f)
             test.runOnUiThread { test.activity!!.onBackPressedDispatcher.onBackPressed() }
@@ -114,6 +115,21 @@ class DetailMotionTest {
             assertNull(node("log"))
             assertNotNull(node("runlog.toggle"))
         }
+    }
+
+    @Test fun offlineKeepsReadingsAndTintsTheActualText() = film(daily, detail) {
+        val value = test.onNodeWithTag("ttft", true)
+        fun darkestRed(): Float {
+            val pixels = value.captureToImage().toPixelMap()
+            return (0 until pixels.height).minOf { y -> (0 until pixels.width).minOf { x -> pixels[x, y].red } }
+        }
+        assertEquals(Colors.light.ink.red, darkestRed(), .01f)
+        test.runOnUiThread { state = daily.copy(machines = listOf(machine.copy(trouble = Trouble.KEY))) }
+        value.assertTextEquals("1.5 s")
+        assertEquals(Colors.light.soft.red, darkestRed(), .01f)
+        test.onNodeWithTag("addr.edit_port", true).assertIsNotEnabled()
+        test.runOnUiThread { state = daily }
+        assertEquals(Colors.light.ink.red, darkestRed(), .01f)
     }
 
     @Test fun ribbonAppearsAndClearsSmoothly() {
@@ -151,8 +167,8 @@ class DetailMotionTest {
             assertSmooth("详情曲线清空收起", clearLive)
 
             // 停止状态 15 分钟后曲线清空，下面基本信息整体平滑上移。
-            frames({ state = stoppedWithHist }) { top("facts.title")!! }
-            val clearStopped = frames({ state = stoppedNoHist }) { top("facts.title")!! }
+            frames({ state = stoppedWithHist }) { top("facts.key.0")!! }
+            val clearStopped = frames({ state = stoppedNoHist }) { top("facts.key.0")!! }
             assertTrue("停止后清空应明显上移：$clearStopped", clearStopped.first() - clearStopped.last() > 150f)
             assertSmooth("停止实例曲线清空收起", clearStopped)
             assertTrue(abs(clearStopped.last() - clearStopped.first()) > 150f)

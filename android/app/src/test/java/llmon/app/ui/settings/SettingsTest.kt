@@ -8,10 +8,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -49,7 +50,7 @@ class SettingsTest {
         test()
     }
 
-    @Test fun lookIsOneFramedIconAndCyclesThroughThreeModes() {
+    @Test fun lookIsOnePlainIconAndCyclesThroughThreeModes() {
         val before = isDebugInspectorInfoEnabled
         isDebugInspectorInfoEnabled = true
         state = daily.copy(prefs = daily.prefs.copy(look = Look.SYSTEM))
@@ -57,11 +58,11 @@ class SettingsTest {
             show(Place(Tab.SET)) {
                 val look = onNodeWithTag("look", true)
                 val face = Paint(look.fetchSemanticsNode()).face()
-                assertEquals(8f, face.radius)
+                assertEquals(99f, face.radius)
                 assertEquals(36 * 3, face.bounds.size.width)
                 assertEquals(36 * 3, face.bounds.size.height)
-                assertEquals(Colors.light.surface, face.fill)
-                assertEquals(Colors.light.controlLine, face.line)
+                assertNull(face.fill)
+                assertNull(face.line)
                 val labels = listOf("跟随系统", "深色", "浅色", "跟随系统")
                 for ((i, next) in listOf(Look.DARK, Look.LIGHT, Look.SYSTEM).withIndex()) {
                     look.assertWidthIsEqualTo(44.dp).assertHeightIsEqualTo(44.dp)
@@ -99,11 +100,13 @@ class SettingsTest {
                 onNodeWithTag("head.route", true).assertDoesNotExist()
                 onNodeWithText(if (lost) "查看地址" else "检查地址", useUnmergedTree = true).performClick()
                 onNodeWithTag("title", true).assertTextEquals(m.name.wrappable())
-                val summary = onNodeWithTag("cap.0", true).fetchSemanticsNode().config[SemanticsProperties.Text].single()
-                assertTrue(summary.text.startsWith("连接方式 · " + if (lost) "所有地址都连不上。" else "这个地址连到的不是绑定的"))
-                assertEquals(Colors.light.badFg, summary.spanStyles.single().item.color)
-                onNodeWithText("当前使用", useUnmergedTree = true).assertDoesNotExist()
-                onNodeWithTag("note.0", true).assertDoesNotExist()
+                onNodeWithTag("cap.0", true).assertTextEquals("地址")
+                val reason = if (lost) "所有地址都连不上。" else "这个地址连到的不是绑定的"
+                val result = mutableListOf<TextLayoutResult>()
+                onNode(hasText(reason, substring = true) and hasAnyAncestor(hasTestTag("note.0")), true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(result) }
+                assertEquals(Colors.light.badFg, result.single().layoutInput.style.color)
+                onNodeWithText("正在使用", useUnmergedTree = true).assertDoesNotExist()
                 onNodeWithTag("back", true).assertContentDescriptionEquals("返回").performClick()
                 onNodeWithTag("tab.${tab.name.lowercase()}", true).assertIsSelected()
             }
@@ -126,7 +129,7 @@ class SettingsTest {
 
     @Test fun machineNeverShownOnTheBoardStillReportsTrouble() = show(Place(Tab.SET)) {
         val other = daily.machine!!.copy(id = "nas", name = "nas", loading = true, route = -1)
-        for ((trouble, text) in listOf(Trouble.KEY to "管理密钥失效", Trouble.UNREACHABLE to "连不上", Trouble.DOMAIN to "连不上")) {
+        for ((trouble, text) in listOf(Trouble.KEY to "管理密钥失效", Trouble.UNREACHABLE to "连不上", Trouble.DOMAIN to "域名没登记", Trouble.AWAY to "当前网络到不了")) {
             runOnIdle { state = daily.copy(machines = daily.machines + other.copy(trouble = trouble)) }
             onNodeWithText(text, useUnmergedTree = true).assertExists()
         }
@@ -135,7 +138,7 @@ class SettingsTest {
     @Test fun unseenMachinePageExplainsTheTrouble() = show(Place(Tab.SET, sub = Sub.MachinePage("nas"))) {
         val other = daily.machine!!.copy(id = "nas", name = "nas", loading = true, route = -1, trouble = Trouble.UNREACHABLE)
         runOnIdle { state = daily.copy(machines = daily.machines + other) }
-        onNodeWithText("连接方式 · 所有地址都连不上。上次连接成功是", substring = true).assertExists()
+        onNodeWithText("所有地址都连不上。上次连接成功是", substring = true).assertExists()
         onNodeWithTag("back", true).assertContentDescriptionEquals("返回设置")
     }
 
@@ -160,7 +163,7 @@ class SettingsTest {
         val urls = machine.addresses.map { it.url }
         show(Place(Tab.SET, sub = Sub.MachinePage(machine.id))) {
             runOnIdle { state = daily.copy(machines = listOf(machine.copy(addresses = machine.addresses.reversed()))) }
-            onNodeWithTag("addr.0", useUnmergedTree = true).performClick()
+            onNodeWithTag("addr.0.open", useUnmergedTree = true).performClick()
             onNode(hasSetTextAction()).performTextReplacement("https://new.example.com")
             // 撤销了刚才的移动，顺序变回原来的。
             runOnIdle { state = daily }
@@ -185,7 +188,7 @@ class SettingsTest {
     @Test fun unbindLeavesThePageEvenWithUnsavedText() {
         val machine = daily.machine!!
         show(Place(Tab.SET, sub = Sub.MachinePage(machine.id))) {
-            onNodeWithTag("addr.0", useUnmergedTree = true).performClick()
+            onNodeWithTag("addr.0.open", useUnmergedTree = true).performClick()
             onNode(hasSetTextAction()).performTextReplacement("https://new.example.com")
             onNodeWithTag("unbind", useUnmergedTree = true).performScrollTo().performClick()
             onAllNodesWithText("解除绑定").onLast().performClick()
@@ -262,17 +265,15 @@ class SettingsTest {
         }
     }
 
-    @Test fun dashMetricsRowJumpsToBoardAndOpensPicker() = show(Place(Tab.SET)) {
-        onNodeWithTag("row.dash-metrics.name", useUnmergedTree = true).assertTextEquals("选择看板指标")
-        onNode(
-            hasAnyAncestor(hasTestTag("row.dash-metrics.right")) and
-                hasText("已选 ${state.prefs.metrics.size} / ${MetricId.entries.size} 项"),
-            useUnmergedTree = true,
-        ).assertExists()
-        onNodeWithTag("row.dash-metrics", useUnmergedTree = true).performClick()
-        waitForIdle()
-        onNodeWithTag("metrics.title", useUnmergedTree = true).assertExists()
-        onNodeWithTag("metrics.pick").assertTextEquals("完成")
-        onNodeWithTag("metrics.preset.0", useUnmergedTree = true).assertExists()
+    @Test fun dashMetricsSheetAppliesChangesAndReturnsToSettings() = show(Place(Tab.SET)) {
+        onNodeWithTag("row.dash-metrics.name", true).assertTextEquals("看板指标")
+        onNodeWithTag("row.dash-metrics.right", true).assertTextEquals("${state.prefs.metrics.size} 项")
+        onNodeWithTag("row.dash-metrics", true).performClick()
+        onNodeWithTag("metrics.current", true).assertTextEquals("已选 ${state.prefs.metrics.size} / ${MetricId.entries.size}")
+        onNodeWithTag("metrics.preset.0", true).performClick()
+        runOnIdle { assertEquals(Action.SetMetrics(METRIC_PRESETS.first().metrics), sent.last()) }
+        runOnUiThread { activity!!.onBackPressedDispatcher.onBackPressed() }
+        onNodeWithTag("sheet", true).assertDoesNotExist()
+        onNodeWithTag("tab.set", true).assertIsSelected()
     }
 }

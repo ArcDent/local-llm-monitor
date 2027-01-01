@@ -106,7 +106,7 @@ class StreamMotionTest {
             assertNotNull(node("model.0"))
             val grow = frames({ state = app(9, false) }, 24) { node("stream")!!.size.width / 3f }
             assertSmooth("右栏横向收起", grow)
-            assertEquals(80f, grow.last() - width / 3f, .5f)
+            assertEquals(100f, grow.last() - width / 3f, .5f)
             assertNull(node("model.title"))
         }
     }
@@ -123,17 +123,17 @@ class StreamMotionTest {
                 assertEquals(expected.green, color.green, .01f)
                 assertEquals(expected.blue, color.blue, .01f)
             }
-            sample(10, srgbLerp(c.surface, c.lanes[0], .05f))
-            sample(22, c.surface)
+            sample(10, srgbLerp(c.surfaceElevated, c.lanes[0], .14f * 82 / 92))
+            sample(22, srgbLerp(c.surfaceElevated, c.lanes[0], .14f * 70 / 92))
             test.onNodeWithTag("model.0", true).performSemanticsAction(SemanticsActions.OnClick)
             test.waitForIdle()
-            sample(22, srgbLerp(c.surface, c.lanes[0], .08f))
+            sample(22, srgbLerp(c.surfaceElevated, c.lanes[0], .14f))
             test.onNodeWithTag("model.1", true).performSemanticsAction(SemanticsActions.OnClick)
             test.waitForIdle()
-            sample(10, c.page)
+            sample(10, srgbLerp(c.surfaceElevated, c.lanes[0], .14f * 82 / 92))
             test.runOnIdle { state = daily.copy(machines = listOf(m.copy(trouble = Trouble.AWAY))) }
             test.waitForIdle()
-            sample(22, c.well)
+            sample(22, srgbLerp(c.surfaceElevated, c.lanes[0], .14f * 70 / 92))
             test.onNodeWithTag("model.1", true).assertIsSelected()
         }
     }

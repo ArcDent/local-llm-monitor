@@ -239,12 +239,12 @@ class FrameTest {
                 dock.handoff = from to "coder"
                 data = state.copy(checking = setOf("coder"))
             }
-            onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+            onNodeWithTag("sure.title", true).assertTextEquals("重启 chatbot")
             val panels = nav.panelStack
             assertNotNull(nav.backTarget())
             drag()
             runOnIdle { dispatcher.dispatchOnBackCancelled() }
-            onNodeWithTag("dock.title", true).assertIsDisplayed()
+            onNodeWithTag("sure.title", true).assertIsDisplayed()
             assertEquals(from to "coder", dock.handoff)
             assertTrue(sent.isEmpty())
             drag()
@@ -295,8 +295,10 @@ class FrameTest {
         clears { onNodeWithTag("rename", true).performClick() }
         runOnIdle { nav.back() }
         clears { onNodeWithTag("seg.1", true).performClick() }
+        onNodeWithTag("dock.save.0", true).assertDoesNotExist()
         clears { onNodeWithTag("cfg.port.input", true).performTextReplacement("18092") }
-        onNodeWithTag("cfg.savebar", true).assertExists()
+        onNodeWithTag("dock.save.0", true).assertExists()
+        onNodeWithTag("dock.save.1", true).assertExists()
     }
 
     @Test fun tinyConfirmationScrollsOnlyTheCopyAndKeepsBothButtonsClickable() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
@@ -316,10 +318,10 @@ class FrameTest {
             }
         }
         val window = onNodeWithTag("window", true).fetchSemanticsNode().boundsInRoot
-        val buttons = (0..1).map { onNodeWithTag("dock.act.$it", true).assertIsDisplayed().assertHasClickAction() }
+        val buttons = listOf("sure.cancel", "sure.go").map { onNodeWithTag(it, true).assertIsDisplayed().assertHasClickAction() }
         val bounds = buttons.map { it.fetchSemanticsNode().boundsInRoot }
         assertTrue(bounds.all { it.top >= window.top && it.bottom <= window.bottom && it.height >= 48 * 3 })
-        val copy = onNodeWithTag("dock.text", true)
+        val copy = onNodeWithTag("sure.text", true)
         val y = copy.fetchSemanticsNode().positionInRoot.y
         copy.performScrollTo()
         assertTrue(copy.fetchSemanticsNode().positionInRoot.y < y)
@@ -346,11 +348,11 @@ class FrameTest {
         fun dock() = onNodeWithTag("dock", useUnmergedTree = true).fetchSemanticsNode()
         val bottom = dock().boundsInRoot.bottom
         runOnIdle { data = state.copy(ask = ask) }
-        onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
-        onNodeWithTag("dock.text", true).assertTextEquals(ask.impact())
+        onNodeWithTag("sure.title", true).assertTextEquals("重启 chatbot")
+        onNodeWithTag("sure.text", true).assertTextEquals(ask.impact())
         val box = dock()
-        assertEquals(350f, box.size.width / 3f, 1f)
-        assertEquals(131f, box.size.height / 3f, 1f)
+        assertEquals(358f, box.size.width / 3f, 1f)
+        assertEquals(140f, box.size.height / 3f, 1f)
         assertEquals(bottom, box.boundsInRoot.bottom, 0f)
         onNodeWithText("取消").performClick()
         assertEquals(64f, dock().size.height / 3f, 1f)
@@ -616,11 +618,13 @@ class FrameTest {
         nav.show(Tab.DASH)
         val closed = mutableListOf<String>()
         nav.setPanel(BackPanel.metricsDetail, true) { closed += "detail" }
-        nav.setPanel(BackPanel.metricsPicker, true) { closed += "picker" }
+        nav.openMetrics()
+        assertTrue(nav.metricsOpen)
         nav.back()
-        assertEquals(listOf("picker"), closed)
+        assertFalse(nav.metricsOpen)
+        assertTrue(closed.isEmpty())
         nav.back()
-        assertEquals(listOf("picker", "detail"), closed)
+        assertEquals(listOf("detail"), closed)
         nav.dirty = true
         nav.show(Tab.SET)
         assertEquals(Tab.DASH, nav.place.tab)
@@ -653,6 +657,32 @@ class FrameTest {
         }
     }
 
+    @Test fun submitAndSaveKeepTheirWidthWhileBusy() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Frameworks("install")))
+        var busy by mutableStateOf(false)
+        var save by mutableStateOf(false)
+        runOnUiThread { activity!!.setContent {
+            LlmonTheme(false) {
+                Frame(state, nav, {}) { page ->
+                    if (page is Page.OpsSub) PageColumn(page) {
+                        if (save) SaveBar("保存并重启", {}, {}, onSaveOnly = {}, busy = busy)
+                        else SubmitBar("llama.cpp", "68 MiB", "下载并安装", {}, busy = busy)
+                    }
+                }
+            }
+        } }
+        fun checkWidth(tag: String, label: String) {
+            val button = onNodeWithTag(tag, true)
+            val width = button.assertIsEnabled().fetchSemanticsNode().size.width
+            runOnIdle { busy = true }
+            button.assertIsNotEnabled().assert(hasAnyDescendant(hasText(label)))
+            assertEquals(width, button.fetchSemanticsNode().size.width)
+        }
+        checkWidth("dock.submit", "正在提交")
+        runOnIdle { busy = false; save = true }
+        checkWidth("dock.save.1", "正在保存")
+    }
+
     @Test fun launchSlotHasOneSubmissionTargetAcrossViewportChanges() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
         val nav = Nav(Place(Tab.OPS, sub = Sub.Launch))
         var tall by mutableIntStateOf(520)
@@ -665,7 +695,7 @@ class FrameTest {
                         Box(Modifier.requiredSize(360.dp, tall.dp)) {
                             Frame(state, nav, {}) { page ->
                                 PageColumn(page) {
-                                    if (page == Page.OpsSub(Sub.Launch)) DockFormSlot(DockForm.LaunchSubmit) { compact ->
+                                    if (page == Page.OpsSub(Sub.Launch)) DockFormSlot(DockForm.Submit) { compact ->
                                         llmon.app.ui.parts.Btn(if (compact) "提交" else "开启生产", onClick = {
                                             if (lock.tryAcquire()) submitted++
                                         }, modifier = Modifier.k("submit"))
@@ -711,5 +741,50 @@ class FrameTest {
         lock.launch(this) { submitted = true }
         assertTrue(submitted)
         assertFalse(lock.busy)
+    }
+
+    @Test fun metricsUseTheCurrentPageAndBackClosesOnlyTheSheet() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 0f },
+    ) {
+        val nav = Nav(Place(Tab.SET))
+        var data by mutableStateOf(state)
+        runOnUiThread { activity!!.setContent {
+            LlmonTheme(false) {
+                App(data, nav) { if (it is Action.SetMetrics) data = data.copy(prefs = data.prefs.copy(metrics = it.metrics)) }
+            }
+        } }
+        runOnIdle { nav.openMetrics() }
+        onNodeWithTag("metrics.preset.3", true).performClick()
+        onNodeWithTag("metrics.current", true).assertTextEquals("已选 0 / 13")
+        onNodeWithTag("metrics.opt.0.0", true).performClick()
+        onNodeWithTag("metrics.current", true).assertTextEquals("已选 1 / 13")
+        runOnIdle { activity!!.onBackPressedDispatcher.onBackPressed() }
+        onNodeWithTag("sheet", true).assertDoesNotExist()
+        assertEquals(Place(Tab.SET), nav.place)
+        assertFalse(nav.metricsOpen)
+        assertEquals(listOf(MetricId.GENERATION_SPEED), data.prefs.metrics)
+    }
+
+    @Test fun portConflictUsesDetailConfirmationOnlyWithFullScope() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 0f },
+    ) {
+        val machine = state.machine!!
+        val item = machine.instances.first().copy(state = RunState.FAILED, portInUse = true)
+        var scope by mutableStateOf(Scope.FULL)
+        val nav = Nav(Place(detail = item.id))
+        var asked = 0
+        val sent = mutableListOf<Action>()
+        runOnUiThread { activity!!.setContent {
+            LlmonTheme(false) {
+                Frame(state.copy(machines = listOf(machine.copy(scope = scope, instances = listOf(item)))), nav, { sent += it }) {
+                    if (it is Page.Detail) DockPortAction(it.instanceId) { asked++ }
+                }
+            }
+        } }
+        onNodeWithText("换空闲端口并启动").performClick()
+        runOnIdle { assertEquals(1, asked); assertTrue(sent.isEmpty()); scope = Scope.OPERATE }
+        onNodeWithText("换空闲端口并启动").assertDoesNotExist()
+        onNodeWithText("启动").performClick()
+        runOnIdle { assertEquals(listOf(Action.Request(item.id, Op.START)), sent) }
     }
 }

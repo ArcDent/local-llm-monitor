@@ -42,12 +42,15 @@ fun outline(kind: WipeKind, q: Float, size: Size, anchors: List<Rect>, forward: 
 
 private fun growsRight(kind: WipeKind, forward: Boolean) = forward && kind != WipeKind.MACHINE && kind != WipeKind.NOTICES
 
+internal fun opsFallback(h: Float) = listOf(.28f, .65f).map { Rect(Offset(0f, h * it), Size.Zero) }
+
 /** 除了详情和绑定，新画面都只有一条会动的边，从上到下给出它经过的点。 */
 private fun edge(kind: WipeKind, q: Float, size: Size, anchors: List<Rect>, forward: Boolean, point: (Float, Float) -> Unit) {
     val w = size.width
     val h = size.height
     val a = anchors.firstOrNull()?.center ?: Offset(w / 2, if (kind == WipeKind.DASH) h / 3 else h / 2)
     val right = growsRight(kind, forward)
+    val arcs = if (kind == WipeKind.OPS && anchors.isEmpty()) opsFallback(h) else anchors
     fun x(y: Float): Float {
         val lead = when (kind) {
             WipeKind.DASH -> {
@@ -57,21 +60,11 @@ private fun edge(kind: WipeKind, q: Float, size: Size, anchors: List<Rect>, forw
             }
             WipeKind.OPS -> {
                 var d = 0f
-                if (anchors.isEmpty()) {
-                    for (cy in floatArrayOf(h * .28f, h * .62f)) {
-                        val u = (y - cy) / 92f
-                        if (abs(u) < 1f) {
-                            val v = 1f - u * u
-                            d = maxOf(d, 42f * v * v)
-                        }
-                    }
-                } else {
-                    for (i in anchors.indices) {
-                        val u = (y - anchors[i].center.y) / 92f
-                        if (abs(u) < 1f) {
-                            val v = 1f - u * u
-                            d = maxOf(d, 42f * v * v)
-                        }
+                for (i in arcs.indices) {
+                    val u = (y - arcs[i].center.y) / 92f
+                    if (abs(u) < 1f) {
+                        val v = 1f - u * u
+                        d = maxOf(d, 42f * v * v)
                     }
                 }
                 d

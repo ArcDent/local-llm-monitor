@@ -17,12 +17,11 @@ import org.robolectric.RobolectricTestRunner
 class BaselineTest {
     @Composable
     private fun manual(shift: Int = 0) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top)) {
+        Column(Modifier.padding(horizontal = PageEdge).padding(top = LocalInsets.current.top)) {
             BackBar("返回") {}
-            Spacer(Modifier.height(4.dp))
-            BasicText("手动填写", Modifier.k("title"), style = type(26, 550, leading = 1.31f))
-            Spacer(Modifier.height(14.dp))
-            Field("管理 API 地址", "https://llm.example.com", {}, modifier = Modifier.k("field.0"),
+            BasicText("手动填写", Modifier.padding(4.dp).k("title"), style = lineType(22, 28, 600))
+            Spacer(Modifier.height(12.dp))
+            Field("管理 API 地址", "", {}, placeholder = "https://llm.example.com", modifier = Modifier.k("field.0"),
                 labelModifier = Modifier.k("field.0.label"))
             Spacer(Modifier.height(14.dp))
             Field("管理密钥", "", {}, password = true, placeholder = "llmon_ 开头",
@@ -32,21 +31,31 @@ class BaselineTest {
         }
     }
 
+    @Test fun toleranceIsOnlyForMixedColors() {
+        val c = Colors.light
+        val oneOff = c.ink.copy(red = c.ink.red + 1f / 255)
+        assertFalse(matchesColor("ink", oneOff, c))
+        val mixed = "rgb(10, 20, 30)|rgb(40, 50, 60)"
+        assertTrue(matchesColor(mixed, css("rgb(9, 21, 29)"), c))
+        assertTrue(matchesColor(mixed, css("rgb(41, 49, 61)"), Colors.dark))
+        assertFalse(matchesColor(mixed, css("rgb(10, 22, 30)"), c))
+    }
+
     @Test fun controlsMatch() {
         var maxError = 0f
         for (width in listOf(360, 390, 430)) for (scale in listOf(1f, 1.3f)) for (dark in listOf(false, true)) {
             val field = Baseline.check("manual", width, scale, dark) { manual() }
-            // 返回行、标题、20dp 间隔和两行核对信息。首行分隔线占 1dp。
+            // 核对页标题有上下各 4dp 内距，提示和两行核对信息相隔 12dp。
             val row = 14 * 1.571f * scale + 20
-            val noteTop = (48 + 4 + 26 * 1.31f * scale + 20 + maxOf(48f, row + 1) + maxOf(48f, row)).dp
+            val noteTop = (52 + 8 + kotlin.math.ceil(28 * scale) + 20 + 2 * maxOf(48f, row) + 12).dp
             val note = Baseline.check("verify", width, scale, dark, only = listOf("note.")) {
-                Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + noteTop)) {
-                    Note(Tone.WARN, "这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", Modifier.k("note.0"))
+                Column(Modifier.padding(horizontal = PageEdge).padding(top = LocalInsets.current.top + noteTop)) {
+                    Note(null, "这把管理密钥可以看状态和启停；改端口、开启生产和模型管理需要「完全」权限。", Modifier.k("note.0"))
                 }
             }
             val readonlyNote = Baseline.check("readonly", width, scale, dark, only = listOf("note.")) {
-                Column(Modifier.padding(horizontal = 20.dp).padding(top = LocalInsets.current.top + noteTop)) {
-                    Note(Tone.WARN, "这把管理密钥只能查看状态和日志，不能启停或修改配置。", Modifier.k("note.0"))
+                Column(Modifier.padding(horizontal = PageEdge).padding(top = LocalInsets.current.top + noteTop)) {
+                    Note(null, "这把管理密钥只能查看状态和日志，不能启停或修改配置。", Modifier.k("note.0"))
                 }
             }
             maxError = maxOf(maxError, field, note, readonlyNote)

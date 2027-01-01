@@ -41,7 +41,12 @@ internal class Controls(private val reader: Readings) {
         }
     }
 
-    fun request(id: String, op: Op) {
+    fun savedRevisionChanged(id: String) {
+        notes[id] = SavedRevisionChanged.message
+        app.render()
+    }
+
+    fun request(id: String, op: Op, revisionId: String) {
         if (id in reading) return
         when (val active = states[id]) {
             is State.Checking -> if (active.request.op == Op.START) return
@@ -50,6 +55,7 @@ internal class Controls(private val reader: Readings) {
         }
         val machine = reader.machine
         val shown = machine.instances.find { it.id == id } ?: return
+        if (revisionId.isNotEmpty() && shown.revisionId != revisionId) return savedRevisionChanged(id)
         if (op != Op.START || states[id] != null || waiting != null) cancelAsk()
         advance(id, Event.Request(shown, op, machine.scope, reader.api != null))
     }

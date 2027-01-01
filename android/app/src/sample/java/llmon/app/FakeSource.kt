@@ -206,7 +206,8 @@ class FakeSource(
                 val m = _state.value.machine ?: return
                 updateMachine(m.id) { it.copy(past = it.past.filterNot { p -> p.id == action.id }) }
             }
-            is Action.Request -> handleRequest(action.instanceId, action.op)
+            is Action.Request -> handleRequest(action.instanceId, action.op, action.revisionId)
+            is SavedRevisionChanged -> updateState { it.copy(notes = it.notes + (action.instanceId to SavedRevisionChanged.message)) }
             is Action.Confirm -> handleConfirm(action.ask)
             Action.CancelAsk -> handleCancelAsk()
             is Action.Reread -> handleReread(action.instanceId)
@@ -301,9 +302,10 @@ class FakeSource(
         updateState { it.copy(snack = nextSnack(msg)) }
     }
 
-    private fun handleRequest(instanceId: String, op: Op) {
+    private fun handleRequest(instanceId: String, op: Op, revisionId: String = "") {
         val m = _state.value.machine ?: return
         val inst = m.instances.find { it.id == instanceId } ?: return
+        if (revisionId.isNotEmpty() && inst.revisionId != revisionId) return send(SavedRevisionChanged(instanceId))
         if (ctrl !is Control.State.Idle) {
             ctrlJob?.cancel()
             ctrl = Control.State.Idle

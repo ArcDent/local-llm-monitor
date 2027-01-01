@@ -76,6 +76,7 @@ internal val Tab.dockX get() = (ordinal - 1.5f) * 74f
 
 internal class Turn(val bottom: Page, val top: Page, val closing: Boolean, val from: Rect?, var under: Turn? = null) {
     val q = Progress(if (closing) 1f else 0f)
+    internal var anchors: List<Rect>? = null
     val tabs = bottom.tab() != null && top.tab() != null
     val forward = !tabs || top.tab()!! > bottom.tab()!!
     private val startX: Float = under?.lineX ?: bottom.tab()?.dockX ?: 0f
@@ -93,8 +94,8 @@ class Nav(start: Place = Place()) {
         private set
     var dirty by mutableStateOf(false)
     var sheetOpen by mutableStateOf(false)
-    var openMetricPicker by mutableStateOf(false)
-    internal var revealPicker by mutableStateOf(false)
+    var metricsOpen by mutableStateOf(false)
+        private set
     internal val popups = PopupStack()
     var pageGeneration by mutableLongStateOf(0L)
         private set
@@ -145,7 +146,7 @@ class Nav(start: Place = Place()) {
         shown.ask ?: dock?.handoff?.takeIf { current == Page.Dash && it.second in shown.checking }
     }
     private val guarded get() = discard || question != null || place.machinesMenu || dirty || closeEditor != null ||
-        sheetOpen || popups.covered || panelStack.isNotEmpty()
+        metricsOpen || sheetOpen || popups.covered || panelStack.isNotEmpty()
 
     fun setPanel(panel: BackPanel, open: Boolean, page: Page = current, onClose: () -> Unit = {}) {
         val stack = panels[page].orEmpty() - panel
@@ -218,13 +219,12 @@ class Nav(start: Place = Place()) {
             closers.keys.removeAll { it.first == old }
         }
         pageGeneration++
-        if (current == Page.Dash) revealPicker = false
         cancelPortLocate()
         closeEditor = null
     }
 
     internal fun backTarget(): Any? {
-        if (popups.covered || sheetOpen) return null
+        if (metricsOpen || popups.covered || sheetOpen) return null
         val action = when {
             discard -> discardAction
             place.machinesMenu -> "machines"
@@ -271,11 +271,13 @@ class Nav(start: Place = Place()) {
             leavingPage()
             if (discard) resolveDiscard(false)
             dirty = false
+            closeMetrics()
             sheetOpen = false
             discard = false
             stop()
         }
         if (last.binding == null && next.binding != null && next.machines.isNotEmpty()) {
+            closeMetrics()
             bindOrigin = touch
             prepare(place.page(), Page.Bind, false)
             settle(Page.Bind)
@@ -334,21 +336,18 @@ class Nav(start: Place = Place()) {
             scope?.launch {
                 if (speedScale == 0f) scroll.scrollTo(0) else scroll.animateScrollTo(0, tween(TURN, easing = flow))
             }
-        } else protect {
-            if (tab == Tab.DASH && openMetricPicker) revealPicker = true
-            go(Place(tab))
-        }
+        } else protect { go(Place(tab)) }
     }
 
-    fun openDetail(instanceId: String, from: Rect? = null, initialTab: String = "over",
-                   replace: Boolean = place.sub == Sub.Launch) {
-        val next = Place(place.tab, instanceId, initialTab)
+    fun openDetail(instanceId: String, from: Rect? = null, replace: Boolean = place.sub == Sub.Launch) {
+        val next = Place(place.tab, instanceId)
         if (replace) { dirty = false; go(next, from, true) } else protect { go(next, from) }
     }
 
     fun openSub(sub: Sub, from: Rect? = null) = protect { go(Place(place.tab, sub = sub), from) }
     fun openStrata(from: Rect? = null) = openSub(Sub.Models("strata"), from)
-    fun chooseMetrics() = protect { openMetricPicker = true; revealPicker = true; go(Place(Tab.DASH)) }
+    fun openMetrics() { metricsOpen = true }
+    fun closeMetrics() { metricsOpen = false }
     fun machinesMenu(open: Boolean) { place = place.copy(machinesMenu = open) }
 
     internal fun drag(p: Float) {
@@ -371,6 +370,7 @@ class Nav(start: Place = Place()) {
     fun back() {
         if (guarded) cancelDrag()
         when {
+            metricsOpen -> closeMetrics()
             discard -> resolveDiscard(false)
             place.machinesMenu -> machinesMenu(false)
             question != null -> cancelQuestion()
@@ -417,19 +417,35 @@ class Nav(start: Place = Place()) {
 val LocalNav = staticCompositionLocalOf<Nav> { error("Frame") }
 private val LocalBlocks = staticCompositionLocalOf<MutableMap<Any, Rect>> { error("Frame") }
 
-fun Modifier.anchor(): Modifier = composed {
+fun Modifier.anchor(name: String = ""): Modifier = composed {
     val blocks = LocalBlocks.current
-    val id = remember { Any() }
-    DisposableEffect(blocks) { onDispose { blocks.remove(id) } }
+    val id = remember(name) { if (name.isEmpty()) Any() else name }
+    DisposableEffect(blocks, id) { onDispose { blocks.remove(id) } }
     onGloballyPositioned { blocks[id] = Rect(it.positionInRoot(), it.size.toSize()) }
 }
 
 private fun Rect.dp(d: Float) = Rect(left / d, top / d, right / d, bottom / d)
-private fun Turn.profile(blocks: Collection<Rect>, h: Float, d: Float): List<Rect> {
-    val rows = blocks.map { it.dp(d) }.sortedBy { it.top }
+internal fun Turn.profile(blocks: Map<Any, Rect>, h: Float, d: Float): List<Rect> {
+    // 缓存画布可能在中途重建，正向、反向和被第三页打断时仍用起步位置。
+    anchors?.let { return it }
+    return measureProfile(blocks, h, d).also { anchors = it }
+}
+
+private fun Turn.measureProfile(blocks: Map<Any, Rect>, h: Float, d: Float): List<Rect> {
+    fun Rect.visible() = takeIf { bottom > 40 && top < h - 40 }?.copy(top = maxOf(0f, top), bottom = minOf(h, bottom))
+    if (top == Page.Ops) {
+        val quick = blocks["quick"]?.dp(d)?.visible()
+        val rest = listOfNotNull(blocks["core"], blocks["sys"]).mapNotNull { it.dp(d).visible() }
+        if (quick != null && rest.isNotEmpty()) {
+            val lower = rest.first().copy(bottom = rest.last().bottom)
+            if (lower.center.y - quick.center.y >= 200f) return listOf(quick, lower)
+        }
+        return opsFallback(h)
+    }
+    val rows = blocks.values.map { it.dp(d) }.sortedBy { it.top }
     if (top == Page.Settings) return listOf(Rect.Zero) + rows.filter { it.top > 0 && it.top < h }
-    val seen = rows.filter { it.bottom > 40 && it.top < h - 40 }.map { it.copy(top = maxOf(0f, it.top), bottom = minOf(h, it.bottom)) }
-    if (top == Page.Gpus || top == Page.Ops) return seen
+    val seen = rows.mapNotNull { it.visible() }
+    if (top == Page.Gpus) return seen
     val middle = Rect(Offset(0f, h / 2), Size.Zero)
     if (top == Page.Dash) return listOf(when {
         rows.firstOrNull()?.bottom?.let { it > 40 } == true -> seen.firstOrNull() ?: middle
@@ -464,7 +480,7 @@ private fun Layer(at: Page, move: Turn?, state: AppState, shown: Boolean, page: 
             Page.Bind -> WipeKind.BIND
         }
         val dp = size / density
-        val anchors = move.profile(blocks.values, dp.height, density)
+        val anchors = move.profile(blocks, dp.height, density)
         val matrix = Matrix().apply { scale(density, density) }
         val eraser = WipeEraser()
         val layer = Paint()
@@ -487,7 +503,7 @@ private fun Layer(at: Page, move: Turn?, state: AppState, shown: Boolean, page: 
             }
         }
     }
-    CompositionLocalProvider(LocalBlocks provides blocks) {
+    CompositionLocalProvider(LocalBlocks provides blocks, LocalPage provides at) {
         Layout({
             Box(Modifier.then(if (shown) Modifier else Modifier.clearAndSetSemantics { })
                 .fillMaxSize().then(clip).graphicsLayer().background(c.page)) { drawn[0](at) }
@@ -642,7 +658,7 @@ fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable
                 val child = measurable.measure(limits)
                 val bottom = maxOf(insets.bottom.roundToPx(), dock.obstruction) + 12.dp.roundToPx()
                 layout(child.width, child.height + bottom) { child.place(0, 0) }
-            }.padding(start = 20.dp, end = 20.dp, top = insets.top), content = content)
+            }.padding(start = PageEdge, end = PageEdge, top = insets.top), content = content)
         if (enabled) {
             val soft = LocalColors.current.soft
             Column(Modifier.align(Alignment.TopCenter).padding(top = insets.top)
@@ -653,29 +669,6 @@ fun PageColumn(page: Page, onRefresh: (() -> Unit)? = null, content: @Composable
                 }
                 BasicText(if (ready) "松手刷新" else "下拉刷新", style = type(13, color = soft))
             }
-        }
-    }
-}
-
-/** 放在选择器第一组实际可操作的行上，使用未裁切的终点，而不是 Fold 当前露出的高度。 */
-fun Modifier.metricPickerTarget(): Modifier = composed {
-    val nav = LocalNav.current
-    val dock = LocalDockController.current
-    val scope = rememberCoroutineScope()
-    val insets = LocalInsets.current
-    val density = LocalDensity.current
-    onGloballyPositioned { coords ->
-        if (!nav.revealPicker || nav.place.tab != Tab.DASH || coords.size.height == 0) return@onGloballyPositioned
-        val scroll = nav.scrolls[Page.Dash] ?: return@onGloballyPositioned
-        val top = coords.positionInRoot().y
-        val min = with(density) { insets.top.toPx() }
-        val max = scroll.viewportSize - dock.obstruction - with(density) { 12.dp.toPx() }
-        if (max <= min) return@onGloballyPositioned
-        nav.revealPicker = false
-        val by = if (top < min) top - min else maxOf(0f, top + coords.size.height - max)
-        val target = (scroll.value + by).toInt()
-        if (target != scroll.value && !scroll.isScrollInProgress) scope.launch {
-            if (speedScale == 0f) scroll.scrollTo(target) else scroll.animateScrollTo(target, tween(TURN, easing = FLOW))
         }
     }
 }

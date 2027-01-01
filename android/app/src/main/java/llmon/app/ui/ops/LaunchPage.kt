@@ -1,28 +1,19 @@
 package llmon.app.ui.ops
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import llmon.app.core.*
 import llmon.app.net.Reply
 import llmon.app.net.conflict
@@ -30,13 +21,12 @@ import llmon.app.ui.Action
 import llmon.app.ui.AppState
 import llmon.app.ui.LocalOps
 import llmon.app.ui.Sub
-import llmon.app.ui.frame.DockForm
-import llmon.app.ui.frame.DockFormSlot
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.SubmitBar
 import llmon.app.ui.frame.SubmitLock
-import llmon.app.ui.frame.TURN
+import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
@@ -77,14 +67,13 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     val c = LocalColors.current
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Launch)) { BackBar("返回") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Launch)) { BackBar("返回管理", "开启生产") { nav.back() } }
         return
     }
 
     if (machine.scope != Scope.FULL) {
         PageColumn(Page.OpsSub(Sub.Launch)) {
-            BackBar("返回") { nav.back() }
-            BasicText("开启生产", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
+            BackBar("返回管理", "开启生产") { nav.back() }
             PermGate(machine.id, "开启生产", "安排和启动新的生产实例需要完全权限。", send)
         }
         return
@@ -121,9 +110,11 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     var nextArgKey by remember(machine.id) { mutableLongStateOf(1L) }
     var env by remember(machine.id) { mutableStateOf<List<EnvPair>>(emptyList()) }
 
-    var advOpen by remember(machine.id) { mutableStateOf(false) }
+    var open by remember(machine.id) { mutableStateOf("") }
+    var settling by remember(machine.id) { mutableStateOf<Job?>(null) }
     var newFlag by remember(machine.id) { mutableStateOf("") }
     var newFlagVal by remember(machine.id) { mutableStateOf("") }
+    var masked by remember(machine.id) { mutableStateOf(false) }
     var previewCmd by remember(machine.id) { mutableStateOf("") }
     var previewBusy by remember(machine.id) { mutableStateOf(false) }
 
@@ -145,7 +136,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
         nav.dirty = changed
         onDispose { nav.dirty = false }
     }
-    var submitError by remember(machine.id) { mutableStateOf("") }
+    var submitError by remember(machine.id) { mutableStateOf<PageError?>(null) }
     var resourceConflict by remember(warningKey) { mutableStateOf<ResourceConflictSnap?>(null) }
 
     val connected = machine.isConnected()
@@ -255,6 +246,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
         appliedRows = argRows
         newFlag = ""
         newFlagVal = ""
+        masked = false
         env = tier.env
         previewCmd = ""
         confirmedWarning = null
@@ -322,7 +314,7 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     fun submitSnapshot(cfg: InstanceConfig, parsedIds: List<String>, forceIgnoreWarning: Boolean) {
         if (!connected || generation != nav.pageGeneration) return
         lock.launch(scope) {
-            submitError = ""
+            submitError = null
             val res = ops.createInstance(
                 machineId = machine.id,
                 config = cfg,
@@ -342,32 +334,32 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                     if (conflict?.code == "resource_changed") {
                         resourceConflict = ResourceConflictSnap(conflict, cfg, parsedIds)
                     } else {
-                        submitError = replyErrorMessage(res)
+                        submitError = PageError(replyErrorMessage(res), reveal = true)
                     }
                 }
             }
         }
     }
 
-    fun submit(forceIgnoreWarning: Boolean) {
+    fun submit() {
         val cfg = buildConfig()
         if (cfg.name.isEmpty()) {
-            submitError = "请填写服务名。"
+            submitError = PageError("请填写服务名。", reveal = true)
             return
         }
         if (cfg.frameworkVersionId.isEmpty() || cfg.modelPath.isEmpty()) {
-            submitError = "请先选择框架版本和模型权重。"
+            submitError = PageError("请先选择框架版本和模型权重。", reveal = true)
             return
         }
         if (portMode == "custom" && cfg.listenPort !in 1..65535) {
-            submitError = "监听端口需在 1 到 65535 之间。"
+            submitError = PageError("监听端口需在 1 到 65535 之间。", reveal = true)
             return
         }
         val currentNeedConfirm = recommend?.tiers?.find { it.id == selectedTierId }?.let { !it.fit } == true
         val currentConfirmed = confirmedWarning == warningSnapshot()
-        if (currentNeedConfirm && !currentConfirmed && !forceIgnoreWarning) return
+        if (currentNeedConfirm && !currentConfirmed) return
         val parsedIds = splitModelIds(modelIdsText)
-        submitSnapshot(cfg, parsedIds, if (forceIgnoreWarning) true else currentNeedConfirm && currentConfirmed)
+        submitSnapshot(cfg, parsedIds, currentNeedConfirm && currentConfirmed)
     }
 
     val selectedTier = recommend?.tiers?.find { it.id == selectedTierId }
@@ -377,225 +369,150 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
         selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty() && serviceName.isNotBlank() &&
         (!needConfirmFit || ignoreWarning)
 
+    val addr = if (portMode == "custom") "$listenHost:$listenPort" else "自动分配地址"
+    fun toggle(key: String) {
+        if (lock.busy) return
+        settling?.cancel()
+        open = if (open == key) "" else key
+    }
+    fun settle() {
+        settling?.cancel()
+        val scroll = nav.scrolls[Page.OpsSub(Sub.Launch)] ?: return
+        val start = scroll.value
+        val row = open
+        if (scope.speedScale == 0f) {
+            open = ""
+            return
+        }
+        settling = scope.launch {
+            // 即使拖回原位或取消返回手势，也不再自动收起。
+            val cancelled = withTimeoutOrNull((120 * speedScale).toLong()) {
+                snapshotFlow {
+                    scroll.isScrollInProgress || scroll.value != start || nav.dragging || nav.discard ||
+                        nav.pageGeneration != generation || open != row
+                }.first { it }
+            }
+            if (cancelled == null && row == open && generation == nav.pageGeneration) open = ""
+        }
+    }
+    LaunchedEffect(connected, generation) {
+        if (!connected || generation == null) settling?.cancel()
+    }
+    fun pickModel(path: String, name: String) {
+        if (path != selectedModelPath) {
+            selectedModelPath = path
+            resetDerivedSelection()
+            if (!nameEdited) {
+                serviceName = suggestSlug(name)
+                if (!modelIdsEdited) modelIdsText = serviceName
+            }
+        }
+        settle()
+    }
+    val modelName = if (isStrata) strataPrepared.find { it.configPath == selectedModelPath }?.let { it.title.ifEmpty { it.name } }
+        else models.find { it.path == selectedModelPath }?.name
+    val pickModifier = if (!submitting) Modifier else Modifier.semantics { disabled() }
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.OpsSub(Sub.Launch)) {
-            BackBar("返回") { nav.back() }
-            BasicText("开启生产", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-            BasicText(
-                "在 ${machine.name} 上安排一个新的生产实例",
-                Modifier.padding(top = 4.dp),
-                style = type(13, 450, c.soft),
-            )
-
+            BackBar("返回管理", "开启生产") { settling?.cancel(); nav.back() }
+            Spacer(Modifier.height(8.dp))
             if (loading && frameworks.isEmpty()) {
                 BusyNote("正在读取框架版本与模型权重…")
                 return@PageColumn
             }
             if (!connected || expired) ErrorBar("推荐配置与估算已过期。手工参数已保留。")
             ErrorBar(loadError, onRetry = ::loadInitial)
-
+            ErrorBar(submitError)
             if (frameworks.isEmpty()) {
-                Note(
-                    Tone.WARN,
-                    "这台推理机器还没有已登记的框架版本，请先安装或登记框架。",
-                    Modifier.padding(top = 12.dp),
-                    actions = {
-                        Pill("去安装框架版本", main = true, onClick = { nav.openSub(Sub.Frameworks("install")) })
-                    },
-                )
+                Note(Tone.WARN, "还没有已登记的框架版本，请先安装一个。", actions = {
+                    Pill("去安装框架版本", main = true, onClick = { nav.openSub(Sub.Frameworks("install")) })
+                })
                 return@PageColumn
             }
-
-            SectionCap("1. 选择框架版本")
-            frameworks.forEachIndexed { idx, fw ->
-                RadioRow(
-                    title = "${fw.framework} ${fw.version}".trim(),
-                    subtitle = fw.problem.ifEmpty { fw.binaryPath.ifEmpty { fw.installRoot } },
-                    badge = if (fw.state == "ready") "就绪" to StaticTone.GOOD else fw.state to StaticTone.WARN,
-                    selected = fw.id == selectedFwId,
-                    enabled = !submitting,
-                    topDivider = idx > 0,
-                    modifier = Modifier.k("launch.fw.$idx"),
-                    onClick = {
-                        if (selectedFwId != fw.id) {
-                            selectedFwId = fw.id
-                            selectedModelPath = ""
-                            resetDerivedSelection()
+            Group(tag = "group.0") {
+                MoreRow("框架版本", open == "fw", { toggle("fw") }, selectedFw?.let { "${it.framework} ${it.version}" } ?: "请选择",
+                    "launch.fw.0", pickModifier) {
+                    GroupRows {
+                        frameworks.forEachIndexed { idx, fw ->
+                            RadioRow("${fw.framework} ${fw.version}".trim(), fw.id == selectedFwId, {
+                                if (selectedFwId != fw.id) {
+                                    selectedFwId = fw.id
+                                    selectedModelPath = ""
+                                    resetDerivedSelection()
+                                }
+                                settle()
+                            }, "launch.fw.option.$idx", !submitting,
+                                subtitle = fw.problem.ifEmpty { fw.binaryPath.ifEmpty { fw.installRoot } },
+                                badge = if (fw.state == "ready") "就绪" to StaticTone.GOOD else fw.state to StaticTone.WARN)
                         }
-                    },
-                )
-            }
-
-            SectionCap(
-                if (isStrata) "2. 选择已准备的 Strata 模型配置" else "2. 选择模型权重",
-                action = if (isStrata) {
-                    { Pill("准备 Strata 模型", onClick = { nav.openStrata() }) }
-                } else null,
-            )
-            if (isStrata) {
-                if (strataLoading) {
-                    BusyNote("正在读取已准备的 Strata 模型配置…")
-                } else if (strataPrepared.isEmpty()) {
-                    Note(
-                        Tone.WARN,
-                        "当前 Strata 框架下还没有已准备好的模型配置。",
-                        actions = {
-                            Pill("去准备 Strata 模型", main = true, onClick = { nav.openStrata() })
-                        },
-                    )
-                } else {
-                    strataPrepared.forEachIndexed { idx, sm ->
-                        RadioRow(
-                            title = sm.title.ifEmpty { sm.name },
-                            subtitle = sm.configPath,
-                            badge = when {
-                                sm.filesMissing -> "文件缺失" to StaticTone.BAD
-                                !sm.engineReady -> "缺少引擎" to StaticTone.WARN
-                                else -> "已就绪" to StaticTone.GOOD
-                            },
-                            selected = sm.configPath == selectedModelPath,
-                            enabled = !submitting && !sm.filesMissing && sm.engineReady,
-                            topDivider = idx > 0,
-                            modifier = Modifier.k("launch.model.$idx"),
-                            onClick = {
-                                resourceConflict = null
-                                if (selectedModelPath != sm.configPath) {
-                                    selectedModelPath = sm.configPath
-                                    resetDerivedSelection()
-                                }
-                                if (!nameEdited) {
-                                    val slug = suggestSlug(sm.name.ifEmpty { sm.model })
-                                    serviceName = slug
-                                    if (!modelIdsEdited) modelIdsText = slug
-                                }
-                            },
-                        )
                     }
                 }
-            } else {
-                Fold(models.size > 12) {
-                    MonoField(
-                        label = "",
-                        value = modelQuery,
-                        onChange = { modelQuery = it },
-                        placeholder = "搜索模型权重名称",
-                        mono = false,
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                }
-                val shownModels = models.filter {
-                    models.size <= 12 || modelQuery.isBlank() || it.name.contains(modelQuery, ignoreCase = true)
-                }
-                if (shownModels.isEmpty()) {
-                    Note(
-                        Tone.WARN,
-                        "没有找到可用的主模型权重。",
-                        actions = {
-                            Pill("查看模型目录", onClick = { nav.openSub(Sub.Models("weights")) })
-                        },
-                    )
-                } else {
-                    Rows(shownModels, key = { it.path }) { idx, w ->
-                        RadioRow(
-                            title = w.name,
-                            subtitle = "${w.format} · ${w.role.ifEmpty { "主权重" }} · ${Words.gib(w.sizeBytes)}",
-                            selected = w.path == selectedModelPath,
-                            enabled = !submitting,
-                            topDivider = idx > 0,
-                            modifier = Modifier.k("launch.model.$idx"),
-                            onClick = {
-                                resourceConflict = null
-                                if (selectedModelPath != w.path) {
-                                    selectedModelPath = w.path
-                                    resetDerivedSelection()
+                MoreRow(if (isStrata) "模型配置" else "模型权重", open == "model", { toggle("model") },
+                    modelName ?: "没有可用的", "launch.model.0", pickModifier) {
+                    Column {
+                        if (isStrata) {
+                            if (strataLoading) BusyNote("正在读取已准备的 Strata 模型配置…")
+                            else if (strataPrepared.isEmpty()) Note(Tone.WARN, "当前 Strata 框架下还没有已准备好的模型配置。")
+                            else GroupRows {
+                                strataPrepared.forEachIndexed { idx, sm ->
+                                    RadioRow(sm.title.ifEmpty { sm.name }, sm.configPath == selectedModelPath,
+                                        { pickModel(sm.configPath, sm.name.ifEmpty { sm.model }) }, "launch.model.option.$idx",
+                                        !submitting && !sm.filesMissing && sm.engineReady, subtitle = sm.configPath,
+                                        badge = when {
+                                            sm.filesMissing -> "文件缺失" to StaticTone.BAD
+                                            !sm.engineReady -> "缺少引擎" to StaticTone.WARN
+                                            else -> "已就绪" to StaticTone.GOOD
+                                        })
                                 }
-                                if (!nameEdited) {
-                                    val slug = suggestSlug(w.name)
-                                    serviceName = slug
-                                    if (!modelIdsEdited) modelIdsText = slug
-                                }
-                            },
-                        )
+                            }
+                        } else {
+                            if (models.size > 12) Box(Modifier.padding(16.dp, 10.dp)) {
+                                WeightSearch(modelQuery, "查找模型权重") { modelQuery = it }
+                            }
+                            val shown = models.filter { models.size <= 12 || it.name.contains(modelQuery, true) }
+                            if (shown.isEmpty()) BasicText("没有找到可用的主模型权重。", Modifier.padding(16.dp), style = type(color = c.soft))
+                            Rows(shown, key = { it.path }) { idx, w ->
+                                RadioRow(w.name.wrappable(), w.path == selectedModelPath, { pickModel(w.path, w.name) },
+                                    "launch.model.option.$idx", !submitting,
+                                    modifier = if (idx > 0) Modifier.edgeLine(c.line) else Modifier,
+                                    subtitle = "${w.format} · ${w.role.ifEmpty { "主权重" }} · ${Words.gib(w.sizeBytes)}")
+                            }
+                        }
+                        Pill(if (isStrata) "准备新模型" else "查看模型目录", modifier = Modifier.padding(16.dp, 6.dp),
+                            onClick = { if (isStrata) nav.openStrata() else nav.openSub(Sub.Models("weights")) })
                     }
                 }
-                modelWarnings.forEach { warn ->
-                    BasicText(warn, Modifier.padding(top = 6.dp), style = type(12, 450, c.warnFg))
-                }
             }
-
+            if (!isStrata) modelWarnings.forEach { Note(Tone.WARN, it) }
             if (selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty()) {
-                SectionCap(
-                    "3. 推荐配置档位",
-                    action = { Pill("刷新推荐", onClick = { recommendTick++ }, enabled = connected && !recommendLoading && !submitting) },
-                )
-                if (recommendLoading && recommend == null) {
-                    BusyNote("正在计算推荐配置…")
-                } else if (recommendError.isNotEmpty()) {
-                    ErrorBar(recommendError, onRetry = { recommendTick++ })
-                } else {
+                SectionHead("推荐配置", modifier = Modifier.padding(top = GroupGap), tag = "cap.0")
+                if (recommendLoading && recommend == null) BusyNote("正在计算推荐配置…")
+                else if (recommendError.isNotEmpty()) ErrorBar(recommendError, onRetry = { recommendTick++ })
+                else {
                     val rec = recommend
-                    if (rec != null && !rec.eligible && rec.ineligibleReason.isNotEmpty()) {
-                        Note(Tone.WARN, rec.ineligibleReason)
-                    }
-                    TierList(selectedTierId) { mark ->
-                        rec?.tiers?.forEach { tier ->
+                    if (rec != null && !rec.eligible && rec.ineligibleReason.isNotEmpty()) Note(Tone.WARN, rec.ineligibleReason)
+                    Group(tag = "group.1") {
+                        rec?.tiers?.forEach { tier -> key(tier.id) {
                             val picked = tier.id == selectedTierId
-                            val badgeText = when {
-                                !tier.available -> "不可用"
-                                tier.fit -> "放得下"
-                                else -> "显存不足"
-                            }
-                            val badgeTone = when {
-                                !tier.available -> StaticTone.NEUTRAL
-                                tier.fit -> StaticTone.GOOD
-                                else -> StaticTone.WARN
-                            }
+                            val tag = "tier.${tier.id}"
                             val enabled = connected && tier.available && !submitting
-                            val press = rememberPressProgress(enabled, survivesClick = !manual || picked, targetKey = tier.id)
-                            val base = if (picked) srgbMixOver(c.surface, c.selectedBg, c.selectedBg.alpha) else c.surface
-                            val fill = srgbLerp(base, srgbMixOver(c.surface, c.wash, c.wash.alpha), press.value)
-                            val edge = if (picked) c.accent else srgbLerp(c.controlLine, c.controlHover, press.value)
-                            val shape = RoundedCornerShape(10.dp)
-                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).heightIn(min = 88.dp)
-                                .then(if (picked) mark else Modifier).clip(shape)
-                                .background(if (enabled) fill else c.well)
-                                .border(1.dp, if (enabled) edge else c.frame, shape)
-                                .semantics { selected = picked }
-                                .pressFeedback(press, Role.RadioButton) {
-                                    if (!picked) {
-                                        if (manual) pendingTier = tier else applyTier(tier)
-                                    }
-                                }.padding(12.dp).k("tier.${tier.id}"),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioMark(picked, enabled)
-                                if (LocalDensity.current.fontScale <= 1.15f) TierGlyph(tier.concurrency)
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        Arrangement.SpaceBetween,
-                                        Alignment.CenterVertically,
-                                    ) {
-                                        BasicText(tier.label, Modifier.weight(1f), style = type(14, 600, if (enabled) c.ink else c.soft))
-                                        StaticBadge(badgeText, badgeTone)
-                                    }
-                                    FlowRow(
-                                        maxItemsInEachRow = 2,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        val ctxText = if (tier.contextLength >= 1024) "${tier.contextLength / 1024}K" else "${tier.contextLength}"
-                                        BasicText("上下文 $ctxText", style = type(12, 450, c.soft))
-                                        BasicText("并发 ${tier.concurrency}", style = type(12, 450, c.soft))
-                                        BasicText("显存 ${Words.gib(tier.usage.vramTotalBytes)}", style = type(12, 450, c.soft))
-                                        BasicText("内存 ${Words.gib(tier.usage.ramTotalBytes)}", style = type(12, 450, c.soft))
-                                    }
-                                    if (!tier.available && tier.unavailableReason.isNotEmpty()) {
-                                        BasicText(tier.unavailableReason, style = type(12, 450, c.soft))
+                            val detail = lineType(13, 20, color = if (enabled) c.soft else c.muted)
+                            OptionBody(tag, tier.label, tier.badge(), picked, enabled, {
+                                if (!picked) {
+                                    if (manual) pendingTier = tier else applyTier(tier)
+                                }
+                            }, tier = true) {
+                                BasicText(tier.summary(), Modifier.k("$tag.meta.0"), style = detail)
+                                if (!tier.available && tier.unavailableReason.isNotEmpty()) BasicText(tier.unavailableReason, style = detail)
+                                Fold(picked) {
+                                    Column {
+                                        BasicText("显存 ${Words.gib(tier.usage.vramTotalBytes)} · 内存 ${Words.gib(tier.usage.ramTotalBytes)}",
+                                            Modifier.k("$tag.meta.1"), style = detail)
+                                        if (tier.confidence.isNotBlank()) BasicText(tier.confidence, Modifier.k("$tag.basis"), style = detail)
                                     }
                                 }
                             }
-                        }
+                        } }
                     }
                     selectedTier?.eviction?.let { ev ->
                         Note(
@@ -618,94 +535,213 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                 }
             }
 
-            SectionCap("4. 服务名、标识与直连端口")
-            MonoField(
-                label = "服务名（创建后不可改）",
-                value = serviceName,
-                onChange = {
-                    serviceName = it
-                    nameEdited = true
-                    if (!modelIdsEdited) modelIdsText = it
-                    previewCmd = ""
+            if (needConfirmFit) {
+                Note(Tone.WARN, "显存不足，开启生产可能失败。")
+                CheckRow("仍要尝试开启", ignoreWarning, {
+                    val snapNow = warningSnapshot()
+                    confirmedWarning = if (confirmedWarning == snapNow) null else snapNow
                     resourceConflict = null
-                },
-                placeholder = "chatbot",
-                enabled = !submitting,
-                modifier = Modifier.k("launch.name"),
-            )
-            Spacer(Modifier.height(12.dp))
-            MonoField(
-                label = "模型标识（多个用逗号隔开，留空则仅直连）",
-                value = modelIdsText,
-                onChange = {
-                    modelIdsText = it
-                    modelIdsEdited = true
-                    resourceConflict = null
-                },
-                placeholder = serviceName.ifEmpty { "chatbot" },
-                enabled = !submitting,
-                modifier = Modifier.k("launch.model_ids"),
-            )
-            Spacer(Modifier.height(12.dp))
-            BasicText("直连端口", style = type(13, 500, c.soft))
-            FlowRow(
-                Modifier.padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Chip("自动分配（127.0.0.1）", portMode == "auto", { portMode = "auto"; previewCmd = ""; resourceConflict = null }, enabled = !submitting)
-                Chip("自定义监听地址与端口", portMode == "custom", { portMode = "custom"; previewCmd = ""; resourceConflict = null }, enabled = !submitting)
+                }, "launch.ignore_warning", !submitting && connected)
             }
-            Fold(open = portMode == "custom") {
-                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MonoField(
-                        label = "监听地址",
-                        value = listenHost,
-                        onChange = { listenHost = it; previewCmd = ""; resourceConflict = null },
-                        placeholder = "100.64.0.10",
-                        enabled = !submitting,
-                        modifier = Modifier.k("launch.host"),
-                    )
-                    MonoField(
-                        label = "监听端口",
-                        value = listenPort,
-                        onChange = { listenPort = it; previewCmd = ""; resourceConflict = null },
-                        placeholder = "18020",
-                        numeric = true,
-                        enabled = !submitting,
-                        modifier = Modifier.k("launch.port"),
-                    )
+            Group(Modifier.padding(top = GroupGap), tag = "group.2") {
+                MoreRow("名称、地址与自启", open == "name", { toggle("name") }, tag = "launch.name",
+                    subtitle = "${serviceName.ifBlank { "未命名" }} · $addr · ${if (autostart) "开机自启" else "手动启动"}") {
+                    Column(Modifier.padding(16.dp, 14.dp)) {
+                        MonoField(
+                            label = "服务名，创建后不能改",
+                            value = serviceName,
+                            onChange = {
+                                serviceName = it
+                                nameEdited = true
+                                if (!modelIdsEdited) modelIdsText = it
+                                previewCmd = ""
+                                resourceConflict = null
+                            },
+                            placeholder = "chatbot",
+                            enabled = !submitting,
+                            modifier = Modifier.k("launch.service"),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        BasicText("直连地址", style = lineType(13, 18, color = c.soft))
+                        FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Choice("自动分配", portMode == "auto", { portMode = "auto"; previewCmd = ""; resourceConflict = null }, enabled = !submitting)
+                            Choice("指定地址", portMode == "custom", { portMode = "custom"; previewCmd = ""; resourceConflict = null }, enabled = !submitting)
+                        }
+                        Fold(open = portMode == "custom") {
+                            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                MonoField(
+                                    label = "监听地址",
+                                    value = listenHost,
+                                    onChange = { listenHost = it; previewCmd = ""; resourceConflict = null },
+                                    placeholder = "100.64.0.10",
+                                    enabled = !submitting,
+                                    modifier = Modifier.weight(1.6f).k("launch.host"),
+                                )
+                                MonoField(
+                                    label = "监听端口",
+                                    value = listenPort,
+                                    onChange = { listenPort = it; previewCmd = ""; resourceConflict = null },
+                                    placeholder = "18020",
+                                    numeric = true,
+                                    enabled = !submitting,
+                                    modifier = Modifier.weight(1f).k("launch.port"),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        MonoField(
+                            label = "模型标识，多个用逗号隔开，留空就只能直连",
+                            value = modelIdsText,
+                            onChange = {
+                                modelIdsText = it
+                                modelIdsEdited = true
+                                resourceConflict = null
+                            },
+                            placeholder = serviceName.ifEmpty { "chatbot" },
+                            enabled = !submitting,
+                            modifier = Modifier.k("launch.model_ids"),
+                        )
+                        SwitchRow("开机自启", autostart, { autostart = !autostart; previewCmd = ""; resourceConflict = null },
+                            tag = "launch.autostart", enabled = !submitting)
+                    }
                 }
-            }
-            Spacer(Modifier.height(8.dp))
-            SwitchRow(
-                label = "开机自启",
-                subtitle = "推理机器开机时自动启动这个生产实例",
-                checked = autostart,
-                enabled = !submitting,
-                onToggle = { autostart = !autostart; previewCmd = ""; resourceConflict = null },
-                modifier = Modifier.k("launch.autostart"),
-            )
-
-            ExpandRow("高级启动参数与命令预览", advOpen, { advOpen = !advOpen }, Modifier.k("launch.adv"))
-            Fold(open = advOpen) {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Rows(argRows, key = { it.key }) { idx, row ->
-                        Column(Modifier.fillMaxWidth().padding(top = if (idx > 0) 8.dp else 0.dp)) {
-                            val isSecret = isSensitiveArgName(row.entry.flag)
-                            if (row.valuesDraft != null) {
-                                Column(
-                                    Modifier.fillMaxWidth().k("launch.arg.$idx"),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
+                MoreRow("参数与启动命令", open == "args", { toggle("args") }, tag = "launch.adv",
+                    subtitle = if (manual) "手工参数 ${argRows.size} 项" else selectedTier?.summary() ?: "${argRows.size} 项参数") {
+                    Column(Modifier.fillMaxWidth().padding(16.dp, 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("刷新推荐", onClick = { recommendTick++ }, enabled = connected && !recommendLoading && !submitting)
+                        Rows(argRows, key = { it.key }) { idx, row ->
+                            Column(Modifier.fillMaxWidth().padding(top = if (idx > 0) 8.dp else 0.dp)) {
+                                val isSecret = isSensitiveArgName(row.entry.flag)
+                                if (row.valuesDraft != null) {
+                                    Column(
+                                        Modifier.fillMaxWidth().k("launch.arg.$idx"),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            BasicText(
+                                                row.entry.flag.wrappable(),
+                                                Modifier.weight(1f),
+                                                style = type(12, 500, c.ink).copy(fontFamily = FontFamily.Monospace),
+                                            )
+                                            IconBtn(
+                                                glyph = Glyph.CROSS,
+                                                label = "删除 ${row.entry.flag}",
+                                                enabled = !submitting,
+                                                onClick = {
+                                                    argRows = argRows.filterNot { it.key == row.key }
+                                                    previewCmd = ""
+                                                    resourceConflict = null
+                                                },
+                                                modifier = Modifier.k("launch.arg.$idx.del"),
+                                            )
+                                        }
+                                        row.valuesDraft.forEachIndexed { valIdx, itemVal ->
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(start = 12.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                MonoField(
+                                                    label = "",
+                                                    value = itemVal,
+                                                    onChange = { nextVal ->
+                                                        argRows = argRows.map { item ->
+                                                            if (item.key != row.key) item
+                                                            else {
+                                                                val nextVals = item.valuesDraft.orEmpty().mapIndexed { i, old ->
+                                                                    if (i == valIdx) nextVal else old
+                                                                }
+                                                                item.copy(
+                                                                    valuesDraft = nextVals,
+                                                                    valuesEdited = nextVals != item.entry.values,
+                                                                )
+                                                            }
+                                                        }
+                                                        previewCmd = ""
+                                                        resourceConflict = null
+                                                    },
+                                                    placeholder = "值 ${valIdx + 1}",
+                                                    secret = isSecret,
+                                                    enabled = !submitting,
+                                                    modifier = Modifier.weight(1f).k("launch.arg.$idx.val.$valIdx"),
+                                                )
+                                                IconBtn(
+                                                    glyph = Glyph.CROSS,
+                                                    label = "删除 ${row.entry.flag} 第 ${valIdx + 1} 项",
+                                                    enabled = !submitting,
+                                                    onClick = {
+                                                        argRows = argRows.map { item ->
+                                                            if (item.key != row.key) item
+                                                            else {
+                                                                val nextVals = item.valuesDraft.orEmpty().filterIndexed { i, _ -> i != valIdx }
+                                                                item.copy(
+                                                                    valuesDraft = nextVals,
+                                                                    valuesEdited = nextVals != item.entry.values,
+                                                                )
+                                                            }
+                                                        }
+                                                        previewCmd = ""
+                                                        resourceConflict = null
+                                                    },
+                                                    modifier = Modifier.k("launch.arg.$idx.val.$valIdx.del"),
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(start = 12.dp),
+                                            horizontalArrangement = Arrangement.Start,
+                                        ) {
+                                            Pill(
+                                                "+ 值",
+                                                enabled = !submitting,
+                                                onClick = {
+                                                    argRows = argRows.map { item ->
+                                                        if (item.key != row.key) item
+                                                        else {
+                                                            val nextVals = item.valuesDraft.orEmpty() + ""
+                                                            item.copy(
+                                                                valuesDraft = nextVals,
+                                                                valuesEdited = nextVals != item.entry.values,
+                                                            )
+                                                        }
+                                                    }
+                                                    previewCmd = ""
+                                                    resourceConflict = null
+                                                },
+                                                modifier = Modifier.k("launch.arg.$idx.add_val"),
+                                            )
+                                        }
+                                    }
+                                } else {
                                     Row(
-                                        Modifier.fillMaxWidth(),
+                                        Modifier.fillMaxWidth().k("launch.arg.$idx"),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         BasicText(
-                                            row.entry.flag.wrappable(),
-                                            Modifier.weight(1f),
+                                            row.entry.flag,
+                                            Modifier.widthIn(min = 84.dp, max = 140.dp),
                                             style = type(12, 500, c.ink).copy(fontFamily = FontFamily.Monospace),
+                                        )
+                                        MonoField(
+                                            label = "",
+                                            value = row.entry.value,
+                                            onChange = { v ->
+                                                argRows = argRows.map { item ->
+                                                    if (item.key != row.key) item
+                                                    else item.copy(entry = item.entry.copy(value = v))
+                                                }
+                                                previewCmd = ""
+                                                resourceConflict = null
+                                            },
+                                            placeholder = "开关可留空",
+                                            secret = isSecret,
+                                            enabled = !submitting,
+                                            modifier = Modifier.weight(1f).k("launch.arg.$idx.input"),
                                         )
                                         IconBtn(
                                             glyph = Glyph.CROSS,
@@ -719,218 +755,92 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
                                             modifier = Modifier.k("launch.arg.$idx.del"),
                                         )
                                     }
-                                    row.valuesDraft.forEachIndexed { valIdx, itemVal ->
-                                        Row(
-                                            Modifier.fillMaxWidth().padding(start = 12.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            MonoField(
-                                                label = "",
-                                                value = itemVal,
-                                                onChange = { nextVal ->
-                                                    argRows = argRows.map { item ->
-                                                        if (item.key != row.key) item
-                                                        else {
-                                                            val nextVals = item.valuesDraft.orEmpty().mapIndexed { i, old ->
-                                                                if (i == valIdx) nextVal else old
-                                                            }
-                                                            item.copy(
-                                                                valuesDraft = nextVals,
-                                                                valuesEdited = nextVals != item.entry.values,
-                                                            )
-                                                        }
-                                                    }
-                                                    previewCmd = ""
-                                                    resourceConflict = null
-                                                },
-                                                placeholder = "值 ${valIdx + 1}",
-                                                secret = isSecret,
-                                                enabled = !submitting,
-                                                modifier = Modifier.weight(1f).k("launch.arg.$idx.val.$valIdx"),
-                                            )
-                                            IconBtn(
-                                                glyph = Glyph.CROSS,
-                                                label = "删除 ${row.entry.flag} 第 ${valIdx + 1} 项",
-                                                enabled = !submitting,
-                                                onClick = {
-                                                    argRows = argRows.map { item ->
-                                                        if (item.key != row.key) item
-                                                        else {
-                                                            val nextVals = item.valuesDraft.orEmpty().filterIndexed { i, _ -> i != valIdx }
-                                                            item.copy(
-                                                                valuesDraft = nextVals,
-                                                                valuesEdited = nextVals != item.entry.values,
-                                                            )
-                                                        }
-                                                    }
-                                                    previewCmd = ""
-                                                    resourceConflict = null
-                                                },
-                                                modifier = Modifier.k("launch.arg.$idx.val.$valIdx.del"),
-                                            )
-                                        }
-                                    }
-                                    Row(
-                                        Modifier.fillMaxWidth().padding(start = 12.dp),
-                                        horizontalArrangement = Arrangement.Start,
-                                    ) {
-                                        Pill(
-                                            "+ 值",
-                                            enabled = !submitting,
-                                            onClick = {
-                                                argRows = argRows.map { item ->
-                                                    if (item.key != row.key) item
-                                                    else {
-                                                        val nextVals = item.valuesDraft.orEmpty() + ""
-                                                        item.copy(
-                                                            valuesDraft = nextVals,
-                                                            valuesEdited = nextVals != item.entry.values,
-                                                        )
-                                                    }
-                                                }
-                                                previewCmd = ""
-                                                resourceConflict = null
-                                            },
-                                            modifier = Modifier.k("launch.arg.$idx.add_val"),
-                                        )
-                                    }
-                                }
-                            } else {
-                                Row(
-                                    Modifier.fillMaxWidth().k("launch.arg.$idx"),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    BasicText(
-                                        row.entry.flag,
-                                        Modifier.widthIn(min = 84.dp, max = 140.dp),
-                                        style = type(12, 500, c.ink).copy(fontFamily = FontFamily.Monospace),
-                                    )
-                                    MonoField(
-                                        label = "",
-                                        value = row.entry.value,
-                                        onChange = { v ->
-                                            argRows = argRows.map { item ->
-                                                if (item.key != row.key) item
-                                                else item.copy(entry = item.entry.copy(value = v))
-                                            }
-                                            previewCmd = ""
-                                            resourceConflict = null
-                                        },
-                                        placeholder = "开关可留空",
-                                        secret = isSecret,
-                                        enabled = !submitting,
-                                        modifier = Modifier.weight(1f).k("launch.arg.$idx.input"),
-                                    )
-                                    IconBtn(
-                                        glyph = Glyph.CROSS,
-                                        label = "删除 ${row.entry.flag}",
-                                        enabled = !submitting,
-                                        onClick = {
-                                            argRows = argRows.filterNot { it.key == row.key }
-                                            previewCmd = ""
-                                            resourceConflict = null
-                                        },
-                                        modifier = Modifier.k("launch.arg.$idx.del"),
-                                    )
                                 }
                             }
                         }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MonoField(
-                            "",
-                            newFlag,
-                            { newFlag = it },
-                            placeholder = "--ctx-size",
-                            enabled = !submitting,
-                            modifier = Modifier.weight(1f).k("launch.arg.new_flag"),
-                        )
-                        val newValSecret = isSensitiveArgName(newFlag)
-                        // Compose BasicTextField 动态切 visualTransformation 不更新 isPassword 语义，切敏感状态时重建节点。
-                        key(newValSecret) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MonoField(
+                                "",
+                                newFlag,
+                                {
+                                    newFlag = it
+                                    if (newFlagVal.isNotEmpty() && isSensitiveArgName(it)) masked = true
+                                },
+                                placeholder = "--ctx-size",
+                                enabled = !submitting,
+                                modifier = Modifier.weight(1f).k("launch.arg.new_flag"),
+                            )
                             MonoField(
                                 "",
                                 newFlagVal,
-                                { newFlagVal = it },
+                                {
+                                    newFlagVal = it
+                                    masked = it.isNotEmpty() && (masked || isSensitiveArgName(newFlag))
+                                },
                                 placeholder = "值",
-                                secret = newValSecret,
+                                secret = masked || isSensitiveArgName(newFlag),
                                 enabled = !submitting,
                                 modifier = Modifier.weight(1f).k("launch.arg.new_val"),
                             )
+                            Pill(
+                                "添加",
+                                enabled = !submitting,
+                                onClick = {
+                                    val f = newFlag.trim()
+                                    if (f.isNotEmpty()) {
+                                        argRows = argRows + LaunchArgRow(key = nextArgKey++, entry = ArgEntry(f, newFlagVal.trim()))
+                                        newFlag = ""
+                                        newFlagVal = ""
+                                        masked = false
+                                        previewCmd = ""
+                                        resourceConflict = null
+                                    }
+                                },
+                                modifier = Modifier.k("launch.arg.add"),
+                            )
                         }
                         Pill(
-                            "添加",
-                            enabled = !submitting,
+                            "预览启动命令", busy = previewBusy,
+                            enabled = connected && !previewBusy && selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty(),
                             onClick = {
-                                val f = newFlag.trim()
-                                if (f.isNotEmpty()) {
-                                    argRows = argRows + LaunchArgRow(key = nextArgKey++, entry = ArgEntry(f, newFlagVal.trim()))
-                                    newFlag = ""
-                                    newFlagVal = ""
-                                    previewCmd = ""
-                                    resourceConflict = null
+                                scope.launch {
+                                    previewBusy = true
+                                    try {
+                                        when (val res = ops.previewInstance(machine.id, buildConfig())) {
+                                            is Reply.Ok -> previewCmd = res.value
+                                            is Reply.Err -> submitError = PageError(replyErrorMessage(res), reveal = true)
+                                        }
+                                    } finally {
+                                        previewBusy = false
+                                    }
                                 }
                             },
-                            modifier = Modifier.k("launch.arg.add"),
+                            modifier = Modifier.k("launch.preview"),
                         )
-                    }
-                    Pill(
-                        if (previewBusy) "正在生成…" else "预览启动命令",
-                        enabled = connected && !previewBusy && selectedFwId.isNotEmpty() && selectedModelPath.isNotEmpty(),
-                        onClick = {
-                            scope.launch {
-                                previewBusy = true
-                                try {
-                                    when (val res = ops.previewInstance(machine.id, buildConfig())) {
-                                        is Reply.Ok -> previewCmd = res.value
-                                        is Reply.Err -> submitError = replyErrorMessage(res)
-                                    }
-                                } finally {
-                                    previewBusy = false
-                                }
-                            }
-                        },
-                        modifier = Modifier.k("launch.preview"),
-                    )
-                    if (previewCmd.isNotEmpty()) {
-                        CmdPreviewBox(previewCmd, Modifier.k("launch.cmd"))
-                    }
-                }
-            }
-
-            DockFormSlot(DockForm.LaunchSubmit) { compact ->
-                Column(Modifier.fillMaxWidth()) {
-                    if (needConfirmFit) CheckRow("仍要尝试开启", "预计显存不足，开启生产可能失败。",
-                        checked = ignoreWarning, enabled = !submitting && connected,
-                        onToggle = {
-                            val snapNow = warningSnapshot()
-                            confirmedWarning = if (confirmedWarning == snapNow) null else snapNow
-                            resourceConflict = null
-                        },
-                        modifier = Modifier.k("launch.ignore_warning"))
-                    ErrorBar(submitError)
-                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                        if (!compact) {
-                            val estimate = when {
-                                expired || !connected -> "推荐与估算已过期"
-                                manual -> "已修改手工参数，估算仅供参考"
-                                selectedTier == null -> "选好框架和模型后自动估算显存"
-                                else -> "预计显存 ${Words.gib(selectedTier.usage.vramTotalBytes)} · 内存 ${Words.gib(selectedTier.usage.ramTotalBytes)}"
-                            }
-                            BasicText(estimate, Modifier.weight(1f), style = type(13, 500, c.ink))
+                        if (previewCmd.isNotEmpty()) {
+                            CmdPreviewBox(previewCmd, Modifier.k("launch.cmd"))
                         }
-                        Btn(if (submitting) "正在开启…" else "开启生产", BtnKind.MAIN,
-                            enabled = canSubmit, wide = compact, immediate = true,
-                            onClick = { submit(false) }, modifier = Modifier.widthIn(min = 104.dp).k("launch.submit"))
                     }
                 }
             }
+            val estimate = when {
+                expired || !connected -> "推荐与估算已过期"
+                manual -> "已修改手工参数，估算仅供参考"
+                selectedTier == null -> "先选模型权重"
+                else -> "${Words.gib(selectedTier.usage.vramTotalBytes)} · ${selectedTier.badge().first}"
+            }
+            val ink = when (selectedTier?.badge()?.second) {
+                StaticTone.GOOD -> c.goodFg
+                StaticTone.WARN -> c.warnFg
+                StaticTone.BAD -> c.badFg
+                else -> c.ink
+            }
+            SubmitBar(estimate, addr, "开启生产", ::submit, enabled = canSubmit, busy = submitting,
+                color = if (manual || expired || !connected) c.ink else ink)
         }
 
         SureSheet(open = pendingTier != null, label = "覆盖手工参数", title = "用推荐配置覆盖手工参数？",
@@ -967,21 +877,14 @@ fun LaunchPage(state: AppState, send: (Action) -> Unit) {
     }
 }
 
-@Composable
-private fun TierList(selected: String, content: @Composable ColumnScope.(Modifier) -> Unit) {
-    val accent = LocalColors.current.accent
-    var bounds by remember { mutableStateOf<Pair<Float, Float>?>(null) }
-    val target = bounds.takeIf { selected.isNotEmpty() }
-    val top = target?.let { animateFloatAsState(it.first, tween(TURN, easing = FLOW)) }
-    val bottom = target?.let { animateFloatAsState(it.second, tween(TURN, easing = FLOW)) }
-    Column(Modifier.fillMaxWidth().drawWithContent {
-        drawContent()
-        if (top != null && bottom != null) drawLine(accent, Offset(1.5.dp.toPx(), top.value + 8.dp.toPx()),
-            Offset(1.5.dp.toPx(), bottom.value - 8.dp.toPx()), 3.dp.toPx())
-    }) {
-        content(Modifier.onPlaced {
-            val y = it.positionInParent().y
-            bounds = y to y + it.size.height
-        })
-    }
+private fun RecommendTier.summary(): String {
+    val ctx = if (contextLength >= 1024) "${contextLength / 1024}K" else "$contextLength"
+    return "上下文 $ctx · 并发 $concurrency"
+}
+
+private fun RecommendTier.badge() = when {
+    !available -> "不可用" to StaticTone.NEUTRAL
+    !fit -> "显存不足" to StaticTone.BAD
+    "显存较紧" in warnings -> "显存较紧" to StaticTone.WARN
+    else -> "放得下" to StaticTone.GOOD
 }

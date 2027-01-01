@@ -1,5 +1,8 @@
 package llmon.app
 
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
 import kotlin.math.roundToLong
 import kotlinx.serialization.json.*
 import llmon.app.core.*
@@ -67,7 +70,7 @@ internal fun readScene(json: String): Scene {
     val machines = parsed.map { it.first }
     val firstOps = parsed.firstOrNull()?.second ?: OpsSnapshot()
     val state = AppState(
-        // 样式稿导出时固定用浅色，设置页右上角写的也是「浅色」。
+        // 样式稿导出时固定用浅色。
         prefs = Prefs(look = Look.LIGHT, metrics = metrics, metricRange = metricRange),
         machines = machines,
         appVersion = "v0.3.0",
@@ -210,7 +213,8 @@ private fun JsonObject.machineWithOps(): Pair<Machine, OpsSnapshot> {
     instObjs.zip(instances).forEach { (raw, inst) ->
         val cfg = raw.instanceConfig(inst)
         val revId = inst.revisionId.ifEmpty { "rev-${inst.revision ?: 1}" }
-        configs[inst.id] = InstanceConfigDoc(revId, cfg)
+        configs[inst.id] = InstanceConfigDoc(revId, cfg,
+            lastHealthyRevisionId = raw.optionalNum("lastHealthyRev")?.let { "rev-${it.toInt()}" }.orEmpty())
         commands[inst.id] = buildPreviewCommand(cfg, fwById[cfg.frameworkVersionId])
         val revs = raw.optionalItems("revisions").mapIndexed { idx, r ->
             val n = (r.optionalNum("rev") ?: (inst.revision ?: 1) - idx.toDouble()).toInt()
@@ -218,7 +222,17 @@ private fun JsonObject.machineWithOps(): Pair<Machine, OpsSnapshot> {
                 id = "rev-$n",
                 number = n,
                 summary = r.optional("summary").orEmpty(),
-                createdAt = checked - (idx + 1) * 3_600_000L,
+                createdAt = r.optional("at")?.let { at ->
+                    val zone = ZoneId.of("Asia/Shanghai")
+                    val today = Instant.ofEpochMilli(checked).atZone(zone).toLocalDate()
+                    val parts = at.split(' ')
+                    val date = when (parts.first()) {
+                        "今天" -> today.atTime(LocalTime.parse(parts[1]))
+                        "昨天" -> today.minusDays(1).atTime(LocalTime.parse(parts[1]))
+                        else -> today.withMonth(parts[0].toInt()).withDayOfMonth(parts[2].toInt()).atStartOfDay()
+                    }
+                    date.atZone(zone).toInstant().toEpochMilli()
+                } ?: checked - (idx + 1) * 3_600_000L,
                 startedOk = r.flag("healthy"),
                 config = cfg,
             )
@@ -356,8 +370,10 @@ private fun JsonObject.gpu(): Gpu {
     val parts = if (flag("legacy")) null else optionalItems("parts").map {
         GpuPart(it.str("id"), ((it.optionalNum("gib") ?: 0.0) * GiB).roundToLong())
     }
-    val other = parts?.let { ((optionalNum("other") ?: 0.0) * GiB).roundToLong() }
-    val usedBytes = parts?.sumOf { it.bytes }?.plus(other!!) ?: ((optionalNum("usedOnly") ?: 0.0) * GiB).roundToLong()
+    // 八卡场景沿用了 crowd 的旧总量。有显存明细时，只按生产实例和其他程序相加。
+    val other = ((optionalNum("other") ?: 0.0) * GiB).roundToLong()
+    val usedBytes = parts?.let { it.sumOf(GpuPart::bytes) + other }
+        ?: ((optionalNum("usedOnly") ?: 0.0) * GiB).roundToLong()
     val temps = optionalPoints("temps")
     val vramSeries = optionalPoints("vramUsedSeries").ifEmpty {
         if (temps.isNotEmpty()) List(temps.size) { usedBytes.toDouble() } else emptyList()
@@ -372,7 +388,7 @@ private fun JsonObject.gpu(): Gpu {
         usedBytes = usedBytes,
         totalBytes = ((optionalNum("total") ?: 0.0) * GiB).roundToLong(),
         parts = parts,
-        otherBytes = other,
+        otherBytes = other.takeIf { parts != null },
         temperatures = temps,
         utilizations = optionalPoints("utils").map { it?.div(100) },
         monitored = flagOr("monitored", true),
@@ -480,7 +496,7 @@ internal fun buildPreviewCommand(config: InstanceConfig, fw: FrameworkVersion?):
         parts += config.listenPort.toString()
     }
     for (arg in config.args) {
-        if (arg.flag.isBlank()) continue
+        if (arg.flag.isBlank() || isSensitiveArgName(arg.flag) || arg.value == "[已隐藏]" || arg.values?.contains("[已隐藏]") == true) continue
         parts += arg.flag
         if (arg.value.isNotEmpty()) parts += arg.value
     }
@@ -511,26 +527,33 @@ internal fun sampleStrataCatalog(now: Long): StrataCatalog = StrataCatalog(
         StrataFamily(
             id = "qwen3-moe",
             title = "Qwen3 MoE",
+            about = "适合 24 GiB 单卡与大内存混合推理",
             engineReady = true,
             engineBytes = 142L * MiB,
             contexts = listOf(32768, 65536, 131072),
             defaultContext = 65536,
             models = listOf(
-                StrataSpec("30B-A3B-Q4", "推荐 · 单卡 4090 可全速运行", (16.4 * GiB).roundToLong(), recommended = true, verdict = "fits", online = true),
-                StrataSpec("30B-A3B-Q8", "部分专家常驻内存，速度略慢", (30.8 * GiB).roundToLong(), recommended = false, verdict = "slower", online = true),
-                StrataSpec("235B-A22B-Q4", "超出当前推理机器可用内存", (124.0 * GiB).roundToLong(), recommended = false, verdict = "no", online = true),
+                StrataSpec("30B-A3B-Q4", "推荐 · 单卡 4090 可全速运行", (16.4 * GiB).roundToLong(), recommended = true, verdict = "fits", online = true,
+                    vramBytes = (10.2 * GiB).roundToLong(), ramBytes = (8.4 * GiB).roundToLong()),
+                StrataSpec("30B-A3B-Q8", "部分专家常驻内存，速度略慢", (30.8 * GiB).roundToLong(), recommended = false, verdict = "slower", online = true,
+                    vramBytes = (18.6 * GiB).roundToLong(), ramBytes = (16.0 * GiB).roundToLong()),
+                StrataSpec("235B-A22B-Q4", "超出当前推理机器可用内存", (124.0 * GiB).roundToLong(), recommended = false, verdict = "no", online = true,
+                    vramBytes = (22.4 * GiB).roundToLong(), ramBytes = (112.0 * GiB).roundToLong()),
             ),
         ),
         StrataFamily(
             id = "hy4",
             title = "Hy4 MoE",
+            about = "官方主引擎直接加载 GGUF 规格",
             engineReady = true,
             engineBytes = 142L * MiB,
             contexts = listOf(32768, 131072),
             defaultContext = 32768,
             models = listOf(
-                StrataSpec("Hy4-Mini-Q4", "轻量快速，适合日常助手", (11.8 * GiB).roundToLong(), recommended = true, verdict = "fits", online = true),
-                StrataSpec("Hy4-Pro-Q4", "需要腾出部分显存", (38.2 * GiB).roundToLong(), recommended = false, verdict = "slower", online = true),
+                StrataSpec("Hy4-Mini-Q4", "轻量快速，适合日常助手", (11.8 * GiB).roundToLong(), recommended = true, verdict = "fits", online = true,
+                    vramBytes = (9.4 * GiB).roundToLong(), ramBytes = (4.2 * GiB).roundToLong()),
+                StrataSpec("Hy4-Pro-Q4", "需要腾出部分显存", (38.2 * GiB).roundToLong(), recommended = false, verdict = "slower", online = true,
+                    vramBytes = (21.0 * GiB).roundToLong(), ramBytes = (22.5 * GiB).roundToLong()),
             ),
         ),
     ),

@@ -1,5 +1,6 @@
 package llmon.app.live
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import llmon.app.core.*
@@ -12,6 +13,7 @@ class OpsController internal constructor(private val app: LiveSource) {
     private class Cache {
         val state = MutableStateFlow(OpsSnapshot())
         var pending = 0
+        var forwardGeneration = 0L
     }
     private val machines = mutableMapOf<String, Cache>()
     private fun cache(id: String) = machines.getOrPut(id) { Cache() }
@@ -110,11 +112,19 @@ class OpsController internal constructor(private val app: LiveSource) {
     suspend fun setAutostartOrder(machineId: String, items: List<AutostartItem>) = request(machineId, reread = true,
         save = { copy(configs = emptyMap(), revisions = emptyMap()) }) { it.setAutostartOrder(items) }
 
-    internal suspend fun readForward(machineId: String, silent: Boolean) = request(machineId, full = false, silent = silent,
-        save = { copy(forward = it) }) { it.forward() }
+    internal suspend fun readForward(machineId: String, silent: Boolean): Reply<ForwardInfo> {
+        val cache = cache(machineId)
+        val generation = cache.forwardGeneration
+        return request(machineId, full = false, silent = silent, save = { copy(forward = it) }) {
+            val result = it.forward()
+            if (generation != cache.forwardGeneration) throw CancellationException("统一端口已开始修改")
+            result
+        }
+    }
     suspend fun forward(machineId: String) = readForward(machineId, false)
     // 写入回应只给状态，只有 GET 才带完全权限可见的三个路径。
     private suspend fun changeForward(machineId: String, send: suspend (MachineApi) -> Reply<ForwardInfo>): Reply<ForwardInfo> {
+        cache(machineId).forwardGeneration++
         val result = request(machineId, send = send)
         if (result is Reply.Ok) {
             val current = readForward(machineId, silent = true)
@@ -124,8 +134,10 @@ class OpsController internal constructor(private val app: LiveSource) {
     }
     suspend fun updateForward(machineId: String, patch: ForwardPatch) = changeForward(machineId) { it.updateForward(patch) }
     suspend fun restartForward(machineId: String) = changeForward(machineId) { it.restartForward() }
-    suspend fun adoptForward(machineId: String, instance: String, baseRevisionId: String, modelIds: List<String>) =
-        taskRequest(machineId) { it.adoptForward(instance, baseRevisionId, modelIds) }
+    suspend fun adoptForward(machineId: String, instance: String, baseRevisionId: String, modelIds: List<String>): Reply<BgTask> {
+        cache(machineId).forwardGeneration++
+        return taskRequest(machineId) { it.adoptForward(instance, baseRevisionId, modelIds) }
+    }
 
     suspend fun modelDirs(machineId: String) = request(machineId, save = { copy(modelDirs = it) }) { it.modelDirs() }
     suspend fun setModelDirs(machineId: String, dirs: List<ModelDir>, baseRevision: String) =

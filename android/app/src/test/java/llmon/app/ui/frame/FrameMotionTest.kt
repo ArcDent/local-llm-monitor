@@ -54,7 +54,7 @@ class FrameMotionTest {
         test.mainClock.autoAdvance = false
         test.mainClock.advanceTimeBy(100, ignoreFrameDuration = true)
         val opening = frames({ state = ask }) { size() }
-        assertEquals(131f, opening.last(), 1f)
+        assertEquals(140f, opening.last(), 1f)
         frames({ state = state.copy(ask = null) }) { size() }
         frames({ state = ask }, 9) { size() }
         val cancel = frames({ state = state.copy(ask = null) }) { size() }

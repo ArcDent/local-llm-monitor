@@ -1,5 +1,6 @@
 package llmon.app.ui.board
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -8,14 +9,15 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -24,36 +26,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.math.BigDecimal
 import java.math.MathContext
 import kotlin.math.ceil
 import llmon.app.core.Instance
 import llmon.app.core.Words
-import llmon.app.ui.draw.flowLevel
-import llmon.app.ui.draw.focusFrame
 import llmon.app.ui.frame.Progress
 import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
-internal fun railWidth(width: Dp, big: Boolean) = when {
-    width < 375.dp -> if (big) 78.dp else 72.dp
-    width < 410.dp -> if (big) 80.dp else 76.dp
-    else -> if (big) 82.dp else 80.dp
-}
-
-internal fun railButtonHeight(fs: Float) = maxOf(48f, 2 * ceil(16 * fs) + 14).dp
-
-internal fun flowHeight(count: Int, fs: Float): Dp {
-    val line = ceil(16 * fs).dp
-    val big = fs > 1.15f
-    if (count < 4) return maxOf(if (big) 176.dp else 160.dp, line + (railButtonHeight(fs) + 6.dp) * count)
-    val rows = if (count == 4) 2 else 3
-    return maxOf(108.dp, line * 2 + 24.dp + (if (big) 24.dp else 20.dp) * rows + 4.dp * (rows - 1))
-}
+internal fun railWidth(big: Boolean) = if (big) 104.dp else 92.dp
+private fun railButtonHeight(fs: Float) = if (fs > 1.15f) 58.dp else 48.dp
+internal fun flowHeight(fs: Float) = ceil(18 * fs).dp + 18.dp + railButtonHeight(fs) * 3
 
 internal fun TextMeasurer.shortName(name: String, style: TextStyle, limit: Int, suffix: String = ""): String {
     fun fits(s: String) = measure(s, style, softWrap = false).size.width <= limit
@@ -79,43 +66,18 @@ private fun Instance.rate(full: Boolean): String = when {
     else -> Words.tokens(generation) + if (full) " tok/s" else "/s"
 }
 
-internal data class RailPaint(val b0: Color, val b20: Color, val neutral: Color, val selected: Float) {
-    fun towards(other: RailPaint, t: Float) = RailPaint(srgbLerp(b0, other.b0, t), srgbLerp(b20, other.b20, t),
-        srgbLerp(neutral, other.neutral, t), selected + (other.selected - selected) * t)
+internal const val RailTint = .14f
 
-    fun stops(wash: Color, p: Float): List<Color> {
-        val pressed = srgbMixOver(neutral, wash, wash.alpha)
-        return listOf(srgbLerp(b0, pressed, p), srgbLerp(b20, pressed, p))
-    }
+internal fun Colors.railStops(lane: Color, amount: Float, press: Float): List<Color> {
+    val start = srgbLerp(surfaceElevated, lane, RailTint)
+    return listOf(start, srgbLerp(surfaceElevated, start, amount)).map { srgbLerp(it, ink, .07f * press) }
 }
 
-internal val Colors.tint get() = if (this == Colors.dark) .10f else .08f
-
-internal fun Colors.railPaint(lane: Color, chosen: Boolean, dim: Boolean, late: Boolean): RailPaint {
-    val n = when { late -> well; dim -> page; else -> surface }
-    val b20 = if (chosen) srgbLerp(n, lane, tint) else n
-    val b0 = if (!late && !dim && !chosen) srgbLerp(n, lane, .10f) else b20
-    return RailPaint(b0, b20, n, if (chosen) 1f else 0f)
-}
-
-@Composable
-private fun <T> animatePaint(target: T, blend: (T, T, Float) -> T): T {
-    val still = rememberCoroutineScope().speedScale == 0f
-    val last = remember(LocalColors.current, still) { mutableListOf(target) }
-    val from = remember(target, still) { last[0] }
-    val q = remember(target, still) { Progress(if (still || from == target) 1f else 0f) }
-    LaunchedEffect(q) { q.go(this, 1f, 180) }
-    val paint = blend(from, target, q.now)
-    SideEffect { last[0] = paint }
-    return paint
-}
-
-internal fun cornerPath(right: Float, d: Float, fraction: Float): Path {
+internal fun checkPath(d: Float, fraction: Float): Path {
     val path = Path().apply {
-        moveTo(right - 13 * d, 2 * d)
-        lineTo(right - 8 * d, 2 * d)
-        arcTo(Rect(right - 14 * d, 2 * d, right - 2 * d, 14 * d), -90f, 90f, false)
-        lineTo(right - 2 * d, 12 * d)
+        moveTo(3 * d, 8.6f * d)
+        lineTo(6.2f * d, 11.8f * d)
+        lineTo(13 * d, 4.6f * d)
     }
     if (fraction == 1f) return path
     val measure = PathMeasure().apply { setPath(path, false) }
@@ -123,134 +85,128 @@ internal fun cornerPath(right: Float, d: Float, fraction: Float): Path {
 }
 
 @Composable
+private fun RailMark(colors: List<Color>, lane: Color, progress: Progress, tag: String) {
+    Spacer(Modifier.size(14.dp, 22.dp).k("$tag.mark").drawWithCache {
+        val paths = colors.indices.map { i ->
+            Path().apply {
+                val y = (15 + i * 3) * density
+                val end = (4 + i * 3) * density
+                moveTo(density, y)
+                cubicTo(5 * density, y, 6 * density, end, 11 * density, end)
+            }
+        }
+        val arc = Stroke(1.2f * density, cap = StrokeCap.Round)
+        val tick = Stroke(2.2f * density * .875f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        onDrawBehind {
+            val q = progress.now
+            if (q < .4f) paths.forEachIndexed { i, path -> drawPath(path, colors[i], 1f - q / .4f, style = arc) }
+            else {
+                translate(top = 4.dp.toPx()) { drawPath(checkPath(density * .875f, (q - .4f) / .6f), lane, style = tick) }
+            }
+        }
+    })
+}
+
+@Composable
 internal fun ModelRail(
-    running: List<Instance>, focusModelId: String?, height: Dp, late: Boolean,
-    onToggleFocus: (String) -> Unit, onOpenPackMenu: (Rect) -> Unit, modifier: Modifier = Modifier,
+    running: List<Instance>, focusModelId: String?, late: Boolean,
+    onToggleFocus: (String) -> Unit, onOpenMenu: (Rect) -> Unit,
 ) {
     val c = LocalColors.current
-    val fs = LocalDensity.current.fontScale
-    val line = ceil(16 * fs).dp
-    val frame = focusFrame(focusModelId) { it }
-    val wasCompact = remember { booleanArrayOf(running.size >= 4) }
-    val changedShape = remember(running.size) { wasCompact[0] != (running.size >= 4) }
-    SideEffect { wasCompact[0] = running.size >= 4 }
-    Column(modifier.height(height), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.height(line).k("model.title"), Alignment.Center) {
-            BasicText("模型筛选", style = type(12, 500, c.soft, 16f / 12), softWrap = false)
+    val density = LocalDensity.current
+    val fs = density.fontScale
+    val width = railWidth(fs > 1.15f)
+    val style = lineType(12, 16, 600)
+    val measurer = rememberTextMeasurer()
+    val available = with(density) { (width - 32.dp).roundToPx() }
+    val names = remember(running.map { it.id to it.name }, style, available) {
+        val short = running.map { measurer.shortName(it.name, style, available) }
+        running.mapIndexed { i, inst ->
+            if (short.indexOf(short[i]) == short.lastIndexOf(short[i])) short[i]
+            else measurer.shortName(inst.name, style, available, "·${i + 1}")
         }
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxSize(), Alignment.Center) {
-            Swap(running, Modifier.wrapContentHeight(unbounded = true), key = { it.size >= 4 }, immediate = !changedShape) { list ->
-                if (list.size >= 4) {
-                    ModelPack(list, focusModelId, late, onOpenPackMenu)
-                } else BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val measurer = rememberTextMeasurer()
-                    val available = with(LocalDensity.current) { (maxWidth - 15.dp).roundToPx() }
-                    val style = type(12, 600, leading = 16f / 12)
-                    val names = remember(list.map { it.id to it.name }, style, available) {
-                        val short = list.associate { it.id to measurer.shortName(it.name, style, available) }
-                        val ids = short.keys.sorted()
-                        list.associate { inst ->
-                            val text = short.getValue(inst.id)
-                            val name = if (short.values.count { it == text } == 1) text else
-                                measurer.shortName(inst.name, style, available, "·${ids.indexOf(inst.id) + 1}")
-                            inst.id to name
-                        }
+    }
+    val rest = running.drop(2).takeIf { it.size > 1 }.orEmpty()
+    Column(Modifier.width(width).height(flowHeight(fs))) {
+        BasicText("模型筛选", Modifier.padding(start = 2.dp, bottom = 6.dp).k("model.title"), style = lineType(12, 18, 500, c.soft))
+        // 第三格不因菜单出现而重建，正在看的实例仍用同一个勾。
+        Rows(running.take(3), key = { it.id }) { i, item ->
+            val menu = i == 2 && rest.isNotEmpty()
+            val inst = if (menu) rest.find { it.id == focusModelId } else item
+            val chosen = inst != null && inst.id == focusModelId
+            val lane = if (inst != null) c.lanes[inst.color - 1] else c.accent
+            val dim = late || focusModelId != null && !chosen
+            val tag = if (menu) "model.rest" else "model.$i"
+            val color = when { dim -> c.soft; inst == null -> c.accent; else -> c.ink }
+            val press = rememberPressProgress(survivesClick = !menu, targetKey = if (menu) rest.map { it.id } else item.id)
+            var bounds by remember { mutableStateOf(Rect.Zero) }
+            val still = rememberCoroutineScope().speedScale == 0f
+            val goal = if (chosen) 1f else 0f
+            val q = remember(still, if (still) chosen else null) { Progress(goal) }
+            LaunchedEffect(chosen, q) { q.go(this, goal, 180, LinearEasing) }
+            val moving by remember(press, q, goal) { derivedStateOf { q.now != goal || press.value > 0f } }
+            val shape = RoundedCornerShape(12.dp)
+            val base = srgbLerp(c.page, c.accent, .13f)
+            val last = remember { arrayOf(lane) }
+            if (inst != null) SideEffect { last[0] = lane }
+            val face = when {
+                moving -> Modifier.drawBehind {
+                    val amount = FLOW.transform(q.now)
+                    val r = 12.dp.toPx()
+                    val stops = c.railStops(last[0], amount, press.value)
+                    val fill = if (inst == null) stops.map { srgbLerp(srgbLerp(base, c.ink, .07f * press.value), it, amount) } else stops
+                    drawRoundRect(Brush.horizontalGradient(fill), cornerRadius = CornerRadius(r))
+                    if (amount > 0f) {
+                        val d = amount * this.density
+                        drawRoundRect(last[0], Offset(d, d), Size(size.width - 2*d, size.height - 2*d),
+                            CornerRadius(r - d), style = Stroke(2*d))
                     }
-                    Rows(list, key = { it.id }) { index, inst ->
-                        val chosen = inst.id == focusModelId
-                        val dim = focusModelId != null && !chosen
-                        val lane = c.lanes[inst.color - 1]
-                        val paint = animatePaint(c.railPaint(lane, chosen, dim, late), RailPaint::towards)
-                        val angle = if (inst.id == frame.item) frame.amount else 0f
-                        val press = rememberPressProgress(survivesClick = true, targetKey = inst.id)
-                        val title = style.copy(color = if (dim || late) c.soft else c.ink)
-                        val sub = type(11.5f, 450, c.soft, 16f / 11.5f)
+                }
+                inst == null -> Modifier.background(base, shape)
+                else -> Modifier.background(Brush.horizontalGradient(c.railStops(lane, goal, 0f)), shape)
+                    .then(if (chosen) Modifier.border(2.dp, lane, shape) else Modifier)
+            }
+            Box(Modifier.padding(top = if (i == 0) 0.dp else 6.dp).fillMaxWidth().height(railButtonHeight(fs))
+                .trackBounds { bounds = it }.semantics {
+                    selected = chosen
+                    contentDescription = when {
+                        inst == null -> "其余 ${rest.size} 个运行中的实例"
+                        menu -> "正在只看 ${inst.name}，点按换一个"
+                        else -> "只看 ${inst.name}，现在 ${inst.rate(true)}"
+                    }
+                }.pressFeedback(press) { if (menu) onOpenMenu(bounds) else onToggleFocus(item.id) }
+                .k(tag).then(face).padding(start = 8.dp), Alignment.CenterStart) {
+                RailMark(if (inst == null) List(3) { c.lanes[rest[it % rest.size].color - 1] } else List(3) { lane },
+                    if (inst == null) last[0] else lane, q, tag)
+                Column(Modifier.padding(start = 18.dp)) {
+                    if (inst == null) {
+                        val count = "其余 ${rest.size} 个"
+                        val tight = measurer.measure(count, style).size.width + with(density) { 9.dp.roundToPx() } > available
+                        Box(Modifier.fillMaxWidth().k("$tag.count"), Alignment.CenterStart) {
+                            BasicText(count, style = style.copy(color = color), softWrap = false)
+                            Box(if (tight) Modifier.align(Alignment.BottomCenter).offset(y = 12.dp)
+                                else Modifier.align(Alignment.CenterEnd).padding(end = 1.dp)) {
+                                Icon(Glyph.MENU_DOWN, 12.dp, color)
+                            }
+                        }
+                    } else {
+                        BasicText(names.getOrNull(running.indexOf(inst)) ?: inst.name, Modifier.k("$tag.name"),
+                            style = style.copy(color = color), softWrap = false)
+                        val sub = lineType(12, 16, color = c.soft)
                         val rate = inst.rate(false)
                         val value = inst.generation
-                        val text = if (value != null && value.isFinite() && measurer.measure(rate, sub).size.width > available) {
+                        val text = if (value != null && value.isFinite() && measurer.measure(rate, sub).size.width > available - with(density) { 2.dp.roundToPx() }) {
                             val millions = value >= 1e6
                             val n = BigDecimal.valueOf(value / if (millions) 1e6 else 1e3).round(MathContext(3))
                             n.stripTrailingZeros().toPlainString() + if (millions) "M/s" else "K/s"
                         } else rate
-                        Box(Modifier.padding(top = if (index == 0) 0.dp else 6.dp)) {
-                            Column(Modifier.fillMaxWidth().height(railButtonHeight(fs))
-                                .semantics { selected = chosen; contentDescription = "${inst.name}，${inst.rate(true)}，点按聚焦" }
-                                .pressFeedback(press) { onToggleFocus(inst.id) }.k("model.$index")
-                                .drawBehind {
-                                    val p = press.value
-                                    val edge = srgbLerp(srgbLerp(c.controlLine, c.controlHover, p), lane, paint.selected)
-                                    val stroke = (1 + paint.selected).dp.toPx()
-                                    val r = 8.dp.toPx()
-                                    val fill = Brush.horizontalGradient(paint.stops(c.wash, p), 0f, 20.dp.toPx())
-                                    drawRoundRect(fill, cornerRadius = CornerRadius(r))
-                                    drawRoundRect(edge, Offset(stroke / 2, stroke / 2), Size(size.width - stroke, size.height - stroke),
-                                        CornerRadius(r - stroke / 2), style = Stroke(stroke))
-                                    drawRoundRect(lane, Offset(4.dp.toPx(), r), Size(3.dp.toPx(), size.height - 2 * r), CornerRadius(1.5.dp.toPx()))
-                                    if (angle > 0) drawPath(cornerPath(size.width, density, angle), lane,
-                                        style = Stroke(4.dp.toPx(), cap = StrokeCap.Round))
-                                }.padding(start = 10.dp, end = 5.dp), Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
-                                BasicText(names[inst.id] ?: inst.name, Modifier.height(line).k("model.$index.name"), style = title, softWrap = false)
-                                BasicText(text, Modifier.height(line).k("model.$index.gen"), style = sub, softWrap = false)
-                            }
+                        Row(Modifier.fillMaxWidth().padding(end = 4.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                            BasicText(text, Modifier.k("$tag.gen"), style = sub, softWrap = false)
+                            if (menu) Icon(Glyph.MENU_DOWN, 12.dp, color)
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-internal fun packPreview(running: List<Instance>, focus: Instance?): List<Instance> {
-    if (running.size <= 6) return running
-    val first = running.take(5)
-    return if (focus == null || first.any { it.id == focus.id }) first else first.take(4) + focus
-}
-
-@Composable
-private fun ModelPack(running: List<Instance>, focusId: String?, late: Boolean, onOpen: (Rect) -> Unit) {
-    val c = LocalColors.current
-    val fs = LocalDensity.current.fontScale
-    val shape = RoundedCornerShape(10.dp)
-    val press = rememberPressProgress(survivesClick = false, targetKey = running.map { it.id })
-    val focus = running.find { it.id == focusId }
-    val frame = focusFrame(focus) { it.id }
-    val shown = packPreview(running, frame.item)
-    val edge = animatePaint(focus?.let { c.lanes[it.color - 1] } ?: c.controlLine, ::srgbLerp)
-    val fifth = packPreview(running, focus).getOrNull(4)
-    val q = flowLevel(focus != null)
-    val base = srgbLerp(c.surface, c.well, flowLevel(late))
-    var bounds by remember { mutableStateOf(Rect.Zero) }
-    Column(Modifier.fillMaxWidth().trackBounds { bounds = it }
-        .semantics { contentDescription = "正在运行的 ${running.size} 个模型，点按筛选" }
-        .pressFeedback(press) { onOpen(bounds) }.k("model.pack")
-        .background(srgbMixOver(base, c.wash, c.wash.alpha * press.value), shape)
-        .border((1 + q).dp, srgbLerp(edge, c.controlHover, press.value * (1 - q)), shape)
-        .padding(6.dp), Arrangement.spacedBy(6.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            repeat(if (running.size == 4) 2 else 3) { row ->
-                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
-                    repeat(2) { col ->
-                        val i = row * 2 + col
-                        val inst = shown.getOrNull(i)
-                        val tile = Modifier.weight(1f).height(if (fs > 1.15f) 24.dp else 20.dp)
-                        if (inst == null && running.size <= 6) Spacer(tile) else {
-                            val color = if (i == 4 && fifth != null) animatePaint(c.lanes[fifth.color - 1], ::srgbLerp)
-                                else inst?.let { c.lanes[it.color - 1] } ?: c.badgeNeutralBg
-                            Box(tile.background(color, RoundedCornerShape(4.dp)).k("model.pack.tile.$i"), Alignment.Center) {
-                                if (inst == null) BasicText("+${running.size - 5}", style = type(11, 600, leading = 14f / 11), softWrap = false)
-                                else if (inst.id == frame.item?.id) Box(Modifier.alpha(frame.amount).k("model.pack.check.$i")) {
-                                    Icon(Glyph.CHECK, 16.dp, c.onAccent)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth().height(ceil(16 * fs).dp), Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
-            BasicText("${running.size} 个", Modifier.k("model.pack.count"), style = type(12, 600, leading = 16f / 12), softWrap = false)
-            Icon(Glyph.MENU_DOWN, 16.dp, c.ink)
         }
     }
 }
@@ -262,46 +218,28 @@ internal fun RunningModelsMenu(
 ) {
     val c = LocalColors.current
     val insets = LocalInsets.current
-    val big = LocalDensity.current.fontScale > 1.15f
     val end = LocalConfiguration.current.screenHeightDp.dp - insets.bottom - 12.dp
     val maxHeight = minOf(366.dp, end - insets.top - 12.dp)
     val top = with(LocalDensity.current) { anchorBottomPx.toDp() + 6.dp }.coerceIn(insets.top + 12.dp, end - maxHeight)
     AnimatedPopMenu(open, onDismiss, Modifier.padding(top = top).heightIn(max = maxHeight).k("menu"), machines = true) {
-        BasicText("运行中模型", Modifier.heightIn(min = 40.dp).padding(8.dp), style = type(15, 600))
-        if (focusModelId != null) MenuItem({ onSelectFocus(null) }, Modifier.heightIn(min = 48.dp).k("menu.all")) {
-            BasicText("显示全部模型", style = type(15, 600))
+        if (focusModelId != null) MenuItem({ onSelectFocus(null) }, Modifier.k("menu.all")) {
+            BasicText("看全部模型", style = lineType(15, 22, 500))
         }
-        running.forEachIndexed { index, inst -> key(inst.id) {
+        running.drop(2).forEachIndexed { index, inst -> key(inst.id) {
             val lane = c.lanes[inst.color - 1]
             val active = focusModelId == inst.id
             val vram = inst.vramBytes?.let(Words::gib) ?: "不可用"
-            val press = rememberPressProgress(survivesClick = false, targetKey = inst.id)
-            val detail = rememberPressProgress(survivesClick = false, targetKey = inst.id)
-            val base = c.surfaceElevated
-            val tint = if (active) srgbLerp(base, lane, c.tint) else base
-            val shape = RoundedCornerShape(6.dp)
-            Row(Modifier.fillMaxWidth().edgeLine(c.line), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 68.dp).semantics { selected = active }
-                    .pressFeedback(press) { onSelectFocus(if (active) null else inst.id) }.k("menu.$index")
-                    .background(srgbLerp(tint, srgbMixOver(base, c.wash, c.wash.alpha), press.value), shape).padding(6.dp),
-                    Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                    Box(Modifier.size(14.dp).background(lane, RoundedCornerShape(4.dp)))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                MenuItem({ onSelectFocus(if (active) null else inst.id) }, Modifier.weight(1f).k("menu.$index"), active) {
+                    Box(Modifier.size(4.dp, 24.dp).background(lane, RoundedCornerShape(2.dp)))
                     Column(Modifier.weight(1f)) {
-                        BasicText(inst.name.wrappable(), Modifier.k("menu.$index.name"), style = type(15, 600, leading = 22f / 15))
-                        BasicText("${inst.rate(true)} · 显存占用 $vram", Modifier.k("menu.$index.text"), style = type(13, 450, c.soft, 20f / 13))
+                        BasicText(inst.name.wrappable(), Modifier.k("menu.$index.name"), style = lineType(15, 22, 500))
+                        BasicText("${inst.rate(true)} · 显存占用 $vram", Modifier.k("menu.$index.text"), style = lineType(13, 20, color = c.soft))
                     }
-                    if (active) Icon(Glyph.CHECK, 16.dp, lane) else Spacer(Modifier.size(16.dp))
+                    if (active) Icon(Glyph.CHECK, 16.dp, c.accent)
                 }
-                Spacer(Modifier.size(1.dp, 28.dp).background(c.frame))
-                Row(Modifier.size(if (big) 72.dp else 64.dp, 44.dp)
-                    .semantics { contentDescription = "打开 ${inst.name} 详情" }
-                    .pressFeedback(detail) { onOpenDetail(inst.id) }.k("menu.$index.open")
-                    .background(srgbMixOver(c.surface, c.wash, c.wash.alpha * detail.value), shape)
-                    .border(1.dp, srgbLerp(c.controlLine, c.controlHover, detail.value), shape),
-                    Arrangement.Center, Alignment.CenterVertically) {
-                    BasicText("详情", style = type(13, 600))
-                    Icon(Glyph.RIGHT, 16.dp, c.ink)
-                }
+                Pill("详情", onClick = { onOpenDetail(inst.id) }, modifier = Modifier.k("menu.$index.open")
+                    .semantics { contentDescription = "打开 ${inst.name} 详情" })
             }
         } }
     }

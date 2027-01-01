@@ -25,6 +25,7 @@ class OpsControllerTest {
     @Volatile private var latest = """{"ts":1,"gpus":[{"id":"g","index":0,"monitored":false}]}"""
     @Volatile private var legacy = false
     @Volatile private var scope = Scope.READ
+    @Volatile private var lateForward: CompletableDeferred<Unit>? = null
     private var pickGate: CompletableDeferred<Unit>? = null
     private val api = stubApi { request ->
         val path = request.url.encodedPath.removePrefix("/api/v1/")
@@ -38,7 +39,14 @@ class OpsControllerTest {
             "metrics/latest" -> 200 to latest
             "metrics/range" -> 200 to """{"series":[{"kind":"instance","id":"i","metric":"generation_tps","points":[[1,7]]}]}"""
             "frameworks" -> 200 to """{"frameworks":[]}"""
+            "forward/adopt" -> 202 to busy
             "forward" -> when {
+                request.method == "GET" && lateForward != null -> {
+                    val gate = lateForward!!
+                    lateForward = null
+                    runBlocking { gate.await() }
+                    200 to """{"enabled":true,"listen":":8100"}"""
+                }
                 legacy -> 404 to """{"code":"not_found"}"""
                 scope == Scope.FULL -> 200 to """{"enabled":true,"listen":":8800","key_file":"/keys/entry"}"""
                 else -> 200 to """{"enabled":true,"listen":":8800"}"""
@@ -244,5 +252,33 @@ class OpsControllerTest {
         assertTrue(state.machine!!.instances.single().past.isEmpty())
         assertEquals(Trouble.NONE, state.machine!!.trouble)
         assertTrue(requests.none { "dashboard-charts" in it })
+    }
+
+    @Test fun forwardWritesInvalidateEarlierReads() = runTest {
+        val source = open(Scope.FULL)
+        val ops = source.ops
+        await { source.state.value.machine?.forward != null }
+        for (write in listOf("save", "restart", "adopt")) {
+            val gate = CompletableDeferred<Unit>()
+            lateForward = gate
+            val old = backgroundScope.async { ops.forward("m") }
+            try {
+                await { lateForward == null }
+                val result = submit {
+                    when (write) {
+                        "save" -> ops.updateForward("m", ForwardPatch(listen = ":8800"))
+                        "restart" -> ops.restartForward("m")
+                        else -> ops.adoptForward("m", "i", "r1", listOf("a"))
+                    }
+                }
+                assertTrue(write, result is Reply.Ok)
+            } finally {
+                gate.complete(Unit)
+            }
+            await { old.isCompleted }
+            assertEquals(write, ":8800", ops.state("m").value.forward?.listen)
+            assertEquals(write, ":8800", source.state.value.machine?.forward?.listen)
+            assertTrue(write, old.isCancelled || (old.await() as? Reply.Ok)?.value?.listen != ":8100")
+        }
     }
 }

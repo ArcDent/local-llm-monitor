@@ -3,8 +3,10 @@ package llmon.app.ui
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runAndroidComposeUiTest
@@ -52,6 +54,42 @@ class PartsMotionTest {
         assertTrue("$what $y", y.zipWithNext().all { (a, b) -> kotlin.math.abs(a!! - b!!) <= 18f })
 
     @Composable private fun Bar(tag: String, tall: Int = 60) = Box(Modifier.fillMaxWidth().height(tall.dp).k(tag))
+
+    @Test fun enteringSheetBlocksOnlyContentUntilOpen() {
+        var open by mutableStateOf(false)
+        var immediate by mutableStateOf(false)
+        var confirmed = 0
+        stage({
+            Box(Modifier.height(420.dp)) {
+                SureSheet(open, "删除", "确认删除？", confirmLabel = "确认删除", immediate = immediate,
+                    onDismiss = { open = false }, onConfirm = { confirmed++ })
+            }
+        }) {
+            test.mainClock.autoAdvance = false
+            fun show() {
+                test.runOnUiThread { open = true; Snapshot.sendApplyNotifications() }
+                test.mainClock.advanceTimeBy(80)
+            }
+            fun tap() = test.onNodeWithText("确认删除").performTouchInput { click() }
+            show()
+            tap()
+            assertEquals(0, confirmed)
+            test.mainClock.advanceTimeBy(160)
+            tap()
+            assertEquals(1, confirmed)
+            test.runOnUiThread { open = false; Snapshot.sendApplyNotifications() }
+            test.mainClock.advanceTimeBy(180)
+            show()
+            test.onRoot().performTouchInput { click(Offset(20f, 20f)) }
+            assertFalse(open)
+            test.mainClock.advanceTimeBy(180)
+            test.runOnUiThread { immediate = true }
+            show()
+            tap()
+            assertEquals(2, confirmed)
+            test.mainClock.autoAdvance = true
+        }
+    }
 
     @Test fun heldKeepsLastContentAndTurnsBack() {
         var value by mutableStateOf<Int?>(null)
@@ -127,6 +165,45 @@ class PartsMotionTest {
             assertTrue(opening.last()!! in 1f..69f)
             val heights = frames({ error = true }, 3)
             assertEquals(112f, heights.drop(1).first()!!, .5f)
+        }
+    }
+
+    @Test fun directionalSwapMovesBothSidesOfTheHandoff() {
+        var value by mutableIntStateOf(0)
+        stage({ Swap(value, direction = if (value == 1) 1 else -1) { Bar("side.$it") } }) {
+            fun x(i: Int) = test.onAllNodesWithTag("side.$i", true).fetchSemanticsNodes().singleOrNull()?.positionInRoot?.x?.div(3f)
+            test.mainClock.autoAdvance = false
+            for (next in listOf(1, 0)) {
+                val sign = if (next == 1) 1 else -1
+                test.runOnUiThread { value = next; Snapshot.sendApplyNotifications() }
+                test.mainClock.advanceTimeBy(64)
+                assertTrue("旧内容先移出 ${x(1 - next)}", x(1 - next)!! * sign in .1f..15.9f)
+                assertEquals(-16f * sign, x(next)!!, .5f)
+                test.mainClock.advanceTimeBy(112)
+                assertNull(x(1 - next))
+                assertTrue("新内容从另一侧进入", x(next)!! * sign in -15.9f..-.1f)
+                test.mainClock.advanceTimeBy(144)
+                assertEquals(0f, x(next)!!, .5f)
+            }
+        }
+    }
+
+    @Test fun tallRetargetsFromVisibleHeightEvenForUrgentContent() {
+        var target by mutableIntStateOf(60)
+        stage({ Tall(target, immediate = target == 36) { Box(Modifier.freshIn()) { Bar("body", target) } } }) {
+            test.mainClock.autoAdvance = false
+            test.runOnUiThread { target = 120; Snapshot.sendApplyNotifications() }
+            test.mainClock.advanceTimeBy(112)
+            val shown = top("end")!!
+            assertTrue("当前高度 $shown", shown in 65f..115f)
+            test.runOnUiThread { target = 36; Snapshot.sendApplyNotifications() }
+            test.mainClock.advanceTimeByFrame()
+            assertEquals(36 * 3, test.onNodeWithTag("body", true).fetchSemanticsNode().size.height)
+            assertEquals(shown, top("end")!!, 12f)
+            test.mainClock.advanceTimeBy(96)
+            assertTrue(top("end")!! in 37f..shown)
+            test.mainClock.advanceTimeBy(224)
+            assertEquals(36f, top("end")!!, .5f)
         }
     }
 }

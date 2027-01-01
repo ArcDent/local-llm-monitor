@@ -5,6 +5,9 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.async
@@ -18,6 +21,8 @@ import llmon.app.ui.Sub
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.SubmitBar
+import llmon.app.ui.frame.SubmitLock
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
@@ -25,19 +30,19 @@ import llmon.app.ui.theme.*
 @Composable
 fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) {
     val nav = LocalNav.current
+    val generation = nav.activation(Page.OpsSub(Sub.Models(initialSegment)))
     val ops = LocalOps.current
     val machine = state.machine
     val c = LocalColors.current
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Models(initialSegment))) { BackBar("返回管理") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Models(initialSegment))) { BackBar("返回管理", "模型与目录") { nav.back() } }
         return
     }
 
     if (machine.scope != Scope.FULL) {
         PageColumn(Page.OpsSub(Sub.Models(initialSegment))) {
-            BackBar("返回管理") { nav.back() }
-            BasicText("模型与目录", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
+            BackBar("返回管理", "模型与目录") { nav.back() }
             PermGate(machine.id, "模型与目录", "管理模型目录、扫描权重和准备 Strata 模型需要完全权限。", send)
         }
         return
@@ -52,17 +57,18 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
     var dirsDoc by remember(machine.id) { mutableStateOf<ModelDirsDoc?>(null) }
     var scan by remember(machine.id) { mutableStateOf<ModelScan?>(null) }
     var weightsLoading by remember(machine.id) { mutableStateOf(false) }
-    var weightsError by remember(machine.id) { mutableStateOf("") }
+    var weightsError by remember(machine.id) { mutableStateOf<PageError?>(null) }
     var addingDir by remember(machine.id) { mutableStateOf(false) }
     var newDirText by remember(machine.id) { mutableStateOf("") }
-    var dirBusy by remember(machine.id) { mutableStateOf(false) }
+    val dirLock = remember(machine.id) { SubmitLock() }
+    var removeDir by remember(machine.id) { mutableStateOf<ModelDir?>(null) }
 
     // Strata 准备状态
     var strataFrameworks by remember(machine.id) { mutableStateOf<List<FrameworkVersion>>(emptyList()) }
     var strataFwId by remember(machine.id) { mutableStateOf("") }
     var strataCatalog by remember(machine.id) { mutableStateOf<StrataCatalog?>(null) }
     var strataLoading by remember(machine.id) { mutableStateOf(false) }
-    var strataError by remember(machine.id) { mutableStateOf("") }
+    var strataError by remember(machine.id) { mutableStateOf<PageError?>(null) }
     var strataTick by remember(machine.id) { mutableIntStateOf(0) }
     var selectedFamilyId by remember(machine.id) { mutableStateOf("") }
     var selectedSpecId by remember(machine.id) { mutableStateOf("") }
@@ -70,7 +76,7 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
     var selectedTargetDir by remember(machine.id) { mutableStateOf("") }
     var mirror by remember(machine.id) { mutableStateOf("official") }
     var vision by remember(machine.id) { mutableStateOf(false) }
-    var preparing by remember(machine.id) { mutableStateOf(false) }
+    val prep = remember(machine.id) { SubmitLock() }
 
     val connected = machine.isConnected()
 
@@ -86,19 +92,37 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
         scope.launch {
             weightsLoading = true
             try {
-                weightsError = ""
+                weightsError = null
                 val dirsDeferred = async { ops.modelDirs(machine.id) }
                 val scanDeferred = async { ops.models(machine.id) }
                 when (val r = dirsDeferred.await()) {
                     is Reply.Ok -> syncModelDirs(r.value)
-                    is Reply.Err -> weightsError = replyErrorMessage(r)
+                    is Reply.Err -> weightsError = PageError(replyErrorMessage(r))
                 }
                 when (val r = scanDeferred.await()) {
                     is Reply.Ok -> scan = r.value
-                    is Reply.Err -> if (weightsError.isEmpty()) weightsError = replyErrorMessage(r)
+                    is Reply.Err -> if (weightsError == null) weightsError = PageError(replyErrorMessage(r))
                 }
             } finally {
                 weightsLoading = false
+            }
+        }
+    }
+
+    fun saveDirs(doc: ModelDirsDoc, dirs: List<ModelDir>, adding: Boolean) {
+        dirLock.launch(scope) {
+            weightsError = null
+            when (val r = ops.setModelDirs(machine.id, dirs, doc.revision)) {
+                is Reply.Ok -> {
+                    syncModelDirs(r.value)
+                    if (adding) {
+                        addingDir = false
+                        newDirText = ""
+                    }
+                    send(Action.ShowSnack(if (adding) "已添加模型目录" else "已移除模型目录"))
+                    loadWeights()
+                }
+                is Reply.Err -> weightsError = PageError(replyErrorMessage(r), reveal = true)
             }
         }
     }
@@ -107,7 +131,7 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
         scope.launch {
             strataLoading = true
             try {
-                strataError = ""
+                strataError = null
                 val fwDeferred = async { ops.frameworks(machine.id) }
                 val dirsDeferred = async { ops.modelDirs(machine.id) }
                 when (val r = dirsDeferred.await()) {
@@ -123,7 +147,7 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
                             strataCatalog = null
                         }
                     }
-                    is Reply.Err -> strataError = replyErrorMessage(r)
+                    is Reply.Err -> strataError = PageError(replyErrorMessage(r))
                 }
             } finally {
                 strataLoading = false
@@ -137,10 +161,10 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
         } else if (!machine.loading) {
             if (seg == "weights" && dirsDoc == null && scan == null) {
                 weightsLoading = false
-                weightsError = "暂时连不上推理机器。"
+                weightsError = PageError("暂时连不上推理机器。")
             } else if (seg == "strata" && strataFrameworks.isEmpty()) {
                 strataLoading = false
-                strataError = "暂时连不上推理机器。"
+                strataError = PageError("暂时连不上推理机器。")
             }
         }
     }
@@ -149,7 +173,7 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
         if (seg != "strata" || strataFwId.isEmpty() || !connected) return@LaunchedEffect
         val targetFwId = strataFwId
         strataLoading = true
-        strataError = ""
+        strataError = null
         try {
             when (val r = ops.strataModels(machine.id, targetFwId)) {
                 is Reply.Ok -> {
@@ -171,7 +195,7 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
                     }
                 }
                 is Reply.Err -> {
-                    if (strataFwId == targetFwId) strataError = replyErrorMessage(r)
+                    if (strataFwId == targetFwId) strataError = PageError(replyErrorMessage(r))
                 }
             }
         } finally {
@@ -186,6 +210,8 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
         }
         onDispose { nav.setEditor(null); nav.dirty = false }
     }
+    val family = strataCatalog?.families?.find { it.id == selectedFamilyId }
+    val spec = family?.models?.find { it.id == selectedSpecId }
     PageColumn(
         Page.OpsSub(Sub.Models(initialSegment)),
         onRefresh = {
@@ -194,166 +220,91 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
             else loadStrataFrameworks()
         },
     ) {
-        BackBar("返回管理") { nav.back() }
-        BasicText("模型与目录", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-        Spacer(Modifier.height(10.dp))
-        SegBar(
-            items = listOf("weights" to "模型权重", "strata" to "Strata 准备"),
-            active = seg,
-            onSelect = { nav.protect { addingDir = false; seg = it } },
-        )
-
+        BackBar("返回管理", "模型与目录") { nav.back() }
+        UnderlineTabs(listOf("模型权重", "准备 Strata 模型"), if (seg == "weights") 0 else 1, { next ->
+            nav.protect { addingDir = false; seg = if (next == 0) "weights" else "strata" }
+        }, modifier = Modifier.padding(top = 4.dp))
         if (!connected) ErrorBar("推理机器离线，暂时不能修改目录或准备模型。")
-        Swap(seg, immediate = !connected || weightsError.isNotEmpty() || strataError.isNotEmpty()) { shownSegment ->
-            Column(Modifier.fillMaxWidth()) {
+        Swap(seg, immediate = !connected || weightsError != null || strataError != null,
+            direction = if (seg == "weights") -1 else 1) { shownSegment ->
+            Column(Modifier.fillMaxWidth().padding(top = GroupGap)) {
                 if (shownSegment == "weights") {
                     if (weightsLoading && dirsDoc == null && scan == null) {
                         BusyNote("正在读取模型目录与权重…")
                         return@Column
                     }
                     ErrorBar(weightsError, onRetry = ::loadWeights)
-
                     val dirs = dirsDoc?.dirs.orEmpty()
-                    SectionCap("模型目录（${dirs.size}）")
-                    ExpandRow("添加目录", addingDir, {
-                        addingDir = !addingDir
-                        newDirText = ""
-                    }, Modifier.k("models.dir.add"))
-                    Fold(open = addingDir) {
-                        Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            MonoField(
-                                label = "模型目录路径",
-                                value = newDirText,
-                                onChange = { newDirText = it },
-                                placeholder = "/srv/models",
-                                modifier = Modifier.k("models.dir.input"),
-                            )
-                            Row(Modifier.fillMaxWidth(), Arrangement.End) {
-                                Pill(
-                                    if (dirBusy) "保存中…" else "保存目录",
-                                    main = true,
-                                    enabled = connected && !dirBusy && newDirText.isNotBlank(),
-                                    onClick = {
-                                        val path = newDirText.trim()
-                                        val doc = dirsDoc ?: ModelDirsDoc(emptyList(), "")
-                                        if (doc.dirs.any { it.path == path }) {
-                                            weightsError = "已经有这个模型目录了。"
-                                            return@Pill
-                                        }
-                                        scope.launch {
-                                            dirBusy = true
-                                            try {
-                                                weightsError = ""
-                                                when (val r = ops.setModelDirs(machine.id, doc.dirs + ModelDir(path), doc.revision)) {
-                                                    is Reply.Ok -> {
-                                                        syncModelDirs(r.value)
-                                                        addingDir = false
-                                                        newDirText = ""
-                                                        send(Action.ShowSnack("已添加模型目录"))
-                                                        loadWeights()
-                                                    }
-                                                    is Reply.Err -> weightsError = replyErrorMessage(r)
-                                                }
-                                            } finally {
-                                                dirBusy = false
+                    SectionHead("模型目录 ${dirs.size}", tag = "cap.0", action = {
+                        Pill("添加目录", expanded = addingDir, modifier = Modifier.k("models.dir.add"), onClick = {
+                            nav.protect { addingDir = !addingDir; newDirText = "" }
+                        })
+                    })
+                    Group(tag = "group.0") {
+                        Fold(open = addingDir) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp, 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MonoField(
+                                    label = "模型目录路径",
+                                    value = newDirText,
+                                    onChange = { newDirText = it },
+                                    placeholder = "/srv/models",
+                                    modifier = Modifier.k("models.dir.input"),
+                                )
+                                Row(Modifier.fillMaxWidth(), Arrangement.End) {
+                                    Pill(
+                                        "保存", busy = dirLock.busy,
+                                        main = true,
+                                        enabled = connected && !dirLock.busy && newDirText.isNotBlank(),
+                                        onClick = {
+                                            val path = newDirText.trim()
+                                            val doc = dirsDoc ?: ModelDirsDoc(emptyList(), "")
+                                            if (doc.dirs.any { it.path == path }) {
+                                                weightsError = PageError("已经有这个模型目录了。", reveal = true)
+                                                return@Pill
                                             }
-                                        }
-                                    },
-                                    modifier = Modifier.k("models.dir.save"),
-                                )
-                            }
-                        }
-                    }
-                    if (dirs.isEmpty()) {
-                        BasicText("尚未登记模型目录。", style = type(13, 450, c.soft))
-                    } else {
-                        Rows(dirs, key = { it.path }) { idx, dir ->
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                    .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                                    .padding(vertical = 8.dp),
-                                Arrangement.spacedBy(8.dp),
-                                Alignment.CenterVertically,
-                            ) {
-                                BasicText(
-                                    dir.path.wrappable(),
-                                    Modifier.weight(1f),
-                                    style = type(13, 450, c.ink).copy(fontFamily = FontFamily.Monospace),
-                                )
-                                Pill(
-                                    "移除目录",
-                                    enabled = connected && !dirBusy,
-                                    onClick = {
-                                        val doc = dirsDoc ?: return@Pill
-                                        scope.launch {
-                                            dirBusy = true
-                                            try {
-                                                weightsError = ""
-                                                when (val r = ops.setModelDirs(machine.id, doc.dirs.filterNot { it.path == dir.path }, doc.revision)) {
-                                                    is Reply.Ok -> {
-                                                        syncModelDirs(r.value)
-                                                        send(Action.ShowSnack("已移除模型目录"))
-                                                        loadWeights()
-                                                    }
-                                                    is Reply.Err -> weightsError = replyErrorMessage(r)
-                                                }
-                                            } finally {
-                                                dirBusy = false
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.k("models.dir.del.$idx"),
-                                )
-                            }
-                        }
-                    }
-
-                    val weights = scan?.models.orEmpty()
-                    SectionCap(
-                        "已扫描模型权重（${weights.size}）",
-                        action = {
-                            Pill("刷新", enabled = !weightsLoading, onClick = ::loadWeights, modifier = Modifier.k("models.refresh"))
-                        },
-                    )
-                    if (scan?.truncated == true) {
-                        Note(Tone.WARN, "模型目录文件较多，列表已截断。")
-                    }
-                    scan?.warnings?.forEach { warn ->
-                        BasicText(warn, Modifier.padding(bottom = 6.dp), style = type(12, 450, c.warnFg))
-                    }
-                    if (weights.isEmpty()) {
-                        BasicText("当前目录下没有扫描到模型权重。", style = type(13, 450, c.soft))
-                    } else {
-                        var query by remember { mutableStateOf("") }
-                        Fold(weights.size > 12) {
-                            MonoField("", query, { query = it }, placeholder = "搜索权重文件名", mono = false)
-                        }
-                        val shown = weights.filter { weights.size <= 12 || it.name.contains(query, ignoreCase = true) }
-                        if (shown.isEmpty()) BasicText("未找到匹配的模型权重。", style = type(13, 450, c.soft))
-                        Rows(shown, key = { it.path }) { idx, w ->
-                            val companion = isCompanionWeight(w)
-                            Column(
-                                Modifier.fillMaxWidth()
-                                    .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                                    .padding(vertical = 10.dp)
-                                    .k("models.weight.$idx"),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    Arrangement.SpaceBetween,
-                                    Alignment.CenterVertically,
-                                ) {
-                                    BasicText(w.name.wrappable(), Modifier.weight(1f), style = type(14, 600, c.ink))
-                                    StaticBadge(
-                                        w.role.ifEmpty { if (companion) "配套权重" else "主权重" },
-                                        if (companion) StaticTone.WARN else StaticTone.NEUTRAL,
+                                            saveDirs(doc, doc.dirs + ModelDir(path), adding = true)
+                                        },
+                                        modifier = Modifier.k("models.dir.save"),
                                     )
                                 }
-                                BasicText(
-                                    "${w.format} · ${Words.gib(w.sizeBytes)}",
-                                    style = type(13, 450, c.soft),
-                                )
+                            }
+                        }
+                        if (dirs.isEmpty()) BasicText("尚未登记模型目录。", Modifier.padding(16.dp), style = type(13, 450, c.soft))
+                        dirs.forEachIndexed { idx, dir -> key(dir.path) {
+                            Row(Modifier.fillMaxWidth().k("models.dir.$idx").padding(16.dp, 8.dp),
+                                Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                                BasicText(dir.path.wrappable(), Modifier.weight(1f).k("models.dir.$idx.name"),
+                                    style = type(12.5f, leading = 1.55f).copy(fontFamily = FontFamily.Monospace))
+                                Pill("移除", danger = true, enabled = connected && !dirLock.busy,
+                                    onClick = { removeDir = dir },
+                                    modifier = Modifier.k("models.dir.del.$idx"))
+                            }
+                        } }
+                    }
+
+                    var query by remember { mutableStateOf("") }
+                    val weights = scan?.models.orEmpty()
+                    val shown = weights.filter { it.name.contains(query, ignoreCase = true) }
+                    SectionHead("扫描到的权重 ${shown.size}", action = {
+                        Pill("重新扫描", enabled = !weightsLoading, onClick = ::loadWeights, modifier = Modifier.k("models.refresh"))
+                    }, modifier = Modifier.padding(top = GroupGap), tag = "cap.1")
+                    if (scan?.truncated == true) Note(Tone.WARN, "模型目录文件较多，列表已截断。")
+                    scan?.warnings?.forEach { Note(Tone.WARN, it) }
+                    WeightSearch(query, "查找权重") { query = it }
+                    Spacer(Modifier.height(10.dp))
+                    if (shown.isEmpty()) BasicText(if (weights.isEmpty()) "当前目录下没有扫描到模型权重。" else "没有符合的权重",
+                        style = type(13, 450, c.soft))
+                    else Group(tag = "group.1") {
+                        Rows(shown, key = { it.path }) { idx, w ->
+                            val tag = "models.weight.$idx"
+                            val role = w.role.ifEmpty { if (isCompanionWeight(w)) "配套权重" else "主权重" }
+                            Box {
+                                if (idx > 0) Spacer(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).edgeLine(c.line))
+                                Column(Modifier.fillMaxWidth().k(tag).padding(16.dp, 8.dp)) {
+                                    BasicText(w.name.wrappable(), Modifier.k("$tag.name"), style = lineType(15, 22))
+                                    BasicText("${w.format} · $role · ${Words.gib(w.sizeBytes)}", Modifier.k("$tag.desc"),
+                                        style = lineType(13, 20, color = c.soft))
+                                }
                             }
                         }
                     }
@@ -383,39 +334,105 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
                         return@Column
                     }
 
-                    SectionCap("Strata 框架版本")
+                    SectionHead("Strata 框架版本", tag = "cap.0")
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         strataFrameworks.forEach { fw ->
-                            Chip(
-                                label = "${fw.framework} ${fw.version}".trim(),
-                                selected = fw.id == strataFwId,
-                                onClick = {
-                                    if (strataFwId != fw.id) {
-                                        strataFwId = fw.id
-                                        strataCatalog = null
-                                        strataError = ""
-                                    }
-                                },
-                                modifier = Modifier.k("strata.fw.${fw.id}"),
-                            )
+                            Choice(fw.version, fw.id == strataFwId, {
+                                if (strataFwId != fw.id) {
+                                    strataFwId = fw.id
+                                    strataCatalog = null
+                                    strataError = null
+                                }
+                            }, tag = "strata.fw.${fw.id}")
                         }
                     }
-
                     val catalog = strataCatalog
-                    if (strataLoading && catalog == null) {
-                        BusyNote("正在读取可准备模型清单…")
-                        return@Column
+                    if (strataLoading && catalog == null) BusyNote("正在读取可准备模型清单…")
+                    if (family != null && catalog != null) {
+                        SectionHead("模型系列", modifier = Modifier.padding(top = GroupGap), tag = "cap.1")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            catalog.families.forEach { fam ->
+                                Choice(fam.title, family.id == fam.id, {
+                                    if (family.id != fam.id) {
+                                        selectedFamilyId = fam.id
+                                        val firstSpec = fam.models.firstOrNull { it.recommended && it.online } ?: fam.models.firstOrNull { it.online }
+                                        selectedSpecId = firstSpec?.id.orEmpty()
+                                        selectedContext = fam.defaultContext
+                                        vision = false
+                                    }
+                                }, tag = "strata.family.${fam.id}")
+                            }
+                        }
+                        val hint = if (family.engineReady) family.about.ifBlank { "引擎已就绪" }
+                            else listOf(family.about, "需下载独立引擎包 ${Words.gib(family.engineBytes)}").filter { it.isNotBlank() }.joinToString(" · ")
+                        BasicText(hint, Modifier.padding(start = 4.dp, top = 6.dp).k("strata.hint"), style = lineType(13, 20, color = c.soft))
+                        SectionHead("规格", modifier = Modifier.padding(top = GroupGap), tag = "cap.2")
+                        Group(tag = "group.0") {
+                            family.models.forEach { item ->
+                                val tag = "strata.spec.${item.id}"
+                                val badge = item.badge()
+                                val color = if (item.online) c.soft else c.muted
+                                OptionBody(tag, item.id, badge, item.id == selectedSpecId, item.online, {
+                                    if (selectedSpecId != item.id) { selectedSpecId = item.id; vision = false }
+                                }) {
+                                    if (item.vramBytes != null && item.ramBytes != null) {
+                                        BasicText("显存 ${estimateSize(item.vramBytes)} · 内存 ${estimateSize(item.ramBytes)}", Modifier.k("$tag.desc.0"),
+                                            style = lineType(13, 20, color = color))
+                                    }
+                                    val note = if (item.recommended && !item.about.startsWith("推荐"))
+                                        listOf("推荐", item.about).filter { it.isNotEmpty() }.joinToString(" · ") else item.about
+                                    if (note.isNotEmpty()) BasicText(note, Modifier.k("$tag.desc.1"), style = lineType(13, 20, color = color))
+                                    if (!item.online) BasicText(item.onlineReason.ifEmpty { "此规格暂时无法下载。" },
+                                        style = lineType(13, 20, color = c.warnFg))
+                                }
+                            }
+                        }
+                        if (spec != null) {
+                            if (family.contexts.isNotEmpty()) {
+                                SectionHead("上下文长度", modifier = Modifier.padding(top = GroupGap), tag = "cap.3")
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    family.contexts.forEach { n ->
+                                        Choice(if (n >= 1024) "${n / 1024}K" else "$n", selectedContext == n,
+                                            { selectedContext = n }, tag = "strata.context.$n")
+                                    }
+                                }
+                            }
+                            SectionHead("下载来源", modifier = Modifier.padding(top = GroupGap), tag = "cap.4")
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Choice("官方源", mirror == "official", { mirror = "official" }, tag = "strata.mirror.official")
+                                Choice("HF 镜像", mirror == "hf-mirror", { mirror = "hf-mirror" }, tag = "strata.mirror.hf-mirror")
+                            }
+                            SectionHead("保存到", modifier = Modifier.padding(top = GroupGap), tag = "cap.5")
+                            val dirs = dirsDoc?.dirs.orEmpty()
+                            if (dirs.isEmpty()) MonoField("", selectedTargetDir, { selectedTargetDir = it }, placeholder = "/srv/models")
+                            else Group(tag = "group.1") {
+                                dirs.forEachIndexed { idx, dir ->
+                                    val tag = "strata.dir.$idx"
+                                    val on = dir.path == selectedTargetDir
+                                    val press = rememberPressProgress(targetKey = dir.path)
+                                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).k(tag).semantics { selected = on }
+                                        .rowPress(press, Role.RadioButton) { selectedTargetDir = dir.path }.padding(16.dp, 8.dp),
+                                        Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                                        RadioMark(on, modifier = Modifier.k("$tag.dot"))
+                                        BasicText("${dir.path.trimEnd('/')}/strata", Modifier.k("$tag.name"),
+                                            style = type(12.5f, leading = 1.55f).copy(fontFamily = FontFamily.Monospace))
+                                    }
+                                }
+                            }
+                            if (spec.vision) Group(Modifier.padding(top = GroupGap), tag = "group.2") {
+                                SwitchRow("视觉能力", vision, { vision = !vision }, "strata.vision")
+                            }
+                        }
                     }
                     if (catalog != null) {
-                        SectionCap("已准备的模型配置（${catalog.prepared.size}）")
+                        SectionHead("已准备的模型配置 ${catalog.prepared.size}", modifier = Modifier.padding(top = GroupGap))
                         if (catalog.prepared.isEmpty()) {
                             BasicText("还没有已准备好的 Strata 模型配置。", style = type(13, 450, c.soft))
-                        } else {
-                            catalog.prepared.forEachIndexed { idx, sm ->
+                        } else Group {
+                            catalog.prepared.forEach { sm ->
                                 Column(
                                     Modifier.fillMaxWidth()
-                                        .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                                        .padding(vertical = 10.dp),
+                                        .padding(16.dp, 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
@@ -432,153 +449,47 @@ fun ModelsPage(initialSegment: String, state: AppState, send: (Action) -> Unit) 
                             }
                         }
 
-                        if (catalog.families.isNotEmpty()) {
-                            SectionCap("官方可准备模型")
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                catalog.families.forEach { fam ->
-                                    Chip(
-                                        label = fam.title,
-                                        selected = fam.id == selectedFamilyId,
-                                        onClick = {
-                                            selectedFamilyId = fam.id
-                                            val firstSpec = fam.models.firstOrNull { it.recommended && it.online } ?: fam.models.firstOrNull { it.online }
-                                            selectedSpecId = firstSpec?.id.orEmpty()
-                                            selectedContext = fam.defaultContext
-                                            vision = false
-                                        },
-                                    )
-                                }
-                            }
-                            val activeFamily = catalog.families.find { it.id == selectedFamilyId } ?: catalog.families.first()
-                            Spacer(Modifier.height(8.dp))
-                            activeFamily.models.forEachIndexed { idx, spec ->
-                                val verdictBadge = when (spec.verdict.lowercase()) {
-                                    "fits", "ok", "good" -> "放得下" to StaticTone.GOOD
-                                    "slower", "tight", "warn" -> "较慢" to StaticTone.WARN
-                                    "no", "too_large", "bad" -> "放不下" to StaticTone.BAD
-                                    "" -> if (spec.recommended) "推荐" to StaticTone.ACCENT else null
-                                    else -> spec.verdict to StaticTone.NEUTRAL
-                                }
-                                val sub = buildString {
-                                    if (spec.downloadBytes > 0L) append("下载 ${Words.gib(spec.downloadBytes)}")
-                                    if (spec.recommended) {
-                                        if (isNotEmpty()) append(" · ")
-                                        append("推荐")
-                                    }
-                                    if (spec.about.isNotEmpty()) {
-                                        if (isNotEmpty()) append(" · ")
-                                        append(spec.about)
-                                    }
-                                    if (!spec.online) {
-                                        if (isNotEmpty()) append("\n")
-                                        append(spec.onlineReason.ifEmpty { "此规格暂时无法下载。" })
-                                    }
-                                }
-                                RadioRow(
-                                    title = spec.id,
-                                    subtitle = sub,
-                                    badge = verdictBadge,
-                                    selected = spec.id == selectedSpecId,
-                                    enabled = spec.online,
-                                    topDivider = idx > 0,
-                                    modifier = Modifier.k("strata.spec.${spec.id}"),
-                                    onClick = { selectedSpecId = spec.id; vision = false },
-                                )
-                            }
-
-                            val activeSpec = activeFamily.models.find { it.id == selectedSpecId }
-                            if (activeSpec != null) {
-                                if (activeFamily.contexts.isNotEmpty()) {
-                                    SectionCap("上下文长度")
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        activeFamily.contexts.forEach { ctxLen ->
-                                            val lbl = if (ctxLen >= 1024) "${ctxLen / 1024}K" else "$ctxLen"
-                                            Chip(lbl, selectedContext == ctxLen, { selectedContext = ctxLen })
-                                        }
-                                    }
-                                }
-
-                                SectionCap("目标模型目录")
-                                val modelDirPaths = dirsDoc?.dirs?.map { it.path }.orEmpty()
-                                if (modelDirPaths.isNotEmpty()) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        modelDirPaths.forEach { path ->
-                                            Chip(path, selectedTargetDir == path, { selectedTargetDir = path })
-                                        }
-                                    }
-                                } else {
-                                    MonoField(
-                                        label = "",
-                                        value = selectedTargetDir,
-                                        onChange = { selectedTargetDir = it },
-                                        placeholder = "/srv/models",
-                                    )
-                                }
-
-                                SectionCap("下载来源")
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Chip(
-                                        label = "官方源",
-                                        selected = mirror == "official",
-                                        onClick = { mirror = "official" },
-                                        modifier = Modifier.k("strata.mirror.official"),
-                                    )
-                                    Chip(
-                                        label = "国内镜像",
-                                        selected = mirror == "hf-mirror",
-                                        onClick = { mirror = "hf-mirror" },
-                                        modifier = Modifier.k("strata.mirror.hf-mirror"),
-                                    )
-                                }
-
-                                if (activeSpec.vision) {
-                                    Spacer(Modifier.height(6.dp))
-                                    SwitchRow(
-                                        label = "包含视觉能力",
-                                        checked = vision,
-                                        onToggle = { vision = !vision },
-                                    )
-                                }
-
-                                Spacer(Modifier.height(16.dp))
-                                Btn(
-                                    text = if (preparing) "正在提交…" else "开始准备",
-                                    kind = BtnKind.MAIN,
-                                    wide = true,
-                                    enabled = connected && !preparing && activeSpec.online && selectedTargetDir.isNotBlank(),
-                                    onClick = {
-                                        scope.launch {
-                                            preparing = true
-                                            try {
-                                                strataError = ""
-                                                val req = StrataPreparation(
-                                                    frameworkVersionId = strataFwId,
-                                                    family = activeFamily.id,
-                                                    model = activeSpec.id,
-                                                    targetDir = selectedTargetDir.trim(),
-                                                    mirror = mirror,
-                                                    context = selectedContext,
-                                                    vision = activeSpec.vision && vision,
-                                                )
-                                                when (val r = ops.prepareStrata(machine.id, req)) {
-                                                    is Reply.Ok -> {
-                                                        send(Action.ShowSnack("已开始准备 ${activeSpec.id}"))
-                                                        nav.openSub(Sub.Tasks)
-                                                    }
-                                                    is Reply.Err -> strataError = replyErrorMessage(r)
-                                                }
-                                            } finally {
-                                                preparing = false
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.k("strata.prepare"),
-                                )
-                            }
-                        }
                     }
                 }
             }
         }
+        if (seg == "strata" && spec != null) {
+            val subtitle = spec.id + (spec.vramBytes?.let { " · 显存 ${estimateSize(it)}" } ?: "")
+            SubmitBar(spec.sizeLabel(), subtitle, "开始准备", busy = prep.busy,
+                enabled = connected && !strataLoading && spec.online && selectedTargetDir.isNotBlank(), onSubmit = {
+                    val req = StrataPreparation(strataFwId, family.id, spec.id, selectedTargetDir.trim(), mirror,
+                        context = selectedContext, vision = spec.vision && vision)
+                    prep.launch(scope) {
+                        strataError = null
+                        when (val r = ops.prepareStrata(machine.id, req)) {
+                            is Reply.Ok -> {
+                                send(Action.ShowSnack("已开始准备 ${spec.id}"))
+                                if (generation == nav.pageGeneration) nav.openSub(Sub.Tasks)
+                            }
+                            is Reply.Err -> strataError = PageError(replyErrorMessage(r), reveal = true)
+                        }
+                    }
+                })
+        }
     }
+    SureSheet(open = removeDir != null && connected, label = "移除模型目录", title = "移除这个模型目录？",
+        text = "以后不再扫描 ${removeDir?.path.orEmpty()}，里面的文件不会删除。", confirmLabel = "移除",
+        onDismiss = { removeDir = null }, onConfirm = {
+            val dir = removeDir ?: return@SureSheet
+            removeDir = null
+            val doc = dirsDoc ?: return@SureSheet
+            saveDirs(doc, doc.dirs - dir, adding = false)
+        })
+}
+
+private fun estimateSize(bytes: Long) = "${Words.tenth(bytes / 1073741824.0)} GiB"
+
+private fun StrataSpec.sizeLabel() = if (downloadBytes > 0) "下载 ${Words.gib(downloadBytes)}" else "下载大小未知"
+
+private fun StrataSpec.badge() = when (verdict.lowercase()) {
+    "fits", "ok", "good" -> "放得下" to StaticTone.GOOD
+    "slower", "tight", "warn" -> "较慢" to StaticTone.WARN
+    "no", "too_large", "bad" -> "放不下" to StaticTone.BAD
+    "" -> if (recommended) "推荐" to StaticTone.ACCENT else null
+    else -> verdict to StaticTone.NEUTRAL
 }

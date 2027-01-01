@@ -163,9 +163,8 @@ internal fun Scanner(
     resetToken: Int,
     onScanned: (String) -> Unit,
     onCameraError: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    entering: Boolean = false,
-) {
+    entering: Boolean,
+): Boolean {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
@@ -270,10 +269,11 @@ internal fun Scanner(
         currentOnScanned(code)
     }
 
-    Finder(hitBounds, modifier.onSizeChanged { viewSize = it }, entering) {
+    Finder(hitBounds, Modifier.onSizeChanged { viewSize = it }, entering) {
         val snap = frozen
         val req = surfaceRequest
         if (snap != null) Image(snap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else if (req != null) CameraXViewfinder(req, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
     }
+    return done
 }

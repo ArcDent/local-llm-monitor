@@ -6,17 +6,29 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import llmon.app.ui.frame.Progress
 import llmon.app.ui.frame.speedScale
+import llmon.app.ui.theme.srgbLerp
 
 val FLOW = CubicBezierEasing(.32f, .16f, .24f, 1f)
 val TOUCH = CubicBezierEasing(.22f, 1f, .36f, 1f)
@@ -112,10 +124,10 @@ class PressProgress internal constructor(
 @Composable
 fun rememberPressProgress(
     enabled: Boolean = true, survivesClick: Boolean = true, immediate: Boolean = false,
-    targetKey: Any? = Unit, source: MutableInteractionSource = remember(targetKey, enabled) { MutableInteractionSource() },
+    targetKey: Any? = Unit,
 ): PressProgress {
     val scope = rememberCoroutineScope()
-    val press = remember(source, targetKey, enabled, immediate) { PressProgress(source, enabled, immediate, scope) }
+    val press = remember(targetKey, enabled, immediate) { PressProgress(MutableInteractionSource(), enabled, immediate, scope) }
     val survives by rememberUpdatedState(survivesClick)
     if (enabled) {
         val window = LocalWindowInfo.current
@@ -124,7 +136,7 @@ fun rememberPressProgress(
         }
         DisposableEffect(press) { onDispose { press.clear() } }
         LaunchedEffect(press) {
-            source.interactions.collect { if (it is PressInteraction) press.interaction(it, survives) }
+            press.source.interactions.collect { if (it is PressInteraction) press.interaction(it, survives) }
         }
     }
     return press
@@ -165,3 +177,27 @@ fun Modifier.pressFeedback(press: PressProgress, role: Role = Role.Button, onCli
     pressFeedback(press).clickable(press.source, null, press.enabled, role = role) {
         if (!press.blocked) onClick()
     }
+
+/** 只在绘制时读按压和选中进度，先混出一个底色再画。 */
+internal data class ControlFace(
+    val shape: RoundedCornerShape, val fill: () -> Color,
+    val line: (() -> Color)? = null, val width: () -> Dp = { 1.dp },
+) : ModifierNodeElement<ControlFace.Node>() {
+    override fun create() = Node(this)
+    override fun update(node: Node) { node.face = this }
+    class Node(var face: ControlFace) : Modifier.Node(), DrawModifierNode {
+        override fun ContentDrawScope.draw() {
+            val radius = minOf(size.minDimension / 2, face.shape.topStart.toPx(size, this))
+            drawRoundRect(face.fill(), cornerRadius = CornerRadius(radius))
+            face.line?.let { color ->
+                val stroke = face.width().toPx()
+                drawRoundRect(color(), Offset(stroke / 2, stroke / 2), Size(size.width - stroke, size.height - stroke),
+                    CornerRadius(radius - stroke / 2), style = Stroke(stroke))
+            }
+            drawContent()
+        }
+    }
+}
+
+internal fun Modifier.pressFill(press: PressProgress, base: Color, tint: Color, amount: Float = .06f, radius: Dp = 0.dp) =
+    then(ControlFace(RoundedCornerShape(radius), { srgbLerp(base, tint, amount * press.value) }))

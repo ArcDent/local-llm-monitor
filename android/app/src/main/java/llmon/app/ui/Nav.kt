@@ -29,7 +29,7 @@ data class Place(
 }
 
 /** 只纳入能用系统返回关闭的面板；名称和页面内的状态一一对应。 */
-enum class BackPanel { metricsDetail, metricsPicker, instanceLog }
+enum class BackPanel { metricsDetail, instanceLog }
 
 data class PortLocateIntent(
     val machineId: String, val instanceId: String, val pageGeneration: Long, val requestId: Long,

@@ -22,9 +22,7 @@ import java.time.ZoneId
 import llmon.app.MainActivity
 import llmon.app.core.*
 import llmon.app.ui.*
-import llmon.app.ui.frame.Frame
 import llmon.app.ui.frame.Nav
-import llmon.app.ui.frame.Page
 import llmon.app.ui.theme.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -143,21 +141,12 @@ class BoardV2Test {
                 ) {
                     LlmonTheme(false) {
                         Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(width.dp, 844.dp)) {
-                            Frame(state, nav, { action ->
+                            App(state, nav) { action ->
                                 sent += action
                                 when (action) {
                                     is Action.SetMetrics -> state = state.copy(prefs = state.prefs.copy(metrics = action.metrics))
                                     is Action.SetMetricRange -> state = state.copy(prefs = state.prefs.copy(metricRange = action.range))
                                     else -> Unit
-                                }
-                            }) { page ->
-                                if (page == Page.Dash) BoardPage(state) { action ->
-                                    sent += action
-                                    when (action) {
-                                        is Action.SetMetrics -> state = state.copy(prefs = state.prefs.copy(metrics = action.metrics))
-                                        is Action.SetMetricRange -> state = state.copy(prefs = state.prefs.copy(metricRange = action.range))
-                                        else -> Unit
-                                    }
                                 }
                             }
                         }
@@ -198,17 +187,17 @@ class BoardV2Test {
             ),
         )
         runBoard(AppState(machines = listOf(m))) { _, _, _ ->
-            // 三个运行中模型各有一个 76 × 48dp 按钮，标题和画布顶部齐平。
-            onAllNodesWithTag("model.pack", useUnmergedTree = true).assertCountEquals(0)
+            // 三个运行中模型各有一个 92 × 48dp 按钮，标题和画布顶部齐平。
+            onAllNodesWithTag("model.rest", useUnmergedTree = true).assertCountEquals(0)
             onNodeWithText("模型筛选", useUnmergedTree = true).assertExists()
             val title = onNodeWithTag("model.title", true).fetchSemanticsNode()
             val stream = onNodeWithTag("stream", true).fetchSemanticsNode()
             assertEquals(stream.positionInRoot.y, title.positionInRoot.y, 1f)
-            assertEquals(178 * 3, stream.size.height)
+            assertEquals(180 * 3, stream.size.height)
             for (i in 0..2) {
                 val n = onNodeWithTag("model.$i", useUnmergedTree = true).fetchSemanticsNode()
                 assertEquals(48 * 3, n.size.height)
-                assertEquals(76 * 3, n.size.width)
+                assertEquals(92 * 3, n.size.width)
             }
             onNodeWithTag("model.0.name", useUnmergedTree = true).assertTextEquals("alpha-chat")
             onNodeWithTag("model.2.gen", useUnmergedTree = true).assertTextEquals("空闲")
@@ -221,7 +210,7 @@ class BoardV2Test {
             onNodeWithTag("metrics.focus", useUnmergedTree = true).assertExists()
             onNodeWithTag("metrics.focus", true).assertContentDescriptionEquals("只看 alpha-chat，清除筛选")
             // DEFAULT_METRICS[0] 是 GENERATION_SPEED：聚焦前是 0–48，聚焦 alpha-chat 后变为 48 tok/s。
-            onNodeWithTag("metric.0.value", useUnmergedTree = true).assertTextContains("48", substring = true)
+            onNode(hasText("48") and hasAnyAncestor(hasTestTag("metric.0.value")), true).assertExists()
             // DEFAULT_METRICS[3] 是 VRAM（整卡）。
             onNodeWithTag("metric.3.tag", useUnmergedTree = true).assertTextEquals("整卡")
 
@@ -239,43 +228,41 @@ class BoardV2Test {
         }
     }
 
-    @Test fun fourPlusRunningModelsShowCompactPackAndOpenFullMenu() {
+    @Test fun fourPlusKeepTwoButtonsAndMenuForOthers() {
         val insts = (1..7).map { i ->
             sampleInstance("m$i", "model-$i", color = i, gen = 10.0 * i)
         }
         val m = sampleMachine(instances = insts)
         runBoard(AppState(machines = listOf(m))) { _, nav, _ ->
-            onAllNodesWithTag("model.0", useUnmergedTree = true).assertCountEquals(0)
-            onNodeWithTag("model.pack", useUnmergedTree = true).assertExists()
-            onNodeWithTag("model.pack.count", useUnmergedTree = true).assertTextEquals("7 个")
-            // 前 5 个色片 + 第 6 格 +2。
-            onNodeWithTag("model.pack.tile.0", useUnmergedTree = true).assertExists()
-            onNodeWithTag("model.pack.tile.5", useUnmergedTree = true).assertExists()
-            onNodeWithText("+2", useUnmergedTree = true).assertExists()
-
-            // 点击拼块打开完整运行中模型菜单，7 个模型全部列出。
-            onNodeWithTag("model.pack", useUnmergedTree = true).performClick()
+            onNodeWithTag("model.0.name", true).assertTextEquals("model-1")
+            onNodeWithTag("model.1.name", true).assertTextEquals("model-2")
+            onNode(hasText("其余 5 个") and hasParent(hasTestTag("model.rest.count")), true).assertExists()
+            onNodeWithTag("inst.m1.gen", true).assertDoesNotExist()
+            onNodeWithTag("inst.m7.gen", true).assertTextEquals("70 tok/s")
+            onNodeWithTag("model.rest", useUnmergedTree = true).performClick()
             waitForIdle()
             onNodeWithTag("menu", useUnmergedTree = true).assertExists()
-            onNodeWithTag("menu.0.name", useUnmergedTree = true).assertTextEquals("model-1".wrappable())
-            onNodeWithTag("menu.6.name", useUnmergedTree = true).assertTextEquals("model-7".wrappable())
+            onNodeWithTag("menu.0.name", useUnmergedTree = true).assertTextEquals("model-3".wrappable())
+            onNodeWithTag("menu.4.name", useUnmergedTree = true).assertTextEquals("model-7".wrappable())
 
-            // 点击某项聚焦该模型，再次打开菜单可见「显示全部模型」。
-            onNodeWithTag("menu.2.text", true).assertTextEquals("30 tok/s · 显存占用 8 GiB")
-            onNodeWithTag("menu.6", useUnmergedTree = true).performScrollTo().performClick()
+            // 点击某项聚焦该模型，再次打开菜单可见「看全部模型」。
+            onNodeWithTag("menu.0.text", true).assertTextEquals("30 tok/s · 显存占用 8 GiB")
+            onNodeWithTag("menu.4", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             onNodeWithTag("metrics.focus", true).assertContentDescriptionEquals("只看 model-7，清除筛选")
-            onNodeWithTag("model.pack.check.4", true).assertExists()
+            onNodeWithTag("model.rest", true).assertIsSelected()
+            onNodeWithTag("model.rest.name", true).assertTextEquals("model-7")
+            onNodeWithTag("inst.m7.gen", true).assertDoesNotExist()
 
-            onNodeWithTag("model.pack", useUnmergedTree = true).performClick()
+            onNodeWithTag("model.rest", useUnmergedTree = true).performClick()
             waitForIdle()
             onNodeWithTag("menu.all", useUnmergedTree = true).assertExists()
-            onNodeWithText("显示全部模型", useUnmergedTree = true).assertExists()
+            onNodeWithText("看全部模型", useUnmergedTree = true).assertExists()
 
-            // 点击右侧箭头直达该实例详情。
+            // 点击右侧详情按钮直达该实例详情。
             onNodeWithTag("menu.1.open", useUnmergedTree = true).performClick()
             waitForIdle()
-            assertEquals("m2", nav.place.detail)
+            assertEquals("m4", nav.place.detail)
         }
     }
 
@@ -326,7 +313,7 @@ class BoardV2Test {
             onNodeWithTag("metric.0", useUnmergedTree = true).assertExists()
 
             // 收起选择器。
-            onNodeWithTag("metrics.pick", useUnmergedTree = true).performClick()
+            onNodeWithTag("sheet.close", useUnmergedTree = true).performClick()
             waitForIdle()
 
             // 切换 15m / 1h / 24h 触发 Action.SetMetricRange，同时保留中文无障碍说明。
@@ -346,15 +333,15 @@ class BoardV2Test {
             waitForIdle()
             assertEquals(Action.SetMetricRange(MetricRange.H24), sent.last())
 
-            // 点击指标格原地展开详图，再点关闭按钮收起，然后再展开验证切机重置。
+            // 点击指标格原地展开详图，再点同一格收起，然后再展开验证切机重置。
             onNodeWithTag("metric.0", useUnmergedTree = true).performClick()
             waitForIdle()
             onNodeWithTag("mexp", useUnmergedTree = true).assertExists()
-            onNodeWithTag("mexp.title", useUnmergedTree = true).assertTextEquals("生成速度")
+            onNodeWithTag("mexp.note", true).assertTextEquals(MetricId.GENERATION_SPEED.note)
             onNodeWithTag("mexp.plot", useUnmergedTree = true).assertExists()
             onNodeWithTag("mexp.row.0", useUnmergedTree = true).assertExists()
 
-            onNodeWithTag("mexp.close", useUnmergedTree = true).performClick()
+            onNodeWithTag("metric.0", useUnmergedTree = true).performClick()
             waitForIdle()
             onAllNodesWithTag("mexp", useUnmergedTree = true).assertCountEquals(0)
 
@@ -372,8 +359,8 @@ class BoardV2Test {
 
             // 切回第一台验证运行中任务条点击跳 Sub.Tasks。
             setState(AppState(machines = listOf(m, m2), current = 0))
-            onNodeWithTag("task.strip", useUnmergedTree = true).assertExists()
-            onNodeWithTag("task.strip", useUnmergedTree = true).performClick()
+            onNodeWithTag("task.line", useUnmergedTree = true).assertExists()
+            onNodeWithTag("task.line", useUnmergedTree = true).performClick()
             waitForIdle()
             assertEquals(Sub.Tasks, nav.place.sub)
         }
@@ -388,7 +375,7 @@ class BoardV2Test {
             // 空态只保留一组入口。
             onNodeWithTag("insts.title", useUnmergedTree = true).assertExists()
             onNodeWithTag("insts.launch", useUnmergedTree = true).assertDoesNotExist()
-            onNodeWithText("还没有生产实例", useUnmergedTree = true).assertExists()
+            onNodeWithText("这台推理机器还没有生产实例。", useUnmergedTree = true).assertExists()
             onNodeWithText("开启生产", useUnmergedTree = true).assertExists()
             onNodeWithText("接管已有服务", useUnmergedTree = true).assertExists()
 
@@ -412,30 +399,28 @@ class BoardV2Test {
     }
 
     @Test fun railDimensionsAndWideFontRows() {
-        for ((index, w) in listOf(360, 390, 430).withIndex()) {
-            assertEquals(listOf(72, 76, 80)[index].dp, railWidth(w.dp, false))
-            assertEquals(listOf(78, 80, 82)[index].dp, railWidth(w.dp, true))
-        }
-        assertEquals(listOf(160, 160, 178, 108, 124).map { it.dp }, (1..5).map { flowHeight(it, 1f) })
-        assertEquals(listOf(176, 176, 207, 118, 146).map { it.dp }, (1..5).map { flowHeight(it, 1.3f) })
+        assertEquals(92.dp, railWidth(false))
+        assertEquals(104.dp, railWidth(true))
+        assertEquals(180.dp, flowHeight(1f))
+        assertEquals(216.dp, flowHeight(1.3f))
         val items = (1..3).map { sampleInstance("m$it", "same-prefix-chat-$it", it) }
         val app = AppState(machines = listOf(sampleMachine(instances = items)), prefs = Prefs(metrics = MetricId.entries))
         runBoard(app, 360, 1.3f) { _, _, _ ->
             fun n(tag: String) = onNodeWithTag(tag, true).fetchSemanticsNode()
-            assertEquals(78 * 3, n("model.0").size.width)
-            assertEquals(56 * 3, n("model.0").size.height)
-            assertEquals(207 * 3, n("stream").size.height)
+            assertEquals(104 * 3, n("model.0").size.width)
+            assertEquals(58 * 3, n("model.0").size.height)
+            assertEquals(216 * 3, n("stream").size.height)
             for (layer in listOf("label", "value", "tag", "spark")) {
                 assertEquals(n("metric.0.$layer").positionInRoot.y, n("metric.1.$layer").positionInRoot.y, 1f)
             }
             assertEquals(30 * 3, n("metric.0.spark").size.height)
-            assertEquals(16 * 3, n("metric.0.arrow").size.width)
-            assertEquals(156 * 3, n("metric.12").size.width)
+            assertEquals(14 * 3, n("metric.0.arrow").size.width)
+            assertEquals(164 * 3, n("metric.12").size.width)
             assertEquals(52 * 3, n("metrics.range.0").size.width)
             for (i in 1..3) {
                 val detail = n("inst.m$i.open")
-                assertEquals(320 * 3, detail.size.width)
-                assertTrue(n("inst.m$i.restart").positionInRoot.y >= detail.positionInRoot.y + detail.size.height + 8 * 3)
+                assertEquals(328 * 3, detail.size.width)
+                assertTrue(n("inst.m$i.restart").positionInRoot.y >= detail.positionInRoot.y + detail.size.height)
             }
         }
     }
@@ -474,13 +459,14 @@ class BoardV2Test {
             BgTask("second", "download", "准备模型", "queued"))
         val m = sampleMachine(instances = listOf(sampleInstance("a", "alpha", 1)), tasks = tasks)
         runBoard(AppState(machines = listOf(m))) { _, nav, _ ->
-            onNodeWithText("后台任务 · 2 项", useUnmergedTree = true).assertExists()
-            onNodeWithTag("task.strip.pour", true).assertDoesNotExist()
-            onNodeWithTag("task.strip.pct", true).assertDoesNotExist()
+            onNodeWithText("共 2 项", useUnmergedTree = true).assertExists()
+            onNodeWithTag("task.line.bar", true).assertDoesNotExist()
+            onNodeWithTag("task.line.right", true).assertTextEquals("共 2 项")
             onNodeWithTag("metric.0", true).performClick()
             onNodeWithTag("metrics.pick", true).performClick()
             waitForIdle()
-            assertEquals(listOf(BackPanel.metricsDetail, BackPanel.metricsPicker), nav.panelStack)
+            assertEquals(listOf(BackPanel.metricsDetail), nav.panelStack)
+            assertTrue(nav.metricsOpen)
             runOnIdle { nav.back() }
             onNodeWithTag("metrics.preset.0", true).assertDoesNotExist()
             onNodeWithTag("mexp", true).assertExists()
@@ -509,15 +495,15 @@ class BoardV2Test {
         }
         runBoard(board(1, 18.0), width = 360) { set, _, _ ->
             fun tileWidth() = onNodeWithTag("metric.0", true).fetchSemanticsNode().size.width
-            assertEquals(156 * 3, tileWidth())
+            assertEquals(164 * 3, tileWidth())
             set(board(2, 1e17))
-            assertEquals(320 * 3, tileWidth())
+            assertEquals(328 * 3, tileWidth())
             set(board(3, 18.0))
-            assertEquals(320 * 3, tileWidth())
+            assertEquals(328 * 3, tileWidth())
             set(board(3, 18.0).copy(noticesAllowed = false))
-            assertEquals(320 * 3, tileWidth())
+            assertEquals(328 * 3, tileWidth())
             set(board(4, 18.0))
-            assertEquals(156 * 3, tileWidth())
+            assertEquals(164 * 3, tileWidth())
         }
     }
 }
