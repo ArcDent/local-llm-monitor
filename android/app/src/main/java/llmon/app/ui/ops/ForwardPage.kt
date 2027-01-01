@@ -1,17 +1,12 @@
 package llmon.app.ui.ops
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.toggleableState
-import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -21,11 +16,10 @@ import llmon.app.ui.Action
 import llmon.app.ui.AppState
 import llmon.app.ui.LocalOps
 import llmon.app.ui.Sub
-import llmon.app.ui.frame.DockForm
-import llmon.app.ui.frame.DockFormSlot
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.SaveBar
 import llmon.app.ui.frame.SubmitLock
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
@@ -42,13 +36,14 @@ private data class AdoptConfirm(
 @Composable
 fun ForwardPage(state: AppState, send: (Action) -> Unit) {
     val nav = LocalNav.current
+    val generation = nav.activation(Page.OpsSub(Sub.Forward))
     val ops = LocalOps.current
     val machine = state.machine
     val c = LocalColors.current
     val scope = rememberCoroutineScope()
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Forward)) { BackBar("返回管理") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Forward)) { BackBar("返回管理", "统一端口") { nav.back() } }
         return
     }
 
@@ -56,7 +51,7 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
     val connected = machine.isConnected()
     var liveInfo by remember(machine.id) { mutableStateOf(machine.forward) }
     var loading by remember(machine.id) { mutableStateOf(machine.forward == null) }
-    var error by remember(machine.id) { mutableStateOf("") }
+    var error by remember(machine.id) { mutableStateOf<PageError?>(null) }
     val lock = remember(machine.id) { SubmitLock() }
     val busy = lock.busy
     var readId by remember(machine.id) { mutableLongStateOf(0L) }
@@ -84,18 +79,25 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
     }
     var adoptInstanceId by remember(machine.id) { mutableStateOf(runningCandidates.firstOrNull()?.id.orEmpty()) }
     var adoptBaseRev by remember(machine.id) { mutableStateOf(runningCandidates.firstOrNull()?.revisionId.orEmpty()) }
-    var adoptIdsText by remember(machine.id) {
-        val first = runningCandidates.firstOrNull()
-        mutableStateOf(first?.modelIds?.ifEmpty { listOf(first.serviceName.ifEmpty { first.name }) }?.joinToString(", ").orEmpty())
-    }
+    val adoptTarget = runningCandidates.find { it.id == adoptInstanceId }
+    var adoptBaseIds by remember(machine.id, adoptInstanceId, adoptBaseRev) { mutableStateOf(adoptTarget?.modelIds) }
+    var adoptDraft by remember(machine.id, adoptInstanceId, adoptBaseRev) { mutableStateOf<String?>(null) }
+    val adoptIdsText = adoptDraft ?: adoptTarget?.run {
+        modelIds.ifEmpty { listOf(serviceName.ifEmpty { name }) }.joinToString(", ")
+    }.orEmpty()
     var adoptConfirm by remember(machine.id) { mutableStateOf<AdoptConfirm?>(null) }
 
     LaunchedEffect(runningCandidates) {
-        if (runningCandidates.none { it.id == adoptInstanceId }) {
+        if (adoptTarget == null) {
             val first = runningCandidates.firstOrNull()
             adoptInstanceId = first?.id.orEmpty()
             adoptBaseRev = first?.revisionId.orEmpty()
-            adoptIdsText = first?.modelIds?.ifEmpty { listOf(first.serviceName.ifEmpty { first.name }) }?.joinToString(", ").orEmpty()
+        } else if (adoptTarget.modelIds != adoptBaseIds) {
+            adoptBaseIds = adoptTarget.modelIds
+            if (adoptDraft != null || adoptConfirm != null) {
+                adoptConfirm = null
+                error = PageError("模型标识刚在别处改过，请核对后再接过地址。", reveal = true)
+            }
         }
     }
 
@@ -104,7 +106,7 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
         val live = machine.instances.find { it.id == confirm.instanceId }
         if (live == null || live.state != RunState.RUNNING || live.revisionId != confirm.baseRev) {
             adoptConfirm = null
-            error = "目标生产实例状态或配置已变化，请重新选择后再确认。"
+            error = PageError("目标生产实例状态或配置已变化，请重新选择后再确认。", reveal = true)
         }
     }
 
@@ -131,13 +133,13 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
         val read = ++readId
         scope.launch {
             loading = liveInfo == null
-            error = ""
+            error = null
             try {
                 val res = ops.forward(machine.id)
                 if (read != readId) return@launch
                 when (res) {
                     is Reply.Ok -> syncDraft(res.value)
-                    is Reply.Err -> error = replyErrorMessage(res)
+                    is Reply.Err -> error = PageError(replyErrorMessage(res))
                 }
             } finally {
                 if (read == readId) loading = false
@@ -151,7 +153,7 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
             reload()
         } else if (!machine.loading && liveInfo == null) {
             loading = false
-            error = "暂时连不上推理机器。"
+            error = PageError("暂时连不上推理机器。")
         }
     }
 
@@ -169,13 +171,13 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
         if (!writable) return
         lock.launch(scope) {
             readId++
-            error = ""
+            error = null
             when (val res = ops.restartForward(machine.id)) {
                 is Reply.Ok -> {
                     syncDraft(res.value)
                     send(Action.ShowSnack("已重启统一端口"))
                 }
-                is Reply.Err -> error = replyErrorMessage(res)
+                is Reply.Err -> error = PageError(replyErrorMessage(res), reveal = true)
             }
         }
     }
@@ -186,7 +188,7 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
         if (!writable || owner != null || !enabledEdited && !listenEdited) return
         lock.launch(scope) {
             readId++
-            error = ""
+            error = null
             if (!confirmedClose && !enabledDraft && liveInfo?.enabled == true) {
                 val active = when (val res = ops.forward(machine.id)) {
                     is Reply.Ok -> {
@@ -213,46 +215,28 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
                     syncDraft(res.value, force = true)
                     send(Action.ShowSnack("统一端口设置已保存"))
                 }
-                is Reply.Err -> error = replyErrorMessage(res)
+                is Reply.Err -> error = PageError(replyErrorMessage(res), reveal = true)
             }
         }
     }
 
-    val adoptTarget = runningCandidates.find { it.id == adoptInstanceId }
+    var open by remember(machine.id) { mutableStateOf("") }
+    fun toggle(section: String) { open = if (open == section) "" else section }
 
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.OpsSub(Sub.Forward), onRefresh = ::reload) {
-            BackBar("返回管理") { nav.back() }
-            BasicText("统一端口", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-            BasicText(
-                "调用方只需记一个地址，按请求中的模型标识转发给对应生产实例",
-                Modifier.padding(top = 4.dp).k("sub"),
-                style = type(13, 450, c.soft, 1.54f),
-            )
-
-            if (!full) {
-                Note(
-                    Tone.WARN,
-                    "当前密钥为只读视图，修改监听设置或接过地址需要完全权限的管理密钥。",
-                    Modifier.padding(top = 12.dp),
-                )
-            }
-
+            BackBar("返回管理", "统一端口") { nav.back() }
+            Spacer(Modifier.height(8.dp))
+            if (!full) Note(null, "现在的管理密钥只能看，改端口和模型标识需要「完全」权限。")
             if (loading) {
                 BusyNote("正在读取统一端口状态…")
                 return@PageColumn
             }
             ErrorBar(error, onRetry = ::reload)
-
-            val current = liveInfo
-            if (current != null) {
-                Column(
-                    Modifier.fillMaxWidth().padding(top = 14.dp)
-                        .edgeLine(c.line, top = false, bottom = true)
-                        .padding(bottom = 15.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    WrapEndRow(gap = 8.dp, modifier = Modifier.fillMaxWidth()) {
+            val current = liveInfo ?: return@PageColumn
+            Group(tag = "group.0") {
+                Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
                         val waiting = current.enabled && current.state.equals("waiting", true)
                         val (label, status) = when {
                             !current.enabled -> "未开启" to RunState.STOPPED
@@ -263,168 +247,111 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
                             current.state.isEmpty() -> "已开启" to RunState.RUNNING
                             else -> current.state to RunState.UNAVAILABLE
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.heightIn(min = 22.dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
                             StateMark(status)
                             val ink = when {
                                 status == RunState.FAILED -> c.badFg
                                 waiting -> c.warnFg
                                 else -> c.soft
                             }
-                            BasicText(label, Modifier.k("entry.state"), style = type(13, 450, ink, 1.54f))
+                            BasicText(label, Modifier.k("entry.state"), style = lineType(13, 22, color = ink))
                         }
-                        if (current.enabled && current.active != null) BasicText(
-                            "${current.models.size} 个标识 · ${current.active} 个活跃请求", Modifier.k("entry.meta"), style = type(13, 450, c.soft, 1.54f))
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically) {
                         BasicText(current.listen.ifEmpty { "尚未设置监听地址" }, Modifier.k("entry.addr"),
-                            style = type(12.5f, 450, c.ink).copy(fontFamily = FontFamily.Monospace))
-                        if (full) Pill("重启", enabled = writable && current.enabled, onClick = ::restart,
-                            modifier = Modifier.k("entry.act.0"), textModifier = Modifier.k("entry.act.0.text"))
+                            style = type(15, leading = 1.55f).copy(fontFamily = FontFamily.Monospace))
+                        if (current.enabled) BasicText(current.active?.let { "$it 个请求正在转发" } ?: "正在转发的请求数未知",
+                            Modifier.k("entry.meta"), style = lineType(13, 20, color = c.soft))
+                        if (current.reason.isNotEmpty()) BasicText(current.reason, style = lineType(13, 20, color = c.warnFg))
                     }
-                    if (current.reason.isNotEmpty()) {
-                        BasicText(current.reason, style = type(13, 450, c.warnFg))
-                    }
+                    if (full && current.enabled) Pill("重启", enabled = writable, onClick = ::restart,
+                        modifier = Modifier.k("entry.act.0"), textModifier = Modifier.k("entry.act.0.text"))
                 }
-
-                if (adopting) Note(text = "正在接过地址，暂时不能修改统一端口。")
-                if (!connected) ErrorBar("推理机器离线，暂时不能修改统一端口。")
-                if (current.outdated) {
-                    Note(
-                        Tone.WARN,
-                        "统一端口程序版本已更新，需要重启使其生效。",
-                        Modifier.padding(top = 10.dp).k("forward.outdated"),
-                        actions = if (full) {
-                            {
-                                Pill(
-                                    if (busy) "正在重启…" else "重启统一端口",
-                                    main = true,
-                                    enabled = writable,
-                                    onClick = ::restart,
-                                    modifier = Modifier.k("forward.outdated.restart"),
-                                )
-                            }
-                        } else null,
-                    )
-                }
-
-                BasicText("模型标识（${current.models.size}）", Modifier.padding(top = 20.dp, bottom = 4.dp).k("cap.0"),
-                    style = type(13, 500, c.soft, 1.54f))
-                if (current.models.isEmpty()) {
-                    BasicText("当前还没有挂载到统一端口的模型标识。", style = type(13, 450, c.soft))
-                } else current.models.forEachIndexed { idx, item ->
-                    val target = machine.instances.find { it.id == item.instanceId }
-                    if (target == null) BasicText(item.modelId, style = type(14, 450, c.ink))
-                    else OpsGoRow("go.$idx", item.modelId, right = target.name, topDivider = idx > 0) { nav.openDetail(target.id, it) }
-                }
-
                 if (full && draftSynced) {
-                    BasicText("端口与安全设置", Modifier.padding(top = 28.dp, bottom = 4.dp).k("cap.1"),
-                        style = type(13, 500, c.soft, 1.54f))
-                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).k("switch.0")
-                        .semantics { toggleableState = ToggleableState(enabledDraft) }
-                        .rowPress(rememberPressProgress(writable), Role.Switch) {
-                            enabledDraft = !enabledDraft
-                            enabledEdited = enabledDraft != liveInfo?.enabled
-                        }, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                        BasicText("开启统一端口", Modifier.weight(1f).k("switch.0.name"), style = type(14, 450, if (writable) c.ink else c.soft))
-                        SwitchTrack(enabledDraft, writable, Modifier.k("switch.0.knob"))
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    MonoField(
-                        label = "监听地址与端口",
-                        value = listenDraft,
-                        onChange = {
-                            listenDraft = it
-                            listenEdited = it.trim() != liveInfo?.listen
-                        },
-                        placeholder = current.suggestedListen.ifEmpty { "100.64.0.10:8200" },
-                        enabled = writable,
-                        modifier = Modifier.k("forward.listen.input"),
-                        inputModifier = Modifier.k("field.0"), labelModifier = Modifier.k("field.0.label"),
-                    )
-                    owner?.let { Note(Tone.WARN, "地址由 ${it.name} 使用，请在下方接过地址。") }
-                    if (current.suggestedListen.isNotEmpty() && current.suggestedListen != current.listen) {
-                        BasicText(
-                            "建议地址：${current.suggestedListen}",
-                            Modifier.padding(top = 4.dp),
-                            style = type(12, 450, c.soft),
-                        )
-                    }
-                    Spacer(Modifier.height(28.dp))
-                    val paths = listOf("密钥文件" to current.keyFile, "证书" to current.tlsCert, "私钥文件" to current.tlsKey)
-                    paths.forEachIndexed { i, (name, path) ->
-                        val line = Modifier.fillMaxWidth().edgeLine(c.line).padding(top = 11.dp, bottom = 10.dp)
-                        @Composable fun values(label: Modifier) {
-                            BasicText(name, label.k("facts.key.$i"), style = type(14, 450, c.soft))
-                            BasicText(path.ifEmpty { "未设置" }.wrappable(), Modifier.k("facts.value.$i"), style = type(14, 450, c.ink))
-                        }
-                        if (LocalDensity.current.fontScale > 1.15f) Column(line, Arrangement.spacedBy(2.dp)) { values(Modifier) }
-                        else Row(line, Arrangement.spacedBy(12.dp)) { values(Modifier.width(96.dp)) }
-                    }
+                    SwitchRow("开启统一端口", enabledDraft, {
+                        enabledDraft = !enabledDraft
+                        enabledEdited = enabledDraft != liveInfo?.enabled
+                    }, tag = "switch.0", enabled = writable)
+                    MonoField("监听地址与端口", listenDraft, {
+                        listenDraft = it
+                        listenEdited = it.trim() != liveInfo?.listen
+                    }, placeholder = current.suggestedListen.ifEmpty { "100.64.0.10:8200" }, enabled = writable,
+                        modifier = Modifier.padding(top = 14.dp).k("forward.listen.input").padding(16.dp, 14.dp),
+                        inputModifier = Modifier.k("field.0"), labelModifier = Modifier.k("field.0.label"))
                 }
+            }
+            owner?.let { Note(Tone.WARN, "这个地址正由 ${it.name} 使用，可以在下面接过它。") }
+            if (full && current.suggestedListen.isNotEmpty() && current.suggestedListen != current.listen) {
+                BasicText("建议地址：${current.suggestedListen}", Modifier.padding(top = 4.dp), style = lineType(13, 20, color = c.soft))
+            }
+            if (adopting) Note(text = "正在接过地址，暂时不能修改统一端口。")
+            if (!connected) ErrorBar("推理机器离线，暂时不能修改统一端口。")
+            if (current.outdated) Note(Tone.WARN, "统一端口程序版本已更新，需要重启使其生效。",
+                Modifier.padding(top = 10.dp).k("forward.outdated"), actions = if (!full) null else {
+                    { Pill("重启统一端口", main = true, enabled = writable, onClick = ::restart,
+                        modifier = Modifier.k("forward.outdated.restart")) }
+                })
 
-                if (full && adoptCandidates.isNotEmpty()) {
-                    BasicText("接过地址", Modifier.padding(top = 20.dp, bottom = 8.dp).k("cap.2"),
-                        style = type(13, 500, c.soft, 1.54f))
-                    // 保留回环地址和暂时不能选择的实例，候选项多时不挤走下方的模型标识。
-                    Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                        adoptCandidates.forEachIndexed { idx, inst ->
-                            val running = inst.state == RunState.RUNNING
-                            Chip("${inst.name} · ${inst.address.ifEmpty { "无直连地址" }}",
-                                selected = running && inst.id == adoptInstanceId && inst.revisionId == adoptBaseRev,
-                                enabled = running && writable,
-                                modifier = Modifier.k("chip.$idx"),
-                                onClick = {
-                                    adoptInstanceId = inst.id
-                                    adoptBaseRev = inst.revisionId
-                                    adoptIdsText = inst.modelIds.ifEmpty { listOf(inst.serviceName.ifEmpty { inst.name }) }.joinToString(", ")
-                                },
-                            )
-                            if (!running) StaticBadge("需先启动实例")
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    MonoField(
-                        label = "模型标识",
-                        value = adoptIdsText,
-                        onChange = { adoptIdsText = it },
-                        placeholder = "chatbot",
-                        modifier = Modifier.k("forward.adopt.ids"),
-                        inputModifier = Modifier.k("field.1"), labelModifier = Modifier.k("field.1.label"),
-                    )
-                    Pill(
-                        text = "接过地址",
-                        enabled = writable && adoptTarget?.revisionId == adoptBaseRev && splitModelIds(adoptIdsText).isNotEmpty(),
-                        onClick = {
-                            val target = adoptTarget ?: return@Pill
-                            val ids = splitModelIds(adoptIdsText)
-                            if (ids.isEmpty()) return@Pill
-                            adoptConfirm = AdoptConfirm(
-                                instanceId = target.id,
-                                name = target.name,
-                                address = target.address,
-                                baseRev = adoptBaseRev.ifEmpty { target.revisionId },
-                                modelIds = ids,
-                            )
-                        },
-                        modifier = Modifier.k("forward.adopt.btn"),
-                    )
-                }
-                DockFormSlot(DockForm.ConfigSave, active = isDirty) { compact ->
-                    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-                        if (!compact) Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                            BasicText("统一端口有未保存的改动", Modifier.weight(1f), style = type(13, 500, c.soft))
-                            Pill("放弃", immediate = true, enabled = !busy, onClick = {
-                                syncDraft(current, force = true)
-                                error = ""
-                            }, modifier = Modifier.k("forward.discard"))
-                        }
-                        Btn(if (busy) "正在保存" else "保存端口设置", BtnKind.MAIN, { saveSettings() }, small = true,
-                            immediate = true, enabled = writable && owner == null, modifier = Modifier.fillMaxWidth().k("forward.save"))
+            SectionHead("模型标识 ${current.models.size}", modifier = Modifier.padding(top = GroupGap), tag = "cap.0")
+            if (current.models.isEmpty()) {
+                BasicText("当前还没有挂载到统一端口的模型标识。", style = type(13, 450, c.soft))
+            } else Group(tag = "group.1") {
+                current.models.forEachIndexed { idx, item ->
+                    val target = machine.instances.find { it.id == item.instanceId }
+                    if (target == null) BasicText(item.modelId, Modifier.padding(16.dp), style = lineType(15, 22))
+                    else {
+                        var bounds by remember { mutableStateOf<Rect?>(null) }
+                        GoRow(item.modelId, { nav.openDetail(target.id, bounds) }, "go.$idx", target.name,
+                            modifier = Modifier.trackBounds { bounds = it })
                     }
                 }
             }
+            if (full && draftSynced) Group(Modifier.padding(top = GroupGap), tag = "group.2") {
+                MoreRow("密钥与证书", open == "keys", { toggle("keys") }, tag = "forward.security",
+                    subtitle = if (current.tlsCert.isEmpty()) "没有设置证书" else "已设置证书") {
+                    Column(Modifier.padding(horizontal = 16.dp)) {
+                        val paths = listOf("密钥文件" to current.keyFile, "证书" to current.tlsCert, "私钥文件" to current.tlsKey)
+                        paths.forEachIndexed { i, (name, path) ->
+                            val line = Modifier.fillMaxWidth().edgeLine(c.line).padding(vertical = 10.dp)
+                            @Composable fun values(label: Modifier) {
+                                BasicText(name, label.k("facts.key.$i"), style = type(14, 450, c.soft))
+                                BasicText(path.ifEmpty { "未设置" }.wrappable(), Modifier.k("facts.value.$i"), style = type())
+                            }
+                            if (LocalDensity.current.fontScale > 1.15f) Column(line, Arrangement.spacedBy(2.dp)) { values(Modifier) }
+                            else Row(line, Arrangement.spacedBy(12.dp)) { values(Modifier.width(96.dp)) }
+                        }
+                    }
+                }
+                if (adoptCandidates.isNotEmpty()) MoreRow("接过地址", open == "adopt", { toggle("adopt") },
+                    tag = "forward.adopt", subtitle = "改用某个生产实例正在用的地址") {
+                    GroupRows {
+                        adoptCandidates.forEachIndexed { idx, inst ->
+                            val running = inst.state == RunState.RUNNING
+                            RadioRow(inst.name, running && inst.id == adoptInstanceId && inst.revisionId == adoptBaseRev, {
+                                if (inst.id != adoptInstanceId || inst.revisionId != adoptBaseRev) {
+                                    adoptInstanceId = inst.id
+                                    adoptBaseRev = inst.revisionId
+                                }
+                            }, "forward.target.$idx", running && writable, subtitle = inst.address.ifEmpty { "无直连地址" },
+                                badge = if (running) null else "需先启动实例" to StaticTone.NEUTRAL)
+                        }
+                        Column(Modifier.padding(16.dp, 14.dp), Arrangement.spacedBy(12.dp)) {
+                            MonoField("模型标识", adoptIdsText, { adoptDraft = it }, placeholder = "chatbot",
+                                modifier = Modifier.k("forward.adopt.ids"), inputModifier = Modifier.k("field.1"),
+                                labelModifier = Modifier.k("field.1.label"))
+                            Btn("接过地址", wide = true, modifier = Modifier.k("forward.adopt.btn"),
+                                enabled = writable && adoptTarget?.revisionId == adoptBaseRev && splitModelIds(adoptIdsText).isNotEmpty(),
+                                onClick = {
+                                    val target = adoptTarget ?: return@Btn
+                                    val ids = splitModelIds(adoptIdsText)
+                                    if (ids.isEmpty()) return@Btn
+                                    adoptConfirm = AdoptConfirm(target.id, target.name, target.address,
+                                        adoptBaseRev.ifEmpty { target.revisionId }, ids)
+                                })
+                        }
+                    }
+                }
+            }
+            SaveBar("保存", active = isDirty, enabled = writable && owner == null, busy = busy,
+                onDiscard = { syncDraft(current, force = true); error = null }, onSave = { saveSettings() })
         }
 
         SureSheet(open = closeRisk != null && writable, label = "关闭统一端口", title = "确认关闭统一端口？",
@@ -444,10 +371,11 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
             onDismiss = { adoptConfirm = null },
             onConfirm = {
                 val snap = confirm ?: return@SureSheet
-                if (!writable || snap != adoptConfirm) return@SureSheet
+                if (!writable || snap != adoptConfirm || adoptTarget?.modelIds != adoptBaseIds) return@SureSheet
                 adoptConfirm = null
                 lock.launch(scope) {
-                    error = ""
+                    readId++
+                    error = null
                     when (val res = ops.adoptForward(
                         machine.id,
                         snap.instanceId,
@@ -456,9 +384,9 @@ fun ForwardPage(state: AppState, send: (Action) -> Unit) {
                     )) {
                         is Reply.Ok -> {
                             send(Action.ShowSnack("已开始接过地址"))
-                            nav.openSub(Sub.Tasks)
+                            if (generation == nav.pageGeneration) nav.openSub(Sub.Tasks)
                         }
-                        is Reply.Err -> error = replyErrorMessage(res)
+                        is Reply.Err -> error = PageError(replyErrorMessage(res), reveal = true)
                     }
                 }
             },

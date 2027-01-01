@@ -36,7 +36,17 @@ class BindTest {
         assertTrue(y.first()!! < 100)
         assertEquals(1, y.filterNotNull().distinct().size)
         assertNull(y.last())
-        assertEquals(52f, top("title")!!, 1f)
+        assertEquals(top("back")!! + height("back")!! + 8f, top("title")!!, 1f)
+    }
+
+    @Test fun permissionAndPreviewShareTheSameScanPageAndScroll() = film(step(BindStep.PERMISSION), height = 400) {
+        test.onNodeWithTag("act.1", true).performScrollTo()
+        val positions = frames({ state = step(BindStep.SCAN) }) {
+            test.onAllNodesWithTag("finder", true).fetchSemanticsNodes().single().positionInRoot.y
+        }
+        assertEquals(1, positions.distinct().size)
+        test.onNodeWithText("手动填写").assertIsDisplayed()
+        test.onNodeWithTag("camera.settings", true).assertDoesNotExist()
     }
 
     @Test fun finderOpensWithFadeIn() = film(step(BindStep.HOME)) {
@@ -51,8 +61,8 @@ class BindTest {
                 (0 until img.width).count { img[it, y].red > threshold } / 3f
             }
         }
-        assertEquals(280f, width.last()!!, 1f)
-        assertTrue(width.filterNotNull().any { it in 210f..277f })
+        assertEquals(260f, width.last()!!, 1f)
+        assertTrue(width.filterNotNull().any { it in 195f..257f })
         assertSmooth("取景孔", width)
     }
 
@@ -107,14 +117,14 @@ class BindTest {
         onNodeWithTag("back", useUnmergedTree = true).assertExists()
         onNodeWithTag("lead", useUnmergedTree = true).assertTextEquals(lead)
 
-        // NOTICE 页没有返回按钮，两个按钮分别发出 Notices(true/false)。
+        // 返回和「以后再说」一样，不申请通知权限。
         runOnIdle { state = state.copy(binding = Binding(BindStep.NOTICE, name = "home-linux")) }
-        onNodeWithTag("back", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("back", true).performClick()
         onNodeWithTag("title", useUnmergedTree = true).assertTextEquals("接收通知")
         onNodeWithTag("lead", useUnmergedTree = true).assertTextEquals("生产实例异常时接收提醒。")
         onNodeWithTag("act.0", useUnmergedTree = true).performClick()
         onNodeWithTag("act.1", useUnmergedTree = true).performClick()
-        runOnIdle { assertEquals(listOf(Action.Notices(true), Action.Notices(false)), sent) }
+        runOnIdle { assertEquals(listOf(Action.Notices(false), Action.Notices(true), Action.Notices(false)), sent) }
     }
 
     @Test fun cameraPermissionFlowAndManualFallback() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
@@ -140,11 +150,17 @@ class BindTest {
         assertEquals(BindStep.PERMISSION, state.binding?.step)
         assertNull(shadow.lastRequestedPermission)
 
+        onNodeWithTag("title", true).assertTextEquals("扫描二维码")
+        onNode(hasTestTag("camera.title") and hasAnyAncestor(hasTestTag("finder")), true).assertExists()
+        onNodeWithText("手动填写").assertIsEnabled()
         // 点「允许使用相机」才弹系统申请，看过弹窗再拒绝就留在这一步。
         refuseCamera(seen = 2000)
         assertEquals(BindStep.PERMISSION, state.binding?.step)
         assertEquals(BindStep.PERMISSION, (sent.single() as Action.BindTo).step)
 
+        onNodeWithText("允许使用相机").assertDoesNotExist()
+        onNodeWithTag("camera.settings", true).performClick()
+        runOnIdle { assertEquals(Action.OpenSystemSettings(SystemPage.CAMERA), sent.last()) }
         // 拒绝后「手动填写」仍能正常使用。
         onNodeWithTag("act.1", useUnmergedTree = true).performClick()
         waitForIdle()
@@ -158,7 +174,7 @@ class BindTest {
             assertEquals(Action.Connect("https://llm.example.com", "llmon_k3f9a2bc_demo"), sent.last())
         }
 
-        // 换管理密钥时没有相机权限，先到说明用途那一步；返回直接离开绑定，不回首屏。
+        // 换管理密钥时没有相机权限，在取景框里说明用途；返回直接离开绑定，不回首屏。
         runOnIdle { state = AppState(machines = listOf(sampleMachine())) }
         runOnIdle { nav.openSub(Sub.MachinePage("home-linux")) }
         onNodeWithTag("rekey", useUnmergedTree = true).performClick()
@@ -168,6 +184,56 @@ class BindTest {
         onNodeWithTag("back", useUnmergedTree = true).performClick()
         waitForIdle()
         assertEquals(Action.LeaveBinding, sent.last())
+    }
+
+    @Test fun cameraGrantAndSettingsReturnStartOnlyOneScan() {
+        for (viaSettings in listOf(false, true)) runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+            val sent = mutableListOf<Action>()
+            val state = step(BindStep.PERMISSION)
+            runOnUiThread {
+                shadowOf(activity!!.application).denyPermissions(Manifest.permission.CAMERA)
+                activity!!.setContent { LlmonTheme(false) { App(state, remember { Nav() }) { sent += it } } }
+            }
+            if (viaSettings) onNodeWithTag("camera.settings", true).performClick()
+            else onNodeWithText("允许使用相机").performClick()
+            waitForIdle()
+            runOnUiThread {
+                val owner = activity!!
+                val events = owner.lifecycle as androidx.lifecycle.LifecycleRegistry
+                events.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_PAUSE)
+                shadowOf(owner.application).grantPermissions(Manifest.permission.CAMERA)
+                if (!viaSettings) {
+                    val request = shadowOf(owner).nextStartedActivityForResult
+                    owner.activityResultRegistry.dispatchResult(request.requestCode, true)
+                }
+                events.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_RESUME)
+            }
+            runOnIdle {
+                assertEquals(BindStep.SCAN, scanStep(activity!!))
+                assertEquals(listOf(Action.BindTo(BindStep.SCAN)), sent.filterIsInstance<Action.BindTo>())
+                shadowOf(activity!!.application).denyPermissions(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    @Test fun cameraCanBeRequestedAgainAfterOneRefusal() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val sent = mutableListOf<Action>()
+        val state = step(BindStep.PERMISSION)
+        runOnUiThread {
+            shadowOf(activity!!.application).denyPermissions(Manifest.permission.CAMERA)
+            activity!!.setContent { LlmonTheme(false) { App(state, remember { Nav() }) { sent += it } } }
+        }
+        waitForIdle()
+        val permissions = shadowOf(activity!!.packageManager)
+        permissions.setShouldShowRequestPermissionRationale(Manifest.permission.CAMERA, true)
+        refuseCamera(seen = 2000)
+        onNodeWithText("允许使用相机").assertIsEnabled()
+        onNodeWithText("去系统设置").assertIsEnabled()
+        assertTrue(sent.isEmpty())
+        permissions.setShouldShowRequestPermissionRationale(Manifest.permission.CAMERA, false)
+        refuseCamera(seen = 50)
+        onNodeWithText("允许使用相机").assertDoesNotExist()
+        assertEquals(listOf(Action.OpenSystemSettings(SystemPage.CAMERA)), sent)
     }
 
     @Test fun blockedCameraOpensSystemSettings() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
@@ -180,11 +246,13 @@ class BindTest {
     }
 
     private fun AndroidComposeUiTest<MainActivity>.refuseCamera(seen: Long) {
+        val shadow = shadowOf(activity!!)
+        val previous = shadow.lastRequestedPermission
         onNodeWithTag("act.0", useUnmergedTree = true).performClick()
         waitForIdle()
-        val shadow = shadowOf(activity!!)
-        assertEquals(listOf(Manifest.permission.CAMERA), shadow.lastRequestedPermission.requestedPermissions.toList())
-        val request = shadow.nextStartedActivityForResult
+        val request = shadow.lastRequestedPermission
+        assertNotSame(previous, request)
+        assertEquals(listOf(Manifest.permission.CAMERA), request.requestedPermissions.toList())
         SystemClock.setCurrentTimeMillis(SystemClock.uptimeMillis() + seen)
         runOnUiThread { activity!!.activityResultRegistry.dispatchResult(request.requestCode, false) }
         waitForIdle()
@@ -386,6 +454,7 @@ class BindTest {
         }
         onNodeWithTag("kv.1.value", useUnmergedTree = true).assertTextEquals("只读")
         onNodeWithText("以只读权限绑定").assertIsEnabled()
+        onNodeWithText("换一把管理密钥").assertIsEnabled()
         runOnIdle { state = state.copy(binding = state.binding!!.copy(addresses = emptyList())) }
         onNodeWithText("以只读权限绑定").assertIsNotEnabled()
         onNodeWithText("这把管理密钥只能查看状态和日志，不能启停或修改配置。", useUnmergedTree = true).assertExists()

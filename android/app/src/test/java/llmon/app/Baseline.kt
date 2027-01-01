@@ -12,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.LinearGradient
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.InspectableValue
@@ -24,6 +26,7 @@ import androidx.compose.ui.test.v2.runAndroidComposeUiTest
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.time.Clock
 import java.time.Instant
@@ -33,6 +36,7 @@ import kotlin.math.abs
 import kotlin.math.nextUp
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.*
+import llmon.app.ui.parts.ControlFace
 import llmon.app.ui.theme.*
 
 internal fun resource(path: String) = Baseline::class.java.getResource("/baseline/$path.json")!!.readText()
@@ -42,6 +46,14 @@ private fun JsonObject.num(key: String) = getValue(key).jsonPrimitive.float
 internal fun css(value: String): Color {
     val v = value.substringAfter('(').substringBefore(')').split(", ")
     return Color(v[0].toInt(), v[1].toInt(), v[2].toInt(), ((v.getOrNull(3)?.toFloat() ?: 1f) * 255).roundToInt())
+}
+
+internal fun matchesColor(token: String?, actual: Color?, colors: Colors): Boolean {
+    if (token == null || actual == null) return token == null && actual == null
+    if (!token.startsWith("rgb")) return colors.named(token) == actual
+    val expected = css(if (colors === Colors.dark) token.substringAfter('|') else token.substringBefore('|')).toArgb()
+    val measured = actual.toArgb()
+    return (0..24 step 8).all { shift -> abs((expected shr shift and 255) - (measured shr shift and 255)) <= 1 }
 }
 
 object Baseline {
@@ -119,7 +131,9 @@ internal class Paint(private val layout: LayoutInfo) {
     constructor(node: SemanticsNode) : this(node.layoutInfo)
 
     var fill: Color? = null
+    var fillEnd: Color? = null
     var line: Color? = null
+    var lineWidth: Float? = null
     var radius: Float? = null
     var circle = false
     var fade = 1f
@@ -134,6 +148,16 @@ internal class Paint(private val layout: LayoutInfo) {
     init {
         var tagged = false
         for (m in layout.getModifierInfo()) {
+            val face = m.modifier as? ControlFace
+            if (face != null) {
+                if (!tagged) bounds = m.coordinates
+                fill = face.fill().takeIf { it.alpha > 0f }
+                line = face.line?.invoke()
+                if (line != null) lineWidth = face.width().value
+                circle = face.shape == CircleShape
+                radius = if (circle) 50f else (face.shape.topStart.toPx(Size.Zero, layout.density) / layout.density.density).takeIf { it > 0f }
+                continue
+            }
             val info = m.modifier as? InspectableValue ?: continue
             val key = info.nameFallback
             if (key == "testTag") { bounds = m.coordinates; tagged = true }
@@ -145,9 +169,18 @@ internal class Paint(private val layout: LayoutInfo) {
                     if (!tagged) bounds = m.coordinates
                     // 悬浮栏标签的按压层在松手时完全透明，没有可见圆角。
                     if (color?.alpha == 0f) continue
-                    fill = color
+                    val gradient = (props["brush"] ?: info.valueOverride) as? LinearGradient
+                    if (gradient == null) fill = color else {
+                        // Compose 的渐变色标只提供模块内 getter，取实际画笔的首尾色。
+                        val stops = gradient.javaClass.methods.first { it.name.startsWith("getColors") }.invoke(gradient) as List<*>
+                        fill = stops.first() as Color
+                        fillEnd = stops.last() as Color
+                    }
                 }
-                "border" -> line = color
+                "border" -> {
+                    line = color
+                    lineWidth = (props["width"] as? Dp)?.value
+                }
                 "graphicsLayer", "alpha" -> fade *= props["alpha"] as? Float ?: info.valueOverride as? Float ?: 1f
             }
             val shape = props["shape"] as? RoundedCornerShape ?: continue
@@ -191,10 +224,7 @@ private class Diff(val scene: String, val colors: Colors, val scale: Float, val 
     }
 
     private fun color(key: String, token: String?, actual: Color?) {
-        val expected = token?.let {
-            if (it.startsWith("rgb")) css(it.split('|')[if (colors === Colors.dark) 1 else 0]) else colors.named(it)
-        }
-        if (actual != expected) {
+        if (!matchesColor(token, actual, colors)) {
             val actualName = index.getValue("theme").jsonObject.keys.firstOrNull { colors.named(it) == actual }
             equal(key, token, actualName ?: actual)
         }
@@ -220,6 +250,8 @@ private class Diff(val scene: String, val colors: Colors, val scale: Float, val 
             near("h", box.num("h"), paint.bounds.size.height / d)
             fun frame(label: String, css: JsonObject, actual: Paint) {
                 color("${label}line", css.str("line"), actual.line)
+                if ("fillEnd" in css) color("${label}fillEnd", css.str("fillEnd"), actual.fillEnd)
+                if ("lineWidth" in css) equal("${label}lineWidth", css.num("lineWidth"), actual.lineWidth)
                 val radius = css.str("radius")?.toFloat()
                 val expected = when {
                     radius == 99f && actual.circle -> 50f

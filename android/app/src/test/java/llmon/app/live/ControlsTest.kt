@@ -13,7 +13,10 @@ import kotlinx.coroutines.test.*
 import llmon.app.core.*
 import llmon.app.data.*
 import llmon.app.net.*
+import llmon.app.FakeSource
 import llmon.app.ui.Action
+import llmon.app.ui.MemoryPrefsStore
+import llmon.app.ui.readBaseline
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -43,7 +46,7 @@ class ControlsTest {
                 val gate = reads.poll()
                 gate?.hold()
                 if (gate?.fail == true) 409 to """{"code":"state_changed"}"""
-                else 200 to """{"instances":[{"id":"a","state":"running"},{"id":"b","state":"running"},{"id":"c","state":"running"},{"id":"d","state":"stopped"}]}"""
+                else 200 to """{"instances":[{"id":"a","state":"running"},{"id":"b","state":"running"},{"id":"c","state":"running"},{"id":"d","state":"stopped","current_revision_id":"new"}]}"""
             }
             "metrics/latest" -> 200 to """{"ts":1,"instances":[{"id":"a","requests_processing":$processing,"requests_queued":0}]}"""
             "alerts" -> 200 to """{"complete":true,"checked_at":1}"""
@@ -103,6 +106,25 @@ class ControlsTest {
         await { state.checking.isEmpty() }
         assertEquals(if (fail) null else "c", state.ask?.instanceId)
         if (fail) assertFalse(source.busy)
+    }
+
+    @Test fun savedRevisionMustMatchBeforeTheFirstCheck() = controls {
+        send(Action.CancelAsk)
+        send(Action.Request("d", Op.START, revisionId = "mine"))
+        assertEquals("配置刚在别处改过，这次只保存，没有启停。", state.notes["d"])
+        assertTrue(state.checking.isEmpty())
+        assertFalse(source.busy)
+        send(Action.Request("d", Op.START, revisionId = "new"))
+        await { !source.busy }
+        assertEquals(RunState.STARTING, state.machine!!.instances.single { it.id == "d" }.state)
+    }
+
+    @Test fun sampleAlsoRejectsStartingADifferentRevision() = runTest {
+        val sample = FakeSource(::readBaseline, MemoryPrefsStore(), backgroundScope)
+        sample.load("daily")
+        sample.send(Action.Request("chatbot", Op.RESTART, revisionId = "mine"))
+        assertEquals("配置刚在别处改过，这次只保存，没有启停。", sample.state.value.notes["chatbot"])
+        assertTrue(sample.state.value.checking.isEmpty())
     }
 
     @Test fun earlierReplyCannotReplaceTheLastChoice() = handoff(false)

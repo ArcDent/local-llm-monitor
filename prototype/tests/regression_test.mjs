@@ -1,17 +1,10 @@
 #!/usr/bin/env node
 /**
  * Complete behavioral, motion, focus, scroll-anchor, layout, and contract regression suite
- * for all 4 prototype/restyle demos (flow, cells, sum, lines) per Astra R1+R2 sign-off.
- * Usage: node regression_test.mjs --demos flow,cells,sum,lines
+ * for prototype/restyle/flow and its shared layer, per Astra R1+R2 sign-off.
  */
 import { startTest, sleep } from './browser.mjs';
-const args = process.argv.slice(2);
-const getArg = (name, def) => {
-  const i = args.indexOf('--' + name);
-  return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
-};
-const demos = getArg('demos', 'flow,cells,sum,lines').split(',').filter(Boolean);
-if (!demos.every(d => ['flow','cells','sum','lines'].includes(d))) throw Error('Unknown demo');
+const demo = 'flow';
 /* Shared engine + motion manager contract verification */
 async function runSharedContractSuite(browser, baseUrl) {
   const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
@@ -23,7 +16,7 @@ async function runSharedContractSuite(browser, baseUrl) {
   const loaded = new Promise(res => {
     const off = browser.on('Page.loadEventFired', (_, sid) => { if (sid === sessionId) { off(); res(); } });
   });
-  await call('Page.navigate', { url: `${baseUrl}/lines/index.html?scene=many&nodemo=1` });
+  await call('Page.navigate', { url: `${baseUrl}/flow/index.html?scene=many&nodemo=1` });
   await loaded;
   await sleep(200);
 
@@ -219,13 +212,10 @@ async function runSuite(browser, baseUrl, demo) {
   const checks = [];
   const assert = (name, cond, detail = '') => checks.push({ name, pass: Boolean(cond), detail });
 
-  // 1. Normal desktop render + zero NaN + 4-demo URL sync + 3-state motion toggle
+  // 1. Normal desktop render + zero NaN + 3-state motion toggle
   await open('scene=normal&theme=light&demo=1');
   const initInfo = await evalJS(`(async () => {
     const txt = document.body.innerText;
-    const demoLinks = [...document.querySelectorAll('.demo a')].map(a => a.getAttribute('href') || '');
-    const expectedDrafts = ['../flow/', '../cells/', '../sum/', '../lines/'];
-    const exact4 = demoLinks.length === 4 && expectedDrafts.every(p => demoLinks.some(h => h.startsWith(p))) && demoLinks.every(h => h.includes('origin=') && h.includes('t='));
     // Test 3-state motion toggle (0.35x -> off -> normal)
     const slowBtn = document.querySelector('.demo-motion [data-m="slow"]');
     const offBtn = document.querySelector('.demo-motion [data-m="off"]');
@@ -233,8 +223,7 @@ async function runSuite(browser, baseUrl, demo) {
     slowBtn?.click();
     await new Promise(r => setTimeout(r, 60));
     const slowOk = document.documentElement.dataset.motion === 'slow'
-      && document.querySelector('.demo-tab')?.textContent.includes('0.35×')
-      && [...document.querySelectorAll('.demo a')].every(a => a.getAttribute('href').includes('motion=slow'));
+      && document.querySelector('.demo-tab')?.textContent.includes('0.35×');
     offBtn?.click();
     await new Promise(r => setTimeout(r, 60));
     const offOk = document.documentElement.dataset.motion === 'off';
@@ -248,12 +237,12 @@ async function runSuite(browser, baseUrl, demo) {
       hasRanges: txt.includes('15 分钟') && txt.includes('30 天'),
       noNaN: !/\\bNaN\\b/.test(txt),
       overflow: document.documentElement.scrollWidth - window.innerWidth,
-      exact4, motionToggleOk: slowOk && offOk && normOk,
+      motionToggleOk: slowOk && offOk && normOk,
     };
   })()`);
   assert('normal-render-no-nan', initInfo.hasInstances && initInfo.hasLive && initInfo.hasPresets && initInfo.hasRanges && initInfo.noNaN, JSON.stringify(initInfo));
   assert('normal-no-overflow-x', initInfo.overflow <= 1, `overflow=${initInfo.overflow}`);
-  assert('demo-4links-and-3state-motion', initInfo.exact4 && initInfo.motionToggleOk, JSON.stringify(initInfo));
+  assert('demo-3state-motion', initInfo.motionToggleOk, JSON.stringify(initInfo));
 
   // 2. Focus & Escape
   const focusRes = await evalJS(`(async () => {
@@ -342,7 +331,7 @@ async function runSuite(browser, baseUrl, demo) {
   })()`);
   assert('explicit-hide-and-show-all', hideRes.ok, JSON.stringify(hideRes));
 
-  // 6. Table view: scroll position + focus preserved across 2s tick! (+ dual run/que on lines)
+  // 6. Table view: scroll position + focus preserved across 2s tick!
   const tblRes = await evalJS(`(async () => {
     const tb = [...document.querySelectorAll('button')].find(b => b.textContent.trim().includes('表格'));
     tb?.click();
@@ -352,74 +341,17 @@ async function runSuite(browser, baseUrl, demo) {
     scrollBox.focus();
     scrollBox.scrollTop = 64;
     const beforeScroll = scrollBox.scrollTop;
-    const hasQueTable = document.body.innerText.includes('排队请求');
     await new Promise(r => setTimeout(r, 2300)); // wait > 1 live tick
     const stillConnected = scrollBox.isConnected;
     const stillFocused = document.activeElement === scrollBox;
     const keptScroll = scrollBox.scrollTop > 20;
     tb?.click();
     await new Promise(r => setTimeout(r, 100));
-    return { ok: stillConnected && stillFocused && keptScroll && (${demo === 'lines'} ? hasQueTable : true), beforeScroll, afterScroll: scrollBox.scrollTop, stillConnected, stillFocused, hasQueTable };
+    return { ok: stillConnected && stillFocused && keptScroll, beforeScroll, afterScroll: scrollBox.scrollTop, stillConnected, stillFocused };
   })()`);
   assert('table-scroll-and-focus-preserved', tblRes.ok, JSON.stringify(tblRes));
 
-  // 7. Theme-specific critical contracts
-  if (demo === 'lines') {
-    const linesRes = await evalJS(`(async () => {
-      // Switch track to ttft and verify hover does NOT mutate .data-layer or .request-layer!
-      const ttftBtn = [...document.querySelectorAll('.track-metric-btn')].find(b => b.textContent.trim() === '首 token 延迟');
-      ttftBtn?.click();
-      await new Promise(r => setTimeout(r, 140));
-      const row = document.querySelector('.track-row');
-      const dataLayer = row.querySelector('.t-plot .data-layer');
-      const reqLayer = row.querySelector('.t-plot .request-layer');
-      let mutations = 0;
-      const obs = new MutationObserver(() => { mutations++; });
-      obs.observe(dataLayer, { childList: true, subtree: true });
-      obs.observe(reqLayer, { childList: true, subtree: true });
-      const plot = row.querySelector('.t-plot');
-      const r = plot.getBoundingClientRect();
-      plot.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: r.left + r.width * 0.4, clientY: r.top + 10 }));
-      await new Promise(r => setTimeout(r, 80));
-      plot.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: r.left + r.width * 0.65, clientY: r.top + 10 }));
-      await new Promise(r => setTimeout(r, 80));
-      obs.disconnect();
-      const hasHoverLine = document.querySelector('.crosshair.on') !== null;
-      return { ok: mutations === 0 && hasHoverLine && ttftBtn.getAttribute('aria-pressed') === 'true', mutations, hasHoverLine };
-    })()`);
-    assert('lines-zero-svg-rebuild-on-hover', linesRes.ok, JSON.stringify(linesRes));
-  }
-
-  if (demo === 'cells') {
-    const h7Res = await evalJS(`(async () => {
-      const plot = document.querySelector('.plot canvas');
-      if (!plot) return { ok: false, why: 'no plot canvas' };
-      const r = plot.getBoundingClientRect();
-      plot.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
-      await new Promise(r => setTimeout(r, 120));
-      const pinned = document.body.innerText.includes('回到现在');
-      const anyFocused = [...document.querySelectorAll('.identity')].some(b => b.getAttribute('aria-pressed') === 'true');
-      return { ok: pinned && !anyFocused, pinned, anyFocused };
-    })()`);
-    assert('cells-plot-click-pins-only', h7Res.ok, JSON.stringify(h7Res));
-  }
-
-  if (demo === 'sum') {
-    await call('Emulation.setDeviceMetricsOverride', { width: 1291, height: 717, deviceScaleFactor: 2, mobile: false });
-    await open('scene=many&theme=light&nodemo=1');
-    const sumRes = await evalJS(`(() => {
-      const who = document.querySelector('.row .who b');
-      const whoW = who ? who.getBoundingClientRect().width : 0;
-      const totW = document.querySelector('.total canvas.total-cv')?.clientWidth || 0;
-      const barSum = [...document.querySelectorAll('.row .bar i')].reduce((s, el) => s + parseFloat(el.style.width || 0), 0);
-      const diff = Math.abs(barSum - totW);
-      return { ok: whoW >= 70 && diff <= 2 && totW > 100, whoW: Math.round(whoW), totW, barSum: Math.round(barSum), diff: Math.round(diff) };
-    })()`);
-    assert('sum-1291-name-and-shared-scale', sumRes.ok, JSON.stringify(sumRes));
-    await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-  }
-
-  // 8. Scenes: idle, crash (+ H3 rollback), offline, empty, many (+ OOM GPU hint!)
+  // 7. Scenes: idle, crash (+ H3 rollback), offline, empty, many (+ OOM GPU hint!)
   for (const [scene, checkExpr] of [
     ['idle', `document.body.innerText.includes('空闲') && document.body.innerText.includes('停下前') && !/\\bNaN\\b/.test(document.body.innerText)`],
     ['crash', `document.body.innerText.includes('崩溃') && document.body.innerText.includes('回退') && document.body.innerText.includes('看日志') && !/\\bNaN\\b/.test(document.body.innerText)`],
@@ -519,14 +451,12 @@ try {
     console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name}${c.pass ? '' : ' -> ' + c.detail}`);
   }
 
-  for (const demo of demos) {
-    const { checks } = await runSuite(chrome.browser, baseUrl, demo);
-    const failed = checks.filter(c => !c.pass);
-    failCount += failed.length;
-    console.log(`\n=== ${demo} (${checks.length - failed.length}/${checks.length} passed) ===`);
-    for (const c of checks) {
-      console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name}${c.pass ? '' : ' -> ' + c.detail}`);
-    }
+  const { checks } = await runSuite(chrome.browser, baseUrl, demo);
+  const failed = checks.filter(c => !c.pass);
+  failCount += failed.length;
+  console.log(`\n=== ${demo} (${checks.length - failed.length}/${checks.length} passed) ===`);
+  for (const c of checks) {
+    console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name}${c.pass ? '' : ' -> ' + c.detail}`);
   }
 } finally {
   await chrome.close();

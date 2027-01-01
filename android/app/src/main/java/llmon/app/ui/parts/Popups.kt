@@ -11,28 +11,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.input.pointer.*
-import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
-import llmon.app.ui.frame.Progress
-import llmon.app.ui.frame.speedScale
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import llmon.app.ui.Action
 import llmon.app.ui.Snack
+import llmon.app.ui.frame.Progress
+import llmon.app.ui.frame.speedScale
+import llmon.app.ui.k
 import llmon.app.ui.theme.*
 
 @Composable
@@ -55,7 +57,7 @@ internal val LocalPopups = staticCompositionLocalOf<PopupStack?> { null }
 /** 关闭后只画最后一帧的绘图指令。业务内容、输入节点和回调均在退出首帧卸载。 */
 @Composable
 fun PopupHost(open: Boolean, onDismiss: () -> Unit, shift: Dp = 14.dp, modal: Boolean = true,
-              immediate: Boolean = false, content: @Composable BoxScope.(PopupPhase) -> Unit) {
+              immediate: Boolean = false, backdrop: Modifier = Modifier, content: @Composable BoxScope.(PopupPhase) -> Unit) {
     val scope = rememberCoroutineScope()
     val snap = scope.speedScale == 0f || immediate
     val fade = remember { Progress() }
@@ -109,7 +111,7 @@ fun PopupHost(open: Boolean, onDismiss: () -> Unit, shift: Dp = 14.dp, modal: Bo
             touching = false
         }
     }) {
-        Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { if (interactive) close?.invoke() } }
+        Box(Modifier.matchParentSize().then(backdrop).pointerInput(Unit) { detectTapGestures { if (interactive) close?.invoke() } }
             .graphicsLayer { alpha = if (skip) (if (open) 1f else 0f) else fade.now }
             .background(if (modal) c.backdrop else Color.Transparent))
         Box(Modifier.matchParentSize().graphicsLayer {
@@ -130,10 +132,17 @@ fun AnimatedPopMenu(
     upwards: Boolean = false, content: @Composable ColumnScope.() -> Unit,
 ) {
     PopupHost(open, onDismiss, if (upwards) 5.dp else (-5).dp, modal = false) {
-        val menu = if (machines) Modifier.padding(horizontal = 20.dp).then(modifier).fillMaxWidth()
-            else modifier.width(196.dp)
-        Column(menu.heightIn(max = 366.dp).panel(12.dp).pointerInput(Unit) { detectTapGestures { } }
+        val menu = if (machines) Modifier.padding(horizontal = PageEdge).then(modifier).fillMaxWidth()
+            else modifier.width(200.dp)
+        Column(menu.heightIn(max = 366.dp).panel(18.dp).pointerInput(Unit) { detectTapGestures { } }
             .padding(7.dp).verticalScroll(rememberScrollState()), content = content)
+    }
+}
+
+private fun Modifier.sheetInput(phase: PopupPhase) = pointerInput(phase) {
+    if (phase == PopupPhase.OPEN) detectTapGestures { }
+    else awaitPointerEventScope {
+        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
     }
 }
 
@@ -144,29 +153,53 @@ fun ModalSheetFrame(open: Boolean, label: String, onDismiss: () -> Unit, modifie
     val bars = LocalInsets.current
     val density = LocalDensity.current
     val ime = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-    PopupHost(open, onDismiss, immediate = immediate) {
+    PopupHost(open, onDismiss, immediate = immediate) { phase ->
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-            .padding(start = 20.dp, end = 20.dp, top = bars.top + 16.dp, bottom = maxOf(bars.bottom, ime) + 36.dp)
-            .then(modifier).panel(16.dp).pointerInput(Unit) { detectTapGestures { } }
-            .semantics { dialog(); contentDescription = label }.padding(16.dp)) {
+            .padding(start = PageEdge, end = PageEdge, top = bars.top + 16.dp, bottom = maxOf(bars.bottom, ime + 36.dp))
+            .then(modifier).panel(18.dp).sheetInput(phase)
+            .semantics { dialog(); contentDescription = label }.padding(17.dp, 19.dp, 17.dp, 17.dp)) {
             Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()), content = content)
-            Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(8.dp, Alignment.End),
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp), Arrangement.spacedBy(8.dp, Alignment.End),
                 Alignment.CenterVertically, content = actions)
         }
     }
 }
 
 @Composable
+fun BottomSheet(open: Boolean, title: String, onDismiss: () -> Unit, trailing: (@Composable () -> Unit)? = null,
+                content: @Composable ColumnScope.() -> Unit) {
+    val c = LocalColors.current
+    val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    PopupHost(open, onDismiss, backdrop = Modifier.k("sheet.backdrop")) { phase ->
+        CompositionLocalProvider(LocalElevated provides true) {
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().layout { child, limits ->
+                val sheet = child.measure(limits.copy(maxHeight = (limits.maxHeight * .88f).toInt()))
+                layout(sheet.width, sheet.height) { sheet.place(0, 0) }
+            }.k("sheet").clip(shape).background(c.surfaceElevated, shape).border(1.dp, c.frame, shape)
+                .sheetInput(phase).semantics { dialog(); contentDescription = title }
+                .padding(start = 1.dp, end = 1.dp, top = 1.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(20.dp, 6.dp, 10.dp, 0.dp),
+                    Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                    BasicText(title, Modifier.weight(1f).k("sheet.title"), style = lineType(22, 28, 600))
+                    trailing?.invoke()
+                    IconBtn(Glyph.CROSS, "关闭", onDismiss, modifier = Modifier.k("sheet.close"))
+                }
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
+                    .padding(20.dp, 0.dp, 20.dp, LocalInsets.current.bottom + 16.dp), content = content)
+            }
+        }
+    }
+}
+
+@Composable
 fun MenuItem(onClick: () -> Unit, modifier: Modifier = Modifier, selected: Boolean = false,
-             machines: Boolean = false, content: @Composable RowScope.() -> Unit) {
+             content: @Composable RowScope.() -> Unit) {
     val c = LocalColors.current
     val press = rememberPressProgress(survivesClick = false)
-    val neutral = c.surfaceElevated
-    val fill = if (selected) srgbMixOver(neutral, c.selectedBg, c.selectedBg.alpha) else neutral
-    Row(modifier.fillMaxWidth().heightIn(min = if (machines) 68.dp else 44.dp)
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp)
         .semantics { this.selected = selected }.pressFeedback(press, onClick = onClick)
-        .background(srgbLerp(fill, srgbMixOver(neutral, c.wash, c.wash.alpha), press.value), RoundedCornerShape(6.dp))
-        .padding(12.dp, 7.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically, content)
+        .pressFill(press, c.ink.copy(alpha = 0f), c.ink, radius = 13.dp)
+        .padding(12.dp, 6.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically, content)
 }
 
 @Composable
@@ -189,16 +222,16 @@ fun SnackBar(snack: Snack, send: (Action) -> Unit, modifier: Modifier = Modifier
             progress = ((snack.remainingMs - elapsed) / duration).coerceAtLeast(0f)
         }
     }
-    Row(Modifier.padding(horizontal = 20.dp).then(modifier).fillMaxWidth().heightIn(min = 48.dp)
-        .panel(16.dp).semantics { liveRegion = LiveRegionMode.Polite }
+    Row(Modifier.padding(horizontal = PageEdge).then(modifier).fillMaxWidth().heightIn(min = 52.dp)
+        .panel(18.dp).semantics { liveRegion = LiveRegionMode.Polite }
         .drawBehind {
             if (action != null) drawRect(c.accent, Offset(0f, size.height - 3.dp.toPx()), Size(size.width * progress, 2.dp.toPx()))
-        }.padding(17.dp, 5.dp, 7.dp, 5.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+        }.padding(19.dp, 5.dp, 9.dp, 5.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
         BasicText(snack.text.wrappable(), Modifier.weight(1f), style = type())
         if (action != null) {
             val press = rememberPressProgress(active, survivesClick = false, immediate = true, targetKey = snack.id)
             Box(Modifier.sizeIn(44.dp, 44.dp).then(if (active) Modifier.pressFeedback(press) { send(action) } else Modifier)
-                .background(c.wash.copy(alpha = c.wash.alpha * press.value)).padding(horizontal = 12.dp), Alignment.Center) {
+                .pressFill(press, c.ink.copy(alpha = 0f), c.ink, radius = 99.dp).padding(horizontal = 12.dp), Alignment.Center) {
                 BasicText(if (snack.undo) "撤销" else snack.action, style = type(14, 600, c.accent))
             }
         }

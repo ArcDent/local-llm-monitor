@@ -12,14 +12,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -30,11 +30,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlinx.coroutines.launch
 import llmon.app.core.Gpu
 import llmon.app.core.GpuPref
+import llmon.app.core.HostInfo
 import llmon.app.core.Machine
 import llmon.app.core.MetricRange
 import llmon.app.core.Scope
@@ -46,10 +48,14 @@ import llmon.app.ui.LocalOps
 import llmon.app.ui.Sub
 import llmon.app.ui.board.LostSection
 import llmon.app.ui.board.MachineHead
-import llmon.app.ui.board.PlotAxis
+import llmon.app.ui.board.RangeSection
+import llmon.app.ui.board.UsageLine
+import llmon.app.ui.board.historyEnd
 import llmon.app.ui.board.isOffline
 import llmon.app.ui.board.neverRead
+import llmon.app.ui.board.rangeDirection
 import llmon.app.ui.board.woes
+import llmon.app.ui.draw.HistoryAxis
 import llmon.app.ui.draw.LineChart
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
@@ -60,7 +66,6 @@ import llmon.app.ui.frame.anchor
 import llmon.app.ui.frame.speedScale
 import llmon.app.ui.k
 import llmon.app.ui.ops.ErrorBar
-import llmon.app.ui.ops.SwitchRow
 import llmon.app.ui.ops.editFocus
 import llmon.app.ui.ops.isConnected
 import llmon.app.ui.ops.replyErrorMessage
@@ -81,10 +86,21 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
         mutableStateOf<Map<String, Pair<GpuPref, Pair<Boolean, String>>>>(emptyMap())
     }
     var opsError by remember(machine?.id) { mutableStateOf("") }
+    var monitorFailure by remember(machine?.id) { mutableIntStateOf(0) }
     val updating = remember(machine?.id) { mutableStateMapOf<String, Boolean>() }
     var reprobing by remember(machine?.id) { mutableStateOf(false) }
 
     val connected = machine?.isConnected() == true
+    val clock = LocalClock.current
+    var probedAt by remember(machine?.id) { mutableStateOf<Long?>(null) }
+    var hostError by remember(machine?.id) { mutableStateOf("") }
+    suspend fun readHost(m: Machine) {
+        if (!m.isConnected()) return
+        val result = ops.host(m.id)
+        hostError = if (result is Reply.Err) replyErrorMessage(result) else ""
+    }
+    val active = nav.activation(Page.Gpus) != null
+    LaunchedEffect(machine?.id, connected, active) { if (machine != null && active) readHost(machine) }
 
     fun recordGpuPrefs(m: Machine, list: List<GpuPref>) {
         val baseById = m.gpus.associate { it.id to (it.monitored to it.note) }
@@ -93,49 +109,40 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
         }
     }
 
-    fun loadGpuSettings() {
-        val m = machine ?: return
+    suspend fun readGpuSettings(m: Machine) {
         if (m.scope != Scope.FULL) {
             gpuPrefSnaps = emptyMap()
             opsError = ""
             return
         }
         if (!m.isConnected()) return
-        scope.launch {
-            opsError = ""
-            when (val r = ops.gpuSettings(m.id)) {
-                is Reply.Ok -> recordGpuPrefs(m, r.value)
-                is Reply.Err -> opsError = replyErrorMessage(r)
+        opsError = ""
+        when (val r = ops.gpuSettings(m.id)) {
+            is Reply.Ok -> recordGpuPrefs(m, r.value)
+            is Reply.Err -> {
+                monitorFailure = 0
+                opsError = replyErrorMessage(r)
             }
         }
     }
 
-    // 仅连接就绪且 FULL 权限自动拉取 gpuSettings，弱权限绝不请求 full 接口。
-    LaunchedEffect(machine?.id, machine?.scope, connected) {
-        val m = machine ?: return@LaunchedEffect
-        if (m.scope != Scope.FULL) {
-            gpuPrefSnaps = emptyMap()
-            opsError = ""
-            return@LaunchedEffect
-        }
-        if (!connected) return@LaunchedEffect
-        opsError = ""
-        when (val r = ops.gpuSettings(m.id)) {
-            is Reply.Ok -> recordGpuPrefs(m, r.value)
-            is Reply.Err -> opsError = replyErrorMessage(r)
-        }
+    LaunchedEffect(machine?.id, machine?.scope, connected, active) {
+        if (machine != null && active) readGpuSettings(machine)
     }
 
     fun triggerReprobe() {
         val m = machine ?: return
-        if (m.scope != Scope.FULL || reprobing) return
+        if (!connected || m.scope != Scope.FULL || reprobing) return
+        reprobing = true
         scope.launch {
-            reprobing = true
             try {
-                opsError = ""
+                hostError = ""
                 when (val r = ops.reprobeHost(m.id)) {
-                    is Reply.Ok -> send(Action.ShowSnack("已重新探测硬件"))
-                    is Reply.Err -> opsError = replyErrorMessage(r)
+                    is Reply.Ok -> {
+                        probedAt = clock.millis()
+                        send(Action.ShowSnack("已重新探测推理机器硬件"))
+                    }
+                    is Reply.Err -> hostError = replyErrorMessage(r)
                 }
             } finally {
                 reprobing = false
@@ -143,7 +150,13 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
         }
     }
 
-    PageColumn(Page.Gpus, onRefresh = { send(Action.Retry); loadGpuSettings() }) {
+    PageColumn(Page.Gpus, onRefresh = {
+        send(Action.Retry)
+        if (machine != null) {
+            scope.launch { readGpuSettings(machine) }
+            scope.launch { readHost(machine) }
+        }
+    }) {
         if (machine == null) return@PageColumn
         val c = LocalColors.current
         val opened = remember(machine.id) { mutableStateMapOf<String, Boolean>() }
@@ -159,31 +172,26 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
         if (machine.loading && machine.woes().isEmpty()) {
             BasicText(
                 "正在连接 ${machine.name}",
-                Modifier.padding(vertical = 48.dp).k("empty.0"),
+                Modifier.align(Alignment.CenterHorizontally).padding(vertical = 36.dp).k("empty.0"),
                 style = type(14, 450, c.soft),
             )
             return@PageColumn
         }
         LostSection(machine, onShowAddrs = { nav.openSub(Sub.MachinePage(machine.id)) }, send = send, showCheckLag = false)
         if (machine.neverRead()) return@PageColumn
-        ErrorBar(opsError, onRetry = ::loadGpuSettings)
+        key(monitorFailure) {
+            ErrorBar(opsError, onRetry = { scope.launch { readGpuSettings(machine) } }, reveal = monitorFailure != 0)
+        }
         if (machine.gpus.isEmpty()) {
             BasicText(
                 "没有读到显卡",
-                Modifier.padding(top = 48.dp, bottom = 12.dp).k("empty.0"),
+                Modifier.align(Alignment.CenterHorizontally).padding(vertical = 36.dp).k("empty.0"),
                 style = type(14, 450, c.soft),
             )
-            if (full) {
-                Pill(
-                    if (reprobing) "探测中…" else "重新探测硬件",
-                    enabled = connected && !reprobing,
-                    onClick = ::triggerReprobe,
-                    modifier = Modifier.k("gpu.reprobe"),
-                )
-            }
         } else {
+            if (machine.gpus.any { it.parts != null }) RangeSection(machine, state.prefs.metricRange, send)
             val one = machine.gpus.size == 1
-            machine.gpus.forEachIndexed { idx, gpu ->
+            machine.gpus.forEachIndexed { idx, gpu -> key(machine.id, gpu.id) {
                 val snap = gpuPrefSnaps[gpu.id]
                 val useSnap = snap != null && snap.second == (gpu.monitored to gpu.note)
                 val monitored = if (useSnap) snap.first.monitored else gpu.monitored
@@ -214,9 +222,12 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
                                 when (val r = ops.updateGpuSetting(machine.id, gpu.id, monitored = next)) {
                                     is Reply.Ok -> {
                                         recordGpuPrefs(machine, r.value)
-                                        send(Action.ShowSnack(if (next) "已开启显卡 ${gpu.index} 监控" else "已关闭显卡 ${gpu.index} 监控"))
+                                        send(Action.ShowSnack(if (next) "已开启显卡 ${gpu.index} 监控" else "已关闭显卡 ${gpu.index} 监控，不影响推理"))
                                     }
-                                    is Reply.Err -> opsError = replyErrorMessage(r)
+                                    is Reply.Err -> {
+                                        monitorFailure++
+                                        opsError = replyErrorMessage(r)
+                                    }
                                 }
                             } finally {
                                 updating.remove(gpu.id)
@@ -235,19 +246,41 @@ fun GpuPage(state: AppState, send: (Action) -> Unit) {
                         }
                     },
                 )
-            }
-            if (full) {
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 12.dp),
-                    Arrangement.End,
-                ) {
-                    Pill(
-                        if (reprobing) "探测中…" else "重新探测硬件",
-                        enabled = connected && !reprobing,
-                        onClick = ::triggerReprobe,
-                        modifier = Modifier.k("gpu.reprobe"),
-                    )
-                }
+            } }
+        }
+        val snapshot by remember(machine.id, ops) { ops.state(machine.id) }.collectAsState()
+        val host = snapshot.host
+        if (host != null || full || hostError.isNotEmpty()) {
+            SectionHead("推理机器硬件", modifier = Modifier.padding(top = GroupGap), tag = "cap.0", action = if (!full) null else ({
+                Pill(if (reprobing) "探测中…" else "重新探测", busy = reprobing, enabled = connected,
+                    onClick = ::triggerReprobe, modifier = Modifier.k("gpu.reprobe"))
+            }))
+            ErrorBar(hostError, onRetry = { scope.launch { readHost(machine) } })
+            if (host != null) HostSpec(machine, host, probedAt, if (machine.gpus.size == 1) {
+                2 + (if (full) 1 else 0) + (if (machine.gpus.single().parts == null) 0 else 1)
+            } else machine.gpus.size)
+        }
+    }
+}
+
+@Composable
+private fun HostSpec(machine: Machine, host: HostInfo, probedAt: Long?, group: Int) {
+    val c = LocalColors.current
+    val big = LocalDensity.current.fontScale > 1.15f
+    val cpu = listOfNotNull(host.cpuModel, host.cpuThreads?.let { "$it 个线程" }).joinToString("，").ifBlank { "不可用" }
+    val total = host.memoryBytes ?: machine.memoryTotalBytes
+    val memory = listOf(machine.memoryUsedBytes?.let { Words.tenth(it / GiB) }, total?.let { Words.tenth(it / GiB).removeSuffix(".0") })
+    val clock = LocalClock.current
+    val facts = listOf("处理器" to cpu, "物理内存" to if (memory.all { it == null }) "不可用" else
+        memory.joinToString(" / ") { it ?: "不可用" } + " GiB", "上次探测" to (probedAt?.let { Words.clock(it, clock.zone) } ?: "不可用"))
+    Group(tag = "group.$group") {
+        Column(Modifier.padding(vertical = 6.dp)) {
+            facts.forEachIndexed { i, (label, value) ->
+                val padding = Modifier.fillMaxWidth().padding(16.dp, 9.dp)
+                @Composable fun Label(modifier: Modifier) = BasicText(label, modifier.k("host.key.$i"), style = lineType(14, 22, color = c.soft))
+                @Composable fun Value() = BasicText(value, Modifier.k("host.value.$i"), style = lineType(14, 22))
+                if (big) Column(padding) { Label(Modifier); Value() }
+                else Row(padding, Arrangement.spacedBy(12.dp)) { Label(Modifier.width(88.dp)); Value() }
             }
         }
     }
@@ -296,143 +329,79 @@ private fun GpuCard(
         onDispose { nav.setEditor(null); nav.dirty = false }
     }
     LaunchedEffect(full) { if (!full) { editingNote = false; noteDraft = "" } }
+    val tag = "gpu.$idx"
+    val gap = if (one) 12.dp else 8.dp
+    fun block() = Modifier.padding(top = gap).then(if (one) Modifier.anchor() else Modifier)
+    fun group(n: Int) = if (one) "group.$n" else "$tag.group.$n"
     val body: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = if (one) 16.dp else 0.dp).let { if (one) it.anchor() else it },
-                Arrangement.spacedBy(12.dp),
-            ) {
-                MetricCell("功耗", gpu.power?.roundToInt()?.toString(), "W", "gpu.$idx.power", Modifier.weight(1f), color = dimInk)
-                MetricCell("利用率", gpu.utilization?.let { (it * 100).roundToInt().toString() }, "%", "gpu.$idx.util", Modifier.weight(1f), color = dimInk)
+        Column(Modifier.fillMaxWidth().padding(bottom = if (one) 0.dp else 8.dp)) {
+            CellGrid(modifier = block(), tag = group(0)) {
+                NumCell("功耗", gpu.power?.roundToInt()?.toString(), "W", tag = "$tag.power", color = dimInk)
+                NumCell("利用率", gpu.utilization?.let { (it * 100).roundToInt().toString() }, "%", tag = "$tag.util", color = dimInk)
             }
-
-            Column(Modifier.fillMaxWidth().padding(top = 20.dp).let { if (one) it.anchor() else it }) {
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    BasicText("显存", Modifier.k("gpu.$idx.vram.0"), style = type(13, 500, c.soft))
-                    val vramText = if (used != null && total != null) "${Words.gib(used)} / ${Words.gib(total)}" else "不可用"
-                    BasicText(vramText, Modifier.k("gpu.$idx.vram.1"), style = type(14, 450, if (over) c.warnFg else dimInk))
-                }
-                VramTrack(
-                    gpu,
-                    machine,
-                    used,
-                    free,
-                    Modifier.padding(top = 6.dp, bottom = 4.dp).let { if (late) it.alpha(0.55f) else it }.k("gpu.$idx.track"),
-                )
-                val parts = gpu.parts
-                if (parts == null) {
-                    BasicText(
-                        "每个实例在这张卡上占多少，现在读不到。",
-                        Modifier.k("gpu.$idx.nosplit"),
-                        style = type(13, 450, c.soft, leading = 1.54f),
-                    )
-                } else {
-                    val numMod = Modifier.widthIn(min = (62f * fs).dp)
-                    val numStyle = type(14, 450, dimInk).copy(textAlign = TextAlign.End)
-                    key(machine.id, gpu.id) {
-                        Rows(parts, key = { it.instanceId }) { _, part ->
-                            val inst = machine.instances.find { it.id == part.instanceId }
-                            val barColor = inst?.let { c.lanes[it.color - 1] } ?: c.soft
-                            val name = inst?.name ?: part.instanceId
+            Group(block(), tag = group(1)) {
+                Column {
+                    Column(Modifier.padding(16.dp, 14.dp)) {
+                        Row(Modifier.fillMaxWidth().height(ceil(20 * fs).dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                            BasicText("显存", Modifier.k("$tag.vram.0"), style = lineType(13, 20, color = c.soft))
+                            val vramText = if (used != null && total != null) "${Words.gib(used)} / ${Words.gib(total)}" else "不可用"
+                            BasicText(vramText, Modifier.k("$tag.vram.1"), style = lineType(13, 20, color = if (over) c.warnFg else dimInk))
+                        }
+                        VramTrack(gpu, machine, used, free, Modifier.padding(top = 8.dp).k("$tag.track"))
+                        if (gpu.parts == null) BasicText("读不到每个实例在这张卡上占多少。", Modifier.padding(top = 8.dp).k("$tag.nosplit"),
+                            style = lineType(13, 20, color = c.soft))
+                    }
+                    if (gpu.parts != null) {
+                        @Composable fun Part(id: String, name: String, value: String, color: Color, divider: Boolean, link: Boolean = false) {
                             var bounds by remember { mutableStateOf<Rect?>(null) }
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                                    .trackBounds { bounds = it }
-                                    .edgeLine(c.line, top = false, bottom = true)
-                                    .let {
-                                        if (inst != null) {
-                                            it.semantics { contentDescription = "$name 占显存 ${Words.gib(part.bytes)}，查看详情" }
-                                                .rowPress(rememberPressProgress(survivesClick = false, targetKey = inst.id)) { onOpenDetail(part.instanceId, bounds) }
-                                        } else it
-                                    }
-                                    .k("gpu.$idx.part.${part.instanceId}")
-                                    .padding(vertical = 6.dp),
-                                Arrangement.spacedBy(10.dp),
-                                Alignment.CenterVertically,
-                            ) {
-                                Box(Modifier.size(12.dp, 3.dp).background(barColor, RoundedCornerShape(2.dp)))
-                                BasicText(name.wrappable(), Modifier.weight(1f).k("gpu.$idx.part.${part.instanceId}.name"), style = type(14, 450, dimInk))
-                                BasicText(Words.gib(part.bytes), numMod, style = numStyle, maxLines = 1, softWrap = false)
-                                if (inst != null) Icon(Glyph.RIGHT, 16.dp, c.soft)
+                            val press = rememberPressProgress(link, survivesClick = false, targetKey = id)
+                            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).k("$tag.part.$id")
+                                .drawBehind { if (divider) drawRect(c.line, Offset(16.dp.toPx(), 0f), Size(size.width - 32.dp.toPx(), 1.dp.toPx())) }
+                                .then(if (link) Modifier.trackBounds { bounds = it }
+                                    .semantics { contentDescription = "$name 占显存 $value，查看详情" }
+                                    .pressFeedback(press) { onOpenDetail(id, bounds) }.pressFill(press, c.ink.copy(alpha = 0f), c.ink) else Modifier)
+                                .padding(16.dp, 4.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                                Box(Modifier.size(12.dp).background(color, RoundedCornerShape(4.dp)))
+                                BasicText(name.wrappable(), Modifier.weight(1f).k("$tag.part.$id.name"), style = lineType(15, 22, color = dimInk))
+                                BasicText(value, Modifier.widthIn(min = (62 * fs).dp), style = lineType(14, 22, color = c.soft).copy(textAlign = TextAlign.End), softWrap = false)
+                                if (link) Icon(Glyph.RIGHT, 16.dp, c.soft)
                             }
                         }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                            .edgeLine(c.line, top = false, bottom = true)
-                            .k("gpu.$idx.part.other"),
-                        Arrangement.spacedBy(10.dp),
-                        Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(12.dp, 3.dp).background(c.soft, RoundedCornerShape(2.dp)))
-                        BasicText("其他程序", Modifier.weight(1f).k("gpu.$idx.part.other.name"), style = type(14, 450, dimInk))
-                        val otherText = gpu.otherBytes?.takeIf { it > 0L }?.let(Words::gib) ?: "不可用"
-                        BasicText(otherText, numMod, style = numStyle, maxLines = 1, softWrap = false)
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp).k("gpu.$idx.part.free"),
-                        Arrangement.spacedBy(10.dp),
-                        Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(12.dp, 1.5.dp).background(c.ink))
-                        BasicText("剩余", Modifier.weight(1f).k("gpu.$idx.part.free.name"), style = type(14, 450, dimInk))
-                        BasicText(free?.let(Words::gib) ?: "不可用", numMod, style = numStyle, maxLines = 1, softWrap = false)
+                        Rows(gpu.parts, key = { it.instanceId }) { i, part ->
+                            val inst = machine.instances.find { it.id == part.instanceId }
+                            Part(part.instanceId, inst?.name ?: part.instanceId, Words.gib(part.bytes), inst?.let { c.lanes[it.color - 1] } ?: c.soft, i > 0, inst != null)
+                        }
+                        Part("other", "其他程序", gpu.otherBytes?.takeIf { it > 0L }?.let(Words::gib) ?: "不可用", c.soft.copy(alpha = .55f), gpu.parts.isNotEmpty())
+                        Part("free", "剩余", free?.let(Words::gib) ?: "不可用", c.line, true)
                     }
                 }
             }
-
             if (gpu.parts == null) {
-                Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.SpaceBetween) {
-                        BasicText("最近 ${metricRange.label}", Modifier.k("gpu.$idx.plot.0.head.0"), style = type(13, 500, c.soft))
-                        BasicText("不可用", Modifier.k("gpu.$idx.plot.0.head.1"), style = type(13, 500, c.soft))
-                    }
+                Row(Modifier.fillMaxWidth().padding(top = gap), Arrangement.SpaceBetween) {
+                    BasicText("最近 ${metricRange.label}", Modifier.k("$tag.plot.0.head.0"), style = lineType(13, 20, color = c.soft))
+                    BasicText("不可用", Modifier.k("$tag.plot.0.head.1"), style = lineType(13, 20, color = c.soft))
                 }
-            } else {
-                Column(Modifier.fillMaxWidth().padding(top = 18.dp).let { if (one) it.anchor() else it }) {
-                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.SpaceBetween) {
-                        BasicText("利用率", Modifier.k("gpu.$idx.plot.0.head.0"), style = type(13, 500, c.soft))
-                        BasicText("100%", Modifier.k("gpu.$idx.plot.0.head.1"), style = type(13, 500, c.soft))
+            } else Group(block(), tag = group(2)) {
+                Swap(Triple(metricRange, gpu, machine.historyEnd), key = { it.first }, direction = rangeDirection(metricRange), immediate = late) { (range, card, end) ->
+                    Column(Modifier.padding(16.dp, 14.dp)) {
+                        repeat(2) { i ->
+                            val plot = "$tag.plot.$i"
+                            val label = if (i == 0) "利用率" else "温度"
+                            Row(Modifier.fillMaxWidth().padding(top = if (i == 0) 0.dp else 16.dp, bottom = 4.dp).height(ceil(20 * fs).dp), Arrangement.SpaceBetween) {
+                                BasicText(label, Modifier.k("$plot.head.0"), style = lineType(13, 20, color = c.soft))
+                                BasicText(if (i == 0) "100%" else "100°C", Modifier.k("$plot.head.1"), style = lineType(13, 20, color = c.soft))
+                            }
+                            val mod = Modifier.semantics { contentDescription = "最近 ${range.label}的显卡$label" }.k(plot)
+                            if (i == 0) LineChart(card.utilizations, 0.0, 1.0, modifier = mod, offline = late)
+                            else LineChart(card.temperatures, 30.0, 100.0, hotAt.toDouble(), mod, late)
+                        }
+                        HistoryAxis(range, end, late, "$tag.plot.1")
                     }
-                    LineChart(
-                        gpu.utilizations,
-                        0.0,
-                        1.0,
-                        modifier = Modifier.semantics { contentDescription = "最近 ${metricRange.label}的显卡利用率" }
-                            .let { if (late) it.alpha(0.55f) else it }
-                            .k("gpu.$idx.plot.0"),
-                    )
-                }
-                Column(Modifier.fillMaxWidth().padding(top = 18.dp).let { if (one) it.anchor() else it }) {
-                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.SpaceBetween) {
-                        BasicText("温度", Modifier.k("gpu.$idx.plot.1.head.0"), style = type(13, 500, c.soft))
-                        BasicText("100°C", Modifier.k("gpu.$idx.plot.1.head.1"), style = type(13, 500, c.soft))
-                    }
-                    LineChart(
-                        gpu.temperatures,
-                        30.0,
-                        100.0,
-                        limit = hotAt.toDouble(),
-                        modifier = Modifier.semantics { contentDescription = "最近 ${metricRange.label}的显卡温度" }
-                            .let { if (late) it.alpha(0.55f) else it }
-                            .k("gpu.$idx.plot.1"),
-                    )
-                    PlotAxis(machine, metricRange, "gpu.$idx.plot.1")
                 }
             }
-
             if (full) {
-                Column(
-                    Modifier.fillMaxWidth().padding(top = 18.dp).edgeLine(c.line, top = true),
-                ) {
-                    SwitchRow(
-                        label = "参与监控",
-                        subtitle = "关闭后不计入看板显卡汇总，不影响推理",
-                        checked = monitored,
-                        enabled = !late && !monitoringBusy,
-                        onToggle = onToggleMonitor,
-                        modifier = Modifier.k("gpu.$idx.monitor"),
-                    )
+                Group(Modifier.padding(top = gap), tag = group(if (gpu.parts == null) 2 else 3)) {
+                    SwitchRow("参与监控", monitored, onToggleMonitor, "$tag.monitor", enabled = !late && !monitoringBusy, subtitle = "关掉后不计入汇总")
                     Swap(editingNote, immediate = noteErr.isNotEmpty()) { editing ->
                         if (editing) {
                             val requester = remember { FocusRequester() }
@@ -441,7 +410,7 @@ private fun GpuCard(
                                 focusRequester = requester,
                                 inputModifier = Modifier.editFocus(requester, editingNote),
                                 value = noteDraft,
-                                label = "备注",
+                                label = "显卡备注",
                                 error = noteErr,
                                 onChange = { noteDraft = it; noteErr = "" },
                                 onCancel = { editingNote = false; noteErr = "" },
@@ -455,13 +424,12 @@ private fun GpuCard(
                                         if (err.isEmpty()) editingNote = false
                                     }
                                 },
-                                topDivider = true,
+                                topDivider = false,
                             )
                         } else {
                             val press = rememberPressProgress(!late && !nav.editing, survivesClick = false, targetKey = gpu.id)
                             Row(
                                 Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                                    .edgeLine(c.line, top = true)
                                     .semantics { contentDescription = "显卡备注：${note.ifEmpty { "未填写" }}" }
                                     .rowPress(press) {
                                         noteDraft = note
@@ -470,15 +438,15 @@ private fun GpuCard(
                                         editingNote = true
                                     }
                                     .k("gpu.$idx.note")
-                                    .padding(vertical = 8.dp),
-                                Arrangement.spacedBy(10.dp),
+                                    .padding(16.dp, 8.dp),
+                                Arrangement.spacedBy(12.dp),
                                 Alignment.CenterVertically,
                             ) {
-                                BasicText("备注", Modifier.k("gpu.$idx.note.label"), style = type(14, 500, c.ink))
+                                BasicText("备注", Modifier.k("gpu.$idx.note.label"), style = lineType(15, 22, 500))
                                 BasicText(
                                     note.ifEmpty { "未填写" }.wrappable(),
                                     Modifier.weight(1f).k("gpu.$idx.note.value"),
-                                    style = type(13, 450, c.soft).copy(textAlign = TextAlign.End),
+                                    style = lineType(13, 18, color = c.soft).copy(textAlign = TextAlign.End),
                                 )
                                 Icon(Glyph.EDIT, 16.dp, c.soft)
                             }
@@ -489,110 +457,59 @@ private fun GpuCard(
         }
     }
 
+    val temperature = gpu.temperature?.roundToInt()
     if (one) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 6.dp).anchor(),
-                Arrangement.spacedBy(16.dp),
-                Alignment.Top,
-            ) {
-                Column(Modifier.weight(1f).k("gpu.$idx.name")) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BasicText("显卡 ${gpu.index}", style = type(17, 600, c.ink, leading = 1.4f))
-                        if (!monitored) Box(Modifier.k("gpu.$idx.unmonitored")) { StaticBadge("未参与监控") }
-                    }
-                    val subName = if (note.isNotEmpty()) "${gpu.name} · $note" else gpu.name
-                    BasicText(subName.wrappable(), style = type(14, 450, c.soft, leading = 1.412f))
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp).anchor().padding(horizontal = 4.dp), Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    BasicText("显卡 ${gpu.index}", Modifier.height(ceil(24 * fs).dp).k("$tag.name"), style = lineType(17, 24, 600))
+                    if (!monitored) StaticBadge("未参与监控", modifier = Modifier.k("$tag.unmonitored"))
+                    if (hot) BasicText("超过 ${hotAt}°C", Modifier.k("$tag.over"), style = lineType(13, 20, color = c.warnFg))
                 }
-                // 一直留出温度加过热提示两行的高度，提示出现时下面不动。
-                Column(Modifier.heightIn(min = ((28f * 1.14f + 13f * 1.6f) * fs).dp), horizontalAlignment = Alignment.End) {
-                    val unitSize = with(density) { (13f * fs).dp.toSp() }
-                    BasicText(
-                        if (gpu.temperature == null) buildAnnotatedString { append("不可用") }
-                        else buildAnnotatedString {
-                            append(gpu.temperature.roundToInt().toString())
-                            withStyle(SpanStyle(fontSize = unitSize, fontWeight = FontWeight(500))) { append(" °C") }
-                        },
-                        Modifier.k("gpu.$idx.temp"),
-                        style = type(28, 340, dimInk, leading = 1.14f),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    if (hot) {
-                        Row(
-                            Modifier.k("gpu.$idx.over"),
-                            Arrangement.spacedBy(4.dp),
-                            Alignment.CenterVertically,
-                        ) {
-                            Icon(Glyph.ALERT, 13.dp, c.warnFg)
-                            BasicText("超过 ${hotAt}°C", style = type(13, 600, c.warnFg, leading = 1.6f))
-                        }
-                    }
-                }
+                BasicText(gpu.name.wrappable(), Modifier.k("$tag.model"), style = lineType(13, 20, color = c.soft))
             }
-            body()
+            val unitSize = with(density) { (13f * fs).dp.toSp() }
+            val ink = if (hot && !late) c.warnFg else dimInk
+            BasicText(buildAnnotatedString {
+                append(temperature?.toString() ?: "不可用")
+                if (temperature != null) withStyle(SpanStyle(if (hot) ink else c.soft, unitSize, FontWeight(450))) { append(" °C") }
+            }, Modifier.height((40 * fs).dp).wrapContentHeight(unbounded = true).k("$tag.temp"), style = type(36, 340, ink, 1.1f), softWrap = false)
         }
+        body()
     } else {
-        Column(Modifier.fillMaxWidth().anchor()) {
-            if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-            val press = rememberPressProgress(targetKey = gpu.id)
-            val angle by animateFloatAsState(if (open) 180f else 0f, tween(260, easing = FLOW))
-            val tempText = when {
-                gpu.temperature == null -> "温度不可用"
-                hot -> "${gpu.temperature.roundToInt()}°C，超过 ${hotAt}°C"
-                else -> "${gpu.temperature.roundToInt()}°C"
-            }
-            val powerText = gpu.power?.let { "${it.roundToInt()} W" } ?: "不可用"
-            val utilText = gpu.utilization?.let(Words::percent) ?: "不可用"
-            val vramText = if (used != null && total != null) "${(used / GiB).roundToLong()} / ${(total / GiB).roundToLong()} GiB" else "不可用"
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 72.dp)
-                    .semantics {
-                        contentDescription = "显卡 ${gpu.index} ${gpu.name}，$tempText，$powerText，$utilText，$vramText"
-                        stateDescription = if (open) "已展开" else "已收起"
-                    }
-                    .rowPress(press) {
-                        if (editingNote) nav.protect { editingNote = false; onToggle() } else onToggle()
-                    }
-                    .k("gpu.$idx")
-                    .padding(vertical = 12.dp),
-                Arrangement.spacedBy(12.dp),
-                Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BasicText(
-                            buildAnnotatedString {
-                                append("显卡 ${gpu.index}　")
-                                withStyle(SpanStyle(fontWeight = FontWeight(450), color = c.soft)) { append(gpu.name.wrappable()) }
-                            },
-                            Modifier.k("gpu.$idx.name"),
-                            style = type(15, 600, dimInk),
-                        )
-                        if (!monitored) Box(Modifier.k("gpu.$idx.unmonitored")) { StaticBadge("未参与监控") }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(Modifier.k("gpu.$idx.sum.0"), verticalAlignment = Alignment.CenterVertically) {
-                            if (hot) Icon(Glyph.ALERT, 12.dp, c.warnFg)
-                            BasicText(tempText, style = type(13, 450, if (hot) c.warnFg else c.soft))
+        val press = rememberPressProgress(targetKey = gpu.id)
+        val angle = animateFloatAsState(if (open) 180f else 0f, tween(TURN, easing = FLOW))
+        val tempText = temperature?.let { "$it°C" } ?: "温度不可用"
+        val powerText = gpu.power?.let { "${it.roundToInt()} W" } ?: "不可用"
+        val utilText = gpu.utilization?.let(Words::percent) ?: "不可用"
+        val vramText = if (used != null && total != null) "${(used / GiB).roundToLong()} / ${(total / GiB).roundToLong()} GiB" else "不可用"
+        Group(Modifier.padding(top = 12.dp).anchor(), tag = "group.$idx") {
+            Box(Modifier.fillMaxWidth().heightIn(min = 76.dp).k(tag).semantics {
+                contentDescription = "显卡 ${gpu.index} ${gpu.name}，$tempText，$powerText，$utilText，$vramText"
+                stateDescription = if (open) "已展开" else "已收起"
+            }.pressFeedback(press) {
+                if (editingNote) nav.protect { editingNote = false; onToggle() } else onToggle()
+            }.pressFill(press, c.ink.copy(alpha = 0f), c.ink).padding(horizontal = 16.dp), Alignment.Center) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                            BasicText("显卡 ${gpu.index}", Modifier.k("$tag.name"), style = lineType(16, 22, 600, dimInk))
+                            BasicText(gpu.name.wrappable(), Modifier.k("$tag.model"), style = lineType(13, 20, color = c.soft))
+                            if (!monitored) StaticBadge("未参与监控", modifier = Modifier.k("$tag.unmonitored"))
                         }
-                        BasicText(powerText, Modifier.k("gpu.$idx.sum.1"), style = type(13, 450, c.soft))
-                        BasicText(utilText, Modifier.k("gpu.$idx.sum.2"), style = type(13, 450, c.soft))
-                        BasicText(vramText, Modifier.k("gpu.$idx.sum.3"), style = type(13, 450, c.soft))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            BasicText(tempText, Modifier.k("$tag.sum.0"), style = lineType(13, 20, 450, if (hot) c.warnFg else c.soft))
+                            BasicText(utilText, Modifier.k("$tag.sum.1"), style = lineType(13, 20, color = c.soft))
+                            BasicText(vramText, Modifier.k("$tag.sum.2"), style = lineType(13, 20, color = c.soft))
+                        }
                     }
+                    Box(Modifier.graphicsLayer { rotationZ = angle.value }) { Icon(Glyph.DOWN, 16.dp, c.soft) }
                 }
-                Box(Modifier.rotate(angle)) { Icon(Glyph.DOWN, 16.dp, c.soft) }
+                if (total != null && total > 0 && used != null) UsageLine((used.toFloat() / total).coerceIn(0f, 1f), "$tag.bar",
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = 7.dp))
             }
-            Fold(open = open, immediate = noteErr.isNotEmpty() || !full && editingNote) { body() }
         }
+        Fold(open = open, immediate = noteErr.isNotEmpty() || !full && editingNote) { body() }
     }
 }
 
@@ -631,7 +548,7 @@ private fun VramTrack(gpu: Gpu, machine: Machine, used: Long?, free: Long?, modi
             val other = (gpu.otherBytes ?: 0L) / GiB.toFloat()
             if (other > 0f) add(TrackTarget("other", other, c.soft.copy(alpha = 0.55f)))
         }
-        add(TrackTarget("free", maxOf(0.001f, (free ?: 0L) / GiB.toFloat()), c.ink, free = true))
+        add(TrackTarget("free", maxOf(0.001f, (free ?: 0L) / GiB.toFloat()), c.line, free = true))
     }
 
     val slots = remember(machine.id, gpu.id) {
@@ -707,8 +624,6 @@ private fun VramTrack(gpu: Gpu, machine: Machine, used: Long?, free: Long?, modi
         val totalWeight = slots.sumOf { it.weight.value.coerceAtLeast(0f).toDouble() }.toFloat()
         if (totalWeight <= 0f) return@Canvas
         val gapPx = 3.dp.toPx()
-        val barH = 8.dp.toPx()
-        val freeH = 1.5.dp.toPx()
         val radius = CornerRadius(4.dp.toPx())
         // 除「剩余」外，每段带着自己后面的 3dp 缝隙一起进出，避免增删段时跳缝。
         val totalGaps = slots.sumOf { if (it.free) 0.0 else (gapPx * it.gap.value.coerceIn(0f, 1f)).toDouble() }.toFloat()
@@ -716,13 +631,7 @@ private fun VramTrack(gpu: Gpu, machine: Machine, used: Long?, free: Long?, modi
         var x = 0f
         for (slot in slots) {
             val w = usable * (slot.weight.value.coerceAtLeast(0f) / totalWeight)
-            if (w > 0.1f) {
-                if (slot.free) {
-                    drawRect(slot.color, Offset(x, (size.height - freeH) / 2f), Size(w, freeH))
-                } else {
-                    drawRoundRect(slot.color, Offset(x, (size.height - barH) / 2f), Size(w, barH), radius)
-                }
-            }
+            if (w > 0.1f) drawRoundRect(slot.color, Offset(x, 0f), Size(w, size.height), radius)
             x += w
             if (!slot.free) x += gapPx * slot.gap.value.coerceIn(0f, 1f)
         }

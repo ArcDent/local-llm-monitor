@@ -33,7 +33,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
@@ -55,7 +57,9 @@ private class DockShape(val rect: RoundRect) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) = Outline.Rounded(rect)
 }
 
-enum class DockForm { Tabs, DetailOps, ConfigSave, LaunchSubmit }
+private val dockWidth = 312.dp
+
+enum class DockForm { ConfigSave, Submit }
 enum class DockLevel { Full, Compact, Inline }
 
 /** 在表单中 remember，同一份锁跨越键盘收放和提交组换位。 */
@@ -79,7 +83,9 @@ class SubmitLock {
     }
 }
 
-internal class FormSlot(val form: DockForm, val body: State<@Composable (Boolean) -> Unit>) {
+internal val LocalPage = staticCompositionLocalOf<Page> { error("Layer") }
+
+internal class FormSlot(val page: Page, val form: DockForm, val body: State<@Composable (Boolean) -> Unit>) {
     var full by mutableIntStateOf(0)
     var compact by mutableIntStateOf(0)
 }
@@ -94,6 +100,7 @@ internal fun dockLevel(visible: Int, full: Int, compact: Int, gap: Int, minimum:
 class DockController {
     // 交接要先核对新实例。核对期间旧卡只供显示，不插入一段四格导航。
     internal var handoff by mutableStateOf<Pair<Ask, String>?>(null)
+    internal var portAction by mutableStateOf<Pair<String, () -> Unit>?>(null)
     internal var slot by mutableStateOf<FormSlot?>(null)
     internal var obstruction by mutableIntStateOf(0)
     var level by mutableStateOf(DockLevel.Full)
@@ -151,21 +158,77 @@ private fun FormPosition(here: Boolean, enabled: Boolean = true, content: @Compo
 fun DockFormSlot(form: DockForm, active: Boolean = true, content: @Composable (compact: Boolean) -> Unit) {
     val controller = LocalDockController.current
     val body = rememberUpdatedState(content)
-    val slot = remember(form) { FormSlot(form, body) }
+    val page = LocalPage.current
+    val slot = remember(page, form) { FormSlot(page, form, body) }
     DisposableEffect(controller, slot, active) {
         if (active) controller.register(slot)
         onDispose { if (controller.slot === slot) controller.register(null) }
     }
     if (active && controller.slot === slot) {
         FormPosition(controller.level == DockLevel.Inline) {
-            Box(Modifier.fillMaxWidth().padding(top = 12.dp)) { content(true) }
+            CompositionLocalProvider(LocalElevated provides true) {
+                Box(Modifier.fillMaxWidth().padding(top = 12.dp).background(LocalColors.current.surfaceElevated, RoundedCornerShape(18.dp))
+                    .padding(if (form == DockForm.Submit) 0.dp else 10.dp)) { content(true) }
+            }
         }
     }
 }
 
-private enum class Mode { TABS, CONFIG, LAUNCH, READ, CONFIRM, CHECKING, DOING, RUNNING, STARTING, BLOCKED, OFF, RETRY }
-private val Page.savesDraft get() = this == Page.OpsSub(Sub.Forward) || this == Page.OpsSub(Sub.Autostart)
-private data class Bar(val mode: Mode, val instance: Instance?, val ask: Ask?, val doing: Op?, val slot: FormSlot?, val contentKey: String)
+/** 详情页提供打开确认框的动作，换端口和核对配置仍由同一个表单处理。 */
+@Composable
+fun DockPortAction(instanceId: String, onClick: () -> Unit) {
+    val dock = LocalDockController.current
+    val latest by rememberUpdatedState(onClick)
+    DisposableEffect(dock, instanceId) {
+        val action = instanceId to { latest() }
+        dock.portAction = action
+        onDispose { if (dock.portAction === action) dock.portAction = null }
+    }
+}
+
+@Composable
+fun SubmitBar(title: String, subtitle: String, label: String, onSubmit: () -> Unit, enabled: Boolean = true,
+              busy: Boolean = false, color: Color = LocalColors.current.ink) {
+    DockFormSlot(DockForm.Submit) { compact ->
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp, Alignment.End), Alignment.CenterVertically) {
+            if (!compact) Column(Modifier.weight(1f)) {
+                BasicText(title.wrappable(), Modifier.k("dock.fit"), style = lineType(15, 20, 600, color))
+                BasicText(subtitle, Modifier.k("dock.addr"), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = lineType(12, 16, color = LocalColors.current.soft))
+            }
+            val submitting = "正在提交"
+            val measure = rememberTextMeasurer()
+            val style = lineType(15, 22, 600)
+            val width = maxOf(measure.measure(label, style).size.width, measure.measure(submitting, style).size.width)
+            Btn(if (busy) submitting else label, BtnKind.MAIN, onSubmit, enabled, busy = busy,
+                immediate = true, modifier = Modifier.width(with(LocalDensity.current) { width.toDp() + 40.dp }).k("dock.submit"))
+        }
+    }
+}
+
+@Composable
+fun SaveBar(label: String, onDiscard: () -> Unit, onSave: () -> Unit, onSaveOnly: (() -> Unit)? = null,
+            enabled: Boolean = true, busy: Boolean = false, active: Boolean = true) {
+    DockFormSlot(DockForm.ConfigSave, active) { compact ->
+        Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
+            if (!compact) Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText("有没保存的改动", Modifier.weight(1f).k("dock.hint"), style = type())
+                Pill("放弃", onClick = onDiscard, enabled = !busy, immediate = true,
+                    modifier = Modifier.k("dock.drop"), textModifier = Modifier.k("dock.drop.text"))
+            }
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp)) {
+                if (onSaveOnly != null) Btn("只保存", onClick = onSaveOnly, enabled = enabled && !busy, small = true,
+                    immediate = true, modifier = Modifier.weight(1f).fillMaxHeight().k("dock.save.0"))
+                Btn(if (busy) "正在保存" else label, BtnKind.MAIN, onSave, enabled, small = true, busy = busy,
+                    immediate = true, modifier = Modifier.weight(1.35f).fillMaxHeight().k(if (onSaveOnly == null) "dock.save.0" else "dock.save.1"))
+            }
+        }
+    }
+}
+
+private enum class Mode { TABS, CONFIG, SUBMIT, READ, CONFIRM, CHECKING, DOING, RUNNING, STARTING, BLOCKED, PORT, OFF, RETRY }
+private val Page.liftsForm get() = this is Page.OpsSub && sub != Sub.Launch
+private data class Bar(val mode: Mode, val instance: Instance?, val ask: Ask?, val doing: Op?, val slot: FormSlot?, val contentKey: String, val offline: Boolean)
 
 private fun AppState.bar(page: Page, slot: FormSlot?, shown: Ask? = ask): Bar {
     val id = if (page == Page.Dash) shown?.instanceId else (page as? Page.Detail)?.instanceId
@@ -174,9 +237,10 @@ private fun AppState.bar(page: Page, slot: FormSlot?, shown: Ask? = ask): Bar {
     val confirm = shown?.takeIf { it.instanceId == item?.id && !source.isOffline() &&
         source.scope != Scope.READ && network != Network.NONE }
     val op = item?.let { doing[it.id] }
+    val active = slot?.takeIf { it.page == page && source?.scope == Scope.FULL }
     val mode = when {
-        slot?.form == DockForm.ConfigSave && (page.savesDraft || page is Page.Detail && item != null) -> Mode.CONFIG
-        slot?.form == DockForm.LaunchSubmit && page == Page.OpsSub(Sub.Launch) -> Mode.LAUNCH
+        active?.form == DockForm.ConfigSave && (page !is Page.Detail || item != null) -> Mode.CONFIG
+        active?.form == DockForm.Submit -> Mode.SUBMIT
         confirm != null -> Mode.CONFIRM
         item == null || page == Page.Dash -> Mode.TABS
         source.scope == Scope.READ -> Mode.READ
@@ -186,15 +250,17 @@ private fun AppState.bar(page: Page, slot: FormSlot?, shown: Ask? = ask): Bar {
         item.state == RunState.RUNNING -> Mode.RUNNING
         item.state == RunState.STARTING -> Mode.STARTING
         item.blocked.isNotEmpty() -> Mode.BLOCKED
+        item.state == RunState.FAILED && item.portInUse && source.scope == Scope.FULL -> Mode.PORT
         item.state == RunState.FAILED || item.state == RunState.STOPPED -> Mode.OFF
         else -> Mode.RETRY
     }
     val key = when (mode) {
         Mode.CONFIRM -> "sure:${confirm?.instanceId}:${confirm?.op}"
-        Mode.CONFIG -> "cfg:$page"
+        Mode.CONFIG, Mode.SUBMIT -> "$mode:$page"
         else -> mode.name
     }
-    return Bar(mode, item, confirm, op, slot.takeIf { mode == Mode.CONFIG || mode == Mode.LAUNCH }, key)
+    return Bar(mode, item, confirm, op, active.takeIf { mode == Mode.CONFIG || mode == Mode.SUBMIT },
+        key, source == null || source.isOffline() || network == Network.NONE)
 }
 
 // 外壳按缓动后的进度变形，内容在原时间的前四成退完，后六成显出。
@@ -231,7 +297,7 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     }
     val targetBar = state.bar(at, slot, handoff?.first ?: state.ask)
     // 管理子页没有常驻胶囊。退场时保留刚才那份表单，直到整个外壳移出视口。
-    val draft = at.savesDraft && targetBar.mode == Mode.CONFIG
+    val draft = at.liftsForm && targetBar.slot != null
     val lift = remember(at) { Progress() }
     var lastDraft by remember(at, controller) { mutableStateOf<Pair<Bar, DockLevel>?>(null) }
     val activeLevel = controller.level
@@ -256,9 +322,9 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     val sunk by remember { derivedStateOf { overlaySink == 1f } }
     val absent = if (move == null) binding || !current.present(at) else bottomBar == null && topBar == null
     val hidden = absent || overlay && (still || sunk)
-    val height = if (density.fontScale > 1.15f) 69.dp else 64.dp
+    val height = (48 + kotlin.math.ceil(16 * density.fontScale)).dp
     val previous = remember { arrayOf(current) }
-    val instant = still || at.savesDraft || current.instance?.state == RunState.FAILED && current.mode == Mode.OFF ||
+    val instant = still || at.liftsForm || current.instance?.state == RunState.FAILED && current.mode in listOf(Mode.OFF, Mode.PORT) ||
         current.mode == Mode.READ || !previous[0].present(at)
     SideEffect { previous[0] = current }
     var start by remember { mutableStateOf<DockStart?>(null) }
@@ -269,12 +335,12 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     val bars = listOfNotNull(lower, upper)
     val progress = move?.q?.takeIf { upper != null } ?: local?.q
     fun away() = when {
-        move == null -> if (!still && at.savesDraft) 1f - lift.now else 0f
+        move == null -> if (!still && at.liftsForm) 1f - lift.now else 0f
         bottomBar == null -> 1f - move.q.now
         topBar == null -> move.q.now
         else -> 0f
     }
-    val rising by remember(lift) { derivedStateOf { lift.now < 1f } }
+    val rising by remember(lift) { derivedStateOf { lift.now < dockUnlock } }
     val transparent by remember(progress) { derivedStateOf { progress != null && progress.now < dockUnlock } }
     val locked = handoff != null || overlay || nav.popups.covered || nav.sheetOpen || nav.dragging || (move != null && !move.tabs) ||
         nav.discard || nav.place.machinesMenu || exiting || (draft && !still && rising) || end.contentKey != current.contentKey
@@ -292,7 +358,7 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     }
     fun Density.shift(): Float {
         val travel = when {
-            move == null && at.savesDraft -> bounds(Size.Zero).height + insets.bottom.toPx() + 12.dp.toPx()
+            move == null && at.liftsForm -> bounds(Size.Zero).height + insets.bottom.toPx() + 12.dp.toPx()
             move?.bottom == Page.Bind -> 100.dp.toPx()
             else -> 130.dp.toPx()
         }
@@ -325,9 +391,9 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
         val gap = 12.dp.roundToPx()
         if (slot != null) {
             val target = imeTarget.getBottom(this)
-            val launch = slot.form == DockForm.LaunchSubmit
-            val full = maxOf(slot.full, (if (launch) 72 else 114).dp.roundToPx())
-            val compact = maxOf(slot.compact, (if (launch) 48 else 60).dp.roundToPx())
+            val submit = slot.form == DockForm.Submit
+            val full = maxOf(slot.full, (if (submit) 70 else 116).dp.roundToPx())
+            val compact = maxOf(slot.compact, (if (submit) 50 else 60).dp.roundToPx())
             controller.predict(scope, limits.maxHeight - top - maxOf(bottom, target), full, compact,
                 if (target > 0) 0 else gap, (if (fontScale > 1.15f) 124 else 112).dp.roundToPx())
         }
@@ -356,34 +422,36 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
             val space = local?.box?.let {
                 with(density) { Modifier.sizeIn(minWidth = it.width.toDp(), minHeight = it.height.toDp()) }
             } ?: Modifier
-            Box(Modifier.padding(horizontal = 20.dp).then(space).graphicsLayer {
-                translationY = shift()
-            }.k("dock")
-                .then(shell).then(if (locked) Modifier.locked() else Modifier), Alignment.BottomCenter) {
-                bars.forEach { bar -> key(bar.contentKey) {
-                    val inert = bar.contentKey != current.contentKey || transparent
-                    val body = Modifier.onSizeChanged { sizes[bar.contentKey] = it.toSize() }
-                        .graphicsLayer { alpha = opacity(bar) }.then(if (inert) Modifier.locked() else Modifier)
-                    if (bar.slot != null) {
-                        val compact = level != DockLevel.Full
-                        val launch = bar.mode == Mode.LAUNCH
-                        val min = if (compact) (if (launch) 48 else 60) else (if (launch) 72 else 114)
-                        Box(body.fillMaxWidth().animateContentSize(tween(TURN, easing = FLOW))
-                            .onSizeChanged { if (compact) bar.slot.compact = it.height else bar.slot.full = it.height }
-                            .heightIn(min = min.dp).padding(horizontal = 12.dp)
-                            .then(when {
-                                launch -> Modifier
-                                compact -> Modifier.padding(1.dp).padding(vertical = 5.dp)
-                                else -> Modifier.padding(1.dp).padding(top = 10.dp, bottom = 12.dp)
-                            }), Alignment.Center) {
-                            key(compact, exiting) { bar.slot.body.value(compact) }
+            CompositionLocalProvider(LocalElevated provides true) {
+                Box(Modifier.padding(horizontal = PageEdge).then(space).graphicsLayer {
+                    translationY = shift()
+                }.k("dock")
+                    .then(shell).then(if (locked) Modifier.locked() else Modifier), Alignment.BottomCenter) {
+                    bars.forEach { bar -> key(bar.contentKey) {
+                        val inert = bar.contentKey != current.contentKey || transparent
+                        val body = Modifier.onSizeChanged { sizes[bar.contentKey] = it.toSize() }
+                            .graphicsLayer { alpha = opacity(bar) }.then(if (inert) Modifier.locked() else Modifier)
+                        if (bar.slot != null) {
+                            val compact = level != DockLevel.Full
+                            val submit = bar.mode == Mode.SUBMIT
+                            val min = if (compact) (if (submit) 50 else 60) else (if (submit) 70 else 116)
+                            Box(body.fillMaxWidth().animateContentSize(tween(TURN, easing = FLOW))
+                                .onSizeChanged { if (compact) bar.slot.compact = it.height else bar.slot.full = it.height }
+                                .heightIn(min = min.dp).padding(1.dp).then(when {
+                                    submit && compact -> Modifier
+                                    submit -> Modifier.padding(18.dp, 10.dp, 10.dp, 10.dp)
+                                    compact -> Modifier.padding(10.dp, 5.dp)
+                                    else -> Modifier.padding(10.dp, 8.dp, 10.dp, 10.dp)
+                                }), Alignment.Center) {
+                                key(compact, exiting) { bar.slot.body.value(compact) }
+                            }
+                        } else if (bar.mode == Mode.CONFIRM) Confirm(bar, send, body, !locked && !inert)
+                        else Box(body.width(dockWidth).heightIn(min = height).padding(8.dp), Alignment.Center) {
+                            if (bar.mode == Mode.TABS) Tabs(state, nav, height - 16.dp)
+                            else Actions(bar, send, Modifier.heightIn(min = height - 16.dp))
                         }
-                    } else if (bar.mode == Mode.CONFIRM) Confirm(bar, send, body, !locked && !inert)
-                    else Box(body.width(312.dp).heightIn(min = height).padding(8.dp), Alignment.Center) {
-                        if (bar.mode == Mode.TABS) Tabs(state, nav, height - 16.dp)
-                        else Actions(bar, send, Modifier.heightIn(min = height - 16.dp))
-                    }
-                } }
+                    } }
+                }
             }
         }
         var snackHeight by remember { mutableIntStateOf(0) }
@@ -420,6 +488,13 @@ internal fun Dock(state: AppState, nav: Nav, send: (Action) -> Unit, move: Turn?
     }
 }
 
+private fun Ask.cardText(): String = when {
+    op == Op.ABORT -> "这次启动会立即中止"
+    op == Op.START -> impact()
+    processing == null || queued == null -> "暂时读不到请求数，正在处理和排队的请求都会中断"
+    else -> impact().replace("当前没有请求", "现在没有请求")
+}
+
 @Composable
 private fun Confirm(bar: Bar, send: (Action) -> Unit, modifier: Modifier, interactive: Boolean) {
     val ask = bar.ask!!
@@ -436,26 +511,25 @@ private fun Confirm(bar: Bar, send: (Action) -> Unit, modifier: Modifier, intera
         Op.RESTART -> BtnKind.CONFIRM_WARN
         else -> BtnKind.CONFIRM_DANGER
     }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(10.dp)
     val unlocked by rememberUpdatedState(interactive)
     val submitted = remember(ask) { SubmitLock() }
-    Column(modifier.fillMaxWidth().padding(1.dp).semantics {
+    Column(modifier.fillMaxWidth().padding(1.dp).k("sure").semantics {
         liveRegion = LiveRegionMode.Assertive; contentDescription = "$yes ${item.name}"
-    }.padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 12.dp)) {
-        Row(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 2.dp),
-            Arrangement.spacedBy(10.dp), Alignment.Top) {
-            Box(Modifier.padding(top = 1.dp).size(32.dp).background(bg, shape)
-                .border(1.dp, srgbLerp(bg, ink, .18f), shape), Alignment.Center) { Icon(icon, 16.dp, ink) }
+    }.padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 14.dp)) {
+        Row(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+            Arrangement.spacedBy(12.dp), Alignment.Top) {
+            Box(Modifier.size(32.dp).k("sure.icon").background(bg, shape), Alignment.Center) { Icon(icon, 16.dp, ink) }
             Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
-                BasicText("${ask.op.label} ${item.name}".wrappable(), Modifier.k("dock.title"), style = type(15, 600, c.ink, 22f / 15f))
-                BasicText(ask.impact().wrappable(), Modifier.k("dock.text"), style = type(13, 450, c.soft, 1.48f))
+                BasicText("${ask.op.label} ${item.name}".wrappable(), Modifier.k("sure.title"), style = lineType(18, 24, 600))
+                BasicText(ask.cardText().wrappable(), Modifier.k("sure.text"), style = lineType(14, 20, color = c.soft))
             }
         }
-        Row(Modifier.fillMaxWidth().padding(top = 12.dp), Arrangement.spacedBy(8.dp)) {
-            Btn("取消", BtnKind.QUIET, { if (unlocked && !submitted.busy) send(Action.CancelAsk) }, small = true,
-                immediate = true, modifier = Modifier.weight(1f).k("dock.act.0"))
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp).height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp)) {
+            Btn("取消", BtnKind.NORMAL, { if (unlocked && !submitted.busy) send(Action.CancelAsk) }, small = true,
+                immediate = true, modifier = Modifier.weight(1f).fillMaxHeight().k("sure.cancel"))
             Btn(yes, kind, { if (unlocked && submitted.tryAcquire()) send(Action.Confirm(ask)) }, enabled = !submitted.busy,
-                small = true, immediate = true, modifier = Modifier.weight(1.35f).k("dock.act.1"))
+                small = true, immediate = true, modifier = Modifier.weight(1.35f).fillMaxHeight().k("sure.go"))
         }
     }
 }
@@ -465,30 +539,44 @@ private fun Actions(bar: Bar, send: (Action) -> Unit, modifier: Modifier) {
     val item = bar.instance!!
     val c = LocalColors.current
     Row(modifier.fillMaxWidth().height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-        @Composable fun button(op: Op, index: Int = 0) {
+        @Composable fun button(op: Op, index: Int = 0, weight: Float = 1f) {
             val blocked = item.blocked.isNotEmpty() && (op == Op.START || op == Op.RESTART)
-            Btn(op.label, if (op == Op.START) BtnKind.MAIN else BtnKind.NORMAL, { send(Action.Request(item.id, op)) },
-                !blocked, capsule = true, immediate = true, modifier = (if (bar.mode == Mode.BLOCKED) Modifier.width(134.dp) else Modifier.weight(1f)).fillMaxHeight()
+            val kind = when (op) {
+                Op.START -> if (bar.mode == Mode.PORT) BtnKind.NORMAL else BtnKind.MAIN
+                Op.STOP, Op.ABORT -> BtnKind.DANGER
+                Op.RESTART -> BtnKind.NORMAL
+            }
+            Btn(op.label, kind, { send(Action.Request(item.id, op)) },
+                !blocked && !bar.offline, small = true, immediate = true, modifier = Modifier.weight(weight).fillMaxHeight()
                     .k("dock.act.$index").semantics { contentDescription = "${op.label} ${item.name}" })
         }
         when (bar.mode) {
             Mode.RUNNING -> { button(Op.RESTART); button(Op.STOP, 1) }
             Mode.STARTING -> button(Op.ABORT)
             Mode.OFF -> button(Op.START)
-            Mode.BLOCKED -> {
-                button(Op.START)
-                BasicText("请先处理配置", Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = type(13, 450, c.soft, 1.4f))
+            Mode.PORT -> {
+                // 样式稿先扣掉栏两侧、按钮间隔和每个按钮的内距，再按 1 : 1.9 分正文宽度。
+                val padding = 2 * 10f
+                val unit = (dockWidth.value - 3 * 8f - 2 * padding) / (1f + 1.9f)
+                button(Op.START, weight = padding + unit)
+                val action = LocalDockController.current.portAction?.takeIf { it.first == item.id }?.second
+                Btn("换空闲端口并启动", BtnKind.MAIN, { action?.invoke() }, !bar.offline && action != null,
+                    small = true, immediate = true, modifier = Modifier.weight(padding + unit * 1.9f).fillMaxHeight().k("dock.act.1"))
             }
             Mode.RETRY -> {
-                BasicText(item.reason.ifEmpty { item.state.label }.wrappable(), Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = type(13, leading = 1.4f))
-                Btn("重新读取", onClick = { send(Action.Reread(item.id)) }, capsule = true, immediate = true, modifier = Modifier.fillMaxHeight().k("dock.act.0"))
+                BasicText(item.reason.ifEmpty { item.state.label }.wrappable(), Modifier.weight(1f).padding(14.dp, 4.dp, 4.dp, 4.dp).k("dock.text"), style = lineType(14, 20))
+                Btn("重新读取", onClick = { send(Action.Reread(item.id)) }, small = true, immediate = true, modifier = Modifier.fillMaxHeight().k("dock.act.0"))
             }
-            else -> BasicText(when (bar.mode) {
-                Mode.READ -> "这把密钥只能查看"
-                Mode.CHECKING -> "正在核对状态"
-                else -> bar.doing!!.doing
-            }, Modifier.fillMaxWidth().k("dock.text")
-                .semantics { liveRegion = LiveRegionMode.Polite }, style = type(13, leading = 1.4f).copy(textAlign = TextAlign.Center))
+            else -> Row(Modifier.fillMaxWidth().k("dock.text").semantics { liveRegion = LiveRegionMode.Polite },
+                Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
+                if (bar.mode == Mode.DOING || bar.mode == Mode.CHECKING) TryingRing(true, 14.dp, c.ink)
+                BasicText(when (bar.mode) {
+                    Mode.BLOCKED -> "请先处理配置"
+                    Mode.READ -> "这把密钥只能查看"
+                    Mode.CHECKING -> "正在核对状态"
+                    else -> bar.doing!!.doing
+                }, style = lineType(14, 20).copy(textAlign = TextAlign.Center))
+            }
         }
     }
 }
@@ -523,7 +611,7 @@ private fun Tabs(state: AppState, nav: Nav, height: Dp) {
             Box(Modifier.weight(1f).fillMaxHeight().k("tab.${tab.name.lowercase()}")
                 .semantics { selected = active; contentDescription = name + note }
                 .pressFeedback(press, Role.Tab) { nav.show(tab) }
-                .background(c.wash.copy(alpha = c.wash.alpha * press.value), CircleShape), Alignment.Center) {
+                .pressFill(press, c.ink.copy(alpha = 0f), c.ink, radius = 24.dp), Alignment.Center) {
                 Column(Modifier.padding(bottom = 5.dp), Arrangement.spacedBy(2.dp), Alignment.CenterHorizontally) {
                     Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
                         when (tab) {
@@ -544,7 +632,7 @@ private fun Tabs(state: AppState, nav: Nav, height: Dp) {
                                 .k("tab.${tab.name.lowercase()}.spot").size(6.dp).background(spot, CircleShape))
                         }
                     }
-                    BasicText(name, style = type(12.5f, if (active) 600 else 500, color, 1.35f))
+                    BasicText(name, style = lineType(12, 16, if (active) 600 else 500, color))
                 }
             }
         }

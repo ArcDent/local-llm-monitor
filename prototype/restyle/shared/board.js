@@ -25,12 +25,6 @@
   const HOME = ['gen', 'ttft'];
   const STATUS = { starting: '启动中', running: '运行中', stopped: '已停止', failed: '失败', disconnected: '连接断开', unavailable: '不可用' };
   const NAV = ['看板', '开启生产', '接管', '框架版本', '本机与设置'];
-  const DRAFTS = [
-    { key: 'flow', href: '../flow/index.html', label: '流线' },
-    { key: 'cells', href: '../cells/index.html', label: '格尺' },
-    { key: 'sum', href: '../sum/index.html', label: '合计' },
-    { key: 'lines', href: '../lines/index.html', label: '细线' },
-  ];
   const NOTE = {
     gen: '每秒实际产出的 token，空闲时为 0',
     speed: '单个请求在生成阶段每秒产出的 token 数，不跨实例相加；空闲时无生成请求',
@@ -64,12 +58,6 @@
       }
       return null;
     }).filter(Boolean);
-  }
-
-  function encodeEventsParam(list) {
-    return (list || []).slice(-8).map(e => (
-      e.kind === 'act' ? `a:${e.id}:${e.what}:${e.at}` : `${e.what}:${e.at}`
-    )).join(',');
   }
 
   function create() {
@@ -948,7 +936,7 @@
   }
 
   /* 演示条：四套切换时保留共同起点、当前时刻、手动触发/启停事件及三态动效设置 */
-  function demo(board, current, onTheme) {
+  function demo(board, onTheme) {
     const { h, motion } = root.Kit;
     const q = new URLSearchParams(location.search);
     const btn = (label, fn, title) => h('button', { type: 'button', onclick: fn, title }, label);
@@ -966,7 +954,6 @@
       const target = board.sim.byId['coder-14b'] || board.sim.instances.find(x => x.status === 'stopped');
       if (target && !target.pending && ['stopped', 'failed'].includes(target.status)) board.sim.act(target.id, 'start');
     }, '启动 coder-14b 演示显存不足故障与单卡提示');
-    const drafts = DRAFTS.map(d => h('a', { href: d.href, 'data-base': d.href, 'aria-current': d.key === current ? 'page' : null }, d.label));
 
     const motionBtns = [
       ['normal', '正常'],
@@ -988,23 +975,7 @@
       tabBtn.textContent = eff === 'slow' ? '演示 · 0.35×' : eff === 'off' ? '演示 · 无动效' : '演示';
     };
 
-    const syncLinks = v => {
-      const params = new URLSearchParams();
-      if (board.scene && board.scene !== 'normal') params.set('scene', board.scene);
-      if (v.state.range && v.state.range !== '15m') params.set('range', v.state.range);
-      if (v.state.focus) params.set('focus', v.state.focus);
-      if (v.state.theme && v.state.theme !== 'auto') params.set('theme', v.state.theme);
-      const um = motion.userMode();
-      if (um !== 'normal') params.set('motion', um);
-      params.set('origin', String(board.sim.origin));
-      params.set('t', String(v.now));
-      const evStr = encodeEventsParam(board.sim.events);
-      if (evStr) params.set('ev', evStr);
-      const qs = params.toString();
-      drafts.forEach(a => { a.href = qs ? `${a.dataset.base}?${qs}` : a.dataset.base; });
-    };
-
-    motion.onChange(() => { syncMotionUI(); syncLinks(board.view()); });
+    motion.onChange(syncMotionUI);
     board.on(v => {
       offline.textContent = v.conn === 'live' ? '断线' : '恢复连接';
       many.textContent = board.scene === 'many' ? '4 个实例' : '12 个实例';
@@ -1012,13 +983,10 @@
       idle.textContent = board.scene === 'idle' ? '有请求' : '空闲';
       const lc = board.sim.byId['gpt-oss-20b'];
       lifecycle.textContent = lc?.status === 'stopped' ? '启动实例' : '停止实例';
-      syncLinks(v);
     });
     syncMotionUI();
-    syncLinks(board.view());
 
     const body = h('div', { class: 'demo-body' },
-      drafts.length ? h('span', { class: 'demo-set' }, drafts) : null,
       h('span', { class: 'demo-set' },
         lifecycle, oomBtn,
         btn('突发排队', () => board.sim.trigger('burst'), '样稿里排队 10 秒就提示，定稿是 30 秒'),
@@ -1035,7 +1003,7 @@
       h('span', { class: 'demo-set demo-motion', role: 'group', 'aria-label': '动效速度' }, h('span', { class: 'demo-lbl' }, '动效'), ...motionBtns));
     const bar = h('aside', { class: 'demo', 'aria-label': '样稿演示条，不属于设计' }, tabBtn, body);
     const css = h('style', null, `.demo{position:fixed;left:50%;bottom:var(--demo-bottom,12px);transform:translateX(-50%);z-index:99;display:flex;align-items:center;gap:8px;padding:5px;border-radius:9px;background:#20242b;color:#f2f4f7;font:12px/1 system-ui,"PingFang SC",sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.28);max-width:calc(100vw - 24px)}
-.demo button,.demo a{font:inherit;line-height:1;color:inherit;background:none;border:0;border-radius:6px;padding:7px 8px;cursor:pointer;text-decoration:none;white-space:nowrap}.demo button:hover:enabled,.demo a:hover{background:#39404b}.demo button:disabled{opacity:.4;cursor:default}.demo a[aria-current],.demo [aria-pressed=true]{background:#f2f4f7;color:#20242b}
+.demo button{font:inherit;line-height:1;color:inherit;background:none;border:0;border-radius:6px;padding:7px 8px;cursor:pointer;text-decoration:none;white-space:nowrap}.demo button:hover:enabled{background:#39404b}.demo button:disabled{opacity:.4;cursor:default}.demo [aria-pressed=true]{background:#f2f4f7;color:#20242b}
 .demo :focus-visible{outline:2px solid #8ab4ff;outline-offset:1px}.demo-tab{font-weight:600!important}.demo-body{display:none;flex-wrap:wrap;gap:4px}.demo.open .demo-body{display:flex}.demo-set{display:flex;align-items:center;gap:1px;padding-left:6px;border-left:1px solid #474f5c}.demo-lbl{opacity:.7;padding:0 4px;font-size:11px}
 @media(max-width:720px){.demo.open{flex-direction:column;align-items:stretch;width:calc(100vw - 24px)}.demo-set{flex-wrap:wrap;border-left:0;padding-left:0}}`);
     document.head.append(css);
@@ -1044,5 +1012,5 @@
     if (q.has('nodemo')) bar.hidden = true, bar.style.display = 'none';
   }
 
-  root.Board = { create, demo, PRESETS, STATUS, NAV, NOTE, DRAFTS };
+  root.Board = { create, demo, PRESETS, STATUS, NAV, NOTE };
 })(window);

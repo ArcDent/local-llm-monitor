@@ -22,10 +22,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import llmon.app.MainActivity
+import llmon.app.Paint
+import llmon.app.sampleStrataCatalog
 import llmon.app.core.*
 import llmon.app.net.Reply
 import llmon.app.ui.*
 import llmon.app.ui.frame.Nav
+import llmon.app.ui.frame.Page
 import llmon.app.ui.theme.Colors
 import llmon.app.ui.theme.Insets
 import llmon.app.ui.theme.LlmonTheme
@@ -129,6 +132,11 @@ internal class FakeOpsGateway : OpsGateway {
     }
     var previewReply: () -> Reply<String> = { Reply.Ok("llama-server --model /srv/models/qwen3-8b.gguf --ctx-size 32768") }
 
+    var taskGate: CompletableDeferred<Unit>? = null
+    var scanCandidates = listOf(InstalledFramework("llama.cpp", "/usr/local/bin/llama-server", version = "b4300"))
+    val registerGates = mutableMapOf<String, CompletableDeferred<Unit>>()
+    var scanError: Reply.Err? = null
+    var lastDownload: List<Any?>? = null
     var frameworksData = listOf(
         FrameworkVersion("fw-llama", "llama.cpp", "b4200", "ready", "download", binaryPath = "/opt/fw/llama-server"),
         FrameworkVersion("fw-strata", "Strata", "0.2.41", "ready", "download", installRoot = "/opt/fw/strata"),
@@ -362,6 +370,7 @@ internal class FakeOpsGateway : OpsGateway {
         modelIds: List<String>,
     ): Reply<BgTask> {
         recordFull("adoptForward")
+        taskGate?.await()
         lastAdoptCall = Triple(instance, baseRevisionId, modelIds)
         return Reply.Ok(BgTask("adopt-1", "adopt", "接过地址", "running"))
     }
@@ -399,6 +408,7 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun prepareStrata(machineId: String, request: StrataPreparation): Reply<BgTask> {
         recordFull("prepareStrata")
+        taskGate?.await()
         lastPrepareRequest = request
         return Reply.Ok(BgTask("prep-new", "prepare", "准备 Strata", "running"))
     }
@@ -421,21 +431,24 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun refreshFramework(machineId: String, id: String, force: Boolean): Reply<FrameworkVersion> {
         recordFull("refreshFramework")
+        inlineGate?.await()
         return Reply.Ok(frameworksData.first { it.id == id })
     }
 
     override suspend fun deleteFramework(machineId: String, id: String): Reply<Unit> {
         recordFull("deleteFramework")
+        inlineGate?.await()
         return Reply.Ok(Unit)
     }
 
     override suspend fun installedFrameworks(machineId: String, framework: String): Reply<FrameworkScan> {
         recordFull("installedFrameworks")
-        return Reply.Ok(FrameworkScan(listOf(InstalledFramework("llama.cpp", "/usr/local/bin/llama-server", version = "b4300")), false))
+        return scanError ?: Reply.Ok(FrameworkScan(scanCandidates, false))
     }
 
     override suspend fun registerFramework(machineId: String, candidate: InstalledFramework): Reply<FrameworkVersion> {
         recordFull("registerFramework")
+        registerGates[candidate.version]?.await()
         return Reply.Ok(FrameworkVersion("fw-new", candidate.framework, candidate.version, "ready", "manual", binaryPath = candidate.binaryPath))
     }
 
@@ -471,6 +484,8 @@ internal class FakeOpsGateway : OpsGateway {
         indexPreset: String?,
     ): Reply<BgTask> {
         recordFull("downloadFramework")
+        taskGate?.await()
+        lastDownload = listOf(framework, tag, assetId, indexPreset)
         return Reply.Ok(BgTask("dl-new", "download", "安装 $framework $tag", "running"))
     }
 
@@ -495,11 +510,13 @@ internal class FakeOpsGateway : OpsGateway {
 
     override suspend fun switchTakeover(machineId: String, previewId: String, acceptDifferences: Boolean, healthTimeoutSec: Int): Reply<BgTask> {
         recordFull("switchTakeover")
+        taskGate?.await()
         return Reply.Ok(BgTask("tk-1", "takeover", "接管 legacy-llama", "running"))
     }
 
     override suspend fun restoreTakeover(machineId: String, taskId: String): Reply<BgTask> {
         recordFull("restoreTakeover")
+        taskGate?.await()
         return Reply.Ok(BgTask("rs-1", "restore", "恢复原服务", "running"))
     }
 
@@ -629,6 +646,14 @@ class OpsPagesTest {
     @Test fun weakScopesNeverCallFullApisAndReadOnlyPagesStillLoad() {
         for (scope in listOf(Scope.READ, Scope.OPERATE)) {
             val state = AppState(machines = listOf(testMachine(scope)))
+            val home = FakeOpsGateway()
+            render(state, Place(Tab.OPS), home) { _, sent ->
+                onNodeWithTag("ops.quick.0", true).assertDoesNotExist()
+                onNodeWithTag("ops.quick.1", true).assertDoesNotExist()
+                onNodeWithTag("note.0.act.0", true).performClick()
+                assertEquals("home-linux", (sent.last() as Action.StartBinding).rekey)
+                assertTrue(home.fullCalls.isEmpty())
+            }
             val gatedPlaces = listOf(
                 Place(Tab.OPS, sub = Sub.Launch),
                 Place(Tab.OPS, sub = Sub.Models()),
@@ -665,7 +690,7 @@ class OpsPagesTest {
                 assertTrue("弱权限($scope)统一端口页不得调用 full 接口：${forwardOps.fullCalls}", forwardOps.fullCalls.isEmpty())
                 assertTrue("应调用只读 forward", "forward" in forwardOps.calls)
                 onNodeWithText("100.64.0.10:8200", useUnmergedTree = true).assertExists()
-                onNodeWithTag("forward.save", useUnmergedTree = true).assertDoesNotExist()
+                onNodeWithTag("dock.save.0", useUnmergedTree = true).assertDoesNotExist()
             }
 
             val tasksOps = FakeOpsGateway()
@@ -701,14 +726,17 @@ class OpsPagesTest {
         val state = AppState(machines = listOf(testMachine(Scope.FULL)))
         render(state, Place(Tab.OPS, sub = Sub.Launch), ops) { nav, _ ->
             // 配套权重不得出现在主模型候选列表
-            onNodeWithText("qwen3-8b.gguf".wrappable(), useUnmergedTree = true).assertExists()
+            onNodeWithTag("launch.model.0", true).performClick()
+            onNodeWithTag("launch.model.option.0.name", true).assertTextEquals("qwen3-8b.gguf".wrappable())
             onNodeWithText("qwen3-mmproj.gguf".wrappable(), useUnmergedTree = true).assertDoesNotExist()
             onNodeWithText("mmproj-f16.gguf".wrappable(), useUnmergedTree = true).assertDoesNotExist()
-            onNodeWithTag("launch.model.1", useUnmergedTree = true).assertDoesNotExist()
+            onNodeWithTag("launch.model.option.1", useUnmergedTree = true).assertDoesNotExist()
 
+            onNodeWithTag("launch.model.option.0", true).performClick()
+            onNodeWithTag("launch.model.option.0", true).assertDoesNotExist()
             // 选择「长上下文」档位并点击开启生产
             onNodeWithTag("tier.long", useUnmergedTree = true).performScrollTo().performClick()
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             // 首次触发 409 resource_changed 确认弹窗，展示最新空闲显存
@@ -730,8 +758,13 @@ class OpsPagesTest {
         val ops = FakeOpsGateway()
         val state = AppState(machines = listOf(testMachine(Scope.FULL)))
         render(state, Place(Tab.OPS, sub = Sub.Models("strata")), ops) { nav, _ ->
+            onNodeWithTag("strata.vision", true).assertDoesNotExist()
+            onNodeWithTag("dock.fit", true).assertTextEquals("下载 16 GiB")
+            onNodeWithTag("dock.addr", true).assertTextEquals("qwen3-30b-q4")
+            onNodeWithTag("strata.spec.qwen3-30b-q4.desc.0", true).assertDoesNotExist()
+            onNodeWithTag("strata.hint", true).assertTextEquals("引擎已就绪")
             onNodeWithTag("strata.mirror.hf-mirror", useUnmergedTree = true).performScrollTo().performClick()
-            onNodeWithTag("strata.prepare", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             val req = ops.lastPrepareRequest
@@ -754,7 +787,7 @@ class OpsPagesTest {
             var height by mutableIntStateOf(720)
             val forward = sub == Sub.Forward
             val prefix = if (forward) "forward" else "auto"
-            val hint = (if (forward) "统一端口" else "开机自启顺序") + "有未保存的改动"
+            val hint = "有没保存的改动"
             val edit = if (forward) "switch.0" else "auto.coder.toggle"
             runOnUiThread {
                 activity!!.setContent {
@@ -782,16 +815,16 @@ class OpsPagesTest {
                     tick(1)
                     val dock = onAllNodesWithTag("dock", true).fetchSemanticsNodes().singleOrNull()
                     if (dock != null) tops += dock.positionInRoot.y / 3f
-                    if (frame in 4..10) onNodeWithTag("$prefix.save").assertDoesNotExist()
+                    if (frame in 4..10) onNodeWithTag("dock.save.0").assertDoesNotExist()
                 }
                 mainClock.autoAdvance = true
                 assertTrue("$prefix $tag $tops", tops.size >= 14)
                 assertSmooth("$prefix $tag", tops)
                 return tops
             }
-            val save = onNodeWithTag("$prefix.save", true)
+            val save = onNodeWithTag("dock.save.0", true)
             fun oneTarget(floating: Boolean) {
-                onAllNodesWithTag("$prefix.save", true).assertCountEquals(1)
+                onAllNodesWithTag("dock.save.0", true).assertCountEquals(1)
                 onAllNodesWithTag("dock", true).assertCountEquals(if (floating) 1 else 0)
                 if (floating) save.assert(hasAnyAncestor(hasTestTag("dock")))
                 else save.assert(hasAnyAncestor(hasScrollAction()))
@@ -801,13 +834,13 @@ class OpsPagesTest {
             assertTrue("$sub 升起 $enter", enter.first() - enter.last() > 110f)
             oneTarget(true)
             onNodeWithText(hint).assertIsDisplayed()
-            onNodeWithTag("$prefix.discard", true).assertIsDisplayed()
+            onNodeWithTag("dock.drop", true).assertIsDisplayed()
             mainClock.autoAdvance = false
             resize(210)
             tick(20)
             oneTarget(true)
             onNodeWithText(hint, useUnmergedTree = true).assertDoesNotExist()
-            onNodeWithTag("$prefix.discard", true).assertDoesNotExist()
+            onNodeWithTag("dock.drop", true).assertDoesNotExist()
             onNodeWithTag("dock", true).assertHeightIsEqualTo(60.dp)
             save.performTouchInput { down(center) }
             resize(155)
@@ -828,13 +861,13 @@ class OpsPagesTest {
             tick(20)
             mainClock.autoAdvance = true
             onNodeWithText(hint).assertIsDisplayed()
-            val drop = move("$prefix.discard")
+            val drop = move("dock.drop")
             assertTrue("$sub 放弃 $drop", drop.last() - drop.first() > 110f)
             assertFalse(nav.dirty)
             assertTrue(submissions().isEmpty())
             onNodeWithTag("dock", true).assertDoesNotExist()
             onNodeWithTag(edit, true).performSemanticsAction(SemanticsActions.OnClick)
-            val exit = move("$prefix.save")
+            val exit = move("dock.save.0")
             assertTrue("$sub 保存 $exit", exit.last() - exit.first() > 110f)
             assertEquals(listOf(if (forward) "updateForward" else "setAutostartOrder"), submissions())
             assertFalse(nav.dirty)
@@ -849,13 +882,13 @@ class OpsPagesTest {
             onNodeWithTag("switch.0", true).performScrollTo().performClick()
             val address = onNodeWithTag("field.0", true)
             address.performTextReplacement(" 100.64.0.10:8080 ")
-            onNodeWithText("地址由 chatbot 使用，请在下方接过地址。").assertExists()
-            onNodeWithTag("forward.save", true).assertIsNotEnabled().performClick()
+            onNodeWithText("这个地址正由 chatbot 使用，可以在下面接过它。").assertExists()
+            onNodeWithTag("dock.save.0", true).assertIsNotEnabled().performClick()
             assertNull(ops.lastForwardPatch)
             assertTrue(nav.dirty)
             address.performTextReplacement("100.64.0.10:9200")
-            onNodeWithTag("forward.save", true).assertIsEnabled()
-            onNodeWithTag("forward.discard", true).performClick()
+            onNodeWithTag("dock.save.0", true).assertIsEnabled()
+            onNodeWithTag("dock.drop", true).performClick()
             onNodeWithTag("switch.0", true).assertIsOn()
             address.assertTextContains(ops.forwardData.listen)
             onNodeWithTag("dock", true).assertDoesNotExist()
@@ -867,16 +900,22 @@ class OpsPagesTest {
         val ops = FakeOpsGateway()
         val state = AppState(machines = listOf(testMachine(Scope.FULL)))
         render(state, Place(Tab.OPS, sub = Sub.Autostart), ops) { nav, _ ->
-            onNodeWithText("手动启动 · 开启后排第 2", useUnmergedTree = true).assertExists()
+            val coder = onNodeWithTag("auto.coder", true)
+            val chat = onNodeWithTag("auto.chatbot", true)
+            onNodeWithTag("auto.coder.desc", true).assertTextEquals("手动启动")
+            assertTrue(coder.fetchSemanticsNode().positionInRoot.y > chat.fetchSemanticsNode().positionInRoot.y)
             onNodeWithTag("auto.coder.up", useUnmergedTree = true).performClick()
             onNodeWithTag("auto.coder.up", useUnmergedTree = true).assertIsNotEnabled()
             onNodeWithTag("auto.chatbot.down", useUnmergedTree = true).assertIsNotEnabled()
-            onNodeWithText("手动启动 · 开启后排第 1", useUnmergedTree = true).assertExists()
+            onNodeWithTag("auto.coder.desc", true).assertTextEquals("手动启动")
+            assertTrue(coder.fetchSemanticsNode().positionInRoot.y < chat.fetchSemanticsNode().positionInRoot.y)
             onNodeWithTag("auto.coder.toggle", useUnmergedTree = true).performClick()
             waitForIdle()
+            onNodeWithTag("auto.coder.desc", true).assertTextEquals("开机第 1 个")
+            onNodeWithTag("auto.chatbot.desc", true).assertTextEquals("开机第 2 个")
             assertTrue("调整顺序后应设置 nav.dirty", nav.dirty)
 
-            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             val items = ops.lastAutostartItems
@@ -939,8 +978,8 @@ class OpsPagesTest {
         val ops = FakeOpsGateway()
         val machine = testMachine(Scope.FULL).copy(tasks = listOf(BgTask("a", "prepare", "准备模型", "running")))
         render(AppState(machines = listOf(machine)), Place(Tab.OPS), ops) { nav, _ ->
-            onNodeWithTag("task.strip").assertHasClickAction()
-            onNodeWithTag("task.strip.pour", true).assertDoesNotExist()
+            onNodeWithTag("task.line").assertHasClickAction()
+            onNodeWithTag("task.line.bar", true).assertDoesNotExist()
             onNodeWithTag("row.launch", true).assertDoesNotExist()
             onNodeWithText("准备新模型").performClick()
             waitForIdle()
@@ -980,12 +1019,12 @@ class OpsPagesTest {
         val field = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.0.input")), true)
         field.performTextReplacement("12345")
         runOnIdle { live = live.copy(machines = listOf(machine.copy(staleSince = 100L))) }
-        onNodeWithTag("launch.submit", true).assertIsNotEnabled()
+        onNodeWithTag("dock.submit", true).assertIsNotEnabled()
         field.assertTextContains("12345")
         runOnIdle { live = live.copy(machines = listOf(machine)) }
         waitForIdle()
         field.assertTextContains("12345")
-        onNodeWithTag("launch.submit", true).assertIsEnabled()
+        onNodeWithTag("dock.submit", true).assertIsEnabled()
     }
 
     @Test fun opsHomeForwardFrameworksAndTakeoverWork() {
@@ -999,14 +1038,21 @@ class OpsPagesTest {
             ),
         )
         render(state, Place(Tab.OPS), ops) { nav, _ ->
-            onNodeWithTag("task.strip", useUnmergedTree = true).assertExists()
+            onNodeWithTag("task.line", useUnmergedTree = true).assertExists()
+            onNodeWithTag("row.models.right", true).assertTextEquals("3 个权重")
+            onNodeWithTag("row.frameworks.right", true).assertTextEquals("2 个已登记")
             onNodeWithTag("row.entry", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             assertEquals(Sub.Forward, nav.place.sub)
+            onNodeWithTag("facts.value.0", true).assertDoesNotExist()
+            onNodeWithTag("forward.security", true).performScrollTo().performClick()
+            onNodeWithTag("facts.value.0", true).assertTextEquals(ops.forwardData.keyFile)
             onNodeWithTag("forward.outdated.restart", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             assertTrue("restartForward" in ops.fullCalls)
 
+            onNodeWithTag("forward.adopt.btn", true).assertDoesNotExist()
+            onNodeWithTag("forward.adopt", true).performScrollTo().performClick()
             onNodeWithTag("forward.adopt.btn", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             onNodeWithText("确认接过", useUnmergedTree = true).performClick()
@@ -1023,7 +1069,7 @@ class OpsPagesTest {
             onNodeWithTag("fw.register.0", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             assertTrue("registerFramework" in fwOps.fullCalls)
-            onNodeWithTag("fw.install.0", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertTrue("downloadFramework" in fwOps.fullCalls)
             assertEquals(Sub.Tasks, nav.place.sub)
@@ -1088,16 +1134,16 @@ class OpsPagesTest {
             onNodeWithTag("auto.coder.up", useUnmergedTree = true).performClick()
             waitForIdle()
             assertTrue(nav.dirty)
-            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertFalse("保存后应清除 dirty", nav.dirty)
-            onNodeWithTag("auto.save", useUnmergedTree = true).assertDoesNotExist()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertDoesNotExist()
             assertEquals("rev-chat-9", ops.lastAutostartItems!!.first { it.instance == "chatbot" }.baseRevisionId)
 
             // 轮询未回写前二次编辑保存：应使用第一次保存返回的新修订号，避免 409
             onNodeWithTag("auto.coder.toggle", useUnmergedTree = true).performClick()
             waitForIdle()
-            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("rev-coder-5-next", ops.lastAutostartItems!!.first { it.instance == "coder" }.baseRevisionId)
             assertEquals("rev-chat-9-next", ops.lastAutostartItems!!.first { it.instance == "chatbot" }.baseRevisionId)
@@ -1126,7 +1172,8 @@ class OpsPagesTest {
             }
             waitForIdle()
             onNodeWithText("已回退", useUnmergedTree = true).assertExists()
-            onNodeWithText("10%", substring = true, useUnmergedTree = true).assertExists()
+            onNodeWithTag("task.dl-1.meta", true).assertTextEquals("步骤一 · 100 / 1000 MiB")
+            onNodeWithTag("task.dl-1", true).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "框架安装，进行中，10%"))
 
             // 轮询推送更高进度覆盖 loadedTasks 旧快照
             runOnIdle {
@@ -1143,7 +1190,8 @@ class OpsPagesTest {
                 )
             }
             waitForIdle()
-            onNodeWithText("60%", substring = true, useUnmergedTree = true).assertExists()
+            onNodeWithTag("task.dl-1.meta", true).assertTextEquals("步骤二 · 600 / 1000 MiB")
+            onNodeWithTag("task.dl-1", true).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "框架安装，进行中，60%"))
 
             // 取消任务后保留最新已取消状态，不被尚未更新的 machine.tasks 盖回
             onNodeWithTag("task.dl-1.cancel", useUnmergedTree = true).performClick()
@@ -1167,11 +1215,13 @@ class OpsPagesTest {
             if (cfg.modelPath.endsWith("m1.gguf")) firstRec.await() else secondRec.await()
         }
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Launch), launchOps) { _, _ ->
-            onNodeWithText("搜索模型权重名称", useUnmergedTree = true).assertExists()
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsNotEnabled()
+            onNodeWithTag("launch.model.0", true).performClick()
+            onNodeWithText("查找模型权重", useUnmergedTree = true).assertExists()
+            onNodeWithTag("launch.model.option.12", true).assertExists()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsNotEnabled()
 
             // 切到第 2 个模型，先完成第 2 个推荐，再尝试完成第 1 个（已被取消/校验抛弃）
-            onNodeWithTag("launch.model.1", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.model.option.1", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             secondRec.complete(
                 Reply.Ok(
@@ -1227,7 +1277,7 @@ class OpsPagesTest {
             val argVal1 = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.0.val.1")), useUnmergedTree = true)
             argVal1.performScrollTo().performTextInput("v2")
             waitForIdle()
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals(listOf("v1", "v2"), launchOps.lastCreatedConfig?.first?.args?.single()?.values)
         }
@@ -1313,10 +1363,10 @@ class OpsPagesTest {
             prepared = emptyList(),
         )
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Models("strata")), modelOps) { _, _ ->
-            onNodeWithText("包含视觉能力", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithText("视觉能力", useUnmergedTree = true).performScrollTo().performClick()
             onNodeWithText("纯文系列", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
-            onNodeWithTag("strata.prepare", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("纯文本模型不得携带 vision = true", false, modelOps.lastPrepareRequest?.vision)
         }
@@ -1325,11 +1375,20 @@ class OpsPagesTest {
         dirOps.modelDirsData = ModelDirsDoc(listOf(ModelDir("/srv/m1"), ModelDir("/srv/m2")), "r1")
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Models("weights")), dirOps) { _, _ ->
             // 删除第 0 个（当前默认选中的 /srv/m1）后切到 Strata 准备应自动选剩余的 /srv/m2
-            onNodeWithTag("models.dir.del.0", useUnmergedTree = true).performScrollTo().performClick()
+            val remove = onNodeWithTag("models.dir.del.0", true)
+            remove.performScrollTo().performClick()
+            onNodeWithText("移除这个模型目录？").assertIsDisplayed()
+            onNodeWithText("以后不再扫描 /srv/m1，里面的文件不会删除。").assertIsDisplayed()
+            onNodeWithText("取消").performClick()
             waitForIdle()
+            assertFalse("setModelDirs" in dirOps.calls)
+            remove.performClick()
+            onNode(hasText("移除") and hasAnyAncestor(isDialog()), true).performClick()
+            waitForIdle()
+            assertEquals(1, dirOps.calls.count { it == "setModelDirs" })
             onNodeWithTag("seg.1", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
-            onNodeWithTag("strata.prepare", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("/srv/m2", dirOps.lastPrepareRequest?.targetDir)
         }
@@ -1363,15 +1422,16 @@ class OpsPagesTest {
                 .performTextReplacement("100.64.0.10:9200")
             waitForIdle()
             assertTrue("改监听地址应标记 nav.dirty", nav.dirty)
-            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertNull("未修改 enabled 时 patch.enabled 应为 null", fwdOps.lastForwardPatch?.enabled)
             assertEquals("100.64.0.10:9200", fwdOps.lastForwardPatch?.listen)
             assertFalse("保存后应清除 nav.dirty", nav.dirty)
 
+            onNodeWithTag("forward.adopt", true).performScrollTo().performClick()
             // 非运行中候选 coder 应禁用并显示「需先启动实例」
             onNodeWithText("需先启动实例", useUnmergedTree = true).assertExists()
-            onNodeWithTag("chip.1", useUnmergedTree = true).assertIsNotEnabled()
+            onNodeWithTag("forward.target.1", useUnmergedTree = true).assertIsNotEnabled()
 
             // 接过地址弹窗应包含鉴权变更提示
             onNodeWithTag("forward.adopt.btn", useUnmergedTree = true).performScrollTo().performClick()
@@ -1453,14 +1513,26 @@ class OpsPagesTest {
             waitForIdle()
 
             // 点击保存：必须传冻结的 rev-chat-2 让服务端以 409 拦住，不得借用 rev-chat-99 静默覆盖
-            onNodeWithTag("auto.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertEquals("rev-chat-2", ops.lastAutostartItems!!.first { it.instance == "chatbot" }.baseRevisionId)
             assertEquals("rev-coder-5", ops.lastAutostartItems!!.first { it.instance == "coder" }.baseRevisionId)
             onNodeWithText("生产实例配置已被别端修改，请刷新后重试。", useUnmergedTree = true).assertExists()
             assertTrue("409 拦截后仍保留未保存草稿", nav.dirty)
-            onNodeWithTag("auto.save", true).assertIsNotEnabled()
-            onNodeWithText("重新加载").performClick()
+            onNodeWithTag("dock.save.0", true).assertIsNotEnabled()
+            val reload = onNodeWithText("重新加载")
+            reload.performClick()
+            runOnIdle { liveState = liveState.copy(machines = listOf(liveState.machine!!.copy(checkedAt = 1))) }
+            onNodeWithTag("auto.coder.up", true).assertIsNotEnabled()
+            assertTrue(nav.dirty)
+            reload.assertIsEnabled().performClick()
+            runOnIdle {
+                val m = liveState.machine!!
+                liveState = liveState.copy(machines = listOf(m.copy(liveSeq = 1, instances = m.instances.map {
+                    if (it.id == "chatbot") it.copy(name = "更新后的名称") else it
+                })))
+            }
+            onNodeWithText("更新后的名称").assertExists()
             onNodeWithTag("dock", true).assertDoesNotExist()
             onNodeWithTag("auto.chatbot.up", true).assertIsNotEnabled()
             assertFalse(nav.dirty)
@@ -1508,6 +1580,8 @@ class OpsPagesTest {
             waitForIdle()
 
             // 1. 打开 chatbot 确认弹窗，期间 chatbot 停止（coder 仍在运行）：自动关闭弹窗，不切换成 coder
+            onNodeWithTag("forward.adopt.btn", true).assertDoesNotExist()
+            onNodeWithTag("forward.adopt", true).performScrollTo().performClick()
             onNodeWithTag("forward.adopt.btn", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             onNodeWithText("让统一端口接过 chatbot 的地址？", useUnmergedTree = true).assertExists()
@@ -1546,7 +1620,7 @@ class OpsPagesTest {
             onNodeWithText("目标生产实例状态或配置已变化，请重新选择后再确认。", useUnmergedTree = true).assertExists()
 
             // 3. 重新选择 coder 打开弹窗，验证确认使用冻结快照中的模型标识（不受外部输入框改动影响）
-            onNodeWithTag("chip.0", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("forward.target.0", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("forward.adopt.ids")), useUnmergedTree = true)
                 .performScrollTo()
@@ -1579,7 +1653,7 @@ class OpsPagesTest {
             waitForIdle()
 
             // 保存时只提交修改过的 listen，不把旧 enabled=true 写回覆盖别端
-            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertNull("未修改开关时不得写回旧 enabled", ops1.lastForwardPatch?.enabled)
             assertEquals("100.64.0.10:9300", ops1.lastForwardPatch?.listen)
@@ -1601,7 +1675,7 @@ class OpsPagesTest {
                 .performScrollTo()
                 .assertTextContains("100.64.0.10:9400")
 
-            onNodeWithTag("forward.save", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.save.0", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             assertNull("有活跃请求时须先确认关闭", ops2.lastForwardPatch)
             onNodeWithText("确认关闭").performClick()
@@ -1651,9 +1725,16 @@ class OpsPagesTest {
             newFlagNode.performScrollTo().performTextReplacement("--api-key")
             waitForIdle()
             newValNode.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+            newValNode.performScrollTo().performTextInput("sample")
+            newFlagNode.performTextReplacement("--api-ke")
+            newValNode.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+            newValNode.performTextClearance()
+            newValNode.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+            newFlagNode.performTextReplacement("--api-key")
             newValNode.performScrollTo().performTextInput("launch-secret-1")
             onNodeWithTag("launch.arg.add", useUnmergedTree = true).performScrollTo().performClick()
             waitForIdle()
+            newValNode.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.arg.2.input")), useUnmergedTree = true)
                 .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
@@ -1665,7 +1746,7 @@ class OpsPagesTest {
                 .performTextInput(addedJsonItem)
             waitForIdle()
 
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             val submitted = ops1.lastCreatedConfig?.first
             assertNotNull(submitted)
@@ -1687,10 +1768,11 @@ class OpsPagesTest {
         }
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Launch), ops2) { _, _ ->
             onNodeWithTag("tier.long", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.name", true).performScrollTo().performClick()
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.model_ids")), useUnmergedTree = true)
                 .performScrollTo()
                 .performTextReplacement("id-v1")
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
 
             // 提交挂起期间禁用关键选择控件
@@ -1738,10 +1820,11 @@ class OpsPagesTest {
         }
         render(AppState(machines = listOf(testMachine(Scope.FULL))), Place(Tab.OPS, sub = Sub.Launch), ops3) { _, _ ->
             onNodeWithTag("tier.long", useUnmergedTree = true).performScrollTo().performClick()
+            onNodeWithTag("launch.name", true).performScrollTo().performClick()
             onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("launch.model_ids")), useUnmergedTree = true)
                 .performScrollTo()
                 .performTextReplacement("snap-a, snap-b")
-            onNodeWithTag("launch.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
+            onNodeWithTag("dock.submit", useUnmergedTree = true).assertIsDisplayed().performClick()
             waitForIdle()
             onNodeWithText("仍要开启", useUnmergedTree = true).performClick()
             waitForIdle()
@@ -1758,7 +1841,7 @@ class OpsPagesTest {
             onNodeWithTag("tier.multi", true).performScrollTo().performClick()
             onNodeWithTag("launch.adv", true).performScrollTo().performClick()
             val warning = onNodeWithTag("launch.ignore_warning", true)
-            val submit = onNodeWithTag("launch.submit", true)
+            val submit = onNodeWithTag("dock.submit", true)
             fun confirm() {
                 warning.assertIsOff().performClick()
                 submit.assertIsEnabled()
@@ -1793,7 +1876,7 @@ class OpsPagesTest {
             else Reply.Err(Failure.Offline)
         }
         render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Launch), ops) { _, _ ->
-            val submit = onNodeWithTag("launch.submit", true)
+            val submit = onNodeWithTag("dock.submit", true)
             submit.performClick()
             onNodeWithText("仍要开启").performClick()
             submit.performClick()
@@ -1830,11 +1913,12 @@ class OpsPagesTest {
         switch.performScrollTo().performClick()
         runOnIdle { machine = machine.copy(forward = ops.forwardData.copy(listen = "100.64.0.10:9200", active = 3)) }
         switch.assertIsOff()
-        onNodeWithText("1 个标识 · 3 个活跃请求").assertExists()
+        onNodeWithText("模型标识 1").assertExists()
+        onNodeWithText("3 个请求正在转发").assertExists()
         onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("forward.listen.input")), true).assertTextContains("100.64.0.10:9200")
         val fresh = CompletableDeferred<Reply<ForwardInfo>>()
         ops.forwardReply = { fresh.await() }
-        val save = onNodeWithTag("forward.save", true)
+        val save = onNodeWithTag("dock.save.0", true)
         val click = save.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
         runOnUiThread { click(); click() }
         save.assertIsNotEnabled()
@@ -1853,7 +1937,7 @@ class OpsPagesTest {
         ops.forwardData = ops.forwardData.copy(active = 0)
         render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Forward), ops) { _, _ ->
             onNodeWithTag("switch.0", true).performScrollTo().performClick()
-            val save = onNodeWithTag("forward.save", true)
+            val save = onNodeWithTag("dock.save.0", true)
             for (reply in listOf(Reply.Err(Failure.Offline), Reply.Ok(ops.forwardData.copy(active = null)))) {
                 ops.forwardReply = { reply }
                 save.assertIsDisplayed().performClick()
@@ -1946,7 +2030,7 @@ class OpsPagesTest {
         assertEquals(before + 1, nav.pageGeneration)
         val delayed = CompletableDeferred<Reply<Wire.Item>>()
         ops.createSuspendHandler = { _, _, _ -> delayed.await() }
-        onNodeWithTag("launch.submit", true).performClick()
+        onNodeWithTag("dock.submit", true).performClick()
         waitForIdle()
         assertNotNull(ops.lastCreatedConfig)
         runOnUiThread { nav.openStrata(); delayed.complete(Reply.Ok(sampleWireItem())) }
@@ -1978,6 +2062,317 @@ class OpsPagesTest {
                 onNodeWithText("保存").assertIsEnabled()
                 assertTrue(nav.editing)
             }
+        }
+    }
+
+    @Test fun launchFoldsOnlyTheLastPickAndCancelsOnInterruptions() = runAndroidComposeUiTest<MainActivity>(
+        effectContext = object : MotionDurationScale { override val scaleFactor = 1f },
+    ) {
+        val ops = FakeOpsGateway()
+        ops.modelsData = ModelScan((0..13).map { ModelWeight("/m$it", "m$it.gguf", "GGUF", "主权重", 4L shl 30) })
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Launch))
+        var machine by mutableStateOf(testMachine())
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    CompositionLocalProvider(LocalOps provides ops, LocalDensity provides Density(3f)) {
+                        Box(Modifier.requiredSize(360.dp, 760.dp)) { App(AppState(listOf(machine)), nav) {} }
+                    }
+                }
+            }
+        }
+        fun tap(tag: String) = onNodeWithTag(tag, true).performSemanticsAction(SemanticsActions.OnClick)
+        fun advance(ms: Int) = repeat((ms + 15) / 16) { mainClock.advanceTimeByFrame(); waitForIdle() }
+        fun height() = onNode(hasTestTag("group.0") and hasAnyDescendant(hasTestTag("launch.fw.0")), true)
+            .fetchSemanticsNode().size.height / 3f
+        val option = "launch.model.option."
+        val header = "launch.model.0"
+        onNodeWithTag("$header.right", true).assertTextEquals("m0.gguf")
+        val collapsed = height()
+        tap(header)
+        waitForIdle()
+        mainClock.autoAdvance = false
+        advance(450)
+        val expanded = height()
+        assertTrue(expanded > collapsed)
+        tap(option + 1)
+        advance(80)
+        tap(option + 2)
+        advance(96)
+        onNodeWithTag(option + 2, true).assertIsSelected()
+        onNodeWithTag(option + 1, true).assertIsNotSelected()
+        assertEquals(expanded, height(), 1f)
+        val frames = List(22) { advance(16); height() }
+        assertSmooth("最后一次点选后收起", frames)
+        assertTrue(frames[6] in (collapsed + 1)..(expanded - 1))
+        assertEquals(collapsed, frames.last(), 1f)
+        onNodeWithTag("$header.right", true).assertTextEquals("m2.gguf")
+        tap(header)
+        advance(320)
+        tap(option + 3)
+        advance(48)
+        runOnUiThread { nav.scrolls.getValue(Page.OpsSub(Sub.Launch)).dispatchRawDelta(90f) }
+        advance(420)
+        onNodeWithTag(option + 3, true).assertIsSelected()
+        tap(option + 4)
+        advance(48)
+        runOnUiThread { machine = machine.copy(staleSince = 1L) }
+        advance(420)
+        onNodeWithTag(option + 4, true).assertIsSelected()
+        runOnUiThread { machine = testMachine() }
+        advance(64)
+        tap(option + 5)
+        advance(48)
+        tap("launch.fw.0")
+        advance(420)
+        onNodeWithTag("launch.fw.option.0", true).assertIsSelected()
+        tap("launch.fw.option.0")
+        advance(48)
+        runOnUiThread { nav.drag(.3f) }
+        advance(32)
+        assertTrue(nav.dragging)
+        runOnUiThread { nav.cancelDrag() }
+        advance(460)
+        onNodeWithTag("launch.fw.option.0", true).assertIsSelected()
+    }
+
+    @Test fun autostartRowsMoveRatherThanJumpAndCanReverse() {
+        film(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Autostart)) {
+            fun move(tag: String, count: Int): List<Float?> {
+                val action = node(tag)!!.config[SemanticsActions.OnClick].action!!
+                return frames({ action() }, count) { top("auto.coder") }
+            }
+            val up = move("auto.coder.up", 20)
+            assertSmooth("上移", up)
+            assertEquals(68f, up.first()!! - up.last()!!, 1f)
+            val down = move("auto.coder.down", 20)
+            assertSmooth("下移", down)
+            assertEquals(up.first()!!, down.last()!!, 1f)
+        }
+    }
+
+    @Test fun installUsesSelectedVersionPackageAndSourceInOneSubmitBar() {
+        val ops = FakeOpsGateway()
+        fun asset(id: Long) = FrameworkRelease.Asset(id, "包$id", 68L shl 20, 68L shl 20, "设备$id", false, "", true, "")
+        ops.frameworkReleasesHandler = { fw, _ ->
+            Reply.Ok(FrameworkReleases(fw, listOf(FrameworkRelease("v1", "v1", true, true),
+                FrameworkRelease("v2", "v2", true, false, assets = listOf(asset(11), asset(12)))), false, 1L,
+                listOf(FrameworkReleases.Index("official", "官方源"), FrameworkReleases.Index("mirror", "国内镜像"))))
+        }
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Frameworks("install")), ops) { nav, _ ->
+            onNodeWithTag("fw.rel.1", true).performClick()
+            onNodeWithText("设备12").performScrollTo().performClick()
+            onNodeWithText("国内镜像").performScrollTo().performClick()
+            onNodeWithTag("dock.fit", true).assertTextEquals("llama.cpp v2")
+            onNodeWithTag("dock.addr", true).assertTextEquals("68 MiB")
+            onNodeWithTag("dock.submit", true).assert(hasAnyAncestor(hasTestTag("dock"))).performClick()
+            waitForIdle()
+            assertEquals(listOf("llama.cpp", "v2", 12L, "mirror"), ops.lastDownload)
+            assertEquals(Sub.Tasks, nav.place.sub)
+        }
+    }
+
+    @Test fun launchRevealsRepeatedPreviewAndSubmitFailures() {
+        val ops = FakeOpsGateway()
+        val tier = ops.recommendData.tiers.first().copy(args = List(12) { ArgEntry("--arg-$it", "value") })
+        ops.recommendData = ops.recommendData.copy(tiers = listOf(tier))
+        ops.previewReply = { Reply.Err(Failure.Timeout, "无法预览") }
+        ops.createHandler = { _, _, _ -> Reply.Err(Failure.Timeout, "无法开启生产") }
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Launch), ops) { _, _ ->
+            onNodeWithTag("launch.adv", true).performScrollTo().performClick()
+            repeat(2) {
+                onNodeWithTag("launch.preview", true).performScrollTo()
+                onNodeWithTag("launch.fw.0", true).assertIsNotDisplayed()
+                onNodeWithTag("launch.preview", true).performClick()
+                onNodeWithText("无法预览").assertIsDisplayed()
+            }
+            onNodeWithTag("launch.preview", true).performScrollTo()
+            onNodeWithTag("dock.submit", true).performClick()
+            onNodeWithText("无法开启生产").assertIsDisplayed()
+        }
+    }
+
+    @Test fun frameworkReadStaysPutButScanFailureIsRevealed() {
+        val ops = FakeOpsGateway()
+        val read = CompletableDeferred<Reply<FrameworkReleases>>()
+        ops.frameworkReleasesHandler = { _, _ -> read.await() }
+        ops.scanCandidates = List(10) { InstalledFramework("vllm", "/opt/$it", version = "$it") }
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Frameworks("install")), ops) { _, _ ->
+            val scan = onNodeWithTag("fw.scan", true)
+            scan.performScrollTo().performClick()
+            onNodeWithTag("fw.register.9", true).performScrollTo()
+            read.complete(Reply.Err(Failure.Timeout, "版本读取失败"))
+            onNodeWithText("版本读取失败").assertExists().assertIsNotDisplayed()
+            ops.scanError = Reply.Err(Failure.Timeout, "扫描失败")
+            scan.performSemanticsAction(SemanticsActions.OnClick)
+            onNodeWithText("扫描失败").assertIsDisplayed()
+        }
+    }
+
+    @Test fun strataShowsEstimatesAndStillExplainsEngineDownload() {
+        val ops = FakeOpsGateway()
+        val catalog = sampleStrataCatalog(0)
+        ops.strataData = catalog.copy(families = catalog.families.map { it.copy(engineReady = false, engineBytes = 2L shl 30) })
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Models("strata")), ops) { _, _ ->
+            val hint = onNodeWithTag("strata.hint", true)
+            hint.assertTextContains("适合 24 GiB 单卡与大内存混合推理", substring = true)
+                .assertTextContains("需下载独立引擎包 2 GiB", substring = true)
+            onNodeWithTag("strata.family.hy4", true).performScrollTo().performClick()
+            hint.assertTextContains("官方主引擎直接加载 GGUF 规格", substring = true)
+            onNodeWithTag("strata.spec.Hy4-Mini-Q4.desc.0", true).assertTextEquals("显存 9.4 GiB · 内存 4.2 GiB")
+            onNodeWithTag("strata.spec.Hy4-Pro-Q4.desc.0", true).assertTextEquals("显存 21.0 GiB · 内存 22.5 GiB")
+            onNodeWithTag("dock.addr", true).assertTextEquals("Hy4-Mini-Q4 · 显存 9.4 GiB")
+        }
+    }
+
+    @Test fun forwardTracksModelIdsAndInvalidatesAdoption() = runAndroidComposeUiTest<MainActivity>(effectContext = still) {
+        val ops = FakeOpsGateway()
+        var machine by mutableStateOf(testMachine().copy(forward = ops.forwardData))
+        val nav = Nav(Place(Tab.OPS, sub = Sub.Forward))
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) { CompositionLocalProvider(LocalOps provides ops) { App(AppState(listOf(machine)), nav) {} } }
+            }
+        }
+        fun append(id: String) = runOnIdle {
+            machine = machine.copy(instances = machine.instances.map { it.copy(modelIds = it.modelIds + id) })
+        }
+        onNodeWithTag("forward.adopt", true).performScrollTo().performClick()
+        val ids = onNodeWithTag("field.1", true)
+        val warning = onNodeWithText("模型标识刚在别处改过，请核对后再接过地址。")
+        append("new")
+        ids.assertTextContains("chat, new")
+        warning.assertDoesNotExist()
+        onNodeWithTag("forward.adopt.btn", true).performScrollTo().performClick()
+        onNodeWithText("确认接过").assertExists()
+        append("later")
+        onNodeWithText("确认接过").assertDoesNotExist()
+        warning.assertExists()
+        onNodeWithText("重试").performClick()
+        warning.assertDoesNotExist()
+        ids.performScrollTo().performTextReplacement("edited")
+        append("latest")
+        ids.assertTextContains("edited")
+        warning.assertExists()
+        assertNull(ops.lastAdoptCall)
+    }
+
+    @Test fun autostartBusyAllowsAnotherSaveWithoutLosingDraft() {
+        val ops = FakeOpsGateway()
+        ops.autostartHandler = { Reply.Err(Failure.Http(409, "busy"), "正在处理其他操作") }
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Autostart), ops) { nav, _ ->
+            onNodeWithTag("auto.coder.up", true).performClick()
+            val save = onNodeWithTag("dock.save.0", true)
+            save.performClick()
+            onNodeWithText("正在处理其他操作").assertIsDisplayed()
+            onNodeWithText("重新加载").assertDoesNotExist()
+            assertTrue(nav.dirty)
+            ops.autostartHandler = { Reply.Ok(emptyList()) }
+            save.assertIsEnabled().performClick()
+            waitForIdle()
+            assertEquals(2, ops.calls.count { it == "setAutostartOrder" })
+            assertEquals("coder", ops.lastAutostartItems!!.first().instance)
+            assertFalse(nav.dirty)
+        }
+    }
+
+    @Test fun registrationLocksOnlyItsPathAndUsesLatestScan() {
+        val ops = FakeOpsGateway()
+        val first = InstalledFramework("llama.cpp", "/a", version = "a")
+        val second = first.copy(binaryPath = "/b", version = "b")
+        ops.scanCandidates = listOf(first, second)
+        val a = CompletableDeferred<Unit>()
+        val b = CompletableDeferred<Unit>()
+        ops.registerGates.putAll(mapOf("a" to a, "b" to b))
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Frameworks("install")), ops) { _, _ ->
+            val scan = onNodeWithTag("fw.scan", true)
+            scan.performScrollTo().performClick()
+            val one = onNodeWithTag("fw.register.0", true)
+            val two = onNodeWithTag("fw.register.1", true)
+            val click = one.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnUiThread { click(); click() }
+            one.assertIsNotEnabled()
+            two.assertIsEnabled().performScrollTo().performClick()
+            two.assertIsNotEnabled()
+            assertEquals(2, ops.calls.count { it == "registerFramework" })
+            ops.scanCandidates = listOf(second, first.copy(framework = "vllm", version = "c"), first.copy(version = "a2"))
+            scan.performScrollTo().performClick()
+            onNodeWithTag("fw.register.2", true).assertIsNotEnabled()
+            a.complete(Unit)
+            onNodeWithText("llama.cpp a2").assertDoesNotExist()
+            b.complete(Unit)
+            onNodeWithText("llama.cpp b").assertDoesNotExist()
+            onNodeWithText("vllm c").assertExists()
+            two.assertDoesNotExist()
+        }
+    }
+
+    @Test fun completedTasksDoNotNavigateAfterLeaving() {
+        for ((page, call) in listOf(Sub.Frameworks("install") to "downloadFramework", Sub.Models("strata") to "prepareStrata",
+            Sub.Forward to "adoptForward", Sub.Takeover to "switchTakeover", Sub.Takeover to "restoreTakeover")) {
+            val ops = FakeOpsGateway()
+            val gate = CompletableDeferred<Unit>()
+            ops.taskGate = gate
+            ops.tasksData = listOf(BgTask("old", "takeover", "legacy", "done"))
+            render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = page), ops) { nav, _ ->
+                fun tap(tag: String) = onNodeWithTag(tag, true).performScrollTo().performClick()
+                when (call) {
+                    "adoptForward" -> {
+                        tap("forward.adopt")
+                        tap("forward.adopt.btn")
+                        onNodeWithText("确认接过").performClick()
+                    }
+                    "switchTakeover" -> {
+                        tap("takeover.preview.0")
+                        tap("takeover.accept")
+                        tap("takeover.switch")
+                        onNodeWithText("确认切换").performClick()
+                    }
+                    "restoreTakeover" -> {
+                        tap("takeover.restore.0")
+                        onNodeWithText("确认恢复").performClick()
+                    }
+                    else -> onNodeWithTag("dock.submit", true).performClick()
+                }
+                waitForIdle()
+                assertTrue(call, call in ops.calls)
+                runOnUiThread { nav.back(); gate.complete(Unit) }
+                waitForIdle()
+                assertNull(call, nav.place.sub)
+            }
+        }
+    }
+
+    @Test fun disabledTierAndSpecUseMutedRadioMarks() {
+        val ops = FakeOpsGateway()
+        ops.recommendData = ops.recommendData.copy(tiers = ops.recommendData.tiers.map { it.copy(available = it.id != "multi") })
+        val family = ops.strataData.families.single()
+        ops.strataData = ops.strataData.copy(families = listOf(family.copy(models = family.models + StrataSpec("offline"))))
+        for ((page, tag) in listOf(Sub.Launch to "tier.multi", Sub.Models("strata") to "strata.spec.offline")) {
+            render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = page), ops) { _, _ ->
+                val dot = Paint(onNodeWithTag("$tag.dot", true).fetchSemanticsNode())
+                assertEquals(Colors.light.well, dot.fill)
+                assertEquals(Colors.light.frame, dot.line)
+            }
+        }
+    }
+
+    @Test fun refreshAndUnregisterLockBeforeLaunching() {
+        val ops = FakeOpsGateway()
+        render(AppState(listOf(testMachine())), Place(Tab.OPS, sub = Sub.Frameworks("reg")), ops) { _, _ ->
+            fun twice(button: SemanticsNodeInteraction, call: String) {
+                val gate = CompletableDeferred<Unit>()
+                ops.inlineGate = gate
+                val click = button.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+                runOnUiThread { click(); click() }
+                waitForIdle()
+                assertEquals(call, 1, ops.calls.count { it == call })
+                gate.complete(Unit)
+                waitForIdle()
+            }
+            twice(onNodeWithTag("fw.refresh.0", true), "refreshFramework")
+            onNodeWithTag("fw.del.1", true).performScrollTo().performClick()
+            twice(onNode(hasClickAction() and hasAnyDescendant(hasText("取消登记")) and hasAnyAncestor(isDialog()), true), "deleteFramework")
         }
     }
 }

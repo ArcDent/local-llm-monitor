@@ -3,7 +3,6 @@ package llmon.app.ui.draw
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -81,34 +80,20 @@ internal fun sparkPath(
 }
 
 internal fun metricPlotBounds(metric: MetricId, lo: Double, hi: Double): Pair<Double, Double> {
-    if (hi - lo <= 1e-9) {
-        return when {
-            metric == MetricId.GPU || metric == MetricId.KV_RATIO -> 0.0 to 1.0
-            lo > 0.0 -> 0.0 to (lo * 2.0)
-            else -> 0.0 to 1.0
-        }
+    val unit = when (metric) {
+        MetricId.GPU, MetricId.KV_RATIO -> .01
+        MetricId.VRAM, MetricId.MEMORY -> 1073741824.0
+        else -> 1.0
     }
-    val pad = (hi - lo) * 0.08
-    val pLo = maxOf(0.0, lo - pad)
-    val pHi = if (metric == MetricId.GPU || metric == MetricId.KV_RATIO) minOf(1.0, hi + pad) else hi + pad
-    return pLo to pHi
+    val bottom = minOf(0.0, lo)
+    return bottom to maxOf(bottom + unit, hi) * 1.1
 }
 
 internal fun formatMetricTick(metric: MetricId, value: Double): String = when (metric) {
     MetricId.GPU, MetricId.KV_RATIO -> "${(value * 100.0).roundToLong()}%"
-    MetricId.VRAM, MetricId.MEMORY -> {
-        val gib = Words.tenth(value / 1073741824.0).removeSuffix(".0")
-        "$gib GiB"
-    }
-    MetricId.TTFT, MetricId.ITL -> {
-        val (num, unit) = Words.millis(value)
-        "$num$unit"
-    }
-    MetricId.CPU -> if (value < 0.05) "0核" else "${Words.tenth(value).removeSuffix(".0")}核"
-    MetricId.GENERATION_SPEED, MetricId.PROMPT_THROUGHPUT -> Words.tokens(value)
-    MetricId.POWER -> "${value.roundToLong()}W"
-    MetricId.TEMP -> "${value.roundToLong()}°C"
-    MetricId.REQUESTS_PROCESSING, MetricId.REQUESTS_QUEUED -> value.roundToLong().toString()
+    MetricId.VRAM, MetricId.MEMORY -> Words.tenth(value / 1073741824.0)
+    MetricId.TTFT, MetricId.ITL -> if (value >= 1000) "${Words.tenth(value / 1000)}s" else value.roundToLong().toString()
+    else -> value.roundToLong().toString()
 }
 
 internal fun metricLineColor(c: Colors, line: MetricLine, index: Int, total: Int): Color = when {
@@ -121,15 +106,15 @@ internal data class FocusFrame<out T>(val item: T?, val amount: Float)
 
 // 共用一只 180ms 时钟，交接点不受普通过渡 120ms 下限影响。
 @Composable
-internal fun <T> focusFrame(item: T?, id: (T) -> String): FocusFrame<T> {
+internal fun <T> focusFrame(item: T?, id: (T) -> String): () -> FocusFrame<T> {
     val still = rememberCoroutineScope().speedScale == 0f
     val goal = if (item == null) 0f else 1f
-    val last = remember { arrayOf(FocusFrame(item, goal)) }
-    val start = remember(item?.let(id), still) { last[0] }
+    val previous = remember { arrayOf<(() -> FocusFrame<T>)>({ FocusFrame(item, goal) }) }
+    val start = remember(item?.let(id), still) { androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { previous[0]() } }
     val t = remember(start, item?.let(id), still) { Progress(if (still || start == FocusFrame(item, goal)) 1f else 0f) }
     LaunchedEffect(t) { t.go(this, 1f, 180, LinearEasing) }
-    val frame = focusAt(start, item, t.now, id)
-    SideEffect { last[0] = frame }
+    val frame = { focusAt(start, item, t.now, id) }
+    SideEffect { previous[0] = frame }
     return frame
 }
 
@@ -161,11 +146,9 @@ fun Spark(
         FocusCurve(focusId ?: focusColor.toString(), focusPoints, focusColor) else null
     val q = flowLevel(curve != null)
     val frame = focusFrame(curve) { it.id }
-    val focus = frame.item
+    val focus by remember(frame) { derivedStateOf { frame().item } }
     val high = maxOf(1.0, sparkRange(points, focus?.points.orEmpty())?.second ?: 0.0) * 1.08
-    val ink by rememberUpdatedState(srgbLerp(color, c.soft, q))
     val base by rememberUpdatedState(background)
-    val amount by rememberUpdatedState(q)
     Box(modifier.fillMaxWidth().height(30.dp).drawWithCache {
         val w = size.width / density
         val h = size.height / density
@@ -176,6 +159,8 @@ fun Spark(
         onDrawBehind {
             scale(density, Offset.Zero) {
                 drawLine(c.line, Offset(0f, h - .5f), Offset(w, h - .5f), 1f)
+                val amount = q.now
+                val ink = srgbLerp(color, c.soft, amount)
                 if (amount == 0f) drawPath(path, ink, style = solid)
                 else {
                     drawPath(path, ink, style = dash)
@@ -184,17 +169,18 @@ fun Spark(
             }
         }
     }) {
-        if (focus != null) Box(Modifier.matchParentSize().graphicsLayer {
+        val current = focus
+        if (current != null) Box(Modifier.matchParentSize().graphicsLayer {
             compositingStrategy = CompositingStrategy.Offscreen
-            alpha = frame.amount
+            alpha = frame().amount
         }.drawWithCache {
-            val path = sparkPath(focus.points, 0.0, high, size.width / density, size.height / density, padBottom = 3f)
+            val path = sparkPath(current.points, 0.0, high, size.width / density, size.height / density, padBottom = 3f)
             val separate = Stroke(4f, join = StrokeJoin.Round)
             val stroke = Stroke(2f, join = StrokeJoin.Round)
             onDrawBehind {
                 scale(density, Offset.Zero) {
                     drawPath(path, base, style = separate)
-                    drawPath(path, focus.color, style = stroke)
+                    drawPath(path, current.color, style = stroke)
                 }
             }
         })
@@ -216,13 +202,13 @@ internal fun HistoryAxis(range: MetricRange, end: Long?, offline: Boolean, tag: 
     val zone = LocalClock.current.zone
     val cross = crossesDay(end, range, zone)
     val dated = cross && offline
-    val style = type(12, 500, LocalColors.current.soft, leading = 16f / 12)
+    val style = lineType(12, 16, 500, LocalColors.current.soft)
     val fs = LocalDensity.current.fontScale
     val line = ceil(16 * fs).dp
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = if (tag == "stream") 20.dp else 0.dp, top = 4.dp, end = 2.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = if (tag == "stream") 20.dp else 0.dp, top = 4.dp, end = if (tag == "stream") 2.dp else 0.dp)) {
         Row(Modifier.fillMaxWidth().height(if (dated) line * 2 else line), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             BasicText(snapshotTime(end - range.durationMs, zone, dated, "\n"), Modifier.k("$tag.axis.0"), style = style)
-            if (!cross && this@BoxWithConstraints.maxWidth >= (124 * fs + 16).dp) {
+            if (tag == "stream" && !cross && this@BoxWithConstraints.maxWidth >= (124 * fs + 16).dp) {
                 BasicText(Words.clock(end - range.durationMs / 2, zone), Modifier.k("$tag.axis.1"), style = style)
             }
             BasicText(if (offline) snapshotTime(end, zone, dated, "\n") else "现在", Modifier.k("$tag.axis.2"),
@@ -243,10 +229,10 @@ fun MetricPlot(
     val c = LocalColors.current
     val rawRange = sparkRange(*lines.map { it.points }.toTypedArray())
     val bounds = rawRange?.let { (lo, hi) -> metricPlotBounds(metric, lo, hi) }
-    val tickStyle = type(11, 600, c.soft, leading = 14f / 11)
+    val tickStyle = type(11, 500, c.soft, leading = 1.3f)
 
     Column(modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().height(84.dp).k("mexp.plot")) {
+        Box(Modifier.fillMaxWidth().height(104.dp).k("mexp.plot")) {
             Box(
                 Modifier.matchParentSize().drawWithCache {
                     val w = size.width / density
@@ -255,12 +241,12 @@ fun MetricPlot(
                     val stroke = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     val curves = if (bounds == null) emptyList() else lines.mapIndexedNotNull { idx, line ->
                         if (line.points.none { it != null && it.isFinite() }) null
-                        else sparkPath(line.points, bounds.first, bounds.second, w, h, padTop = 4f, padBottom = 4f) to
-                            metricLineColor(c, line, idx, lines.size)
+                        else sparkPath(line.points, bounds.first, bounds.second, w, h, padTop = h / 28, padBottom = h / 28) to
+                            (if (offline) c.soft else metricLineColor(c, line, idx, lines.size))
                     }
                     onDrawBehind {
                         scale(density, Offset.Zero) {
-                            for (gy in floatArrayOf(4f, h / 2f, h - 4f)) {
+                            for (gy in floatArrayOf(h / 21f, h / 2f, h - h / 28f)) {
                                 drawLine(c.line, Offset(0f, gy), Offset(w, gy), strokeWidth = 1f)
                             }
                             if (curves.isEmpty()) {
@@ -279,15 +265,15 @@ fun MetricPlot(
                 val mid = (lo + hi) / 2.0
                 val ticks = listOf(formatMetricTick(metric, hi), formatMetricTick(metric, mid), formatMetricTick(metric, lo))
                 Column(
-                    Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp),
+                    Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
                     Arrangement.SpaceBetween,
                     Alignment.End,
                 ) {
                     ticks.forEachIndexed { idx, label ->
                         BasicText(
                             label,
-                            Modifier.background(c.surface, RoundedCornerShape(3.dp))
-                                .padding(horizontal = 3.dp, vertical = 1.dp)
+                            Modifier.background(c.surfaceElevated)
+                                .padding(start = 4.dp)
                                 .k("mexp.tick.$idx"),
                             style = tickStyle,
                             maxLines = 1,

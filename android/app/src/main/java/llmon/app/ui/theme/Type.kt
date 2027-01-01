@@ -46,3 +46,10 @@ private val breaks = Regex("(?<=[A-Za-z0-9])-|-(?![0-9])")
  * 「机-2026」这种前面不是英文数字、后面是数字的，网页当成负号，不断开。
  */
 fun String.wrappable(): String = replace(breaks, "-\u200B")
+
+/** 样式稿的行高按放大后的整 dp 向上取整，窄行高沿用中文字体的首尾裁切。 */
+@Composable
+fun lineType(size: Int, line: Int, weight: Int = 450, color: Color = LocalColors.current.ink): TextStyle =
+    with(LocalDensity.current) {
+        type(size, weight, color, line.toFloat() / size).copy(lineHeight = (kotlin.math.ceil(line * fontScale) / (size * fontScale)).em)
+    }

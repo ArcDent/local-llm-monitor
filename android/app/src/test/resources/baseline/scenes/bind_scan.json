@@ -4,58 +4,51 @@
   "machines": [],
   "style": {
     "back": {},
-    "title": {"ink":"ink","size":26,"weight":550},
-    "finder": {"fill":"well","radius":10},
+    "title": {"ink":"ink","size":22,"weight":600},
+    "finder": {"fill":"well","radius":18},
     "lead": {"ink":"soft","size":14,"weight":450},
-    "rescan": {"ink":"ink","size":14,"weight":600,"fill":"surface","line":"control-line","radius":8},
-    "act.0": {"ink":"ink","size":14,"weight":600,"fill":"surface","line":"control-line","radius":8}
+    "act.0": {"ink":"focus","size":15,"weight":600,"fill":"rgb(218, 222, 244)|rgb(45, 39, 77)","radius":99}
   },
   "360x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":130,"h":34,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":146,"w":320,"h":350},
-    "lead": {"kind":"text","x":20,"y":517,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":558,"w":320,"h":48,"tx":[152,573,56,18],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":618,"w":320,"h":48,"tx":[152,633,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":328,"h":350},
+    "lead": {"kind":"text","x":20,"y":511,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":552,"w":328,"h":48,"tx":[150,566,60,20],"lines":["手动填写"]}
   },
   "360x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":169,"h":44,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":156.3,"w":320,"h":350},
-    "lead": {"kind":"text","x":20,"y":528.3,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":574.9,"w":320,"h":48,"tx":[143.6,586.4,72.8,24],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":634.9,"w":320,"h":48,"tx":[143.6,646.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":328,"h":350},
+    "lead": {"kind":"text","x":20,"y":521,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":567.6,"w":328,"h":48,"tx":[141,578.1,78,26],"lines":["手动填写"]}
   },
   "390x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":130,"h":34,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":146,"w":350,"h":350},
-    "lead": {"kind":"text","x":20,"y":517,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":558,"w":350,"h":48,"tx":[167,573,56,18],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":618,"w":350,"h":48,"tx":[167,633,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":358,"h":350},
+    "lead": {"kind":"text","x":20,"y":511,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":552,"w":358,"h":48,"tx":[165,566,60,20],"lines":["手动填写"]}
   },
   "390x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":169,"h":44,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":156.3,"w":350,"h":350},
-    "lead": {"kind":"text","x":20,"y":528.3,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":574.9,"w":350,"h":48,"tx":[158.6,586.4,72.8,24],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":634.9,"w":350,"h":48,"tx":[158.6,646.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":358,"h":350},
+    "lead": {"kind":"text","x":20,"y":521,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":567.6,"w":358,"h":48,"tx":[156,578.1,78,26],"lines":["手动填写"]}
   },
   "430x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":130,"h":34,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":146,"w":390,"h":350},
-    "lead": {"kind":"text","x":20,"y":517,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":558,"w":390,"h":48,"tx":[187,573,56,18],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":618,"w":390,"h":48,"tx":[187,633,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":398,"h":350},
+    "lead": {"kind":"text","x":20,"y":511,"w":191.4,"h":18,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":552,"w":398,"h":48,"tx":[185,566,60,20],"lines":["手动填写"]}
   },
   "430x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":169,"h":44,"lines":["扫描二维码"]},
-    "finder": {"kind":"box","x":20,"y":156.3,"w":390,"h":350},
-    "lead": {"kind":"text","x":20,"y":528.3,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
-    "rescan": {"kind":"button","x":20,"y":574.9,"w":390,"h":48,"tx":[178.6,586.4,72.8,24],"lines":["重新扫码"]},
-    "act.0": {"kind":"button","x":20,"y":634.9,"w":390,"h":48,"tx":[178.6,646.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":398,"h":350},
+    "lead": {"kind":"text","x":20,"y":521,"w":248.8,"h":24,"lines":["正在识别网页上的绑定二维码…"]},
+    "act.0": {"kind":"button","x":16,"y":567.6,"w":398,"h":48,"tx":[176,578.1,78,26],"lines":["手动填写"]}
   }
 }

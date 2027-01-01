@@ -1,14 +1,12 @@
 package llmon.app.ui.ops
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.async
@@ -30,19 +28,19 @@ import llmon.app.ui.theme.*
 @Composable
 fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
     val nav = LocalNav.current
+    val generation = nav.activation(Page.OpsSub(Sub.Takeover))
     val ops = LocalOps.current
     val machine = state.machine
     val c = LocalColors.current
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Takeover)) { BackBar("返回管理") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Takeover)) { BackBar("返回管理", "接管已有服务") { nav.back() } }
         return
     }
 
     if (machine.scope != Scope.FULL) {
         PageColumn(Page.OpsSub(Sub.Takeover)) {
-            BackBar("返回管理") { nav.back() }
-            BasicText("接管已有服务", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
+            BackBar("返回管理", "接管已有服务") { nav.back() }
             PermGate(machine.id, "接管已有服务", "扫描外部推理服务并执行切换需要完全权限。", send)
         }
         return
@@ -52,7 +50,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
     var services by remember(machine.id) { mutableStateOf<List<TakeoverService>>(emptyList()) }
     var tasks by remember(machine.id) { mutableStateOf(machine.tasks) }
     var loading by remember(machine.id) { mutableStateOf(true) }
-    var error by remember(machine.id) { mutableStateOf("") }
+    var error by remember(machine.id) { mutableStateOf<PageError?>(null) }
 
     var previewUnit by remember(machine.id) { mutableStateOf<String?>(null) }
     var preview by remember(machine.id) { mutableStateOf<TakeoverPreview?>(null) }
@@ -67,12 +65,12 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
         scope.launch {
             loading = true
             try {
-                error = ""
+                error = null
                 val svcDeferred = async { ops.takeoverServices(machine.id) }
                 val taskDeferred = async { ops.tasks(machine.id) }
                 when (val r = svcDeferred.await()) {
                     is Reply.Ok -> services = r.value
-                    is Reply.Err -> error = replyErrorMessage(r)
+                    is Reply.Err -> error = PageError(replyErrorMessage(r))
                 }
                 when (val r = taskDeferred.await()) {
                     is Reply.Ok -> tasks = r.value
@@ -101,13 +99,13 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
         preview = null
         acceptDiffs = false
         previewLoading = true
-        error = ""
+        error = null
         scope.launch {
             try {
                 when (val r = ops.previewTakeover(machine.id, unit)) {
                     is Reply.Ok -> preview = r.value
                     is Reply.Err -> {
-                        error = replyErrorMessage(r)
+                        error = PageError(replyErrorMessage(r), reveal = true)
                         previewUnit = null
                     }
                 }
@@ -126,7 +124,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
             loadAll()
         } else if (!machine.loading && services.isEmpty()) {
             loading = false
-            error = "暂时连不上推理机器。"
+            error = PageError("暂时连不上推理机器。")
         }
     }
 
@@ -136,70 +134,38 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
 
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.OpsSub(Sub.Takeover), onRefresh = ::loadAll) {
-            BackBar("返回管理") { nav.back() }
-            BasicText("接管已有服务", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-            BasicText(
-                "把推理机器上已经在运行的外部推理服务转为受管生产实例，保持原地址与密钥不变",
-                Modifier.padding(top = 4.dp),
-                style = type(13, 450, c.soft),
-            )
-
+            BackBar("返回管理", "接管已有服务") { nav.back() }
+            Spacer(Modifier.height(8.dp))
             if (loading) {
                 BusyNote("正在扫描可接管服务…")
                 return@PageColumn
             }
             ErrorBar(error, onRetry = ::loadAll)
 
-            SectionCap(
-                "发现的服务（${services.size}）",
-                action = {
-                    Pill("重新扫描", enabled = !loading, onClick = ::loadAll, modifier = Modifier.k("takeover.scan"))
-                },
-            )
+            SectionHead("发现的服务", tag = "cap.0")
             if (services.isEmpty()) {
                 BasicText("没有发现可接管的外部推理服务。", style = type(13, 450, c.soft))
-            } else {
+            } else Group(tag = "group.0") {
                 services.forEachIndexed { idx, sv ->
+                    val tag = "takeover.svc.$idx"
                     val expanded = previewUnit == sv.unitName
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                            .padding(vertical = 12.dp)
-                            .k("takeover.svc.$idx"),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            Arrangement.SpaceBetween,
-                            Alignment.CenterVertically,
-                        ) {
-                            BasicText(
-                                sv.unitName.wrappable(),
-                                Modifier.weight(1f),
-                                style = type(14, 600, c.ink).copy(fontFamily = FontFamily.Monospace),
-                            )
-                            StaticBadge(
-                                if (sv.eligible) "可接管" else "暂不支持",
-                                if (sv.eligible) StaticTone.GOOD else StaticTone.NEUTRAL,
-                            )
-                        }
-                        val meta = listOfNotNull(
-                            sv.listen.takeIf { it.isNotEmpty() },
-                            sv.models.joinToString("、").takeIf { it.isNotEmpty() },
-                        ).joinToString(" · ")
-                        if (meta.isNotEmpty()) {
-                            BasicText(meta.wrappable(), style = type(13, 450, c.soft))
+                    Column(Modifier.fillMaxWidth().k(tag).padding(start = 16.dp, end = 16.dp,
+                        top = 12.dp, bottom = if (sv.eligible) 6.dp else 12.dp)) {
+                        val meta = (listOf(sv.listen) + sv.models.joinToString("、") { it.substringAfterLast('/') })
+                            .filter { it.isNotEmpty() }.joinToString(" · ")
+                        ItemHead(tag, sv.unitName, meta) {
+                            StaticBadge(if (sv.eligible) "可接管" else "暂不支持",
+                                if (sv.eligible) StaticTone.GOOD else StaticTone.NEUTRAL, Modifier.k("$tag.badge"))
                         }
                         if (!sv.eligible && sv.problem.isNotEmpty()) {
-                            BasicText(sv.problem, style = type(13, 450, c.soft))
+                            BasicText(sv.problem, Modifier.k("$tag.desc"), style = lineType(13, 20, color = c.soft))
                         }
-                        if (sv.eligible) {
-                            ExpandRow("查看方案", expanded, enabled = !previewLoading && connected,
-                                modifier = Modifier.k("takeover.preview.$idx"), onClick = {
-                                    if (expanded) previewUnit = null else generate(sv.unitName)
-                                })
+                        if (sv.eligible) key(sv.unitName) {
+                            Pill("查看方案", expanded = expanded,
+                                onClick = { if (expanded) previewUnit = null else generate(sv.unitName) },
+                                enabled = !previewLoading && connected, busy = expanded && previewLoading,
+                                modifier = Modifier.padding(top = 2.dp).k("takeover.preview.$idx"))
                         }
-
                         Fold(expanded, immediate = expired || preview?.blockers?.isNotEmpty() == true) {
                             if (previewLoading) {
                                 BusyNote("正在生成接管方案…")
@@ -208,9 +174,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                 if (pv != null) {
                                     Column(
                                         Modifier.fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(c.surface)
-                                            .border(1.dp, c.line, RoundedCornerShape(10.dp))
+                                            .padding(vertical = 8.dp).background(c.surface, RoundedCornerShape(12.dp))
                                             .padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
@@ -228,7 +192,7 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                         }
 
                                         if (pv.differences.isNotEmpty()) {
-                                            BasicText("参数差异（${pv.differences.size}）", style = type(13, 600, c.ink))
+                                            BasicText("接管后会变的参数", style = type(13, 600, c.ink))
                                             pv.differences.forEach { d ->
                                                 Column(
                                                     Modifier.fillMaxWidth().edgeLine(c.line, top = true).padding(top = 6.dp),
@@ -249,19 +213,20 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                                             BasicText(pv.ignored.joinToString("、"), style = type(12, 450, c.soft))
                                         }
 
+                                        BasicText("访问地址和密钥不变，切换时会短暂中断。", style = lineType(13, 20, color = c.soft))
                                         if (expired) {
                                             ErrorBar("接管方案已过期。")
                                             Pill("重新生成方案", enabled = connected, onClick = { generate(sv.unitName) })
                                         } else {
                                             if (pv.differences.isNotEmpty()) CheckRow(
                                                 enabled = connected && !busy && pv.blockers.isEmpty(),
-                                                label = "确认接受上述差异",
-                                                checked = acceptDiffs,
+                                                name = "接受上面的改动",
+                                                on = acceptDiffs,
                                                 onToggle = { acceptDiffs = !acceptDiffs },
                                                 modifier = Modifier.k("takeover.accept"),
                                             )
                                             Btn(
-                                                text = if (busy) "正在切换…" else "确认切换",
+                                                text = "切换", busy = busy,
                                                 kind = BtnKind.MAIN,
                                                 wide = true,
                                                 enabled = connected && !busy && pv.blockers.isEmpty() && (acceptDiffs || pv.differences.isEmpty()),
@@ -277,29 +242,32 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                 }
             }
 
+            Pill("重新扫描", enabled = connected && !loading, onClick = ::loadAll,
+                modifier = Modifier.padding(top = 8.dp).k("takeover.scan"))
             if (restorableTasks.isNotEmpty()) {
-                SectionCap("近期接管记录（可恢复原服务）")
-                restorableTasks.forEachIndexed { idx, task ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                            .padding(vertical = 10.dp),
-                        Arrangement.spacedBy(10.dp),
-                        Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
-                            BasicText(
-                                task.error.ifEmpty { task.step.ifEmpty { task.state } },
-                                style = type(13, 450, if (task.isFailed) c.badFg else c.soft),
+                SectionHead("近期接管记录（可恢复原服务）", modifier = Modifier.padding(top = GroupGap))
+                Group {
+                    restorableTasks.forEachIndexed { idx, task ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .padding(16.dp, 10.dp),
+                            Arrangement.spacedBy(10.dp),
+                            Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                BasicText(task.title.wrappable(), style = type(14, 600, c.ink))
+                                BasicText(
+                                    task.error.ifEmpty { task.step.ifEmpty { task.state } },
+                                    style = type(13, 450, if (task.isFailed) c.badFg else c.soft),
+                                )
+                            }
+                            Pill(
+                                "恢复原服务",
+                                enabled = connected && !busy,
+                                onClick = { askRestoreTask = task },
+                                modifier = Modifier.k("takeover.restore.$idx"),
                             )
                         }
-                        Pill(
-                            "恢复原服务",
-                            enabled = connected && !busy,
-                            onClick = { askRestoreTask = task },
-                            modifier = Modifier.k("takeover.restore.$idx"),
-                        )
                     }
                 }
             }
@@ -323,13 +291,13 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                 busy = true
                 scope.launch {
                     try {
-                        error = ""
+                        error = null
                         when (val r = ops.switchTakeover(machine.id, pv.previewId, acceptDiffs)) {
                             is Reply.Ok -> {
                                 send(Action.ShowSnack("已开始接管切换"))
-                                nav.openSub(Sub.Tasks)
+                                if (generation == nav.pageGeneration) nav.openSub(Sub.Tasks)
                             }
-                            is Reply.Err -> error = replyErrorMessage(r)
+                            is Reply.Err -> error = PageError(replyErrorMessage(r), reveal = true)
                         }
                     } finally {
                         busy = false
@@ -353,13 +321,13 @@ fun TakeoverPage(state: AppState, send: (Action) -> Unit) {
                 busy = true
                 scope.launch {
                     try {
-                        error = ""
+                        error = null
                         when (val r = ops.restoreTakeover(machine.id, task.id)) {
                             is Reply.Ok -> {
                                 send(Action.ShowSnack("已开始恢复原服务"))
-                                nav.openSub(Sub.Tasks)
+                                if (generation == nav.pageGeneration) nav.openSub(Sub.Tasks)
                             }
-                            is Reply.Err -> error = replyErrorMessage(r)
+                            is Reply.Err -> error = PageError(replyErrorMessage(r), reveal = true)
                         }
                     } finally {
                         busy = false

@@ -24,21 +24,23 @@ import llmon.app.ui.theme.LocalColors
 
 private fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
 
-private fun cornersPath(box: Rect, arm: Float, radius: Float): Path {
+private fun cornersPath(box: Rect, arm: Float): Path {
     val a = minOf(arm, box.width / 3f, box.height / 3f)
-    val c = minOf(radius, a / 2f)
-    val (l, t, r, b) = listOf(box.left, box.top, box.right, box.bottom)
+    val l = box.left
+    val t = box.top
+    val r = box.right
+    val b = box.bottom
     return Path().apply {
-        moveTo(l, t + a); lineTo(l, t + c); arcTo(Rect(l, t, l + 2 * c, t + 2 * c), 180f, 90f, false); lineTo(l + a, t)
-        moveTo(r - a, t); lineTo(r - c, t); arcTo(Rect(r - 2 * c, t, r, t + 2 * c), 270f, 90f, false); lineTo(r, t + a)
-        moveTo(r, b - a); lineTo(r, b - c); arcTo(Rect(r - 2 * c, b - 2 * c, r, b), 0f, 90f, false); lineTo(r - a, b)
-        moveTo(l + a, b); lineTo(l + c, b); arcTo(Rect(l, b - 2 * c, l + 2 * c, b), 90f, 90f, false); lineTo(l, b - a)
+        moveTo(l, t + a); lineTo(l, t); lineTo(l + a, t)
+        moveTo(r - a, t); lineTo(r, t); lineTo(r, t + a)
+        moveTo(r, b - a); lineTo(r, b); lineTo(r - a, b)
+        moveTo(l + a, b); lineTo(l, b); lineTo(l, b - a)
     }
 }
 
 @Composable
 internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Boolean = false, preview: @Composable BoxScope.() -> Unit = {}) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(18.dp)
     // 从别的画面直接打开扫码时，整页正在张开，取景孔不再单独张开一次。
     val nav = LocalNav.current
     val c = LocalColors.current
@@ -64,7 +66,7 @@ internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Bool
         Box(Modifier.fillMaxSize()) {
             preview()
             Canvas(Modifier.fillMaxSize()) {
-                val side = minOf(280.dp.toPx(), size.width, size.height) * mix(.75f, 1f, reveal.value)
+                val side = minOf(260.dp.toPx(), size.width, size.height) * mix(.75f, 1f, reveal.value)
                 val base = Rect((size.width - side) / 2f, (size.height - side) / 2f, (size.width + side) / 2f, (size.height + side) / 2f)
 
                 drawRect(c.backdrop, Offset.Zero, Size(size.width, base.top))
@@ -89,9 +91,9 @@ internal fun Finder(target: Rect?, modifier: Modifier = Modifier, entering: Bool
                     Rect(mix(base.left, dest.left, q), mix(base.top, dest.top, q), mix(base.right, dest.right, q), mix(base.bottom, dest.bottom, q))
                 } ?: base
 
-                val path = cornersPath(box, 24.dp.toPx(), 8.dp.toPx())
-                drawPath(path, if (goal == null) c.ink else c.good, style = Stroke(6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                drawPath(path, c.onPrimary, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                val path = cornersPath(box.deflate(3.dp.toPx()), 24.dp.toPx())
+                drawPath(path, if (goal == null) c.ink else c.good, style = Stroke(6.dp.toPx()))
+                drawPath(path, c.onPrimary, style = Stroke(3.dp.toPx()))
             }
         }
     }

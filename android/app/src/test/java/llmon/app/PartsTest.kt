@@ -13,6 +13,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.MotionDurationScale
@@ -57,7 +59,9 @@ class PartsTest {
                         IconBtn(Glyph.STOP, "停止 chatbot", record, false, modifier = Modifier.k("disabled"))
                         Pill("保存", true, record, Modifier.k("save"), Modifier.k("save.text"))
                         Field("管理密钥", "", {}, error, password = true, modifier = Modifier.k("key"))
-                        Toggle(on, Modifier.k("switch"))
+                        SwitchTrack(on, modifier = Modifier.k("switch"))
+                        Note(Tone.BAD, "读取失败", Modifier.k("note"))
+                        BackBar("返回", "详情", right = {}) {}
                         Row { RunState.entries.forEach { StateMark(it) }; Brand(); Brand(mono = true) }
                         AnimatedPopMenu(open = true, onDismiss = { taps++ }) {
                             MenuItem(record, Modifier.k("item"), selected = true) { BasicText("重试", style = type()) }
@@ -69,30 +73,40 @@ class PartsTest {
         fun tag(id: String) = onNodeWithTag(id, useUnmergedTree = true)
         fun paint(id: String) = Paint(tag(id).fetchSemanticsNode())
         val c = Colors.light
-        assertEquals(c.badFg, paint("stop").line)
+        assertNull(paint("stop").line)
+        assertEquals(c.badgeBadBg, paint("stop").fill)
         assertEquals(c.ink, paint("connect").fill)
-        assertEquals(c.frame, paint("start").line)
+        assertNull(paint("start").line)
         assertEquals(c.well, paint("start").fill)
         assertEquals(1f, paint("disabled").fade)
+        tag("title").assertTextEquals("详情")
         tag("restart").assertContentDescriptionEquals("重启 chatbot")
+        assertNull(paint("restart").face().fill)
         tag("save").assertHeightIsEqualTo(44.dp)
-        tag("save.text").assertHeightIsEqualTo(34.dp)
+        tag("save.text").assertHeightIsEqualTo(36.dp)
         for (id in listOf("start", "disabled")) tag(id).assertIsNotEnabled().performTouchInput { click() }
         assertEquals(0, taps)
-        assertEquals(srgbMixOver(c.surfaceElevated, c.selectedBg, c.selectedBg.alpha), paint("item").fill)
+        assertNull(paint("item").fill)
+        assertEquals(13f, paint("item").radius)
         for (id in listOf("stop", "connect", "restart", "save", "item")) {
             tag(id).assertHeightIsAtLeast(44.dp).assertWidthIsAtLeast(44.dp).performTouchInput { down(center) }
             mainClock.advanceTimeBy(160)
             when (id) {
-                "connect" -> assertEquals(c.ink, paint(id).fill)
-                "save" -> assertEquals(c.ink, paint("save.text").fill)
-                "item" -> assertEquals(srgbMixOver(c.surfaceElevated, c.wash, c.wash.alpha), paint(id).fill)
-                "restart" -> assertEquals(1f, paint(id).fade)
-                else -> assertEquals(srgbMixOver(c.surface, c.wash, c.wash.alpha), paint(id).fill)
+                "connect" -> assertEquals(srgbLerp(c.ink, c.page, .18f), paint(id).fill)
+                "save" -> assertEquals(srgbLerp(c.ink, c.page, .18f), paint("save.text").fill)
+                "item" -> assertEquals(c.ink.copy(alpha = .06f), paint(id).fill)
+                "restart" -> {
+                    assertEquals(1f, paint(id).fade)
+                    assertEquals(c.ink.copy(alpha = .06f), paint(id).face().fill)
+                }
+                else -> assertEquals(srgbLerp(c.badgeBadBg, c.bad, .12f), paint(id).fill)
             }
             tag(id).performTouchInput { up() }
         }
         runOnIdle { assertEquals(5, taps) }
+        assertEquals(c.bad, paint("note").fill)
+        assertEquals(c.bannerBadBg, paint("note").fillEnd)
+        assertEquals(1f, paint("key").lineWidth)
         assertEquals(c.well, paint("switch").fill)
         runOnIdle { on = true; error = "请填写管理密钥" }
         assertEquals(c.accent, paint("switch").fill)
@@ -313,5 +327,82 @@ class PartsTest {
         }
         mainClock.advanceTimeBy(180)
         assertEquals(1f, press.value, 0f)
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun groupLinesFollowVisibleRowsWithoutAddingHeight() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        var open by mutableStateOf(false)
+        runOnUiThread {
+            activity!!.setContent {
+                LlmonTheme(false) {
+                    Group(Modifier.width(200.dp), tag = "group") {
+                        Spacer(Modifier.height(40.dp))
+                        Fold(open) { Spacer(Modifier.height(40.dp)) }
+                        Spacer(Modifier.height(0.dp))
+                        Spacer(Modifier.height(40.dp))
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        val group = onNodeWithTag("group")
+        fun lines(moving: Boolean) {
+            val pixels = group.captureToImage().toPixelMap()
+            val row = with(density) { 40.dp.roundToPx() }
+            val line = Colors.light.line.toArgb()
+            val last = pixels.height - row
+            if (moving) assertTrue("分隔线位于 $last，行高 $row", last in (row + 1) until 2 * row) else assertEquals(row, last)
+            val x = pixels.width / 2
+            assertEquals(line, pixels[x, row].toArgb())
+            assertEquals(line, pixels[x, last].toArgb())
+            assertNotEquals(line, pixels[with(density) { 15.dp.roundToPx() }, last].toArgb())
+            assertEquals(line, pixels[with(density) { 16.dp.roundToPx() }, last].toArgb())
+            assertNotEquals(line, pixels[x, 0].toArgb())
+            assertNotEquals(line, pixels[x, pixels.height - 1].toArgb())
+        }
+        lines(false)
+        runOnUiThread { open = true; Snapshot.sendApplyNotifications() }
+        mainClock.advanceTimeBy(128)
+        lines(true)
+        runOnUiThread { open = false; Snapshot.sendApplyNotifications() }
+        mainClock.advanceTimeBy(96)
+        lines(true)
+        mainClock.advanceTimeBy(240)
+        lines(false)
+    }
+
+    @Test fun bottomSheetRisesAndBlocksTapsUntilExitEnds() = runAndroidComposeUiTest<MainActivity>(effectContext = motion) {
+        var open by mutableStateOf(false)
+        var hits = 0
+        runOnUiThread { activity!!.setContent {
+            LlmonTheme(false) {
+                Box(Modifier.fillMaxSize().k("screen")) {
+                    Box(Modifier.fillMaxSize().clickable { hits++ })
+                    BottomSheet(open, "选择指标", { open = false }) { Spacer(Modifier.height(1400.dp)) }
+                }
+            }
+        } }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        val screen = onNodeWithTag("screen")
+        val sheet = onNodeWithTag("sheet", true)
+        runOnUiThread { open = true; Snapshot.sendApplyNotifications() }
+        mainClock.advanceTimeBy(48)
+        val first = sheet.fetchSemanticsNode().positionInRoot.y
+        mainClock.advanceTimeBy(64)
+        val mid = sheet.fetchSemanticsNode().positionInRoot.y
+        mainClock.advanceTimeBy(112)
+        val end = sheet.fetchSemanticsNode()
+        assertTrue("面板逐帧上升", first > mid && mid > end.positionInRoot.y)
+        assertEquals(screen.fetchSemanticsNode().size.height * .88f, end.size.height.toFloat(), 1f)
+        onNodeWithTag("sheet.close", true).performClick()
+        mainClock.advanceTimeBy(64)
+        sheet.assertDoesNotExist()
+        screen.performTouchInput { click() }
+        assertEquals(0, hits)
+        mainClock.advanceTimeBy(128)
+        screen.performTouchInput { click() }
+        runOnIdle { assertEquals(1, hits) }
     }
 }

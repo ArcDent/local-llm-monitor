@@ -5,7 +5,6 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -16,15 +15,15 @@ import androidx.compose.ui.unit.dp
 import llmon.app.core.AutostartItem
 import llmon.app.core.Scope
 import llmon.app.net.Reply
+import llmon.app.net.conflict
 import llmon.app.ui.Action
 import llmon.app.ui.AppState
 import llmon.app.ui.LocalOps
 import llmon.app.ui.Sub
-import llmon.app.ui.frame.DockForm
-import llmon.app.ui.frame.DockFormSlot
 import llmon.app.ui.frame.LocalNav
 import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
+import llmon.app.ui.frame.SaveBar
 import llmon.app.ui.frame.SubmitLock
 import llmon.app.ui.k
 import llmon.app.ui.parts.*
@@ -48,14 +47,13 @@ fun AutostartPage(state: AppState, send: (Action) -> Unit) {
     val c = LocalColors.current
 
     if (machine == null) {
-        PageColumn(Page.OpsSub(Sub.Autostart)) { BackBar("返回管理") { nav.back() } }
+        PageColumn(Page.OpsSub(Sub.Autostart)) { BackBar("返回管理", "开机自启顺序") { nav.back() } }
         return
     }
 
     if (machine.scope != Scope.FULL) {
         PageColumn(Page.OpsSub(Sub.Autostart)) {
-            BackBar("返回管理") { nav.back() }
-            BasicText("开机自启顺序", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
+            BackBar("返回管理", "开机自启顺序") { nav.back() }
             PermGate(machine.id, "开机自启顺序", "调整生产实例开机自启开关与启动顺位需要完全权限。", send)
         }
         return
@@ -72,12 +70,20 @@ fun AutostartPage(state: AppState, send: (Action) -> Unit) {
     val lock = remember(machine.id) { SubmitLock() }
     val saving = lock.busy
     var conflict by remember(machine.id) { mutableStateOf(false) }
-    var error by remember(machine.id) { mutableStateOf("") }
+    var reloading by remember(machine.id) { mutableStateOf(false) }
+    var error by remember(machine.id) { mutableStateOf<PageError?>(null) }
 
     // 未编辑时跟随最新实例列表同步，绝不因名称或修订号轮询误标脏。
     val isDirty = edited && draft.orderKey() != origin.orderKey()
-    LaunchedEffect(baseline) {
-        if (!edited && baseline != syncedBaseline) {
+    // 实例和实时读数都读到后 liveSeq 才会变，列表内容相同也算重新加载成功。
+    LaunchedEffect(baseline, machine.liveSeq) {
+        if (reloading || !edited && baseline != syncedBaseline) {
+            if (reloading) {
+                reloading = false
+                edited = false
+                conflict = false
+                error = null
+            }
             draft = baseline
             origin = baseline
             syncedBaseline = baseline
@@ -101,149 +107,118 @@ fun AutostartPage(state: AppState, send: (Action) -> Unit) {
     }
 
     PageColumn(Page.OpsSub(Sub.Autostart)) {
-        BackBar("返回管理") { nav.back() }
-        BasicText("开机自启顺序", Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-        BasicText(
-            "可以先调整位置。开机时按列表顺序启动已开启的生产实例",
-            Modifier.padding(top = 4.dp, bottom = 14.dp),
-            style = type(13, 450, c.soft),
-        )
-
+        BackBar("返回管理", "开机自启顺序") { nav.back() }
+        Spacer(Modifier.height(8.dp))
         if (!machine.isConnected()) ErrorBar("推理机器离线，暂时不能保存顺序。")
         ErrorBar(error)
         if (conflict) Pill("重新加载", enabled = !saving, onClick = {
-            conflict = false
-            error = ""
-            edited = false
-            origin = baseline
-            draft = baseline
-            syncedBaseline = baseline
+            reloading = true
             send(Action.Retry)
         })
 
         if (draft.isEmpty()) {
             BasicText("当前推理机器还没有生产实例。", Modifier.padding(vertical = 24.dp), style = type(14, 450, c.soft))
         } else {
-            key(machine.id) {
+            Group(tag = "group.0") {
                 Rows(draft, key = { it.id }) { idx, row ->
                     val rank = draft.take(idx).count { it.autostart } + 1
-                    val split = if (LocalDensity.current.fontScale > 1.15f) "\n" else " · "
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 68.dp)
-                            .let { if (idx > 0) it.edgeLine(c.line, top = true) else it }
-                            .padding(vertical = 8.dp)
-                            .k("auto.${row.id}"),
-                        Arrangement.spacedBy(6.dp),
-                        Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            BasicText(row.name.wrappable(), style = type(14, 600, c.ink))
-                            BasicText(
-                                if (row.autostart) "开机第 $rank 个" else "手动启动${split}开启后排第 $rank",
-                                style = type(13, 450, c.soft),
-                            )
-                        }
-                        IconBtn(
-                            glyph = Glyph.ARROW_UP,
-                            label = "上移 ${row.name}",
-                            enabled = idx > 0 && !saving,
-                            onClick = { move(row.id, -1) },
-                            modifier = Modifier.k("auto.${row.id}.up"),
-                        )
-                        IconBtn(
-                            glyph = Glyph.ARROW_DOWN,
-                            label = "下移 ${row.name}",
-                            enabled = idx < draft.lastIndex && !saving,
-                            onClick = { move(row.id, 1) },
-                            modifier = Modifier.k("auto.${row.id}.down"),
-                        )
-                        val press = rememberPressProgress(!saving, targetKey = row.id)
-                        Box(
-                            Modifier.padding(start = 2.dp).size(48.dp, 44.dp)
-                                .semantics {
-                                    contentDescription = "${row.name} 开机自启"
-                                    toggleableState = if (row.autostart) ToggleableState.On else ToggleableState.Off
-                                    role = Role.Switch
-                                }
-                                .rowPress(press, Role.Switch) {
-                                    val next = draft.map { if (it.id == row.id) it.copy(autostart = !it.autostart) else it }
-                                    draft = next
-                                    edited = next.orderKey() != origin.orderKey()
-                                }
-                                .k("auto.${row.id}.toggle"),
-                            contentAlignment = Alignment.CenterEnd,
+                    val tag = "auto.${row.id}"
+                    Box(Modifier.fillMaxWidth()) {
+                        if (idx > 0) Spacer(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).edgeLine(c.line))
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 68.dp).k(tag).padding(16.dp, 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            SwitchTrack(row.autostart, !saving)
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                BasicText(row.name.wrappable(), Modifier.k("$tag.name"), style = lineType(15, 22, 500))
+                                BasicText(if (row.autostart) "开机第 $rank 个" else "手动启动", Modifier.k("$tag.desc"),
+                                    style = lineType(13, 20, color = c.soft))
+                            }
+                            @Composable fun arrow(up: Boolean, possible: Boolean) {
+                                val glyph = if (up) Glyph.ARROW_UP else Glyph.ARROW_DOWN
+                                val label = if (up) "上移 ${row.name}" else "下移 ${row.name}"
+                                val target = Modifier.k(if (up) "$tag.up" else "$tag.down")
+                                IconBtn(glyph, label, { move(row.id, if (up) -1 else 1) },
+                                    enabled = possible && !saving, modifier = target, filled = true)
+                            }
+                            arrow(true, idx > 0)
+                            arrow(false, idx < draft.lastIndex)
+                            val press = rememberPressProgress(!saving, targetKey = row.id)
+                            Box(
+                                Modifier.padding(start = 8.dp).size(52.dp, 44.dp)
+                                    .semantics {
+                                        contentDescription = "${row.name} 开机自启"
+                                        toggleableState = if (row.autostart) ToggleableState.On else ToggleableState.Off
+                                        role = Role.Switch
+                                    }
+                                    .rowPress(press, Role.Switch) {
+                                        val next = draft.map { if (it.id == row.id) it.copy(autostart = !it.autostart) else it }
+                                        draft = next
+                                        edited = next.orderKey() != origin.orderKey()
+                                    }
+                                    .k("auto.${row.id}.toggle"),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                SwitchTrack(row.autostart, !saving, Modifier.k("$tag.toggle.knob"))
+                            }
                         }
                     }
                 }
             }
         }
 
-        DockFormSlot(DockForm.ConfigSave, active = isDirty) { compact ->
-            Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-                if (!compact) Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                    BasicText("开机自启顺序有未保存的改动", Modifier.weight(1f), style = type(13, 500, c.soft))
-                    Pill("放弃", immediate = true, enabled = !saving, onClick = {
-                        if (baseline != syncedBaseline) {
-                            origin = baseline
-                            syncedBaseline = baseline
-                        }
-                        draft = origin
-                        edited = false
-                        conflict = false
-                        error = ""
-                    }, modifier = Modifier.k("auto.discard"))
+        SaveBar("保存顺序", active = isDirty, enabled = machine.isConnected() && !conflict, busy = saving,
+            onDiscard = {
+                if (baseline != syncedBaseline) {
+                    origin = baseline
+                    syncedBaseline = baseline
                 }
-                Btn(
-                    text = if (saving) "正在保存" else "保存顺序",
-                    kind = BtnKind.MAIN, small = true, immediate = true,
-                    enabled = !saving && machine.isConnected() && !conflict,
-                    onClick = {
-                        if (!edited || conflict) return@Btn
-                        lock.launch(scope) {
-                            error = ""
-                            val items = draft.mapIndexed { idx, row ->
-                                AutostartItem(
-                                    instance = row.id,
-                                    baseRevisionId = row.revisionId,
-                                    autostart = row.autostart,
-                                    startOrder = (idx + 1) * 10,
-                                )
-                            }
-                            when (val r = ops.setAutostartOrder(machine.id, items)) {
-                                is Reply.Ok -> {
-                                    val returnedById = r.value.associateBy { it.id }
-                                    val nextRows = if (returnedById.isNotEmpty()) {
-                                        draft.map { row ->
-                                            val item = returnedById[row.id]
-                                            if (item != null) {
-                                                AutoDraftRow(
-                                                    id = item.id,
-                                                    name = item.displayName.ifBlank { item.name }.ifEmpty { row.name },
-                                                    revisionId = item.currentRevisionId.ifEmpty { row.revisionId },
-                                                    autostart = item.autostart,
-                                                )
-                                            } else row
-                                        }
-                                    } else draft
-                                    draft = nextRows
-                                    origin = nextRows
-                                    syncedBaseline = baseline
-                                    edited = false
-                                    nav.dirty = false
-                                    send(Action.ShowSnack("开机自启顺序已保存"))
+                draft = origin
+                reloading = false
+                edited = false
+                conflict = false
+                error = null
+            }, onSave = {
+                if (!edited || conflict) return@SaveBar
+                lock.launch(scope) {
+                    error = null
+                    val items = draft.mapIndexed { idx, row ->
+                        AutostartItem(
+                            instance = row.id,
+                            baseRevisionId = row.revisionId,
+                            autostart = row.autostart,
+                            startOrder = (idx + 1) * 10,
+                        )
+                    }
+                    when (val r = ops.setAutostartOrder(machine.id, items)) {
+                        is Reply.Ok -> {
+                            val returnedById = r.value.associateBy { it.id }
+                            val nextRows = if (returnedById.isNotEmpty()) {
+                                draft.map { row ->
+                                    val item = returnedById[row.id]
+                                    if (item != null) {
+                                        AutoDraftRow(
+                                            id = item.id,
+                                            name = item.displayName.ifBlank { item.name }.ifEmpty { row.name },
+                                            revisionId = item.currentRevisionId.ifEmpty { row.revisionId },
+                                            autostart = item.autostart,
+                                        )
+                                    } else row
                                 }
-                                is Reply.Err -> {
-                                    conflict = (r.failure as? llmon.app.core.Failure.Http)?.status == 409
-                                    error = replyErrorMessage(r)
-                                }
-                            }
+                            } else draft
+                            draft = nextRows
+                            origin = nextRows
+                            syncedBaseline = baseline
+                            edited = false
+                            nav.dirty = false
+                            send(Action.ShowSnack("开机自启顺序已保存，下次开机生效"))
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth().k("auto.save"),
-                )
-            }
-        }
+                        is Reply.Err -> {
+                            conflict = r.conflict()?.code == "revision_conflict"
+                            error = PageError(replyErrorMessage(r), reveal = true)
+                        }
+                    }
+                }
+            })
     }
 }

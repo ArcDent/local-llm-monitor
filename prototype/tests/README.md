@@ -2,7 +2,7 @@
 
 在仓库根目录运行 `python3 -m http.server 8765 --bind 127.0.0.1 -d prototype/restyle`。打开 [看板](http://127.0.0.1:8765/flow/) 或 [本机与设置](http://127.0.0.1:8765/flow/site.html?theme=light#/settings)。也可直接打开 `prototype/restyle/flow/index.html`。使用 HTTP 更方便复测复制、网址历史和浏览器存储。
 
-这是静态演示。看板使用模拟采样，创建、接管、登录、安装和删除都不访问正式接口。登录页只填示例文字。新建生产实例只在当前文档里保留，刷新会丢失。`cells`、`sum` 和 `lines` 只保留看板，不包含此次流线的全站交互。
+这是静态演示。看板使用模拟采样，创建、接管、登录、安装和删除都不访问正式接口。登录页只填示例文字。新建生产实例只在当前文档里保留，刷新会丢失。
 
 ## 建议的体验顺序
 
@@ -28,8 +28,8 @@ node prototype/tests/verify_restyle.mjs --full
 
 | 脚本 | 核对内容 |
 | --- | --- |
-| `regression_test` | 共享层和四套看板 84 项行为，包括定格、告警、回退与键盘焦点。 |
-| `verify_restyle --full` | 4 套看板各 15 张截图与 `boards/report.json`。 |
+| `regression_test` | 共享层和看板行为，包括定格、告警、回退与键盘焦点。 |
+| `verify_restyle --full` | 看板 15 张截图与 `boards/report.json`。 |
 | `verify_flow_site` | 分区、断点、窄屏和操作确认 14 项，保存 18 张截图。其中 33 个场景各测 320 到 1440px 十种宽度，核对不溢出、只有一个实心主按钮、按钮不裁字。 |
 | `verify_flow_motion` | 14 项动效过程与脚本异常检查，含 3 组 5 帧截图及 8 种宽度的顶栏坐标。 |
 | `verify_flow_journey` | 19 项跨分区行为，含保存并重启、换档位确认、开关撤销，以及保留演示条时真实点击手机吸底按钮。 |

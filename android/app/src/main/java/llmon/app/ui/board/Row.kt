@@ -3,11 +3,12 @@ package llmon.app.ui.board
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import llmon.app.core.*
 import llmon.app.ui.Action
 import llmon.app.ui.AppState
@@ -53,7 +55,7 @@ internal fun Modifier.revealOnBoard(target: Any?, closingAbove: Int = 0): Modifi
     LaunchedEffect(layout) {
         val bounds = layout.await()
         val top = bounds.top - closingAbove
-        val min = with(density) { inset.toPx() }
+        val min = with(density) { maxOf(inset, 44.dp).toPx() }
         val bottom = scroll.viewportSize - dock.obstruction - with(density) { 8.dp.toPx() }
         val over = minOf(top - min, maxOf(0f, top + bounds.height - bottom))
         if (over == 0f || dragging) return@LaunchedEffect
@@ -80,12 +82,12 @@ private data class RowTarget(
 )
 
 private data class RowRead(val row: Board.Row, val stacked: Boolean, val ops: Set<Op>, val read: String,
-                           val note: Boolean, val ink: Color)
+                           val note: Boolean, val ink: Color, val onRail: Boolean)
 
 @Composable
 internal fun InstanceRow(
     row: Board.Row, machine: Machine, state: AppState, dimInk: Color, stacked: Boolean,
-    onPress: () -> Unit, allowTap: () -> Boolean, onOpen: (Rect?) -> Unit, send: (Action) -> Unit,
+    onRail: Boolean, divider: Boolean, onPress: () -> Unit, allowTap: () -> Boolean, onOpen: (Rect?) -> Unit, send: (Action) -> Unit,
 ) {
     val id = row.instance.id
     val c = LocalColors.current
@@ -103,9 +105,10 @@ internal fun InstanceRow(
         checking -> "正在核对状态"
         id in state.doing -> state.doing.getValue(id).doing
         note.isNotEmpty() -> note
-        else -> row.instance.blocked
+        row.instance.needsReview -> "等待人工核对，暂时不能启停。"
+        else -> row.instance.blocked.ifEmpty { row.instance.warning }
     }
-    val body = RowRead(row, stacked, ops, message, note.isNotEmpty() || row.instance.blocked.isNotEmpty(), dimInk)
+    val body = RowRead(row, stacked, ops, message, message.isNotEmpty() && !busy, dimInk, onRail)
     val latest by rememberUpdatedState(target)
     val latestBody by rememberUpdatedState(body)
     val start by rememberUpdatedState(onPress)
@@ -127,10 +130,18 @@ internal fun InstanceRow(
             send(Action.Request(id, op))
         }
     }
-    val highlight = if (ask != null && !busy && !target.offline && machine.scope != Scope.READ)
-        srgbMixOver(c.page, c.accent, if (c === Colors.dark) .12f else .075f) else null
-    Box(Modifier.fillMaxWidth().edgeLine(c.line, top = false, bottom = true).k("inst.$id")
-        .then(if (highlight == null) Modifier else Modifier.background(highlight, RoundedCornerShape(8.dp)))
+    val active = (dock.handoff?.first ?: ask)?.takeIf { it.instanceId == id && it.op in ops && !target.offline }
+    var asked by remember { mutableStateOf<Op?>(null) }
+    LaunchedEffect(active, busy, target.offline, machine.scope) {
+        if (active == null && asked != null && !busy && !target.offline && machine.scope != Scope.READ) {
+            delay((TURN * speedScale).toLong())
+        }
+        asked = active?.op
+    }
+    val highlighted = if (busy || target.offline || machine.scope == Scope.READ) null else active?.op ?: asked
+    Box(Modifier.fillMaxWidth().k("inst.$id")
+        .then(if (highlighted == null) Modifier else Modifier.background(srgbLerp(c.surfaceElevated, c.accent, .07f)))
+        .drawBehind { if (divider) drawRect(c.line, Offset(16.dp.toPx(), 0f), Size(size.width - 32.dp.toPx(), 1.dp.toPx())) }
         .onGloballyPositioned { coords ->
             region[0] = Rect(coords.positionInRoot(), Size(coords.size.width.toFloat(), coords.size.height.toFloat()))
         }.pointerInput(id) {
@@ -152,109 +163,126 @@ internal fun InstanceRow(
                 }
             }
         }) {
-        if (shown.stacked) Column(Modifier.fillMaxWidth()) {
-            RowDetail(shown, enabled, highlight, Modifier.fillMaxWidth(), open)
-            if (shown.ops.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 11.dp)
-                .edgeLine(c.line).padding(top = 9.dp, bottom = 8.dp), Arrangement.spacedBy(6.dp, Alignment.End)) {
-                QuickActions(shown, canAct, request)
-            }
-        } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            RowDetail(shown, enabled, highlight, Modifier.weight(1f), open)
-            if (shown.ops.isNotEmpty()) {
-                Spacer(Modifier.padding(horizontal = 6.dp).size(1.dp, 32.dp).background(c.frame))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { QuickActions(shown, canAct, request) }
+        val inst = shown.row.instance
+        Tall(Triple(inst.state, shown.ops, shown.stacked), immediate = inst.state == RunState.FAILED || shown.note,
+            modifier = Modifier.fillMaxWidth()) {
+            if (shown.stacked) Column(Modifier.fillMaxWidth()) {
+                RowDetail(shown, enabled, Modifier.fillMaxWidth(), open)
+                if (shown.ops.isNotEmpty()) Row(Modifier.fillMaxWidth().freshIn().padding(start = 31.dp, end = 16.dp, bottom = 12.dp),
+                    Arrangement.spacedBy(8.dp)) {
+                    QuickActions(shown, canAct, highlighted, state.doing[id], request)
+                }
+            } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RowDetail(shown, enabled, Modifier.weight(1f), open)
+                if (shown.ops.isNotEmpty()) Row(Modifier.freshIn().padding(end = 10.dp)) {
+                    QuickActions(shown, canAct, highlighted, state.doing[id], request)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun QuickActions(read: RowRead, enabled: Boolean, request: (Op) -> Unit) {
+private fun RowScope.QuickActions(read: RowRead, enabled: Boolean, asked: Op?, doing: Op?, request: (Op) -> Unit) {
     val inst = read.row.instance
     @Composable fun action(op: Op) {
         val restart = op == Op.RESTART
         val label = "${op.label} ${inst.name}"
         val tag = "inst.${inst.id}." + if (restart) "restart" else "stop"
         val can = enabled && op in read.ops
+        val active = asked == op
         if (read.stacked) Btn(op.label, if (restart) BtnKind.NORMAL else BtnKind.DANGER,
-            { request(op) }, enabled = can, modifier = Modifier.widthIn(min = if (op == Op.ABORT) 100.dp else 76.dp)
-                .semantics { contentDescription = label }.k(tag))
-        else IconBtn(if (restart) Glyph.RESTART else Glyph.STOP, label, { request(op) }, can, modifier = Modifier.k(tag))
+            { request(op) }, enabled = can, asked = active, busy = doing == op,
+            modifier = Modifier.weight(1f).height(44.dp).semantics { contentDescription = label }.k(tag)
+                .then(if (active && restart) Modifier.border(1.5.dp, LocalColors.current.warn, CircleShape) else Modifier))
+        else IconBtn(if (restart) Glyph.RESTART else Glyph.STOP, label, { request(op) }, can,
+            modifier = Modifier.k(tag), asked = active, busy = doing == op)
     }
     if (Op.STOP in read.ops) action(Op.RESTART)
     action(if (Op.ABORT in read.ops) Op.ABORT else Op.STOP)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RowDetail(read: RowRead, enabled: Boolean, highlight: Color?, modifier: Modifier, open: (Rect?) -> Unit) {
+private fun RowDetail(read: RowRead, enabled: Boolean, modifier: Modifier, open: (Rect?) -> Unit) {
     val c = LocalColors.current
     val inst = read.row.instance
     val tag = "inst.${inst.id}"
     val running = inst.state == RunState.RUNNING
-    val bar = if (running) c.lanes[inst.color - 1] else c.frame
+    val failed = inst.state == RunState.FAILED
+    val bar = when { running -> c.lanes[inst.color - 1]; failed -> c.bad; else -> c.frame }
     val press = rememberPressProgress(enabled, survivesClick = false, targetKey = inst.id)
     val density = LocalDensity.current
     val fs = density.fontScale
     var metrics by remember(inst.id, read.stacked, density) { mutableStateOf(IntSize.Zero) }
     var bounds by remember { mutableStateOf<Rect?>(null) }
-    Box(modifier.heightIn(min = if (read.stacked) 117.dp else 72.dp).trackBounds { bounds = it }
+    Box(modifier.heightIn(min = if (running || failed) 72.dp else 60.dp).trackBounds { bounds = it }
         .semantics { contentDescription = "${inst.name}，${inst.state.label}，查看详情" }
         .pressFeedback(press) { open(bounds) }.k("$tag.open")
-        .then(if (highlight != null) Modifier.background(srgbMixOver(highlight, c.wash, c.wash.alpha * press.value), RoundedCornerShape(8.dp))
-            else Modifier.background(c.wash.copy(alpha = c.wash.alpha * press.value)))
+        .pressFill(press, c.ink.copy(alpha = 0f), c.ink)
         .drawBehind {
-            drawRoundRect(bar, Offset(0f, 10.dp.toPx()), Size(3.dp.toPx(), size.height - 20.dp.toPx()), CornerRadius(1.5.dp.toPx()))
-        }.padding(start = 11.dp, end = 4.dp, top = 10.dp, bottom = 10.dp), Alignment.CenterStart) {
+            val h = if (running) 40.dp.toPx() else 32.dp.toPx()
+            drawRoundRect(bar, Offset(16.dp.toPx(), (size.height - h) / 2), Size(3.dp.toPx(), h), CornerRadius(2.dp.toPx()))
+        }.padding(end = 10.dp).padding(vertical = if (running) 10.dp else 8.dp), Alignment.CenterStart) {
         Box(Modifier.align(Alignment.CenterEnd)) { Icon(Glyph.RIGHT, 16.dp, c.soft) }
-        Column(Modifier.padding(end = 22.dp).fillMaxWidth(), Arrangement.spacedBy(2.dp)) {
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val style = type(15, 600, read.ink, 22f / 15)
-                val measure = rememberTextMeasurer()
-                val width = constraints.maxWidth
-                val name = remember(inst.name, style, width) {
-                    val short = measure.shortName(inst.name, style, (width * 1.88).toInt())
-                    val result = measure.measure(short.wrappable(), style, constraints = androidx.compose.ui.unit.Constraints(maxWidth = width))
-                    if (result.lineCount <= 2) short.wrappable() else measure.shortName(inst.name, style, width)
-                }
-                BasicText(name, Modifier.heightIn(min = ceil(22 * fs).dp).k("$tag.name"), style = style, maxLines = 2)
-            }
-            FlowRow(Modifier.fillMaxWidth().heightIn(min = ceil(22 * fs).dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                itemVerticalAlignment = Alignment.CenterVertically) {
+        BoxWithConstraints(Modifier.padding(start = 31.dp, end = 20.dp).fillMaxWidth()) {
+            val style = lineType(16, 22, 600, if (running) read.ink else c.soft)
+            val small = lineType(13, 20, color = c.soft)
+            val measure = rememberTextMeasurer()
+            val width = constraints.maxWidth
+            val name = remember(inst.name, style, width) { measure.shortName(inst.name, style, width + with(density) { 1.dp.roundToPx() }) }
+            val folded = measure.measure(name, style, softWrap = false).size.width + measure.measure(inst.state.label, small).size.width +
+                with(density) { 30.dp.roundToPx() } > width
+            val line = ceil(20 * fs).dp
+            @Composable fun Status() {
                 StateLabel(inst.state, Modifier.k("$tag.state"))
                 if (inst.revisionPending) Box(Modifier.k("$tag.pending").semantics(mergeDescendants = true) {}) {
                     StaticBadge("待重启生效", StaticTone.WARN)
                 }
             }
-            val small = type(13, 450, c.soft, 20f / 13)
-            if (running && read.read.isEmpty()) {
-                FlowRow(Modifier.fillMaxWidth().onSizeChanged { metrics = it }.heightIn(min = ceil(20 * fs).dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(2.dp)) {
+                FlowRow(Modifier.fillMaxWidth().heightIn(min = ceil(22 * fs).dp), horizontalArrangement = Arrangement.spacedBy(9.dp),
                     itemVerticalAlignment = Alignment.CenterVertically) {
-                    val gen = when {
-                        read.row.idle -> "空闲"
-                        inst.generation == null -> "不可用"
-                        else -> "${read.row.generation} tok/s"
-                    }
-                    BasicText(gen, Modifier.k("$tag.gen"), style = type(15, 600, read.ink, 20f / 15))
-                    BasicText("排队 ${read.row.queued ?: "不可用"}", Modifier.k("$tag.queue"),
-                        style = small.copy(color = if (inst.queueAlert) c.warnFg else c.soft))
-                    BasicText("显存 ${read.row.vram ?: "不可用"}", Modifier.k("$tag.vram"), style = small)
+                    BasicText(name.wrappable(), Modifier.k("$tag.name"), style = style)
+                    if (!folded) Status()
                 }
-            } else if (read.read == "正在核对状态") {
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val height = if (metrics.width == constraints.maxWidth) with(density) { metrics.height.toDp() } else 0.dp
-                    Box(Modifier.fillMaxWidth().heightIn(min = height), contentAlignment = Alignment.CenterStart) {
-                        BasicText(read.read, Modifier.k("$tag.read"), style = small)
+                val gen = when {
+                    !running || read.onRail -> null
+                    read.row.idle -> "空闲"
+                    inst.generation == null -> "不可用"
+                    else -> "${read.row.generation} tok/s"
+                }
+                val queue = "排队 ${read.row.queued ?: "不可用"}"
+                val vram = "显存 ${read.row.vram ?: "不可用"}"
+                val genStyle = lineType(13, 20, 600, read.ink)
+                val inline = folded && running && !inst.revisionPending && with(density) {
+                    val status = measure.measure(inst.state.label, small).size.width + 27.dp.roundToPx()
+                    val rate = if (gen == null) 0 else measure.measure(gen, genStyle).size.width + 10.dp.roundToPx()
+                    status + rate + measure.measure(queue, small).size.width + 10.dp.roundToPx() + measure.measure(vram, small).size.width <= width
+                }
+                Column(Modifier.freshIn()) {
+                    if (folded && !inline) Row(Modifier.heightIn(min = line), Arrangement.spacedBy(10.dp)) { Status() }
+                    if (running && read.read.isEmpty()) {
+                        FlowRow(Modifier.fillMaxWidth().onSizeChanged { metrics = it }.heightIn(min = line),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                            if (inline) Status()
+                            if (gen != null) BasicText(gen, Modifier.k("$tag.gen"), style = genStyle)
+                            BasicText(queue, Modifier.k("$tag.queue"), style = small.copy(color = if (inst.queueAlert) c.warnFg else c.soft))
+                            BasicText(vram, Modifier.k("$tag.vram"), style = small)
+                        }
+                    } else {
+                        val text = read.read.ifEmpty { when (inst.state) {
+                            RunState.STARTING -> read.row.spent ?: "启动中，可以离开"
+                            RunState.FAILED -> inst.shortReason.ifEmpty { inst.reason }
+                            else -> inst.reason.ifEmpty { read.row.stopped.orEmpty() }
+                        } }
+                        val min = if (read.read == "正在核对状态" && metrics.width == width) with(density) { metrics.height.toDp() } else 0.dp
+                        val ink = when { failed -> c.badFg; read.note -> c.warnFg; else -> c.soft }
+                        FlowRow(Modifier.heightIn(min = min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (inline) Status()
+                            if (text.isNotEmpty()) BasicText(text.wrappable(), Modifier.k("$tag.read"), style = small.copy(color = ink))
+                        }
                     }
                 }
-            } else {
-                val text = read.read.ifEmpty { when (inst.state) {
-                    RunState.STARTING -> read.row.spent ?: "启动中，可以离开"
-                    RunState.FAILED -> inst.shortReason.ifEmpty { inst.reason }
-                    else -> inst.reason.ifEmpty { read.row.stopped.orEmpty() }
-                } }
-                if (text.isNotEmpty()) BasicText(text.wrappable(), Modifier.k("$tag.read"),
-                    style = small.copy(color = if (read.note) c.warnFg else c.soft))
             }
         }
     }

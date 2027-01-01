@@ -70,12 +70,12 @@ class SparkTest {
 
     @Test fun metricTickFormattingAndBounds() {
         assertEquals("87%", formatMetricTick(MetricId.GPU, 0.87))
-        assertEquals("8 GiB", formatMetricTick(MetricId.VRAM, 8.0 * 1073741824.0))
+        assertEquals("8.0", formatMetricTick(MetricId.VRAM, 8.0 * 1073741824.0))
         assertEquals("1.5s", formatMetricTick(MetricId.TTFT, 1500.0))
-        assertEquals("24ms", formatMetricTick(MetricId.ITL, 24.0))
-        assertEquals("218W", formatMetricTick(MetricId.POWER, 218.0))
-        assertEquals("62°C", formatMetricTick(MetricId.TEMP, 62.0))
-        assertEquals(0.0 to 1.0, metricPlotBounds(MetricId.KV_RATIO, 0.5, 0.5))
+        assertEquals("24", formatMetricTick(MetricId.ITL, 24.0))
+        assertEquals("218", formatMetricTick(MetricId.POWER, 218.0))
+        assertEquals("62", formatMetricTick(MetricId.TEMP, 62.0))
+        assertEquals(0.0 to .55, metricPlotBounds(MetricId.KV_RATIO, 0.5, 0.5))
         val (lo, hi) = metricPlotBounds(MetricId.POWER, 100.0, 200.0)
         assertTrue(lo < 100.0 && hi > 200.0)
     }
@@ -108,10 +108,10 @@ class SparkTest {
             }
         }
         waitForIdle()
-        onNodeWithTag("mexp.plot", useUnmergedTree = true).assertHeightIsEqualTo(84.dp)
+        onNodeWithTag("mexp.plot", useUnmergedTree = true).assertHeightIsEqualTo(104.dp)
         onNodeWithTag("mexp.tick.0", useUnmergedTree = true).assertExists()
         onNodeWithTag("mexp.axis.0", useUnmergedTree = true).assertExists()
-        onNodeWithTag("mexp.axis.1", useUnmergedTree = true).assertExists()
+        onNodeWithTag("mexp.axis.1", useUnmergedTree = true).assertDoesNotExist()
         onNodeWithTag("mexp.axis.2", useUnmergedTree = true).assertTextEquals("现在")
     }
 
@@ -123,7 +123,8 @@ class SparkTest {
         runOnUiThread {
             activity!!.setContent {
                 val frame = focusFrame(target) { it }
-                SideEffect { shown = frame }
+                val value = frame()
+                SideEffect { shown = value }
                 Column(Modifier.requiredWidth(160.dp)) {
                     Spark(listOf(1.0, 2.0, null, 3.0), Colors.light.ink,
                         listOf(1.0, null, 2.0, 1.0), Colors.light.lanes[0], Modifier.testTag("spark"), target)

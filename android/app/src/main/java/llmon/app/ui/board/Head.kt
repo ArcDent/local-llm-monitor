@@ -1,9 +1,6 @@
 package llmon.app.ui.board
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -72,37 +69,33 @@ fun MachineHead(
     val late = machine.isOffline()
 
     val press = rememberPressProgress(many, survivesClick = false, targetKey = machine.id)
-    val shape = RoundedCornerShape(8.dp)
     val fresh = machine.freshness(zone)
-    val nameStyle = type(17, 600, c.ink, leading = 1.3f)
-    val freshStyle = type(13, if (late) 600 else 450, if (late) c.warnFg else c.soft)
+    val nameStyle = lineType(17, 22, 600)
+    val freshStyle = lineType(13, 20, if (late) 600 else 450, if (late) c.warnFg else c.soft)
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
     @Composable fun Fresh() {
-        Row(Modifier.widthIn(min = 120.dp).k("head.fresh"), Arrangement.spacedBy(6.dp, Alignment.End), Alignment.CenterVertically) {
+        Row(Modifier.padding(end = 4.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
             if (late) Icon(Glyph.BROKEN, 14.dp, c.warnFg)
-            BasicText(fresh, style = freshStyle)
+            BasicText(fresh, Modifier.k("head.fresh"), style = freshStyle)
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // 先按两项的自然宽度分行，机器名称再占满所在行的剩余宽度。
         val below = with(density) {
-            val nameWidth = measure.measure(machine.name, nameStyle, softWrap = false).size.width.toDp() + if (many) 44.dp else 0.dp
-            val freshWidth = measure.measure(fresh, freshStyle, softWrap = false).size.width.toDp() + if (late) 20.dp else 0.dp
-            (nameWidth + 12.dp + maxOf(120.dp, freshWidth)).roundToPx() > constraints.maxWidth
+            val nameWidth = measure.measure(machine.name, nameStyle, softWrap = false).size.width.toDp()
+            val freshWidth = measure.measure(fresh, freshStyle, softWrap = false).size.width.toDp()
+            nameWidth + freshWidth + 20.dp + (if (late) 20.dp else 0.dp) + (if (many) 20.dp else 0.dp) > maxWidth
         }
-        Column {
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 48.dp)
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).k("head.machine")
                     .then(if (!many) Modifier else Modifier
                         .semantics { contentDescription = "切换推理机器，当前 ${machine.name}" }
-                        .pressFeedback(press, onClick = onOpenMachines)
-                        .background(srgbMixOver(c.surface, c.wash, c.wash.alpha * press.value), shape)
-                        .border(1.dp, srgbLerp(c.controlLine, c.controlHover, press.value), shape))
-                    .k("head.machine").padding(horizontal = if (many) 11.dp else 0.dp),
+                        .pressFeedback(press, onClick = onOpenMachines))
+                    .pressFill(press, c.ink.copy(alpha = 0f), c.ink, radius = 12.dp).padding(start = 4.dp),
                     Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                    BasicText(machine.name.wrappable(), Modifier.weight(1f).k("head.name"), style = nameStyle)
-                    if (many) Icon(Glyph.MENU_DOWN, 16.dp, c.ink)
+                    BasicText(machine.name.wrappable(), Modifier.weight(1f, false).k("head.name"), style = nameStyle)
+                    if (many) Icon(Glyph.MENU_DOWN, 14.dp, c.soft)
                 }
                 if (!below) Fresh()
             }

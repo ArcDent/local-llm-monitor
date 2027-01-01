@@ -922,7 +922,7 @@
   const sourceIndex = ['dashboard', 'launch', 'takeover', 'frameworks', 'settings'].indexOf(source);
   let entering = sourceIndex >= 0;
   board.start();
-  Board.demo(board, 'flow', e => FlowTheme.change(e, board.theme, 'toggle'));
+  Board.demo(board, e => FlowTheme.change(e, board.theme, 'toggle'));
   document.querySelector('.demo')?.append(h('span', null, '统一端口'), ...[['on', '开着'], ['off', '没开'], ['unknown', '读不到'], ['error', '出错'], ['missing', '有没添加的标识']].map(([mode, label]) =>
     h('button', { type: 'button', onclick: () => { entryMode = mode; syncSiteLinks(); if (ui.entry?.isConnected) drawEntry(true); } }, label)));
 })();

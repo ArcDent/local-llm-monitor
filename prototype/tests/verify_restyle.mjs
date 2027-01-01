@@ -6,8 +6,7 @@ const getArg = (name, def) => {
   const i = args.indexOf('--' + name);
   return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 };
-const demos = getArg('demos', 'flow,cells,sum,lines').split(',').filter(Boolean);
-if (!demos.every(d => ['flow','cells','sum','lines'].includes(d))) throw Error('Unknown demo');
+const demo = 'flow';
 const outDir = getArg('out', outputDir('boards'));
 const fullMode = args.includes('--full');
 fs.mkdirSync(outDir, { recursive: true });
@@ -142,18 +141,16 @@ const chrome = await startTest();
 const { baseUrl } = chrome;
 const results = [];
 try {
-  for (const demo of demos) {
-    for (const spec of cases) {
-      const r = await captureCase(chrome.browser, baseUrl, demo, spec);
-      results.push(r);
-      const flags = [];
-      if (r.errors.length) flags.push(`ERR(${r.errors.length})`);
-      if (r.metrics.horizOverflow > 1) flags.push(`OVERFLOW_X=${r.metrics.horizOverflow}`);
-      if (r.metrics.zeroSizeCanvas) flags.push(`ZERO_CANVAS=${r.metrics.zeroSizeCanvas}`);
-      if (r.metrics.clippedTexts?.length) flags.push(`CLIP=${r.metrics.clippedTexts.join(',')}`);
-      console.log(`${demo}/${spec.name}: ${r.metrics.pageHeight}px (vh ${r.metrics.viewportHeight}) ${flags.join(' ') || 'OK'}`);
-      if (r.errors.length) console.error('  ', r.errors.join(' | '));
-    }
+  for (const spec of cases) {
+    const r = await captureCase(chrome.browser, baseUrl, demo, spec);
+    results.push(r);
+    const flags = [];
+    if (r.errors.length) flags.push(`ERR(${r.errors.length})`);
+    if (r.metrics.horizOverflow > 1) flags.push(`OVERFLOW_X=${r.metrics.horizOverflow}`);
+    if (r.metrics.zeroSizeCanvas) flags.push(`ZERO_CANVAS=${r.metrics.zeroSizeCanvas}`);
+    if (r.metrics.clippedTexts?.length) flags.push(`CLIP=${r.metrics.clippedTexts.join(',')}`);
+    console.log(`${demo}/${spec.name}: ${r.metrics.pageHeight}px (vh ${r.metrics.viewportHeight}) ${flags.join(' ') || 'OK'}`);
+    if (r.errors.length) console.error('  ', r.errors.join(' | '));
   }
 } finally {
   await chrome.close();

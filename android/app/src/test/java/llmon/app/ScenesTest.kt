@@ -1,5 +1,6 @@
 package llmon.app
 
+import kotlin.math.roundToLong
 import kotlinx.serialization.json.*
 import llmon.app.core.*
 import llmon.app.ui.*
@@ -27,7 +28,7 @@ class ScenesTest {
             val id = it.jsonPrimitive.content
             id to loadScene(resource("scenes/$id"))
         }
-        assertEquals(71, all.size)
+        assertEquals(72, all.size)
 
         // 日常场景（dailyThree）：4 个实例 + 显卡 0（8.5 + 10.0 + 1.8 + 1.0 = 21.3 GiB）+ 完整 v2 管理演示数据。
         val (dailyState, dailyPlace) = all.getValue("daily")
@@ -71,6 +72,14 @@ class ScenesTest {
         assertEquals("cfg", all.getValue("detail_cfg").second.detailTab)
         assertTrue(all.getValue("detail_portbad").first.machine!!.instances.first().portInUse)
         assertNull(all.getValue("crowd").first.machine!!.gpus.first().parts)
+        val (gpuState, gpuPlace) = all.getValue("gpu8")
+        val cards = gpuState.machine!!.gpus
+        assertEquals(Tab.GPU, gpuPlace.tab)
+        assertEquals((0..7).toList(), cards.map { it.index })
+        assertEquals(cards.map { it.id }, gpuState.ops.gpuSettings.map { it.id })
+        assertEquals(listOf("chatbot", "ling-flash"), cards.first().parts!!.map { it.instanceId })
+        assertEquals((8.8 * (1L shl 30)).roundToLong(), cards.first().usedBytes)
+        assertNull(cards[4].temperature)
         assertEquals(Trouble.UNREACHABLE, all.getValue("stale").first.machine!!.trouble)
         assertEquals(Sub.NoticePage, all.getValue("notes").second.sub)
         assertEquals(Scope.READ, all.getValue("readonly").first.binding!!.scope)

@@ -111,12 +111,12 @@ internal fun overlayPaths(lane: Lane, width: Float, height: Float, span: Int, sc
 }
 
 @Composable
-internal fun flowLevel(on: Boolean, ms: Int = 180): Float {
+internal fun flowLevel(on: Boolean): Progress {
     val goal = if (on) 1f else 0f
     val still = rememberCoroutineScope().speedScale == 0f
-    val progress = remember { Progress(goal) }
-    LaunchedEffect(goal, still) { if (still) progress.set(goal) else progress.go(this, goal, ms, FLOW) }
-    return if (still) goal else progress.now
+    val progress = remember(still, if (still) goal else null) { Progress(goal) }
+    LaunchedEffect(goal, still) { if (still) progress.set(goal) else progress.go(this, goal, 180, FLOW) }
+    return progress
 }
 
 private class Overlay(var lane: Lane, val alpha: Progress)
@@ -140,7 +140,7 @@ fun Stream(
         key(lane.id.ifEmpty { index.toString() }) {
             val alpha = flowLevel(lane.focused != false)
             val line = flowLevel(lane.focused == true)
-            (.24f + .76f * alpha) to Stroke(1.1f + .2f * line, join = StrokeJoin.Round)
+            alpha to line
         }
     })
     val overlays = remember(still) { mutableStateMapOf<String, Overlay>().apply {
@@ -174,9 +174,10 @@ fun Stream(
             scale(density, Offset.Zero) {
                 clipRect(0f, 0f, w + 1.5f, h) {
                     translate(left = if (still) 0f else slide.now * points * w / (span - 1)) {
+                        val strokes = strengths.map { (_, line) -> Stroke(1.1f + .2f * line.now, join = StrokeJoin.Round) }
                         for (p in plot.paths) {
-                            val (alpha, stroke) = strengths[p.laneIndex]
-                            drawPath(p.path, p.ink, p.alpha * alpha, style = stroke)
+                            val alpha = .24f + .76f * strengths[p.laneIndex].first.now
+                            drawPath(p.path, p.ink, p.alpha * alpha, style = strokes[p.laneIndex])
                         }
                         for ((paths, alpha) in extra) for (p in paths) {
                             drawPath(p.path, p.ink, p.alpha * alpha.now, style = focusStroke)

@@ -26,14 +26,15 @@ class BoardMotionTest {
     private val warning = machine.copy(alerts = listOf(hot), gpus = machine.gpus.map { it.copy(temperature = 99.0) })
     private fun board(m: Machine) = daily.copy(machines = listOf(m))
 
-    @Test fun readingDoesNotFinishAlert() = film(board(machine)) {
-        val refreshed = warning.copy(instances = machine.instances.map { it.copy(generation = 60.0) })
+    @Test fun readingDoesNotInterruptAlertRecovery() = film(board(machine)) {
+        frames({ state = board(warning) }, 2) { node("todo.0") }
+        val refreshed = machine.copy(instances = machine.instances.map { it.copy(generation = 60.0) })
         var n = 0
-        val y = frames({ state = board(warning) }) {
+        val y = frames({ state = board(machine) }) {
             if (++n == 9) test.runOnUiThread { state = board(refreshed) }
             top("fig.gen.label")!!
         }
-        assertSmooth("告警展开中刷新", y)
+        assertSmooth("告警收起中刷新", y)
     }
 
     @Test fun alertCoversFigures() = film(board(machine)) {
@@ -53,8 +54,7 @@ class BoardMotionTest {
         assertNull(node("todo.0"))
         val y = frames({ state = board(warning) }) { top("fig.gen.label")!! }
         assertEquals(end, y.last())
-        assertTrue(y[3] < end - 10)
-        assertSmooth("同一张显卡再次过热", y)
+        assertEquals(listOf(close.last(), end), y.distinct())
     }
 
     @Test fun draggingReleasesRows() = film(board(machine), height = 570) {
@@ -111,18 +111,20 @@ class BoardMotionTest {
         val fault = Alert("f1", AlertKind.FAILED, instanceId = "chatbot", title = "chatbot 启动失败", text = "显存不足")
         val other = Machine("nas-lab", "nas-lab", alerts = listOf(Alert("o1", AlertKind.QUEUE, title = "排队", text = "")))
 
-        // 首条不急的告警：连 14dp 留白和分隔线一起慢慢让位，首帧不能先跳 15dp。
         val openWarn = frames({ state = board(warning) }) { top("fig.gen.label")!! }
-        assertTrue("应展开告警：$openWarn", openWarn.last() > base + 60f)
-        val firstJump = openWarn.first { it != base } - base
-        assertTrue("首条告警首帧不应先跳留白（跳了 ${firstJump}dp）：$openWarn", firstJump < 8f)
-        assertSmooth("首条告警含留白让位", openWarn)
+        assertTrue("首条告警当帧到位：$openWarn", openWarn.distinct() == listOf(base, base + 64f))
 
         // 故障 0ms 直接到位。
-        val both = warning.copy(alerts = listOf(fault, hot))
+        val both = warning.copy(alerts = listOf(hot, fault))
         val addFault = frames({ state = board(both) }, 4) { top("fig.gen.label")!! }
         assertTrue("故障应 0ms 到位：$addFault", addFault.first { it != addFault.first() } - addFault.first() > 40f)
 
+        test.onNodeWithTag("todo.0.title", true).assertTextEquals(fault.title)
+        test.onNodeWithTag("todo.1", true).assertDoesNotExist()
+        test.onNodeWithTag("todo.more", true).performClick()
+        test.onNodeWithTag("todo.1.title", true).assertTextEquals(hot.title)
+        test.onNodeWithTag("todo.more", true).performClick()
+        test.waitForIdle()
         // 中间一条恢复在原处 260ms 收起，最后一条恢复连留白一起收。
         val dropOne = frames({ state = board(machine.copy(alerts = listOf(fault))) }) { top("fig.gen.label")!! }
         assertSmooth("单条告警收起", dropOne)
@@ -155,7 +157,7 @@ class BoardMotionTest {
 
         val badKey = machine.copy(staleSince = 1_798_093_828_000L, trouble = Trouble.KEY, route = -1)
         val keyAppear = frames({ state = board(badKey) }, 4) { top("fig.gen.label")!! }
-        assertTrue("密钥失效应 0ms 到位：$keyAppear", keyAppear.first { it != base } - base > 100f)
+        assertTrue("密钥失效应 0ms 到位：$keyAppear", keyAppear.distinct() == listOf(base, base + 100f))
         val keyClose = frames({ state = board(machine) }) { top("fig.gen.label")!! }
         assertSmooth("密钥失效恢复收起", keyClose)
         assertEquals(base, keyClose.last(), 0.5f)
@@ -166,7 +168,7 @@ class BoardMotionTest {
         val p2 = PastAlert("r2", "coder", "排过队", 1_798_076_460_000L, 1_798_076_580_000L)
         val p3 = PastAlert("r3", "q4-test", "变慢过", 1_798_082_400_000L, 1_798_083_060_000L)
         val start = board(machine.copy(past = listOf(p1, p2, p3)))
-        film(start) {
+        film(start, height = 2000) {
             fun dismissPending() {
                 val id = sent.filterIsInstance<Action.DismissPast>().lastOrNull()?.id ?: return
                 val cur = state.machine!!
@@ -176,7 +178,9 @@ class BoardMotionTest {
             }
             test.onNodeWithTag("past", true).performClick()
             test.waitForIdle()
-            val y3 = top("fig.gen.label")!!
+            fun pastHeight() = test.onAllNodesWithContentDescription("已恢复的记录", useUnmergedTree = true)
+                .fetchSemanticsNodes().singleOrNull()?.size?.height?.div(3f) ?: 0f
+            val y3 = pastHeight()
 
             // 没过门槛弹回。
             val x0 = node("past.item.0")!!.positionInRoot.x / 3f
@@ -197,7 +201,7 @@ class BoardMotionTest {
             val threeToTwo = frames({
                 test.onNodeWithTag("past.item.0", true).performTouchInput { up() }
                 dismissPending()
-            }) { top("fig.gen.label")!! }
+            }) { pastHeight() }
             assertTrue("3 变 2 应缩小高度：$threeToTwo", threeToTwo.last() < y3 - 40f)
             assertSmooth("已恢复 3 变 2", threeToTwo)
 
@@ -211,27 +215,27 @@ class BoardMotionTest {
                 dismissPending()
             }) {
                 val itemX = node("past.item.0")?.positionInRoot?.x?.div(3f)
-                top("fig.gen.label")!! to itemX
+                pastHeight() to itemX
             }
             val slidLeft = twoToOne.mapNotNull { it.second }.drop(1)
             assertTrue("向左划掉应继续向左滑出：初=$xBefore 过程=$slidLeft", slidLeft.any { it < xBefore - 20f })
             assertTrue("2 变 1 应缩小到单行高度：$twoToOne", twoToOne.last().first < threeToTwo.last() - 80f)
             assertSmooth("已恢复 2 变 1", twoToOne.map { it.first })
 
-            // 1 条变 0 条：连 14dp 留白一起收。
+            // 1 条变 0 条：收起剩下的一行。
             test.onNodeWithTag("past", true).performTouchInput {
                 down(Offset(40f, 30f)); moveBy(Offset(420f, 0f))
             }
             val oneToZero = frames({
                 test.onNodeWithTag("past", true).performTouchInput { up() }
                 dismissPending()
-            }) { top("fig.gen.label")!! }
-            assertTrue("1 变 0 应连 14dp 留白一起收：$oneToZero", oneToZero.last() < twoToOne.last().first - 55f)
+            }) { pastHeight() }
+            assertTrue("1 变 0 应收起剩下的一行：$oneToZero", oneToZero.last() < twoToOne.last().first - 50f)
             assertSmooth("已恢复 1 变 0", oneToZero)
             assertNull(node("past"))
 
             // 读屏的「划掉」动作照旧可用。
-            frames({ state = board(machine.copy(past = listOf(p1))) }) { top("fig.gen.label")!! }
+            frames({ state = board(machine.copy(past = listOf(p1))) }) { pastHeight() }
             val a11y = node("past")!!.parent!!.config.getOrNull(SemanticsActions.CustomActions)
                 ?: node("past")!!.config.getOrNull(SemanticsActions.CustomActions)
             val swipeAct = a11y?.firstOrNull { it.label == "划掉" }
@@ -239,7 +243,7 @@ class BoardMotionTest {
             val a11yClose = frames({
                 swipeAct!!.action()
                 dismissPending()
-            }) { top("fig.gen.label")!! }
+            }) { pastHeight() }
             assertSmooth("读屏划掉收起", a11yClose)
             assertNull(node("past"))
         }
@@ -289,7 +293,7 @@ class BoardMotionTest {
             assertEquals(.2f, dragOpacity(270f * sign), .0001f)
             assertEquals(.5f, dragOpacity(130f * sign), .0001f)
         }
-        film(board(machine.copy(past = listOf(past)))) {
+        film(board(machine.copy(past = listOf(past))), height = 1800) {
             val row = test.onNodeWithTag("past", true)
             for (dp in listOf(109, 110, 111)) {
                 row.performTouchInput { down(Offset(90f, 45f)); moveBy(Offset(dp * 3f, 0f)); up() }
@@ -298,7 +302,7 @@ class BoardMotionTest {
             }
             assertEquals(listOf(Action.DismissPast("r")), sent)
         }
-        film(board(machine.copy(past = listOf(past)))) {
+        film(board(machine.copy(past = listOf(past))), height = 1800) {
             val action = node("past")!!.parent!!.config[SemanticsActions.CustomActions].single()
             test.onNodeWithText("划掉", useUnmergedTree = true).performClick()
             test.runOnIdle { action.action() }
@@ -319,49 +323,44 @@ class BoardMotionTest {
         test.onNodeWithTag("metrics.range.2").assertIsNotEnabled()
         val failed = reading.copy(pendingRange = null, historyError = "读取失败，已恢复上次时间范围")
         assertNotNull(frames({ state = board(failed) }, 1) { node("metrics.tip") }.last())
-        test.onNodeWithTag("metrics.tip", true).assertTextEquals(failed.historyError)
+        test.onNodeWithTag("metrics.tip").assertTextEquals(failed.historyError)
     }
 
-    @Test fun connectorCentersAndTimedHandoffKeepCardMounted() {
-        for (d in listOf(1f, 1.5f, 2f, 2.625f, 3f)) {
-            val w = 350 * d
-            assertEquals(85.5f * d, connectorCenter(w, d, 0, false), .01f)
-            assertEquals(264.5f * d, connectorCenter(w, d, 1, false), .01f)
-            assertEquals(175f * d, connectorCenter(w, d, 1, true), .01f)
-        }
+    @Test fun accentLineAndTimedHandoffKeepCardMounted() {
         for (ms in 0..260) {
             val t = ms / 260f
             assertEquals(ms < 104, out(t) > 0)
             assertEquals(ms > 104, into(t) > 0)
         }
         film(board(machine).copy(prefs = Prefs(metrics = MetricId.entries))) {
-            fun checkCenter(cell: Int, column: Int) {
+            fun checkExpanded(cell: Int) {
                 val tile = node("metric.$cell")!!
-                val line = node("mexp.connector.$column")!!
-                assertEquals(6, line.size.width)
-                assertEquals(24, line.size.height)
-                assertEquals(tile.positionInRoot.x + tile.size.width / 2f, line.positionInRoot.x + line.size.width / 2f, 1f)
-                assertEquals(tile.positionInRoot.y + tile.size.height, line.positionInRoot.y, 1f)
-                assertEquals(84f, height("mexp.plot")!!, .1f)
+                assertEquals(tile.positionInRoot.y + tile.size.height, node("mexp")!!.positionInRoot.y, 1f)
+                assertEquals(104f, height("mexp.plot")!!, .1f)
+                val img = test.onNodeWithTag("metric.$cell", true).captureToImage().toPixelMap()
+                for (x in listOf(4, img.width / 2, img.width - 5)) {
+                    assertTrue(img[x, img.height - 5].blue - img[x, img.height - 5].red > .3f)
+                    assertTrue(img[x, img.height - 10].blue - img[x, img.height - 10].red < .3f)
+                }
             }
             test.onNodeWithTag("metric.0", true).performClick()
             test.waitForIdle()
-            checkCenter(0, 0)
+            checkExpanded(0)
             val h = frames({ test.onNodeWithTag("metric.1", true).performClick() }, 22) {
-                node("mexp.connector.1")?.parent?.size?.height ?: node("mexp.connector.0")?.parent?.size?.height ?: 0
+                node("mexp")?.size?.height ?: 0
             }
-            assertTrue("详图不应收空 $h", h.all { it > 84 * 3 })
-            checkCenter(1, 1)
+            assertTrue("详图不应收空 $h", h.all { it > 104 * 3 })
+            checkExpanded(1)
             test.onNodeWithTag("metric.12", true).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
             test.waitForIdle()
-            checkCenter(12, 0)
+            checkExpanded(12)
         }
     }
 
-    @Test fun droppingToThreeClosesMenuAsBothColumnsGrow() {
+    @Test fun droppingToThreeClosesMenuWithoutResizing() {
         val items = (1..4).map { n -> machine.instances.first().copy(id = "m$n", name = "model-$n", color = n, state = RunState.RUNNING) }
         film(board(machine.copy(instances = items))) {
-            test.onNodeWithTag("model.pack", true).performClick()
+            test.onNodeWithTag("model.rest", true).performClick()
             test.waitForIdle()
             assertNotNull(node("menu"))
             val trace = frames({ state = board(machine.copy(instances = items.take(3))) }, 24) {
@@ -369,12 +368,77 @@ class BoardMotionTest {
             }
             assertTrue(trace.drop(2).none { it.second })
             assertTrue(trace.all { abs(it.third) < .5f })
-            assertEquals(108f, trace.first().first, .5f)
-            assertEquals(178f, trace.last().first, .5f)
-            assertSmooth("拼块换三项", trace.map { it.first })
-            assertNull(node("model.pack"))
+            assertEquals(180f, trace.first().first, .5f)
+            assertEquals(180f, trace.last().first, .5f)
+            assertSmooth("菜单换三项", trace.map { it.first })
+            assertNull(node("model.rest"))
             assertNotNull(node("model.2"))
         }
+    }
+
+    @Test fun selectedThirdKeepsItsCheckWhenFourthStarts() {
+        val four = machine.instances.map { it.copy(state = RunState.RUNNING) }
+        film(board(machine)) {
+            test.onNodeWithTag("model.2", true).performSemanticsAction(SemanticsActions.OnClick)
+            test.waitForIdle()
+            fun mark(): List<Int> {
+                val item = if (node("model.rest") == null) "model.2" else "model.rest"
+                test.onNodeWithTag(item, true).assertIsSelected()
+                test.onNodeWithTag("$item.name", true).assertTextEquals(four[2].name)
+                val pixels = test.onNodeWithTag("$item.mark", true).captureToImage().toPixelMap()
+                return List(pixels.height * pixels.width) { i -> pixels[i % pixels.width, i / pixels.width].hashCode() }
+            }
+            val firstTwo = listOf(top("model.0"), top("model.1"))
+            val trace = frames({ state = board(machine.copy(instances = four)) }, 15) {
+                assertEquals(firstTwo, listOf(top("model.0"), top("model.1")))
+                mark()
+            }
+            assertEquals("第四个启动时勾选不能重播", 1, trace.distinct().size)
+            test.onNodeWithTag("inst.embed-zh.gen", true).assertDoesNotExist()
+            test.onNodeWithTag("model.rest", true).performClick()
+            test.onNodeWithTag("menu.0", true).assertIsSelected()
+        }
+    }
+
+    @Test fun rangeWaitsForDataAndMovesPlotsWithTheirAxes() = film(board(machine.copy(cachedRange = MetricRange.M15))) {
+        test.onNodeWithTag("metric.0", true).performSemanticsAction(SemanticsActions.OnClick)
+        test.waitForIdle()
+        val tags = listOf("stream", "stream.axis.0", "metric.0.spark", "mexp.plot", "mexp.axis.0")
+        val start = tags.map { node(it)!!.positionInRoot.x }
+        fun shifts() = tags.mapIndexed { i, tag -> (node(tag)!!.positionInRoot.x - start[i]) / 3f }
+        fun change(to: MetricRange, direction: Int) {
+            val reading = state.machine!!.copy(pendingRange = to)
+            val wait = frames({ state = board(reading) }, 20) { shifts() }
+            assertTrue(wait.flatten().all { abs(it) < .1f })
+            test.onNodeWithTag("metrics.tip").assertTextEquals("正在读取 ${to.label}")
+            val trace = frames({ state = board(reading.copy(cachedRange = to, pendingRange = null)) }, 23) { shifts() }
+            for ((i, tag) in tags.withIndex()) {
+                val travel = trace.map { it[i] * direction }
+                assertTrue("$tag 旧图应先移出 $travel", travel.take(9).max() > 10f)
+                assertTrue("$tag 新图应从另一侧移入 $travel", travel.drop(7).min() < -10f)
+                assertEquals(0f, travel.last(), .1f)
+            }
+            for (frame in trace) {
+                assertEquals(frame[0], frame[1], .1f)
+                assertEquals(frame[3], frame[4], .1f)
+            }
+        }
+        change(MetricRange.H24, 1)
+        change(MetricRange.H1, -1)
+    }
+
+    @Test fun instanceAndMetricHeadingsRevealEachOther() = film(loadScene(resource("scenes/nine")).first) {
+        fun jump(button: String, title: String): List<Float> {
+            val action = node(button)!!.config[SemanticsActions.OnClick].action!!
+            return frames({ action() }, 25) { top(title)!! }
+        }
+        val down = jump("insts.metrics", "metrics.title")
+        assertSmooth("跳到指标", down)
+        assertTrue("$down", down.last() < down.first() - 300f)
+        assertTrue("$down", down.last() < top("dock")!! - 40f)
+        val back = jump("metrics.insts", "insts.title")
+        assertSmooth("返回实例", back)
+        assertTrue("$back", back.last() in 40f..100f)
     }
 
     @Test fun longFocusAddsOneFoldWithoutMovingRange() {
@@ -387,8 +451,8 @@ class BoardMotionTest {
                 top("glance")!!
             }
             assertSmooth("长名称聚焦条折行", positions)
-            assertEquals(48f, positions.last() - positions.first(), .5f)
-            assertEquals(y + 48, top("metrics.focus")!!, .5f)
+            assertEquals(44f, positions.last() - positions.first(), .5f)
+            assertEquals(y + 44, top("metrics.focus")!!, .5f)
             assertNull(node("metric.0"))
         }
     }

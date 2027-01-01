@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import llmon.app.core.Words
 import llmon.app.ui.bind.Bind
 import llmon.app.ui.board.BoardPage
+import llmon.app.ui.board.MetricSheet
 import llmon.app.ui.board.freshness
 import llmon.app.ui.board.woes
 import llmon.app.ui.detail.DetailPage
@@ -70,6 +71,7 @@ fun App(state: AppState, nav: Nav, send: (Action) -> Unit) {
         }
         CompositionLocalProvider(LocalPopups provides nav.popups) {
             MachinesMenu(nav.place.machinesMenu && state.machines.size > 1, state, nav, send)
+            MetricSheet(nav.metricsOpen, state.prefs.metrics, nav::closeMetrics, send)
         }
     }
 }
@@ -95,15 +97,13 @@ private fun MachinesMenu(open: Boolean, state: AppState, nav: Nav, send: (Action
                 },
                 modifier = Modifier.k("menu.$i"),
                 selected = current,
-                machines = true,
             ) {
                 Column(Modifier.weight(1f)) {
-                    BasicText(machine.name.wrappable(), Modifier.k("menu.$i.name"), style = type(15, 600, c.ink))
+                    BasicText(machine.name.wrappable(), Modifier.k("menu.$i.name"), style = lineType(15, 22, 500, c.ink))
                     BasicText(
                         if (current) machine.freshness(clock.zone) else "${Words.ago(machine.checkedAt, now)}前检查",
                         Modifier.k("menu.$i.text"),
-                        // 样式稿 small 为行内元素，行盒继承外层 14px * 1.571 的行高。
-                        style = type(13, 450, c.soft, leading = 22f / 13f),
+                        style = lineType(13, 20, color = c.soft),
                     )
                 }
                 val woe = machine.woes().firstOrNull()
@@ -114,7 +114,7 @@ private fun MachinesMenu(open: Boolean, state: AppState, nav: Nav, send: (Action
                 } else if (!current) {
                     BasicText("正常", Modifier.k("menu.$i.right"), style = type(14, 450, c.soft))
                 }
-                if (current) Icon(Glyph.CHECK, 16.dp, c.ink)
+                if (current) Icon(Glyph.CHECK, 16.dp, c.accent)
             }
         }
     }

@@ -11,22 +11,21 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import llmon.app.core.Address
+import llmon.app.core.AddressState
 import llmon.app.core.AddressView
 import llmon.app.core.Machine
 import llmon.app.core.Parsed
-import llmon.app.core.Scope
+import llmon.app.core.RunState
 import llmon.app.core.Trouble
 import llmon.app.core.Words
 import llmon.app.ui.Action
@@ -41,7 +40,7 @@ import llmon.app.ui.frame.Page
 import llmon.app.ui.frame.PageColumn
 import llmon.app.ui.k
 import llmon.app.ui.ops.editFocus
-import llmon.app.ui.ops.rowPress
+import llmon.app.ui.ops.scopeName
 import llmon.app.ui.parts.*
 import llmon.app.ui.theme.*
 
@@ -54,27 +53,18 @@ private sealed interface AddrEdit {
     data class New(override val text: String = "https://", override val original: String = "https://", override val error: String = "") : AddrEdit
 }
 
-
 private sealed interface AddrSlot {
     data class View(
         val addr: AddressView,
         val using: Boolean,
         val index: Int,
-        val topDivider: Boolean,
         val showMore: Boolean,
     ) : AddrSlot
     data class Edit(
         val text: String,
         val original: String,
         val error: String,
-        val topDivider: Boolean,
     ) : AddrSlot
-}
-
-private fun scopeLabel(scope: Scope): String = when (scope) {
-    Scope.READ -> "只读"
-    Scope.FULL -> "完全"
-    Scope.OPERATE -> "看和启停"
 }
 
 @Composable
@@ -144,19 +134,7 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
 
     Box(Modifier.fillMaxSize()) {
         PageColumn(Page.MachinePage(machine.id)) {
-            BackBar(if (nav.place.tab == Tab.SET) "返回设置" else "返回") { nav.back() }
-            BasicText(machine.name.wrappable(), Modifier.k("title"), style = type(26, 550, c.ink, leading = 1.31f))
-            BasicText(
-                buildAnnotatedString {
-                    append("${scopeLabel(machine.scope)} · ${machine.version}")
-                    if (lateCheck) {
-                        withStyle(SpanStyle(color = c.warnFg)) { append("，${Words.ago(machine.checkedAt, now)}没检查") }
-                    }
-                },
-                Modifier.padding(top = 4.dp).k("sub"),
-                style = type(13, 450, c.soft, leading = 1.54f),
-            )
-
+            BackBar(if (nav.place.tab == Tab.SET) "返回设置" else "返回", machine.name) { nav.back() }
             val woes = machine.woes()
             val reason = troubleDetail(machine)?.second ?: when {
                 offline && machine.trouble != Trouble.AWAY ->
@@ -164,143 +142,123 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 offline || woes.isNotEmpty() -> woes.firstOrNull() ?: "当前网络到不了"
                 else -> null
             }
-            Column(Modifier.fillMaxWidth().padding(top = 20.dp)) {
-                BasicText(buildAnnotatedString {
-                    append("连接方式 · ")
-                    if (reason != null) withStyle(SpanStyle(color = c.badFg)) { append(reason) }
-                    else append(machine.routeLabel() ?: "${machine.addresses.size} 个地址")
-                }, Modifier.padding(bottom = 4.dp).k("cap.0"), style = type(13, 500, c.soft, leading = 1.54f))
-                if (edit != null) BasicText("先保存或取消当前编辑，再改其他地址。", style = type(13, 450, c.soft))
-                if (machine.addresses.size == 5) BasicText("最多保存 5 个地址。", style = type(13, 450, c.soft))
-                Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp)) {
-                    val used = HashSet<Int>(machine.addresses.size)
-                    val rows = machine.addresses.map { addr ->
-                        var k = rowKeys.getOrPut(addr.url) { ++keySeq[0] }
-                        if (!used.add(k)) {
-                            k = ++keySeq[0]
-                            rowKeys[addr.url] = k
-                            used.add(k)
-                        }
-                        addr to k
+            Held(reason, arrive = Arrive.NOW) {
+                Note(Tone.BAD, it, Modifier.padding(top = 12.dp, bottom = if (lateCheck) 0.dp else 12.dp).k("note.0"))
+            }
+            Fold(lateCheck, arrive = Arrive.NOW) {
+                Note(Tone.WARN, "已经 ${Words.ago(machine.checkedAt, now)}没有检查。", Modifier.padding(top = 12.dp).k("note.late"))
+            }
+            Spacer(Modifier.height(if (lateCheck) GroupGap else 8.dp))
+            SectionHead(if (reason != null) "地址" else machine.routeLabel() ?: "${machine.addresses.size} 个地址",
+                tag = "cap.0", action = {
+                    if (machine.addresses.size == 5) BasicText("最多 5 个", style = lineType(13, 20, color = c.soft))
+                    else Fold(edit !is AddrEdit.New) {
+                        Pill("添加地址", enabled = !isDirty, onClick = { edit = AddrEdit.New() },
+                            modifier = Modifier.k("addr.add"), textModifier = Modifier.k("addr.add.text"))
                     }
-                    key(machine.id) {
-                        // 每行都画顶线，列表最顶 1dp 用底色盖住，换序和删首行时分隔线不闪也不出在第一行上面。
-                        val maskTop = Modifier.drawWithContent {
-                            drawContent()
-                            val h = minOf(size.height, ceil(1.dp.toPx()))
-                            if (h > 0f) drawRect(c.page, Offset.Zero, Size(size.width, h))
-                        }
-                        Rows(rows, key = { it.second }, modifier = maskTop) { i, (addr, _) ->
-                            val cur = edit as? AddrEdit.Existing
-                            val slot: AddrSlot = if (cur != null && cur.original == addr.url) {
-                                AddrSlot.Edit(cur.text, cur.original, cur.error, topDivider = i > 0)
-                            } else {
-                                AddrSlot.View(addr, using = !offline && !machine.loading && woes.isEmpty() && i == machine.route,
-                                    index = i, topDivider = i > 0, showMore = machine.addresses.size > 1)
-                            }
-                            val topLine = if (i == 0) {
-                                Modifier.drawBehind {
-                                    val stroke = 1.dp.toPx()
-                                    drawLine(c.line, Offset(0f, stroke / 2f), Offset(size.width, stroke / 2f), stroke)
-                                }
-                            } else {
-                                Modifier
-                            }
-                            Swap(slot, Modifier.fillMaxWidth().then(topLine), key = { it is AddrSlot.Edit },
-                                immediate = slot is AddrSlot.Edit && slot.error.isNotEmpty()) { s ->
-                                val requester = remember { FocusRequester() }
-                                when (s) {
-                                    is AddrSlot.Edit -> InlineEdit(
-                                        focusRequester = requester,
-                                        inputModifier = Modifier.editFocus(requester, cur?.original == s.original),
-                                        value = s.text,
-                                        label = "地址",
-                                        error = s.error,
-                                        onChange = {
-                                            val active = edit as? AddrEdit.Existing
-                                            if (active != null && active.original == s.original) edit = active.copy(text = it, error = "")
-                                        },
-                                        onCancel = { if ((edit as? AddrEdit.Existing)?.original == s.original) edit = null },
-                                        onSave = { if ((edit as? AddrEdit.Existing)?.original == s.original) saveEdit() },
-                                        topDivider = s.topDivider,
-                                    )
-                                    is AddrSlot.View -> AddrRow(
-                                        addr = s.addr,
-                                        using = s.using,
-                                        index = s.index,
-                                        topDivider = s.topDivider,
-                                        editable = !isDirty,
-                                        showMore = s.showMore && !isDirty,
-                                        onEdit = { if (!isDirty) edit = AddrEdit.Existing(s.addr.url, s.addr.url) },
-                                        onMore = { rect -> menuAnchor = rect; menuFor = s.addr.url },
-                                    )
-                                }
-                            }
-                        }
-                        Held(edit as? AddrEdit.New, Modifier.fillMaxWidth(), immediate = !edit?.error.isNullOrEmpty()) { adding ->
-                            val requester = remember { FocusRequester() }
-                            InlineEdit(
-                                value = adding.text,
-                                focusRequester = requester,
-                                inputModifier = Modifier.editFocus(requester, edit is AddrEdit.New),
-                                label = "新地址",
-                                error = adding.error,
-                                onChange = {
-                                    val active = edit as? AddrEdit.New
-                                    if (active != null) edit = active.copy(text = it, error = "")
-                                },
-                                onCancel = { if (edit is AddrEdit.New) edit = null },
-                                onSave = { if (edit is AddrEdit.New) saveEdit() },
-                                topDivider = machine.addresses.isNotEmpty(),
-                            )
-                        }
+                })
+            Fold(isDirty) {
+                BasicText("先保存或取消正在改的地址。", Modifier.padding(4.dp, 6.dp), style = lineType(13, 20, color = c.soft))
+            }
+            Group(tag = "group.0") {
+                val used = HashSet<Int>(machine.addresses.size)
+                val rows = machine.addresses.map { addr ->
+                    var k = rowKeys.getOrPut(addr.url) { ++keySeq[0] }
+                    if (!used.add(k)) {
+                        k = ++keySeq[0]
+                        rowKeys[addr.url] = k
+                        used.add(k)
                     }
+                    addr to k
                 }
                 key(machine.id) {
-                    Fold(edit !is AddrEdit.New && machine.addresses.size < 5) {
-                        Pill(
-                            "添加地址",
-                            enabled = !isDirty,
-                            onClick = { edit = AddrEdit.New() },
-                            modifier = Modifier.k("addr.add"),
-                            textModifier = Modifier.k("addr.add.text"),
+                    // 每行都画顶线，列表最顶 1dp 用底色盖住，换序和删首行时分隔线不闪也不出在第一行上面。
+                    val maskTop = Modifier.drawWithContent {
+                        drawContent()
+                        val h = minOf(size.height, ceil(1.dp.toPx()))
+                        if (h > 0f) drawRect(c.surfaceElevated, Offset.Zero, Size(size.width, h))
+                    }
+                    Rows(rows, key = { it.second }, modifier = maskTop) { i, (addr, _) ->
+                        val cur = edit as? AddrEdit.Existing
+                        val slot: AddrSlot = if (cur != null && cur.original == addr.url) {
+                            AddrSlot.Edit(cur.text, cur.original, cur.error)
+                        } else {
+                            AddrSlot.View(addr, using = reason == null && !machine.loading && i == machine.route,
+                                index = i, showMore = machine.addresses.size > 1)
+                        }
+                        val topLine = Modifier.drawBehind {
+                            val inset = 16.dp.toPx()
+                            drawRect(c.line, Offset(inset, 0f), Size(size.width - 2 * inset, 1.dp.toPx()))
+                        }
+                        Swap(slot, Modifier.fillMaxWidth().then(topLine), key = { it is AddrSlot.Edit },
+                            immediate = slot is AddrSlot.Edit && slot.error.isNotEmpty()) { s ->
+                            val requester = remember { FocusRequester() }
+                            when (s) {
+                                is AddrSlot.Edit -> InlineEdit(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    focusRequester = requester,
+                                    inputModifier = Modifier.editFocus(requester, cur?.original == s.original),
+                                    value = s.text,
+                                    label = "地址",
+                                    error = s.error,
+                                    onChange = {
+                                        val active = edit as? AddrEdit.Existing
+                                        if (active != null && active.original == s.original) edit = active.copy(text = it, error = "")
+                                    },
+                                    onCancel = { if ((edit as? AddrEdit.Existing)?.original == s.original) edit = null },
+                                    onSave = { if ((edit as? AddrEdit.Existing)?.original == s.original) saveEdit() },
+                                    topDivider = false,
+                                )
+                                is AddrSlot.View -> MachineAddress(
+                                    addr = s.addr,
+                                    sub = if (s.using) "正在使用" else "",
+                                    index = s.index,
+                                    enabled = !isDirty,
+                                    showMore = s.showMore,
+                                    onEdit = { if (!isDirty) edit = AddrEdit.Existing(s.addr.url, s.addr.url) },
+                                    onMore = { rect -> menuAnchor = rect; menuFor = s.addr.url },
+                                )
+                            }
+                        }
+                    }
+                    Held(edit as? AddrEdit.New, Modifier.fillMaxWidth().padding(horizontal = 16.dp), immediate = !edit?.error.isNullOrEmpty()) { adding ->
+                        val requester = remember { FocusRequester() }
+                        InlineEdit(
+                            value = adding.text,
+                            focusRequester = requester,
+                            inputModifier = Modifier.editFocus(requester, edit is AddrEdit.New),
+                            label = "新地址",
+                            error = adding.error,
+                            onChange = {
+                                val active = edit as? AddrEdit.New
+                                if (active != null) edit = active.copy(text = it, error = "")
+                            },
+                            onCancel = { if (edit is AddrEdit.New) edit = null },
+                            onSave = { if (edit is AddrEdit.New) saveEdit() },
+                            topDivider = false,
                         )
                     }
                 }
             }
-
-            Column(Modifier.fillMaxWidth().padding(top = 28.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .semantics { contentDescription = "更换管理密钥" }
-                        .rowPress(rememberPressProgress(survivesClick = false)) {
-                            nav.protect { send(Action.StartBinding(scanStep(context), rekey = machine.id)) }
-                        }
-                        .k("rekey"),
-                    Arrangement.SpaceBetween,
-                    Alignment.CenterVertically,
-                ) {
-                    BasicText("更换管理密钥", Modifier.k("rekey.name"), style = type(14, 450, c.ink))
-                    Box(Modifier.padding(end = 2.dp)) { Icon(Glyph.RIGHT, 16.dp, c.soft) }
+            Spacer(Modifier.height(GroupGap))
+            Group(tag = "group.1") {
+                GoRow("更换管理密钥", {
+                    nav.protect { send(Action.StartBinding(scanStep(context), rekey = machine.id)) }
+                }, "rekey", scopeName(machine.scope))
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).k("machine.version").padding(16.dp, 8.dp),
+                    Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                    BasicText("推理机器上的版本", Modifier.weight(1f).k("machine.version.name"), style = lineType(15, 22))
+                    BasicText(machine.version.ifEmpty { "不可用" }, Modifier.k("machine.version.right"), style = lineType(13, 18, color = c.soft))
                 }
-
-                Spacer(Modifier.height(24.dp))
-                Btn("解除绑定", BtnKind.DANGER, { askUnbind = true }, wide = true, modifier = Modifier.k("unbind"))
             }
+            Spacer(Modifier.height(GroupGap))
+            Btn("解除绑定", BtnKind.DANGER, { askUnbind = true }, wide = true, modifier = Modifier.k("unbind"))
         }
 
         val idx = menuFor?.let { url -> machine.addresses.indexOfFirst { it.url == url } } ?: -1
         val menuOpen = idx >= 0 && machine.addresses.size > 1 && !isDirty
         LaunchedEffect(menuOpen) { if (!menuOpen) menuFor = null }
-        val density = LocalDensity.current
-        val topPx = (menuAnchor.bottom + with(density) { 6.dp.toPx() }).roundToInt()
-        AnimatedPopMenu(
-            open = menuOpen,
-            onDismiss = { menuFor = null },
-            modifier = Modifier.align(Alignment.TopEnd)
-                .padding(end = 12.dp)
-                .offset { IntOffset(0, topPx) },
-        ) {
+        AddressMenu(menuAnchor.takeIf { menuOpen }, { menuFor = null }) {
             fun move(to: Int, said: String) {
                 if (!menuOpen) return
                 val next = machine.addresses.map { it.url }.toMutableList()
@@ -309,15 +267,15 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 menuFor = null
                 send(Action.SaveAddresses(machine.id, next, said))
             }
-            if (idx > 0) MenuItem({ move(0, "已移到最前") }) { BasicText("移到最前", style = type(14, 450, c.ink)) }
-            if (idx > 1) MenuItem({ move(idx - 1, "已上移") }) { BasicText("上移", style = type(14, 450, c.ink)) }
+            if (idx > 0) MenuItem({ move(0, "已移到最前") }) { BasicText("移到最前", style = lineType(15, 22, 500)) }
+            if (idx > 1) MenuItem({ move(idx - 1, "已上移") }) { BasicText("上移", style = lineType(15, 22, 500)) }
             if (machine.addresses.size > 1) {
                 MenuItem({
                     if (!menuOpen) return@MenuItem
                     val urls = machine.addresses.map { it.url }
                     menuFor = null
                     send(Action.SaveAddresses(machine.id, urls.filterIndexed { k, _ -> k != idx }, "已删除地址"))
-                }) { BasicText("删除", style = type(14, 450, c.badFg)) }
+                }) { BasicText("删除", style = lineType(15, 22, 500, c.badFg)) }
             }
         }
 
@@ -338,5 +296,66 @@ fun MachinePage(machine: Machine, send: (Action) -> Unit) {
                 nav.back()
             },
         )
+    }
+}
+
+@Composable
+internal fun AddressMenu(anchor: Rect?, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val bounds = anchor ?: Rect.Zero
+    val height = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.toPx() }
+    val up = bounds.top > height - bounds.bottom
+    AnimatedPopMenu(anchor != null, onDismiss, upwards = up, modifier = Modifier.layout { child, limits ->
+        val gap = 6.dp.roundToPx()
+        val room = if (up) bounds.top else limits.maxHeight - bounds.bottom
+        val menu = child.measure(limits.copy(maxHeight = (room.roundToInt() - gap * 3).coerceAtLeast(0)))
+        val x = minOf(bounds.right.roundToInt(), limits.maxWidth - 12.dp.roundToPx()) - menu.width
+        val y = if (up) bounds.top.roundToInt() - gap - menu.height else bounds.bottom.roundToInt() + gap
+        layout(menu.width, menu.height) { menu.place(maxOf(0, x), y) }
+    }, content = content)
+}
+
+@Composable
+internal fun MachineAddress(
+    addr: AddressView, index: Int, sub: String, enabled: Boolean = true, showMore: Boolean = false,
+    onEdit: (() -> Unit)? = null, onMore: (Rect) -> Unit = {},
+) {
+    val c = LocalColors.current
+    val tag = "addr.$index"
+    val (status, color) = when (addr.state) {
+        AddressState.OK -> "已连通" to c.goodFg
+        AddressState.NEVER -> "还没连上过" to c.soft
+        AddressState.TRYING -> "正在试" to c.soft
+        AddressState.FAILED -> addr.reason.ifEmpty { "连接超时" } to c.badFg
+        AddressState.OTHER -> "不是同一台，已停止使用" to c.badFg
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).k(tag).padding(16.dp, 8.dp, 4.dp, 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        val open = if (onEdit == null) Modifier else {
+            val press = rememberPressProgress(enabled, survivesClick = false, targetKey = addr.url)
+            Modifier.heightIn(min = 44.dp).k("$tag.open").semantics { contentDescription = "编辑 ${addr.url}" }
+                .pressFeedback(press, onClick = onEdit).pressFill(press, c.ink.copy(alpha = 0f), c.ink)
+                .padding(end = 12.dp)
+        }
+        Column(Modifier.weight(1f).then(open), verticalArrangement = Arrangement.Center) {
+            BasicText(addr.url.wrappable(), Modifier.k("$tag.url"), style = lineType(15, 22, 500))
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                when (addr.state) {
+                    AddressState.OK -> Icon(Glyph.CHECK, 12.dp, color)
+                    AddressState.TRYING -> {
+                        var visible by remember { mutableStateOf(false) }
+                        Box(Modifier.trackBounds { visible = !it.isEmpty }) { TryingRing(visible) }
+                    }
+                    AddressState.NEVER -> StateMark(RunState.STOPPED)
+                    AddressState.FAILED -> StateMark(RunState.FAILED)
+                    AddressState.OTHER -> StateMark(RunState.UNAVAILABLE)
+                }
+                BasicText(sub.ifEmpty { status }, Modifier.k("$tag.state"), style = lineType(13, 20, color = color))
+            }
+        }
+        if (showMore) {
+            var bounds by remember { mutableStateOf(Rect.Zero) }
+            IconBtn(Glyph.MORE, "${addr.url} 的更多操作", { onMore(bounds) }, enabled, bare = true,
+                modifier = Modifier.trackBounds { bounds = it }.k("$tag.more"))
+        }
     }
 }

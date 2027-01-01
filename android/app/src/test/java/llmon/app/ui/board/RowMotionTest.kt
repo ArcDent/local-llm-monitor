@@ -11,7 +11,6 @@ import llmon.app.resource
 import llmon.app.ui.*
 import llmon.app.ui.theme.Colors
 import llmon.app.ui.theme.srgbLerp
-import llmon.app.ui.theme.srgbMixOver
 import llmon.app.ui.theme.wrappable
 import org.junit.Assert.*
 import org.junit.Test
@@ -36,7 +35,7 @@ class RowMotionTest {
     @Test fun checkingPreservesWrappedReadingsAndQuickActionPositions() {
         val machine = daily.machine!!
         val rows = machine.instances.map { if (it.id == "chatbot") it.copy(generation = null, queued = null, vramBytes = null) else it }
-        val normal = daily.copy(machines = listOf(machine.copy(instances = rows)))
+        val normal = daily.copy(machines = listOf(machine.copy(instances = rows.drop(1).map { it.copy(state = RunState.RUNNING) } + rows.first())))
         film(normal, width = 360) {
             test.onNodeWithTag("inst.q4-test", true).performScrollTo()
             assertTrue(top("inst.chatbot.vram")!! > top("inst.chatbot.gen")!!)
@@ -72,10 +71,10 @@ class RowMotionTest {
                 }
                 assertEquals(listOf(Action.Request("coder", op)), sent)
                 assertTrue("$op 行或按钮移动了 $frames", frames.all { it == initial })
-                test.onNodeWithTag("dock.title", true).assertTextEquals("${op.label} coder")
-                test.onNodeWithTag("dock.text", true).assertTextEquals(ask.impact())
+                test.onNodeWithTag("sure.title", true).assertTextEquals("${op.label} coder")
+                test.onNodeWithTag("sure.text", true).assertTextEquals(if (op == Op.ABORT) "这次启动会立即中止" else ask.impact())
                 test.onNodeWithText("确认${op.label}").assertIsDisplayed()
-                assertEquals(320f, node("dock")!!.size.width / 3f, 0f)
+                assertEquals(328f, node("dock")!!.size.width / 3f, 0f)
                 assertTrue(frames({ state = start }) { geometry() }.all { it == initial })
             }
         }
@@ -96,7 +95,7 @@ class RowMotionTest {
     }
 
     @Test fun userScrollDuringConfirmationIsNotReversed() = film(daily) {
-        test.onNodeWithTag("inst.q4-test", true).performScrollTo()
+        test.onNodeWithTag("metrics.pick", true).performScrollTo()
         test.mainClock.autoAdvance = false
         test.runOnUiThread { state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }
         repeat(5) { test.mainClock.advanceTimeByFrame(); test.waitForIdle() }
@@ -124,20 +123,22 @@ class RowMotionTest {
                         assertEquals(1f, Paint(node("inst.chatbot.restart")!!).fade, 0f)
                     }
                     val row = Paint(node("inst.chatbot")!!)
-                    assertEquals(8f, row.radius)
-                    assertEquals(srgbMixOver(c.page, c.accent, .075f), row.fill)
+                    assertNull(row.radius)
+                    assertEquals(srgbLerp(c.surfaceElevated, c.accent, .07f), row.fill)
                     assertNull(Paint(node("inst.coder")!!).fill)
                     assertEquals(18f, Paint(node("dock")!!).radius)
-                    val cancel = node("dock.act.0")!!
-                    val yes = node("dock.act.1")!!
+                    val cancel = node("sure.cancel")!!
+                    val yes = node("sure.go")!!
                     assertEquals(1.35f, yes.size.width.toFloat() / cancel.size.width, .01f)
-                    assertEquals(c.badgeNeutralBg, Paint(cancel).fill)
-                    assertEquals(8f, Paint(cancel).radius)
+                    assertNull(Paint(cancel).fill)
+                    assertEquals(99f, Paint(cancel).radius)
                     val warn = op == Op.RESTART
                     val paint = Paint(yes)
-                    assertEquals(8f, paint.radius)
-                    assertEquals(srgbLerp(c.surfaceElevated, if (warn) c.warn else c.bad, if (warn) .11f else .10f), paint.fill)
-                    assertEquals(srgbLerp(c.surfaceElevated, if (warn) c.warnFg else c.badFg, .42f), paint.line)
+                    assertEquals(99f, paint.radius)
+                    assertEquals(if (warn) srgbLerp(c.surfaceElevated, c.warn, .2f) else c.bad, paint.fill)
+                    val face = Paint(node(if (warn) "inst.chatbot.restart" else "inst.chatbot.stop")!!).face()
+                    assertEquals(paint.fill, face.fill)
+                    assertEquals(if (warn) c.warn else null, face.line)
                     test.onNodeWithTag("inst.chatbot.stop", true).performSemanticsAction(SemanticsActions.OnClick)
                     assertEquals(Action.Request("chatbot", Op.STOP), sent.last())
                 }
@@ -151,12 +152,12 @@ class RowMotionTest {
             test.onNodeWithTag("inst.chatbot.read", true).assertTextEquals("正在核对状态")
             test.onNodeWithTag("inst.chatbot.restart", true).assertIsNotEnabled()
             frames({ state = daily.copy(ask = Ask("chatbot", Op.RESTART, 2, 0)) }) { height("inst.chatbot") }
-            test.onNodeWithTag("inst.chatbot.gen", true).assertExists()
-            test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+            test.onNodeWithTag("inst.chatbot.queue", true).assertExists()
+            test.onNodeWithTag("sure.title", true).assertTextEquals("重启 chatbot")
             val renamed = daily.machine!!.let { m -> m.copy(instances = m.instances.map { it.copy(name = "other-name") }) }
             frames({ state = checking.copy(machines = listOf(renamed)) }) {
                 test.onNodeWithText("重启 other-name", useUnmergedTree = true).assertDoesNotExist()
-                node("dock.act.1")?.config?.get(SemanticsActions.OnClick)?.action?.let { action ->
+                node("sure.go")?.config?.get(SemanticsActions.OnClick)?.action?.let { action ->
                     if (node("inst.chatbot.read") != null) test.runOnUiThread { action() }
                 }
             }
@@ -175,13 +176,13 @@ class RowMotionTest {
         for (ask in listOf(b, c)) {
             test.onNodeWithTag("inst.${ask.instanceId}.stop", true).performSemanticsAction(SemanticsActions.OnClick)
             test.runOnIdle { state = normal.copy(checking = setOf(ask.instanceId)) }
-            test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+            test.onNodeWithTag("sure.title", true).assertTextEquals("重启 chatbot")
         }
         test.runOnIdle { state = state.copy(ask = b) }
-        test.onNodeWithTag("dock.title", true).assertTextEquals("重启 chatbot")
+        test.onNodeWithTag("sure.title", true).assertTextEquals("重启 chatbot")
         test.onNodeWithText("确认重启").assertDoesNotExist()
         test.runOnIdle { state = normal.copy(ask = c) }
-        test.onNodeWithTag("dock.title", true).assertTextEquals("停止 ${normal.machine!!.instances.first { it.id == c.instanceId }.name}".wrappable())
+        test.onNodeWithTag("sure.title", true).assertTextEquals("停止 ${normal.machine!!.instances.first { it.id == c.instanceId }.name}".wrappable())
         test.onNodeWithText("确认停止").performClick()
         assertEquals(listOf(Action.Request(b.instanceId, Op.STOP), Action.Request(c.instanceId, Op.STOP), Action.Confirm(c)), sent)
     }
@@ -203,8 +204,8 @@ class RowMotionTest {
             test.mainClock.advanceTimeByFrame()
             test.waitForIdle()
         }
-        test.onAllNodesWithTag("dock.act.1", true).assertCountEquals(2)
-        test.onAllNodesWithTag("dock.act.1", true).fetchSemanticsNodes().forEach { button ->
+        test.onAllNodesWithTag("sure.go", true).assertCountEquals(2)
+        test.onAllNodesWithTag("sure.go", true).fetchSemanticsNodes().forEach { button ->
             test.runOnUiThread { button.config[SemanticsActions.OnClick].action!!.invoke() }
         }
         test.onNodeWithText("确认停止").assertDoesNotExist()
@@ -215,7 +216,7 @@ class RowMotionTest {
         test.mainClock.autoAdvance = true
         test.waitForIdle()
         assertTrue(height("dock")!! > height + 10f)
-        test.onNodeWithTag("dock.title", true).assertTextEquals("停止 coder")
+        test.onNodeWithTag("sure.title", true).assertTextEquals("停止 coder")
         test.onNodeWithText("确认重启", useUnmergedTree = true).assertDoesNotExist()
     }
 
@@ -224,9 +225,9 @@ class RowMotionTest {
         val restart = test.onNodeWithTag("inst.chatbot.restart", true)
         val info = node("inst.chatbot.open")!!
         val before = restart.fetchSemanticsNode().positionInRoot
-        assertEquals(13 * 3f, before.x - info.positionInRoot.x - info.size.width, 1f)
+        assertEquals(0f, before.x - info.positionInRoot.x - info.size.width, 1f)
         assertEquals(44 * 3, restart.fetchSemanticsNode().size.width)
-        assertEquals(50 * 3f, node("inst.chatbot.stop")!!.positionInRoot.x - before.x, 1f)
+        assertEquals(44 * 3f, node("inst.chatbot.stop")!!.positionInRoot.x - before.x, 1f)
         val m = daily.machine!!
         val changed = m.copy(alerts = listOf(Alert("a", AlertKind.FAILED, "chatbot", title = "异常", text = "检查")),
             instances = m.instances.map { it.copy(generation = 98.0, revisionPending = true) })
@@ -260,14 +261,30 @@ class RowMotionTest {
         }
     }
 
+    @Test fun failureReasonIsImmediateWhileHeightChanges() {
+        val machine = daily.machine!!
+        val stopped = machine.instances.first().copy(state = RunState.STOPPED, since = null)
+        val failed = stopped.copy(state = RunState.FAILED, shortReason = "显存不足")
+        fun one(item: Instance) = daily.copy(machines = listOf(machine.copy(instances = listOf(item))))
+        film(one(stopped)) {
+            val trace = frames({ state = one(failed) }, 22) { height("inst.chatbot")!! to (node("inst.chatbot.read") != null) }
+            assertEquals(60f, trace.first().first, .5f)
+            assertTrue(trace.first { it.second }.first < 61f)
+            assertEquals(72f, trace.last().first, .5f)
+            assertSmooth("失败行增高", trace.map { it.first })
+            test.onNodeWithTag("inst.chatbot.read", true).assertTextEquals("显存不足")
+            test.onNodeWithTag("inst.chatbot.stop", true).assertDoesNotExist()
+        }
+    }
+
     @Test fun duplicateConfirmCannotDispatchTwice() = film(daily) {
         val ask = Ask("chatbot", Op.RESTART, 2, 0)
         test.runOnIdle { state = daily.copy(ask = ask) }
         test.waitForIdle()
-        val action = node("dock.act.1")!!.config[SemanticsActions.OnClick].action!!
+        val action = node("sure.go")!!.config[SemanticsActions.OnClick].action!!
         test.runOnUiThread { action(); action() }
         test.waitForIdle()
         assertEquals(listOf(Action.Confirm(ask)), sent)
-        test.onNodeWithTag("dock.act.1", true).assertIsNotEnabled()
+        test.onNodeWithTag("sure.go", true).assertIsNotEnabled()
     }
 }
