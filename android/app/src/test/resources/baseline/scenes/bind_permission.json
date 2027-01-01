@@ -4,58 +4,72 @@
   "machines": [],
   "style": {
     "back": {},
-    "title": {"ink":"ink","size":26,"weight":550},
+    "title": {"ink":"ink","size":22,"weight":600},
+    "finder": {"fill":"well","radius":18},
+    "camera.title": {"ink":"ink","size":14,"weight":450},
+    "act.0": {"ink":"page","size":15,"weight":600,"fill":"ink","radius":99},
+    "camera.settings": {"ink":"focus","size":13,"weight":600},
     "lead": {"ink":"soft","size":14,"weight":450},
-    "act.0": {"ink":"ink","size":14,"weight":600,"fill":"surface","line":"control-line","radius":8},
-    "camera.settings": {"ink":"ink","size":14,"weight":600,"fill":"surface","line":"control-line","radius":8},
-    "act.1": {"ink":"ink","size":14,"weight":600,"fill":"surface","line":"control-line","radius":8}
+    "act.1": {"ink":"focus","size":15,"weight":600,"fill":"rgb(218, 222, 244)|rgb(45, 39, 77)","radius":99}
   },
   "360x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":127,"w":154,"h":18,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":168,"w":320,"h":48,"tx":[166,183,28,18],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":228,"w":320,"h":48,"tx":[145,243,70,18],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":288,"w":320,"h":48,"tx":[152,303,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":328,"h":350},
+    "camera.title": {"kind":"text","x":131,"y":249,"w":98,"h":18,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":115,"y":284,"w":130,"h":48,"tx":[135,298,90,20],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":133.5,"y":346,"w":93,"h":44,"face":{"rect":[0,4,93,36],"radius":99},"tx":[147.5,359,65,17],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":511,"w":224,"h":18,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":552,"w":328,"h":48,"tx":[150,566,60,20],"lines":["手动填写"]}
   },
   "360x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":138.3,"w":200.2,"h":24,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":184.9,"w":320,"h":48,"tx":[161.8,196.4,36.4,24],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":244.9,"w":320,"h":48,"tx":[134.5,256.4,91,24],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":304.9,"w":320,"h":48,"tx":[143.6,316.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":328,"h":350},
+    "camera.title": {"kind":"text","x":116.3,"y":255.7,"w":127.4,"h":24,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":101.5,"y":296.3,"w":157,"h":48,"tx":[121.5,306.8,117,26],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":123.8,"y":358.3,"w":112.5,"h":44,"face":{"rect":[0,4,112.5,36],"radius":99},"tx":[137.8,369.3,84.5,22],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":521,"w":291.2,"h":24,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":567.6,"w":328,"h":48,"tx":[141,578.1,78,26],"lines":["手动填写"]}
   },
   "390x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":127,"w":154,"h":18,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":168,"w":350,"h":48,"tx":[181,183,28,18],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":228,"w":350,"h":48,"tx":[160,243,70,18],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":288,"w":350,"h":48,"tx":[167,303,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":358,"h":350},
+    "camera.title": {"kind":"text","x":146,"y":249,"w":98,"h":18,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":130,"y":284,"w":130,"h":48,"tx":[150,298,90,20],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":148.5,"y":346,"w":93,"h":44,"face":{"rect":[0,4,93,36],"radius":99},"tx":[162.5,359,65,17],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":511,"w":224,"h":18,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":552,"w":358,"h":48,"tx":[165,566,60,20],"lines":["手动填写"]}
   },
   "390x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":138.3,"w":200.2,"h":24,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":184.9,"w":350,"h":48,"tx":[176.8,196.4,36.4,24],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":244.9,"w":350,"h":48,"tx":[149.5,256.4,91,24],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":304.9,"w":350,"h":48,"tx":[158.6,316.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":358,"h":350},
+    "camera.title": {"kind":"text","x":131.3,"y":255.7,"w":127.4,"h":24,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":116.5,"y":296.3,"w":157,"h":48,"tx":[136.5,306.8,117,26],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":138.8,"y":358.3,"w":112.5,"h":44,"face":{"rect":[0,4,112.5,36],"radius":99},"tx":[152.8,369.3,84.5,22],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":521,"w":291.2,"h":24,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":567.6,"w":358,"h":48,"tx":[156,578.1,78,26],"lines":["手动填写"]}
   },
   "430x1": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":104,"h":34,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":127,"w":154,"h":18,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":168,"w":390,"h":48,"tx":[201,183,28,18],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":228,"w":390,"h":48,"tx":[180,243,70,18],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":288,"w":390,"h":48,"tx":[187,303,56,18],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":110,"h":29,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":144,"w":398,"h":350},
+    "camera.title": {"kind":"text","x":166,"y":249,"w":98,"h":18,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":150,"y":284,"w":130,"h":48,"tx":[170,298,90,20],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":168.5,"y":346,"w":93,"h":44,"face":{"rect":[0,4,93,36],"radius":99},"tx":[182.5,359,65,17],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":511,"w":224,"h":18,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":552,"w":398,"h":48,"tx":[185,566,60,20],"lines":["手动填写"]}
   },
   "430x1.3": {
-    "back": {"kind":"box","x":20,"y":42,"w":44,"h":44,"face":{"rect":[4,4,36,36],"fill":"surface","line":"control-line","radius":8}},
-    "title": {"kind":"text","x":20,"y":92,"w":135.2,"h":44,"lines":["相机权限"]},
-    "lead": {"kind":"text","x":20,"y":138.3,"w":200.2,"h":24,"lines":["扫码需要允许使用相机。"]},
-    "act.0": {"kind":"button","x":20,"y":184.9,"w":390,"h":48,"tx":[196.8,196.4,36.4,24],"lines":["允许"]},
-    "camera.settings": {"kind":"button","x":20,"y":244.9,"w":390,"h":48,"tx":[169.5,256.4,91,24],"lines":["去系统设置"]},
-    "act.1": {"kind":"button","x":20,"y":304.9,"w":390,"h":48,"tx":[178.6,316.4,72.8,24],"lines":["手动填写"]}
+    "back": {"kind":"box","x":6,"y":44,"w":44,"h":44,"face":{"rect":[4,4,36,36],"radius":99}},
+    "title": {"kind":"text","x":20,"y":95,"w":143,"h":38,"lines":["扫描二维码"]},
+    "finder": {"kind":"box","x":16,"y":153,"w":398,"h":350},
+    "camera.title": {"kind":"text","x":151.3,"y":255.7,"w":127.4,"h":24,"lines":["扫码要用到相机"]},
+    "act.0": {"kind":"button","x":136.5,"y":296.3,"w":157,"h":48,"tx":[156.5,306.8,117,26],"lines":["允许使用相机"]},
+    "camera.settings": {"kind":"button","x":158.8,"y":358.3,"w":112.5,"h":44,"face":{"rect":[0,4,112.5,36],"radius":99},"tx":[172.8,369.3,84.5,22],"lines":["去系统设置"]},
+    "lead": {"kind":"text","x":20,"y":521,"w":291.2,"h":24,"lines":["拒绝过的话，要到系统设置里打开。"]},
+    "act.1": {"kind":"button","x":16,"y":567.6,"w":398,"h":48,"tx":[176,578.1,78,26],"lines":["手动填写"]}
   }
 }

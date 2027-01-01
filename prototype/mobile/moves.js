@@ -96,7 +96,7 @@
   class Swap extends Component {
     getSnapshotBeforeUpdate(prev) {
       if (prev.k === this.props.k || still() || this.props.now) return null;
-      return { k: prev.k, tall: this.box.getBoundingClientRect().height, ghost: shadow(this.inner), o: this.run ? +this.inner.style.opacity || 0 : 1 };
+      return { k: prev.k, tall: this.box.getBoundingClientRect().height, ghost: shadow(this.inner), o: this.run ? +this.inner.style.opacity || 0 : 1, way: prev.at !== this.props.at ? this.props.way || 0 : 0 };
     }
     componentDidUpdate(prev, _, snap) {
       if (this.props.now || (prev.k !== this.props.k && !snap)) { this.end(); return; }
@@ -111,6 +111,7 @@
         box.style.height = `${mix(snap.tall, to, ease.flow(t))}px`;
         snap.ghost.style.opacity = out(snap.o, t);
         inner.style.opacity = into(same, t);
+        if (snap.way) { snap.ghost.style.transform = `translateX(${16 * snap.way * ease.flow(clamp(t / .4, 0, 1))}px)`; inner.style.transform = `translateX(${-16 * snap.way * (1 - ease.flow(clamp((t - .4) / .6, 0, 1)))}px)`; }
         lockIncoming(this.inner, t < 0.4);
       };
       step(0);
@@ -120,10 +121,26 @@
       this.run?.cancel(); this.run = null;
       this.ghost?.remove(); this.ghost = null;
       if (this.box) this.box.style.cssText = '';
-      if (this.inner) { this.inner.style.opacity = ''; lockIncoming(this.inner, false); }
+      if (this.inner) { this.inner.style.opacity = this.inner.style.transform = ''; lockIncoming(this.inner, false); }
     }
     componentWillUnmount() { this.end(); }
     render({ children, cls = '' }) { return h('div', { class: `swap ${cls}`, ref: el => { this.box = el; } }, h('div', { ref: el => { this.inner = el; } }, children)); }
+  }
+
+  /** 同一块内容换了高度：外高从眼前的值接着走，内容当场到位，新出现的部分淡入。 */
+  class Tall extends Component {
+    getSnapshotBeforeUpdate(prev) { return prev.k !== this.props.k && !still() && this.box ? this.box.getBoundingClientRect().height : null; }
+    componentDidUpdate(_, __, from) {
+      if (from === null) return;
+      this.end();
+      const box = this.box, to = box.getBoundingClientRect().height, fresh = this.props.now ? [] : [...box.querySelectorAll('[data-fresh]')];
+      const step = t => { const q = ease.flow(t); box.style.height = `${mix(from, to, q)}px`; fresh.forEach(el => { el.style.opacity = into(0, t); }); };
+      box.style.overflow = 'hidden'; box.style.minHeight = '0'; step(0);
+      this.run = tween(TURN, step, () => this.end(), ease.linear); this.fresh = fresh;
+    }
+    end() { this.run?.cancel(); this.run = null; this.fresh?.forEach(el => { el.style.opacity = ''; }); this.fresh = null; if (this.box) this.box.style.height = this.box.style.overflow = this.box.style.minHeight = ''; }
+    componentWillUnmount() { this.end(); }
+    render({ children, cls = '' }) { return h('div', { class: cls, ref: el => { this.box = el; } }, children); }
   }
 
   class Dock extends Component {
@@ -270,6 +287,13 @@
     return h('i', { class: 'glider-y', ref: bar });
   }
 
+  /** 晚 120ms 再淡入的提示，读得快时根本不出现。 */
+  function Late({ children, ...rest }) {
+    const ref = useRef(null);
+    useLayoutEffect(() => { const run = animate(ref.current, [{ opacity: 0 }, { opacity: 1 }], { duration: 170, delay: 120, fill: 'both', easing: FLOW }); return () => run.cancel(); }, []);
+    return h('p', { ref, ...rest }, children);
+  }
+
   function Fold({ open, children, cls = '', snapIn, tag = 'div', ms = TURN }) {
     const box = useRef(null), inner = useRef(null), run = useRef(null), last = useRef(children);
     const init = useRef(open), openRef = useRef(open);
@@ -414,7 +438,7 @@
     getSnapshotBeforeUpdate(prev) {
       if (!prev.kind || this.props.kind || still()) return null;
       const copy = shadow(this.box.firstElementChild);
-      const menu = this.box.querySelector('.menu');
+      const menu = this.box.querySelector('.menu,.sheet-body');
       if (menu) this.scroll = menu.scrollTop;
       return copy;
     }
@@ -427,7 +451,7 @@
         const resumed = this.last === kind && this.ghost;
         this.last = kind; this.trigger = trigger || this.trigger;
         this.ghost?.remove(); this.ghost = null;
-        const body = box.querySelector('.menu,.save'), distance = body.classList.contains('save') ? 14 : body.style.bottom ? 5 : -5;
+        const body = box.querySelector('.menu,.save,.sheet'), distance = body.matches('.save,.sheet') ? 14 : body.style.bottom ? 5 : -5;
         const from = resumed ? +box.style.opacity : 0, y = resumed ? this.y : distance;
         const step = p => { box.style.opacity = mix(from, 1, p); this.y = y * (1 - p); body.style.transform = `translateY(${this.y}px)`; };
         box.dataset.phase = 'entering'; step(0);
@@ -435,7 +459,7 @@
         if (!resumed) body.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
       } else if (prev.kind) {
         box.dataset.phase = 'exiting'; this.ghost = copy;
-        if (copy) { box.append(copy); const menu = copy.querySelector('.menu'); if (menu) menu.scrollTop = this.scroll; }
+        if (copy) { box.append(copy); const menu = copy.querySelector('.menu,.sheet-body'); if (menu) menu.scrollTop = this.scroll; }
         const from = +box.style.opacity;
         this.run = tween(120, p => { box.style.opacity = from * (1 - p); }, () => {
           copy?.remove(); this.ghost = null; delete box.dataset.phase;
@@ -544,5 +568,5 @@
     return { validate, clear, cancel };
   }
 
-  root.Moves = { cancelTheme: () => sweeping?.cancel(), createWipe, shadow, keepScroll, silent, installPress, Popup, Swap, Dock, Glider, GliderY, Fold, Rows, sweepTheme };
+  root.Moves = { cancelTheme: () => sweeping?.cancel(), createWipe, shadow, keepScroll, silent, installPress, Popup, Swap, Tall, Late, Dock, Glider, GliderY, Fold, Rows, sweepTheme };
 })(window);
