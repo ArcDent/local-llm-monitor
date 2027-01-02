@@ -80,13 +80,24 @@ it('给手机用：跟着换默认值，自己改过的不动', async () => {
   await open();
   fireEvent.click(await screen.findByLabelText(/给手机用/));
   expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('手机');
-  expect((screen.getByRole('radio', { name: /^看和启停/ }) as HTMLInputElement).checked).toBe(true);
+  const full = screen.getByRole('radio', { name: /^完全/ }) as HTMLInputElement;
+  expect(full.checked).toBe(true);
+  expect(full.closest('label')!.textContent).toContain('推荐');
+  expect(screen.queryByText(/手机上就不能开启生产/)).toBeNull();
   // 只有一个 Tailscale 地址，预先勾上。
   expect((screen.getByLabelText(/^100\.64\.0\.10/) as HTMLInputElement).checked).toBe(true);
   type('名称', '我的');
   fireEvent.click(screen.getByLabelText(/给程序用/));
+  expect(full.closest('label')!.textContent).not.toContain('推荐');
   expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('我的');
   expect((screen.getByRole('radio', { name: /^只读/ }) as HTMLInputElement).checked).toBe(true);
+});
+
+it('给手机用时选低一档：说明手机上做不了什么', async () => {
+  await open();
+  fireEvent.click(await screen.findByLabelText(/给手机用/));
+  fireEvent.click(screen.getByRole('radio', { name: /^看和启停/ }));
+  expect(await screen.findByText('选这一档，手机上就不能开启生产、改配置和管理模型。')).toBeTruthy();
 });
 
 it('设置存成、密钥没建成：换到清单，填过的和原因都留着', async () => {
