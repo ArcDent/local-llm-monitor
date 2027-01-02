@@ -5,7 +5,7 @@
   <img alt="local-llm-monitor" src="docs/images/banner-light.svg" width="100%">
 </picture>
 
-<h3>在自己的 Linux 上，用网页跑大模型</h3>
+<h3>在自己的 Linux 上，在本地跑大模型</h3>
 
 <p>在网页里装推理框架，启动前先算清显存。全部模型用一个地址调用，速度和显卡实时显示。</p>
 
