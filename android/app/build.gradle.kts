@@ -1,3 +1,7 @@
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.xpath.XPathFactory
+import javax.xml.xpath.XPathNodes
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose)
@@ -72,4 +76,58 @@ tasks.withType<Test>().configureEach {
     systemProperty("user.home", layout.buildDirectory.get().asFile.absolutePath)
     jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED")
     maxHeapSize = "2g"
+}
+
+fun thirdParty(): List<String> {
+    val parser = DocumentBuilderFactory.newDefaultInstance().apply {
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+    }.newDocumentBuilder()
+    val xpath = XPathFactory.newDefaultInstance().newXPath()
+    fun licenses(id: String): List<String> {
+        val pom = configurations.detachedConfiguration(dependencies.create("$id@pom")).singleFile
+        val xml = parser.parse(pom)
+        val names = xpath.evaluateExpression("/project/licenses/license/name", xml, XPathNodes::class.java)
+        if (names.size() == 0) {
+            val parent = listOf("groupId", "artifactId", "version").map { xpath.evaluate("/project/parent/$it", xml) }
+            check(parent.none { it.isBlank() }) { "$id 的 POM 没有声明许可证，也没有完整的父 POM 坐标" }
+            return licenses(parent.joinToString(":"))
+        }
+        return names.map {
+            when (val name = it.textContent.trim()) {
+                "The Apache Software License, Version 2.0", "The Apache License, Version 2.0",
+                "Apache License, Version 2.0", "Apache 2.0", "Apache-2.0" -> "Apache-2.0"
+                "The MIT License", "MIT" -> "MIT"
+                "BSD-3-Clause" -> name
+                else -> error("无法识别 $id 的许可证 $name")
+            }
+        }
+    }
+    // 只查 jar 和 aar 会漏掉只发布元数据的库。
+    val graph = configurations["releaseRuntimeClasspath"].incoming.resolutionResult
+    graph.allDependencies.filterIsInstance<UnresolvedDependencyResult>().firstOrNull()?.let {
+        error("无法解析安卓依赖 ${it.requested}")
+    }
+    return graph.allComponents.mapNotNull { it.id as? ModuleComponentIdentifier }.map {
+        val library = "${it.group}:${it.module}"
+        val ids = licenses("$library:${it.version}").sorted()
+        "$library ${ids.joinToString(" ")}"
+    }.sorted()
+}
+
+run {
+    val file = rootProject.file("third-party.txt")
+    val entries = providers.provider { thirdParty() }
+    tasks.register("writeThirdParty") {
+        doLast { file.writeText(entries.get().joinToString("\n", postfix = "\n")) }
+    }
+    tasks.register("checkThirdParty") {
+        doLast {
+            val expected = entries.get()
+            val actual = if (file.exists()) file.readLines() else emptyList()
+            check(actual == expected) {
+                "安卓依赖名单不一致，缺少 ${expected - actual}，多出 ${actual - expected}。" +
+                    "请在 android 目录运行 ./gradlew :app:writeThirdParty"
+            }
+        }
+    }
 }

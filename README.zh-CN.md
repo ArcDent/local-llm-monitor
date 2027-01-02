@@ -246,6 +246,8 @@ rm ~/.local/bin/local-llm-monitor
 | 服务端数据库 | [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | BSD-3-Clause |
 | 手机软件 | [Jetpack Compose](https://developer.android.com/compose)、[OkHttp](https://github.com/lysine-dev/okhttp)、[ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
 
+第三方组件的许可证全文都在 `THIRD_PARTY_LICENSES.txt` 里，随每个[新版本](https://github.com/ArcDent/local-llm-monitor/releases/latest)一起发布。
+
 ## 许可证
 
 本项目基于 [GPL-3.0](LICENSE) 协议开源。

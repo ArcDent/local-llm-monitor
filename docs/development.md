@@ -11,6 +11,8 @@ make build
 
 ## 发版
 
+每次发版会在 GitHub Release 里附上第三方许可证文件 `THIRD_PARTY_LICENSES.txt`。增减安卓依赖后，在 `android` 目录运行 `./gradlew :app:writeThirdParty` 更新名单。
+
 1. 把要发布的改动合并到 `main`。想先测一遍，就推送 `dev`，GitHub Actions 会跑和发版一样的测试。
 2. 打 tag，和 `main` 一起推送，版本号写成 `v1.2.3` 这种格式：
 

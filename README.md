@@ -246,6 +246,8 @@ These are the main open-source components that do ship with it:
 | Server database | [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | BSD-3-Clause |
 | Android app | [Jetpack Compose](https://developer.android.com/compose), [OkHttp](https://github.com/lysine-dev/okhttp), and [ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
 
+The full license texts ship with each new [release](https://github.com/ArcDent/local-llm-monitor/releases/latest) as `THIRD_PARTY_LICENSES.txt`.
+
 ## License
 
 This project is licensed under [GPL-3.0](LICENSE).
