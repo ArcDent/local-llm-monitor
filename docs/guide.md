@@ -2,7 +2,7 @@
 
 **English** · [简体中文](guide.zh-CN.md)
 
-This guide covers everyday advanced features: calling models through the unified endpoint, accessing the web UI remotely, taking over existing llama.cpp services, and upgrading or uninstalling.
+Once `local-llm-monitor` is installed, you can call models through the unified endpoint, open the web UI remotely, take over existing llama.cpp services, and upgrade or uninstall at any time.
 
 For local CLI automation and the HTTP management API, see [CLI & Management API](api.md) (Simplified Chinese).
 
@@ -39,9 +39,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### Common Workflows
 
-- **Swap models without changing clients**: Reassign `chat` to another running instance in the unified endpoint list. The next request goes straight to the new instance with no restart and no client edits.
-- **Adopt an existing address**: If apps already point to a specific instance directly, open that instance's detail page, open **More Actions** (`更多操作`), and pick **Let Unified Endpoint take over this address** (`让统一端口接过这个地址`). Clients keep the same address, key, and model ID; the instance restarts once onto an internal address.
-- **Direct access still works**: Every instance also displays its own direct address on its detail page and can still be called directly.
+- To swap models without changing clients, reassign `chat` to another running instance in the unified endpoint list. The next request goes straight to the new instance with no restart and no client edits.
+- If apps already point to a specific instance directly, open its detail page, open **More Actions** (`更多操作`), and pick **Let Unified Endpoint take over this address** (`让统一端口接过这个地址`). Clients keep the same address, key, and model ID. The instance restarts once onto a new direct address.
+- Every instance still displays its own direct address on its detail page and can still be called directly.
 
 Restarting or upgrading `local-llm-monitor` does not interrupt the unified endpoint.
 
@@ -69,7 +69,7 @@ local-llm-monitor remote enable --listen 0.0.0.0:8765 --tls-cert <cert-path> --t
 
 ### Reset the Token
 
-If you lose the remote access token, run this on the machine to issue a new one (existing remote sessions will need to sign in again):
+If you lose the remote access token, run this on the machine to issue a new one. Existing remote sessions will need to sign in again:
 
 ```sh
 local-llm-monitor remote reset-token
@@ -77,7 +77,9 @@ local-llm-monitor remote reset-token
 
 ## Android App
 
-Check on your models from an Android phone, start, stop, or restart them, and get notified when something goes wrong. Requires Android 14 or later, and a `local-llm-monitor` version on your machine that includes the management API. The app is currently in Simplified Chinese.
+Check on your models from an Android phone, start, stop, or restart them, and get notified when something goes wrong. You can also launch new models, edit configs, and manage frameworks and the unified endpoint. Those actions need a management key with **Full** (`完全`) permission.
+
+Requires Android 14 or later, and a `local-llm-monitor` version on your machine that includes the management API. The app is currently in Simplified Chinese.
 
 ### Install and Update
 
@@ -99,8 +101,8 @@ Traffic between the phone and your machine is always encrypted, even for `http` 
 
 A LAN address only works at home. To connect from elsewhere, open the machine in the app's **设置** (Settings) tab, tap **添加地址** (Add address), and use one of these:
 
-- **Tailscale**: Sign in to the same Tailscale account on both devices, enable the Tailscale address for the management API in the web UI, and add that address.
-- **Your own domain**: Set up forwarding as described in the [management API guide](api.md#经自己的域名从外面用) (Simplified Chinese), allow the domain on the key, and add the `https://` address.
+- With Tailscale, sign in to the same Tailscale account on both devices, enable the Tailscale address for the management API in the web UI, and add that address.
+- With your own domain, set up forwarding as described in the [management API guide](api.md#经自己的域名从外面用) (Simplified Chinese), allow the domain on the key, and add the `https://` address.
 
 With several addresses saved, the app picks one that works.
 
@@ -121,7 +123,7 @@ If you already run llama.cpp as user-level systemd services, open the **Takeover
 - Scans running llama.cpp user services and previews any configuration differences before switching.
 - Keeps the original direct address and API key unchanged.
 - Switchover causes a brief interruption while the old service stops and the new managed instance starts and passes health and smoke checks.
-- If the new instance fails to start, the old service is automatically restored and verified; original unit files are never deleted.
+- If the new instance fails to start, the old service is automatically restored and verified. Original unit files are never deleted.
 
 ## Upgrade & Uninstall
 
@@ -133,7 +135,7 @@ Re-run the install script:
 curl -fsSL https://github.com/ArcDent/local-llm-monitor/releases/latest/download/install.sh | sh
 ```
 
-- Running models and the unified endpoint stay up; settings and history are kept.
+- Running models and the unified endpoint stay up, and settings and history are kept.
 - If the new version fails to start, the installer automatically restores the previous version.
 - Wait for active framework downloads or service switchovers to finish before upgrading, as in-progress downloads will be interrupted.
 - To install a specific release, replace `latest/download` with `download/v0.2.1` or your target version tag.
@@ -145,9 +147,9 @@ local-llm-monitor uninstall
 rm ~/.local/bin/local-llm-monitor
 ```
 
-By default, only `local-llm-monitor` is removed. Running models keep serving and all configs and data remain intact. Optional flags:
+By default, only `local-llm-monitor` is removed. Running models keep serving and all configs and data remain intact. The unified endpoint stops, so call each model at its own direct address afterwards. Optional flags:
 
-- `--delete-instances`: Lists all managed model services, then stops and removes them after confirmation.
-- `--purge-data`: Removes login tokens and the database, including historical metrics.
+- Pass `--delete-instances` to list all managed model services, then stop and remove them after confirmation.
+- Pass `--purge-data` to remove login tokens and the database, including historical metrics.
 
 Model weights are never deleted.
