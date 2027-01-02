@@ -233,6 +233,21 @@ rm ~/.local/bin/local-llm-monitor
 
 </details>
 
+## 致谢
+
+感谢 [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT）、[SGLang](https://github.com/sgl-project/sglang)（Apache-2.0）、[KTransformers](https://github.com/kvcache-ai/ktransformers)（Apache-2.0）、[vLLM](https://github.com/vllm-project/vllm)（Apache-2.0）和 [Strata](https://github.com/Niko1221/Strata)（MIT）。没有这五个推理框架，就没有这个工具。其中的 Python 框架用 [uv](https://github.com/astral-sh/uv)（Apache-2.0 或 MIT）安装。这些都不随本工具打包。
+
+工具自带的主要开源组件：
+
+| 用在哪里 | 开源组件 | 许可证 |
+| --- | --- | --- |
+| 网页 | [Preact](https://github.com/preactjs/preact) | MIT |
+| 网页和手机软件的字体 | [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk) | OFL-1.1 |
+| 服务端数据库 | [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | BSD-3-Clause |
+| 手机软件 | [Jetpack Compose](https://developer.android.com/compose)、[OkHttp](https://github.com/lysine-dev/okhttp)、[ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
+
+第三方组件的许可证全文都在 `THIRD_PARTY_LICENSES.txt` 里，随每个[新版本](https://github.com/ArcDent/local-llm-monitor/releases/latest)一起发布。
+
 ## 许可证
 
 本项目基于 [GPL-3.0](LICENSE) 协议开源。

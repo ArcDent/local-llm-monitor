@@ -99,7 +99,7 @@ jobs:
       # GitHub 的机器上 sdkmanager 不在 PATH 里
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"'
       - run: node prototype/mobile/tests/export_baseline.mjs --check
-      - run: ./gradlew --no-watch-fs :app:testDebugUnitTest
+      - run: ./gradlew --no-watch-fs :app:testDebugUnitTest :app:checkThirdParty
         working-directory: android
 
       - name: 构建未签名的安装包
