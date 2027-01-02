@@ -95,9 +95,12 @@ const FlowKeys = (() => {
       const name = h('input', { id: `k-name-${++serial}`, class: 'input', maxlength: 40, autocomplete: 'off', oninput: () => { touched.name = true; say(''); } });
       const why = h('p', { class: 'field-hint bad-fg', role: 'alert', hidden: true });
       const say = msg => { text(why, msg); why.hidden = !msg; set(name, { 'aria-invalid': msg ? 'true' : null }); };
-      const radios = Object.entries(SCOPES).map(([id]) => h('input', { type: 'radio', name: `k-scope-${serial}`, value: id, onchange: () => { touched.scope = true; scope = id; tooMuch.show(phone() && id === 'full'); } }));
-      const tooMuch = warn('手机用不到「完全」权限，选「看和启停」就够了。');
-      const scopes = h('div', { class: 'entry-choices', role: 'radiogroup', 'aria-label': '权限' }, Object.entries(SCOPES).map(([, [label, note]], i) => h('label', { class: 'entry-choice' }, radios[i], h('span', null, h('b', null, label), h('small', { class: 'soft' }, note)))));
+      const radios = Object.entries(SCOPES).map(([id]) => h('input', { type: 'radio', name: `k-scope-${serial}`, value: id, onchange: () => { touched.scope = true; scope = id; advise(); } }));
+      const tooLow = warn('选这一档，手机上就不能开启生产、改配置和管理模型。');
+      const best = h('span', { class: 'badge accent' }, '推荐');
+      /** 手机软件能做全部业务操作，所以推荐「完全」。 */
+      const advise = () => { best.hidden = !phone(); tooLow.show(phone() && scope !== 'full'); };
+      const scopes = h('div', { class: 'entry-choices', role: 'radiogroup', 'aria-label': '权限' }, Object.entries(SCOPES).map(([id, [label, note]], i) => h('label', { class: 'entry-choice' }, radios[i], h('span', null, h('b', null, label, id === 'full' ? best : null), h('small', { class: 'soft' }, note)))));
       const phone = () => who() === 'phone';
       const domains = domainFold([], () => addresses());
       const list = h('div', { class: 'addr-list' }), none = h('p', { class: 'field-hint', style: 'margin:0' }), over = h('p', { class: 'field-hint bad-fg', role: 'alert', hidden: true });
@@ -145,9 +148,9 @@ const FlowKeys = (() => {
           name.value = next;
         }
         set(name, { placeholder: phone() ? '例如 我的手机' : '例如 备份脚本' });
-        if (!touched.scope) scope = phone() ? 'operate' : 'read';
+        if (!touched.scope) scope = phone() ? 'full' : 'read';
         for (const x of radios) x.checked = x.value === scope;
-        tooMuch.show(phone() && scope === 'full');
+        advise();
         addresses();
         send.setOpen(phone(), null, !stamp++);
       }
@@ -161,7 +164,7 @@ const FlowKeys = (() => {
         return !says && okDomains && okSend;
       }
       const el = h('div', { class: 'stack' }, h('div', { class: 'entry-host' }, field('名称', name, why)),
-        h('div', null, h('span', { class: 'field-label' }, '权限'), scopes, h('p', { class: 'field-hint', style: 'margin:8px 0 0' }, '哪一档都不能修改管理密钥、访问令牌、远程访问和管理 API 设置。'), tooMuch.el),
+        h('div', null, h('span', { class: 'field-label' }, '权限'), scopes, h('p', { class: 'field-hint', style: 'margin:8px 0 0' }, '哪一档都不能修改管理密钥、访问令牌、远程访问和管理 API 设置。'), tooLow.el),
         domains.el, send.shell);
       sync();
       return { el, name, sync, addresses, validate, domains, picked, read: () => ({ name: name.value.trim(), scope, domains: domains.read(), addrs: phone() ? sent() : [] }),

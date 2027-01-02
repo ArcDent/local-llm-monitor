@@ -1498,6 +1498,7 @@ html[data-theme-sweep] svg[data-ink="theme"] { visibility: hidden; }
 .entry-choice:has(:checked) { background: var(--selected-bg); box-shadow: inset 2px 0 0 0 var(--accent); }
 .entry-choice input { width: 16px; height: 16px; margin: 3px 0 0; accent-color: var(--accent); }
 .entry-choice span { display: grid; }
+.entry-choice .badge { display: inline-flex; margin-left: 8px; }
 .entry-choice b { font-size: 14px; line-height: 21px; font-weight: 600; }
 .entry-choice small, .entry-name small { font-size: 12.5px; line-height: 18px; }
 .entry-host { max-width: 420px; padding-top: 4px; }

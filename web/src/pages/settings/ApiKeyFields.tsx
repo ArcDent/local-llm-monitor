@@ -42,7 +42,7 @@ export function planKey(draft: KeyDraft, info: ApiAccess, listen: string[], port
   const long = picked.length > MOST_ADDRS || new TextEncoder().encode(bindText(info.machine_id, picked.map(item => item.url), 'x'.repeat(58))).length > MOST_BYTES;
   return {
     phone, items, picked, addrs, name: (draft.name ?? (phone ? phoneName(info.keys) : '')).trim(), shown: draft.name ?? (phone ? phoneName(info.keys) : ''),
-    scope: draft.scope ?? (phone ? 'operate' as const : 'read' as const), domains,
+    scope: draft.scope ?? (phone ? 'full' as const : 'read' as const), domains,
     /** 不用等提交就能看出来的问题。 */
     problem: picked.some(item => item.bad) ? t('keyAddrPortInvalid') : long ? t('keyAddrLong') : '',
   };
@@ -66,10 +66,10 @@ export const Problem = ({ children }: { children?: string }) => (children?.trim(
 /** 警告：出现时直接显示完整，没有了才收高。 */
 export const Warn = ({ show, children }: { show: boolean; children: ComponentChildren }) => <Disclosure open={show} direct><div class="warn-slot"><div class="banner warn"><div class="banner-body">{children}</div></div></div></Disclosure>;
 
-export function ScopePick({ value, onPick }: { value: KeyScope; onPick: (scope: KeyScope) => void }) {
+export function ScopePick({ value, onPick, best }: { value: KeyScope; onPick: (scope: KeyScope) => void; best?: KeyScope }) {
   const name = useId();
   return <div class="entry-choices" role="radiogroup" aria-label={t('keyScope')}>{SCOPES.map(({ id, label, note }) => <label key={id} class="entry-choice">
-    <input type="radio" name={name} value={id} checked={value === id} onChange={() => onPick(id)} /><span><b>{t(label)}</b><small class="soft">{t(note)}</small></span></label>)}</div>;
+    <input type="radio" name={name} value={id} checked={value === id} onChange={() => onPick(id)} /><span><b>{t(label)}{id === best && <span class="badge accent">{t('scopeBest')}</span>}</b><small class="soft">{t(note)}</small></span></label>)}</div>;
 }
 
 /** 勾选监听地址，一行一个。 */
@@ -123,8 +123,8 @@ export function KeyFields({ draft, set, plan, info, errors, port }: Props) {
   return <div class="stack">
     <div class="entry-host field"><label for={id}>{t('keyName')}</label><input id={id} class="input" value={plan.shown} maxLength={40} autocomplete="off" placeholder={t(plan.phone ? 'keyNamePhone' : 'keyNameApp')}
       aria-invalid={errors.name ? true : undefined} onInput={e => set({ name: e.currentTarget.value })} /><Problem>{errors.name}</Problem></div>
-    <div><span class="field-label">{t('keyScope')}</span><ScopePick value={plan.scope} onPick={scope => set({ scope })} />
-      <p class="field-hint scope-never">{t('scopeNever')}</p><Warn show={plan.phone && plan.scope === 'full'}>{t('scopeTooMuch')}</Warn></div>
+    <div><span class="field-label">{t('keyScope')}</span><ScopePick value={plan.scope} onPick={scope => set({ scope })} best={plan.phone ? 'full' : undefined} />
+      <p class="field-hint scope-never">{t('scopeNever')}</p><Warn show={plan.phone && plan.scope !== 'full'}>{t('scopeTooLow')}</Warn></div>
     <DomainFold values={draft.domains} onChange={domains => set({ domains })} open={draft.domainsOpen} onToggle={domainsOpen => set({ domainsOpen })} errors={errors.domains} keys={info.keys} port={port} />
     <Disclosure open={plan.phone}><PhoneAddrs plan={plan} info={info} set={set} draft={draft} error={errors.addrs} /></Disclosure>
   </div>;

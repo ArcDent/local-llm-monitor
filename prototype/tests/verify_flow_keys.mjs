@@ -12,10 +12,10 @@ const helpers = `
   window.btn = label => { const all = [...sec().querySelectorAll('button')].filter(shown); return all.find(b => b.textContent.trim() === label) || all.find(b => b.textContent.trim().startsWith(label)); };
   window.click = async (label, ms = 420) => { const b = btn(label); if (!b) throw new Error('没有按钮：' + label); if (b.disabled) throw new Error('按钮不能点：' + label); b.focus(); b.click(); await wait(ms); };
   window.type = (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); };
-  window.radio = async (label, ms = 380) => { const l = [...sec().querySelectorAll('.entry-choice')].find(x => shown(x) && x.querySelector('b').textContent === label); if (!l) throw new Error('没有选项：' + label); l.click(); await wait(ms); };
+  window.radio = async (label, ms = 380) => { const l = [...sec().querySelectorAll('.entry-choice')].find(x => shown(x) && x.querySelector('b').firstChild.textContent === label); if (!l) throw new Error('没有选项：' + label); l.click(); await wait(ms); };
   window.host = async (text, ms = 380) => { [...sec().querySelectorAll('.addr-pick')].find(x => shown(x) && x.innerText.includes(text)).click(); await wait(ms); };
   window.says = () => sec().innerText;
-  window.picked = () => $$('.entry-choice:has(:checked) b').filter(shown).map(x => x.textContent);
+  window.picked = () => $$('.entry-choice:has(:checked) b').filter(shown).map(x => x.firstChild.textContent);
   window.rows = () => $$('[data-key]').map(r => r.innerText.replace(/\\n+/g, ' | '));
   window.menu = async (name, label) => { $$('[data-key]').find(r => r.innerText.startsWith(name)).querySelector('.icon-btn').click(); await wait(250); $$('[role="menuitem"]').find(b => b.textContent === label).click(); await wait(420); };
   window.next = id => { FlowKeys.K.next = id; };
@@ -55,11 +55,11 @@ run('first run for a phone follows the first answer', { scene: 'keys_first' }, `
   await radio('给手机用'); const pick = picked(), name = $('[id^="k-name"]').value, rowsNow = $$('.addr-row').map(x => x.innerText.replace(/\\s+/g, ' ')), hint = says().includes('离开局域网后');
   const lines = $$('.addr-pick').filter(shown).map(x => Math.round(x.getBoundingClientRect().top)), stacked = lines.length === 4 && new Set(lines).size === 4;
   await host('192.168.1.20'); const lan = says().includes('局域网地址不加密'), two = $$('.addr-row').length;
-  await radio('完全'); const much = says().includes('手机用不到');
-  await radio('看和启停'); await click('开启并新建', 1100);
+  const best = $$('.entry-choice .badge').filter(shown).length; await radio('看和启停'); const low = says().includes('手机上就不能开启生产');
+  await radio('完全'); await click('开启并新建', 1100);
   const box = $('.qr-plate').getBoundingClientRect(), size = Number($('.qr-plate svg').getAttribute('viewBox').split(' ')[2]);
-  return { stacked, pick, name, rowsNow, hint, lan, two, much, cell: box.width / size, side: box.width, text: says(), focus: focusText() };`,
-r => r.stacked && r.pick.join() === '给手机用,其他设备也能用,看和启停' && r.name === '手机' && r.rowsNow.length === 1 && r.rowsNow[0].includes('100.64.0.10') && r.rowsNow[0].includes('还没开启') && !r.hint === false && r.lan && r.two === 2 && r.much
+  return { stacked, pick, name, rowsNow, hint, lan, two, best, low, cell: box.width / size, side: box.width, text: says(), focus: focusText() };`,
+r => r.stacked && r.pick.join() === '给手机用,其他设备也能用,完全' && r.name === '手机' && r.rowsNow.length === 1 && r.rowsNow[0].includes('100.64.0.10') && r.rowsNow[0].includes('还没开启') && !r.hint === false && r.lan && r.two === 2 && r.best === 1 && r.low
   && r.cell === 4 && r.text.includes('手机会收到 http://192.168.1.20:8766、http://100.64.0.10:8766') && r.focus === '手机');
 run('first run: my own choice is kept', { scene: 'keys_first' }, `
   await radio('其他设备也能用'); await radio('给手机用'); await radio('只在本机'); await radio('给程序用'); await radio('给手机用');
