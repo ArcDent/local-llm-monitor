@@ -233,6 +233,19 @@ Run `local-llm-monitor remote reset-token` on the machine to issue a new token, 
 
 </details>
 
+## Acknowledgments
+
+Thanks go to [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), [SGLang](https://github.com/sgl-project/sglang) (Apache-2.0), [KTransformers](https://github.com/kvcache-ai/ktransformers) (Apache-2.0), [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0), and [Strata](https://github.com/Niko1221/Strata) (MIT). Without these five inference frameworks, `local-llm-monitor` would have nothing to manage. The Python ones are installed with [uv](https://github.com/astral-sh/uv) (Apache-2.0 or MIT). None of these are bundled.
+
+These are the main open-source components that do ship with it:
+
+| Used in | Component | License |
+| --- | --- | --- |
+| Web UI | [Preact](https://github.com/preactjs/preact) | MIT |
+| Web UI and Android font | [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk) | OFL-1.1 |
+| Server database | [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | BSD-3-Clause |
+| Android app | [Jetpack Compose](https://developer.android.com/compose), [OkHttp](https://github.com/lysine-dev/okhttp), and [ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
+
 ## License
 
 This project is licensed under [GPL-3.0](LICENSE).
